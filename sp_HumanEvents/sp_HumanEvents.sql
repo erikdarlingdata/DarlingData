@@ -2514,6 +2514,15 @@ BEGIN
     FROM query_results AS q
     WHERE q.n = 1
     ORDER BY
+         /*
+         event_time gets its own sort key because it is a datetime2 and the
+         CASE below is numeric. Converting it with DATEDIFF_BIG broke installs
+         on SQL Server 2012 and 2014, which do not have that function (#967).
+         */
+         CASE
+             WHEN @query_sort_order = N'event_time'
+             THEN q.event_time
+         END DESC,
          CASE @query_sort_order
               WHEN N'cpu' THEN q.total_cpu_ms
               WHEN N'reads' THEN q.total_logical_reads_mb + q.total_physical_reads_mb
@@ -2527,14 +2536,6 @@ BEGIN
               WHEN N'avg duration' THEN q.avg_duration_ms
               WHEN N'avg spills' THEN q.avg_spills_mb
               WHEN N'avg memory' THEN q.avg_granted_memory_mb
-              WHEN N'event_time'
-              THEN
-                  DATEDIFF_BIG
-                  (
-                      MILLISECOND,
-                      '20000101',
-                      q.event_time
-                  )
               ELSE q.total_cpu_ms
          END DESC
      OPTION(RECOMPILE);
