@@ -677,6 +677,7 @@ DECLARE
     @database_name sysname = N'AdventureWorks',
     @table_name sysname = N'SalesOrderHeader',
     @column_name sysname = N'OrderDate',
+    @start_date datetime2(7) = DATEADD(YEAR, -1, SYSDATETIME()),
     @sql nvarchar(max) = N'';
 
 /*
@@ -701,7 +702,7 @@ SELECT
     total_amount = SUM(t.TotalDue),
     avg_amount = AVG(t.TotalDue)
 FROM ' + QUOTENAME(@database_name) + N'.dbo.' + QUOTENAME(@table_name) + N' AS t
-WHERE ' + QUOTENAME(@column_name) + N' >= DATEADD(YEAR, -1, GETDATE())
+WHERE t.' + QUOTENAME(@column_name) + N' >= @start_date
 GROUP BY
         DATEFROMPARTS
         (
@@ -720,12 +721,13 @@ ORDER BY
 ';
 
 /*
-Execute the dynamic SQL with proper parameter passing
+Execute the dynamic SQL with proper parameter passing:
+object names go in through QUOTENAME, values go in as parameters
 */
 EXECUTE sys.sp_executesql
     @sql,
-    N'',
-    N'';
+    N'@start_date datetime2(7)',
+    @start_date;
 ```
 
 ### Stored Procedure with Temp Tables and Flow Control
@@ -754,6 +756,10 @@ WITH RECOMPILE
 AS
 BEGIN
     SET NOCOUNT ON;
+    /*
+    This procedure reads DMVs and system views, where dirty reads are normal.
+    Don't use READ UNCOMMITTED or NOLOCK in code that reads user tables.
+    */
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
     
     BEGIN TRY
