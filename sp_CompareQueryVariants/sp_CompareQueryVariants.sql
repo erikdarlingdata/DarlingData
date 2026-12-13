@@ -82,7 +82,7 @@ SET XACT_ABORT OFF;
 
 /*Version*/
 SELECT
-    @version = '1.13',
+    @version = '1.12',
     @version_date = '20261213';
 
 /*Help*/
@@ -1002,7 +1002,7 @@ FROM #cqv_original_results AS o;';
                 d.error_message
             FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d
             WHERE d.is_hidden = 0
-OR    d.error_message IS NOT NULL;
+            OR    d.error_message IS NOT NULL;
 
             SELECT TOP (1)
                 @type_error = vt.error_message
