@@ -15,6 +15,18 @@ PRINT '========================================';
 PRINT '';
 GO
 
+/* sp_CompareQueryVariants */
+BEGIN TRY
+    EXECUTE dbo.sp_CompareQueryVariants @help = 1;
+    INSERT #help_results VALUES ('sp_CompareQueryVariants', 1);
+    PRINT 'PASS: sp_CompareQueryVariants @help = 1';
+END TRY
+BEGIN CATCH
+    INSERT #help_results VALUES ('sp_CompareQueryVariants', 0);
+    PRINT 'FAIL: sp_CompareQueryVariants @help = 1 - ' + ERROR_MESSAGE();
+END CATCH;
+GO
+
 /* sp_HealthParser */
 BEGIN TRY
     EXEC dbo.sp_HealthParser @help = 1;
