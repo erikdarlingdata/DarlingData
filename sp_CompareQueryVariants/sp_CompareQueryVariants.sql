@@ -99,6 +99,7 @@ BEGIN
     SELECT '1. create #variants: variant_id integer, variant_name nvarchar(100), variant_sql nvarchar(max)' UNION ALL
     SELECT '2. put the original query in the row with the lowest variant_id, and each rewrite in its own row' UNION ALL
     SELECT '3. run me from the database the queries belong to; every variant runs in the database you call me from' UNION ALL
+    SELECT '   call me as dbo.sp_CompareQueryVariants: a call as master.dbo.sp_CompareQueryVariants runs every variant in master' UNION ALL
     SELECT '' UNION ALL
     SELECT 'run me on a test copy of the database, never on production:' UNION ALL
     SELECT 'i execute the text in #variants as you, with your permissions, and every variant runs @runs + 1 times' UNION ALL

@@ -142,7 +142,8 @@ One row per variant, in `variant_id` order:
 
 ## Notes
 
-* Every variant runs in the database you call the procedure from, even when the procedure is installed in `master`.
+* Every variant runs in the database you call the procedure from, even when the procedure is installed in `master`. Call it as `dbo.sp_CompareQueryVariants`. A call as `master.dbo.sp_CompareQueryVariants` runs every variant in `master`.
+* If the database you call it from has its own `dbo.sp_CompareQueryVariants`, that one runs, not the one in `master`. On a copy where other people or agents can create procedures, check for one before you trust the results.
 * Columns are compared by position, not by name, and the order of the rows does not count.
 * A variant's columns are converted to the types of the original's columns when its rows are captured, so a narrower type could hide a difference (1.5 stored as 1). The procedure checks the types itself: see "The check on the types" above. A variant it can't describe is reported as `not checked`, and its answer comes from the values alone.
 * A variant that fails is reported with its error, and the others still run. If the original fails, the procedure stops with that error.
