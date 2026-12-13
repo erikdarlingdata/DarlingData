@@ -27,6 +27,7 @@
     - [sp_QuickieStore](#quickie-store): The fastest and most configurable way to navigate Query Store data
     - [sp_QuickieCache](#quickie-cache): High-impact query detection from the plan cache using Pareto analysis
     - [sp_QueryReproBuilder](#query-repro-builder): Generate executable reproduction scripts from Query Store data
+    - [sp_CompareQueryVariants](#compare-query-variants): Compare a query and its rewrites for identical results and for speed
     - [sp_HealthParser](#health-parser): Pull all the performance-related data from the system health Extended Event
     - [sp_LogHunter](#log-hunter): Get all of the worst stuff out of your error log
     - [sp_IndexCleanup](#index-cleanup): Identify unused and duplicate indexes
@@ -490,6 +491,35 @@ Current valid parameter details:
 | @debug                 | bit                | prints dynamic sql, statement length, parameter and variable values   | 0 or 1                                             | 0                                |
 | @version               | varchar(30)        | OUTPUT; for support                                                   | none; OUTPUT                                       | none; OUTPUT                     |
 | @version_date          | datetime           | OUTPUT; for support                                                   | none; OUTPUT                                       | none; OUTPUT                     |
+
+[*Back to top*](#navigatory)
+
+## Compare Query Variants
+
+This procedure runs a query and its rewrites, tells you whether each rewrite returns exactly the same results as the original, and times them.
+
+You put the original and the rewrites in a `#variants` temp table (`variant_id`, `variant_name`, `variant_sql`, where the lowest `variant_id` is the original) and run the procedure from the database the queries belong to. For each variant it:
+* captures the results of an untimed run and checks them against the original's: `EXCEPT` in both directions plus a count of each distinct row, with strings compared in a binary collation and by length in bytes, so duplicates, case and trailing spaces count;
+* runs it `@runs` more times and reads the session's own CPU time and the clock in the same batch;
+* returns one row per variant with whether the results match, and the average, minimum, median and maximum CPU and elapsed time.
+
+Every execution also checks the comparison itself: it has to report a copy of the original's results with a row removed, and a copy with a row added, as different. The `control_caught` column says whether it did, and `results_match` says `untrusted` when it did not.
+
+Run it on a test copy of the database, never on production. It executes the text in `#variants` as you, and every variant runs `@runs + 1` times. It never clears the buffer pool or the plan cache.
+
+More resources:
+ * See the [procedure's README](sp_CompareQueryVariants/README.md) for a worked example and the output columns.
+
+Current valid parameter details:
+
+| parameter_name  | data_type     | description                                                         | valid_inputs                                                                  | defaults                                         |
+|-----------------|---------------|---------------------------------------------------------------------|-------------------------------------------------------------------------------|--------------------------------------------------|
+| @runs           | integer       | timed runs per variant, after the untimed one                       | an integer between 1 and 20                                                   | 3                                                |
+| @result_columns | nvarchar(max) | only when the original can't be described, e.g. it uses temp tables | a column list for a table definition, e.g. N'user_id integer NULL, display_name nvarchar(40) NULL' | NULL; worked out from the original query if NULL |
+| @help           | bit           | return available parameter details, etc.                            | 0 or 1                                                                        | 0                                                |
+| @debug          | bit           | prints the generated table definition and comparison statement      | 0 or 1                                                                        | 0                                                |
+| @version        | varchar(30)   | OUTPUT; for support                                                 | none; OUTPUT                                                                  | none; OUTPUT                                     |
+| @version_date   | datetime      | OUTPUT; for support                                                 | none; OUTPUT                                                                  | none; OUTPUT                                     |
 
 [*Back to top*](#navigatory)
 
