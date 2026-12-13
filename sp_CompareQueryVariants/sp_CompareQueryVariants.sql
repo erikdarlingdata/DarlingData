@@ -72,11 +72,17 @@ variants do, and what they cost.
 */
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
+/*
+ANSI_PADDING comes from the caller's session. OFF trims trailing spaces from
+the values the capture columns hold, and the XML methods below fail with it
+OFF, so it is set ON for the whole procedure (#970).
+*/
+SET ANSI_PADDING ON;
 SET XACT_ABORT OFF;
 
 /*Version*/
 SELECT
-    @version = '1.12',
+    @version = '1.13',
     @version_date = '20261213';
 
 /*Help*/
@@ -97,19 +103,33 @@ BEGIN
     SELECT 'run me on a test copy of the database, never on production:' UNION ALL
     SELECT 'i execute the text in #variants as you, with your permissions, and every variant runs @runs + 1 times' UNION ALL
     SELECT 'i never clear the buffer pool or the plan cache, so the first untimed run warms the cache for the timed runs' UNION ALL
-    SELECT 'do not call me inside a transaction you want to keep: a variant that errors rolls back the open transaction' UNION ALL
+    SELECT 'do not call me inside a transaction: a variant that errors rolls back the open transaction, and my work tables with it, so i refuse to run' UNION ALL
     SELECT '' UNION ALL
     SELECT 'how i compare results:' UNION ALL
     SELECT 'every variant''s rows are compared to the original''s with EXCEPT in both directions, plus a count of each distinct row, so duplicates count' UNION ALL
     SELECT 'strings are compared in a binary collation with their length in bytes, so case, accents and trailing spaces count' UNION ALL
+    SELECT 'binary and varbinary values are compared with their length too, because EXCEPT ignores trailing zero bytes' UNION ALL
+    SELECT 'datetimeoffset values are compared with their offset too, because EXCEPT compares them as a moment in UTC, so 10:00 +00:00 and 11:00 +01:00 are different' UNION ALL
     SELECT 'column names and the order of the rows do not count; columns are compared by position' UNION ALL
+    SELECT 'string columns are captured in the collation they have in the original, so characters outside tempdb''s code page are not lost' UNION ALL
+    SELECT 'rowversion and timestamp columns are captured as binary(8), because a rowversion column can''t be inserted into' UNION ALL
     SELECT 'a variant''s columns are converted to the types of the original''s columns when its rows are captured, so a narrower type can hide a difference' UNION ALL
     SELECT '' UNION ALL
+    SELECT 'how i check types:' UNION ALL
+    SELECT 'because that conversion can hide a difference (1.5 stored as 1), i also describe the result columns of every variant with sys.dm_exec_describe_first_result_set' UNION ALL
+    SELECT 'and compare them to the original''s by position, with the full type name: int vs bigint, decimal(10,2) vs decimal(10,4), datetime2(3) vs datetime2(7), float vs real' UNION ALL
+    SELECT 'xml, text, ntext and image are mapped to nvarchar(max), varchar(max), nvarchar(max) and varbinary(max) first, the way the original''s columns are' UNION ALL
+    SELECT 'types_match says if the types are the same: yes, NO, or not checked' UNION ALL
+    SELECT 'if the rows match after conversion but the types differ, results_match says types differ, never yes' UNION ALL
+    SELECT 'if a variant can''t be described (for example it creates and reads its own temp table), types_match says not checked, type_differences says why,' UNION ALL
+    SELECT 'and results_match keeps its answer from the values alone, so a match on a not checked variant could still hide a type difference' UNION ALL
+    SELECT '' UNION ALL
     SELECT 'how i check myself:' UNION ALL
-    SELECT 'after the original runs, i compare its results to a copy with one row removed, and to a copy with one row added' UNION ALL
-    SELECT 'the comparison has to report both as different. control_caught says if it did' UNION ALL
+    SELECT 'after the original runs, i compare its results to a copy with one row removed, a copy with one row added, and a copy with one value set to NULL' UNION ALL
+    SELECT 'the comparison has to report all three as different. control_caught says if it did' UNION ALL
     SELECT 'if it did not, results_match says untrusted, and you should not believe any match' UNION ALL
     SELECT 'if the original returns no rows, there is nothing to remove, and control_caught says could not run' UNION ALL
+    SELECT 'if every value in the original is NULL, there is no value to change, and control_caught says could not run' UNION ALL
     SELECT '' UNION ALL
     SELECT 'from your loving sql server consultant, erik darling: https://erikdarling.com';
 
@@ -170,17 +190,19 @@ BEGIN
         VALUES
             ('variant_id', 'the variant_id from #variants'),
             ('variant_name', 'the variant_name from #variants'),
-            ('results_match', 'original for the original; yes if the results are identical to the original''s; NO if they differ; error if the variant failed; untrusted if the comparison check failed (see control_caught)'),
-            ('control_caught', 'yes if the comparison reported a removed row and an added row as different; NO if it did not, and no match can be trusted; could not run if the original returned no rows'),
+            ('results_match', 'original for the original; yes if the results and their types are identical to the original''s; types differ if the values match but the types do not (see type_differences); NO if the values differ; error if the variant failed; untrusted if the comparison check failed (see control_caught)'),
+            ('types_match', 'original for the original; yes if the variant''s result column types are the same as the original''s; NO if they differ; not checked if the variant could not be described (see type_differences), in which case results_match comes from the values alone'),
+            ('type_differences', 'the columns whose types differ, e.g. c2: int in the original, decimal(10,2) here; or why the types were not checked'),
+            ('control_caught', 'yes if the comparison reported a removed row, an added row, and a changed value as different; NO if it did not, and no match can be trusted; could not run if the original returned no rows, or only NULLs'),
             ('result_rows', 'rows the untimed run returned'),
             ('missing_rows', 'distinct rows in the original that are not in the variant'),
             ('extra_rows', 'distinct rows in the variant that are not in the original'),
             ('counts_differ', 'distinct rows that appear a different number of times in the variant, which finds duplicates that EXCEPT cannot'),
-            ('cpu_ms_avg', 'average CPU time of the timed runs, in milliseconds'),
+            ('cpu_ms_avg', 'average CPU time of the timed runs, in milliseconds (SQL Server reports CPU time in whole milliseconds)'),
             ('cpu_ms_min', 'lowest CPU time of the timed runs'),
             ('cpu_ms_median', 'median CPU time of the timed runs'),
             ('cpu_ms_max', 'highest CPU time of the timed runs'),
-            ('duration_ms_avg', 'average elapsed time of the timed runs, in milliseconds'),
+            ('duration_ms_avg', 'average elapsed time of the timed runs, in milliseconds, with fractions'),
             ('duration_ms_min', 'lowest elapsed time of the timed runs'),
             ('duration_ms_median', 'median elapsed time of the timed runs'),
             ('duration_ms_max', 'highest elapsed time of the timed runs'),
@@ -229,7 +251,16 @@ DECLARE
     @compare_select nvarchar(max) = N'',
     @compare_names nvarchar(max) = N'',
     @compare_sql nvarchar(max) = N'',
+    @column_list nvarchar(max) = N'',
+    @control_copy_sql nvarchar(max) = N'',
+    @control_change_sql nvarchar(max) = N'',
+    @control_changed bit = 0,
+    @control_changed_caught bit = NULL,
     @describe_error nvarchar(4000) = NULL,
+    @type_error nvarchar(4000) = NULL,
+    @original_type_error nvarchar(4000) = NULL,
+    @types_match varchar(11) = NULL,
+    @type_differences nvarchar(max) = NULL,
     @variant_id integer = 0,
     @variant_name nvarchar(100) = N'',
     @variant_sql nvarchar(max) = N'',
@@ -254,6 +285,17 @@ DECLARE
 /*
 Check the inputs before doing anything
 */
+/*
+A variant that errors rolls back the open transaction, which would also
+roll back this procedure's own work tables, so there is nothing safe to
+do but refuse (#970).
+*/
+IF @@TRANCOUNT > 0
+BEGIN
+    RAISERROR(N'Don''t call me inside a transaction. A variant that errors rolls the transaction back, and my work tables with it. Commit or roll back first.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
 IF OBJECT_ID(N'tempdb..#variants') IS NULL
 BEGIN
     RAISERROR(N'Create #variants first: variant_id integer, variant_name nvarchar(100), variant_sql nvarchar(max). The lowest variant_id is the original.', 11, 1) WITH NOWAIT;
@@ -277,6 +319,38 @@ IF @runs IS NULL
 OR @runs NOT BETWEEN 1 AND 20
 BEGIN
     RAISERROR(N'@runs has to be between 1 and 20.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+Two rows with the lowest variant_id would both run as the
+original and double its results, so every variant_id has to be
+there, and different from the others (#970).
+*/
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #variants AS v
+    WHERE v.variant_id IS NULL
+)
+BEGIN
+    RAISERROR(N'Every row in #variants needs a variant_id, and at least one is NULL.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #variants AS v
+    GROUP BY
+        v.variant_id
+    HAVING
+        COUNT_BIG(*) > 1
+)
+BEGIN
+    RAISERROR(N'variant_id has to be different in every row of #variants. The lowest one is the original, and two rows with it would both run as the original.', 11, 1) WITH NOWAIT;
     RETURN;
 END;
 
@@ -330,8 +404,16 @@ BEGIN
                             THEN N'nvarchar(max)'
                             WHEN d.system_type_name = N'image'
                             THEN N'varbinary(max)'
+                            WHEN d.system_type_name = N'timestamp'
+                            THEN N'binary(8)'
                             ELSE d.system_type_name
                         END +
+                        /*
+                        The capture column keeps the column's own collation. Without it
+                        the column takes tempdb's, and characters outside tempdb's code
+                        page turn into something else on the way in (#970).
+                        */
+                        ISNULL(N' COLLATE ' + d.collation_name, N'') +
                         N' NULL'
                     FROM sys.dm_exec_describe_first_result_set(@original_sql, NULL, 0) AS d
                     WHERE d.is_hidden = 0
@@ -394,6 +476,56 @@ EXECUTE sys.sp_executesql
     @sql;
 
 /*
+The types of the original's columns, in the format the
+describe function uses for a variant's, so the two compare
+exactly. They come from #cqv_original_results whether the
+original's columns were described or came from @result_columns,
+and the describe function can read a temp table that
+the procedure created (#970).
+*/
+CREATE TABLE
+    #cqv_original_types
+(
+    column_ordinal integer NOT NULL,
+    system_type_name nvarchar(256) NULL,
+    error_message nvarchar(4000) NULL
+);
+
+CREATE TABLE
+    #cqv_variant_types
+(
+    column_ordinal integer NOT NULL,
+    system_type_name nvarchar(256) NULL,
+    error_message nvarchar(4000) NULL
+);
+
+INSERT INTO
+    #cqv_original_types
+WITH
+    (TABLOCK)
+(
+    column_ordinal,
+    system_type_name,
+    error_message
+)
+SELECT
+    d.column_ordinal,
+    d.system_type_name,
+    d.error_message
+FROM sys.dm_exec_describe_first_result_set(N'SELECT * FROM #cqv_original_results', NULL, 0) AS d
+WHERE d.is_hidden = 0
+OR    d.error_message IS NOT NULL;
+
+SELECT TOP (1)
+    @original_type_error =
+        N'the original''s result types could not be read: ' +
+        ot.error_message
+FROM #cqv_original_types AS ot
+WHERE ot.error_message IS NOT NULL
+ORDER BY
+    ot.column_ordinal;
+
+/*
 What the comparison looks at. Temp tables get tempdb's
 collation, which usually ignores case, so UPPER() on a
 column would still "match". String columns get compared
@@ -404,7 +536,10 @@ plus the same exact-string one. Every column gets a new
 name (h1, h1_bytes, ...), so nothing can collide.
 167 varchar, 175 char, 231 nvarchar and sysname, 239 nchar,
 98 sql_variant, 240 the CLR types (hierarchyid, geometry,
-geography), which get compared as bytes.
+geography), which get compared as bytes. EXCEPT ignores trailing
+zero bytes in binary and varbinary, so those get their length too
+(165 varbinary, 173 binary), and it compares datetimeoffset as a
+moment in UTC, so 43 gets its offset (#970).
 */
 SELECT
     @compare_select =
@@ -422,7 +557,14 @@ SELECT
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_text = CASE WHEN SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'') IN (''varchar'', ''char'', ''nvarchar'', ''nchar'') THEN CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2 END, ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
                         WHEN c.system_type_id = 240
-                        THEN N'CONVERT(varbinary(max), ' + QUOTENAME(c.name) + N')'
+                        THEN N'CONVERT(varbinary(max), ' + QUOTENAME(c.name) + N'), ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
+                        WHEN c.system_type_id IN (165, 173)
+                        THEN QUOTENAME(c.name) + N', ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
+                        WHEN c.system_type_id = 43
+                        THEN QUOTENAME(c.name) + N', ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_offset = DATEPART(TZOFFSET, ' + QUOTENAME(c.name) + N')'
                         ELSE QUOTENAME(c.name)
                     END
                 FROM tempdb.sys.columns AS c
@@ -449,6 +591,10 @@ SELECT
                         THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes'
                         WHEN c.system_type_id = 98
                         THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_text, h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes'
+                        WHEN c.system_type_id IN (165, 173, 240)
+                        THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes'
+                        WHEN c.system_type_id = 43
+                        THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_offset'
                         ELSE N''
                     END
                 FROM tempdb.sys.columns AS c
@@ -463,7 +609,67 @@ SELECT
             1,
             2,
             N''
+        ),
+    @column_list =
+        STUFF
+        (
+            (
+                SELECT
+                    N', ' + QUOTENAME(c.name)
+                FROM tempdb.sys.columns AS c
+                WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+                ORDER BY
+                    c.column_id
+                FOR
+                    XML
+                    PATH(N''),
+                    TYPE
+            ).value('(./text())[1]', 'nvarchar(max)'),
+            1,
+            2,
+            N''
         );
+
+/*
+The statements the checks on the comparison use. Naming the columns
+instead of SELECT * keeps them right if the table ever has more in it.
+The change statement sets one value in one row to NULL, in the first
+column that has any value in it, and says if it found one to change.
+*/
+SELECT
+    @control_copy_sql = N'
+INSERT INTO #cqv_variant_results WITH (TABLOCK) (' + @column_list + N')
+SELECT ' + @column_list + N'
+FROM #cqv_original_results AS o;',
+    @control_change_sql =
+        N'
+SET @control_changed = 0;' +
+        (
+            SELECT
+                N'
+IF @control_changed = 0
+BEGIN
+    UPDATE TOP (1)
+        cv
+    SET
+        cv.' + QUOTENAME(c.name) + N' = NULL
+    FROM #cqv_variant_results AS cv
+    WHERE cv.' + QUOTENAME(c.name) + N' IS NOT NULL;
+
+    IF @@ROWCOUNT > 0
+    BEGIN
+        SET @control_changed = 1;
+    END;
+END;'
+            FROM tempdb.sys.columns AS c
+            WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+            ORDER BY
+                c.column_id
+            FOR
+                XML
+                PATH(N''),
+                TYPE
+        ).value('(./text())[1]', 'nvarchar(max)');
 
 /*
 EXCEPT in both directions finds rows that are missing or extra.
@@ -539,7 +745,9 @@ CREATE TABLE
 (
     variant_id integer NOT NULL,
     variant_name nvarchar(100) NOT NULL,
-    results_match varchar(10) NULL,
+    results_match varchar(15) NULL,
+    types_match varchar(11) NULL,
+    type_differences nvarchar(max) NULL,
     result_rows bigint NULL,
     missing_rows bigint NULL,
     extra_rows bigint NULL,
@@ -553,7 +761,7 @@ CREATE TABLE
     variant_id integer NOT NULL,
     run integer NOT NULL,
     cpu_ms bigint NOT NULL,
-    duration_ms bigint NOT NULL
+    duration_ms decimal(19, 3) NOT NULL
 );
 
 SET @variant_cursor =
@@ -563,7 +771,7 @@ SET @variant_cursor =
 FOR
 SELECT
     v.variant_id,
-    v.variant_name,
+    variant_name = ISNULL(v.variant_name, N''),
     v.variant_sql
 FROM #variants AS v
 ORDER BY
@@ -586,7 +794,9 @@ BEGIN
         @result_rows = NULL,
         @missing_rows = NULL,
         @extra_rows = NULL,
-        @counts_differ = NULL;
+        @counts_differ = NULL,
+        @types_match = 'not checked',
+        @type_differences = NULL;
 
     BEGIN TRY
         /*
@@ -596,8 +806,10 @@ BEGIN
 
         IF @variant_id = @original_id
         BEGIN
-            INSERT
+            INSERT INTO
                 #cqv_original_results
+            WITH
+                (TABLOCK)
             EXECUTE sys.sp_executesql
                 @variant_sql;
 
@@ -610,11 +822,12 @@ BEGIN
             /*
             The positive control (#970). A comparison that checks nothing
             reports every variant as a match, so before any variant is
-            compared, the comparison has to find two differences it
+            compared, the comparison has to find three differences it
             was told to find: a copy of the original's results with
-            one row removed, and a copy with one row added. The added
-            row is a duplicate, which EXCEPT can't see, so that
-            one only passes when the counts work. Anything that goes
+            one row removed, a copy with one row added, and a copy with
+            one value changed. The added row is a duplicate, which
+            EXCEPT can't see, so that one only passes when the counts
+            work. Anything that goes
             wrong while running the checks counts as not caught.
             */
             IF @original_rows = 0
@@ -624,8 +837,7 @@ BEGIN
             ELSE
             BEGIN
                 BEGIN TRY
-                    SET @sql = N'
-INSERT #cqv_variant_results SELECT * FROM #cqv_original_results;
+                    SET @sql = @control_copy_sql + N'
 DELETE TOP (1) cv FROM #cqv_variant_results AS cv;';
 
                     EXECUTE sys.sp_executesql
@@ -650,9 +862,10 @@ DELETE TOP (1) cv FROM #cqv_variant_results AS cv;';
 
                     TRUNCATE TABLE #cqv_variant_results;
 
-                    SET @sql = N'
-INSERT #cqv_variant_results SELECT * FROM #cqv_original_results;
-INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
+                    SET @sql = @control_copy_sql + N'
+INSERT INTO #cqv_variant_results WITH (TABLOCK) (' + @column_list + N')
+SELECT TOP (1) ' + @column_list + N'
+FROM #cqv_original_results AS o;';
 
                     EXECUTE sys.sp_executesql
                         @sql;
@@ -672,11 +885,51 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
                                 ELSE 0
                             END;
 
+                    TRUNCATE TABLE #cqv_variant_results;
+
+                    /*
+                    The third check changes a value and leaves the row count alone.
+                    A comparison that only counted rows would pass the first two.
+                    If every value in the original is NULL there is nothing to
+                    change, and this part could not run.
+                    */
+                    SET @sql = @control_copy_sql + @control_change_sql;
+
+                    EXECUTE sys.sp_executesql
+                        @sql,
+                        N'@control_changed bit OUTPUT',
+                        @control_changed OUTPUT;
+
+                    IF @control_changed = 1
+                    BEGIN
+                        EXECUTE sys.sp_executesql
+                            @compare_sql,
+                            N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
+                            @missing_rows OUTPUT,
+                            @extra_rows OUTPUT,
+                            @counts_differ OUTPUT;
+
+                        SELECT
+                            @control_changed_caught =
+                                CASE
+                                    WHEN @missing_rows > 0
+                                    OR   @extra_rows > 0
+                                    OR   @counts_differ > 0
+                                    THEN 1
+                                    ELSE 0
+                                END;
+                    END;
+
                     SET @control_caught =
                         CASE
                             WHEN @control_removed_caught = 1
                             AND  @control_added_caught = 1
+                            AND  @control_changed_caught = 1
                             THEN 'yes'
+                            WHEN @control_removed_caught = 1
+                            AND  @control_added_caught = 1
+                            AND  @control_changed_caught IS NULL
+                            THEN 'could not run'
                             ELSE 'NO'
                         END;
                 END TRY
@@ -688,6 +941,8 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
 
                 IF @control_caught = 'NO'
                 BEGIN
+                    SET @control_error = ISNULL(@control_error, N'the comparison did not report the difference');
+
                     RAISERROR(N'The check on the comparison failed, so no match from this run can be trusted. %s', 10, 1, @control_error) WITH NOWAIT;
                 END;
 
@@ -706,8 +961,110 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
         END;
         ELSE
         BEGIN
-            INSERT
+            /*
+            The type check (#970). The insert below converts the variant's
+            columns to the original's types, which can hide a difference:
+            1.5 becomes 1 in an integer column. So the variant's own types
+            are described here, mapped the way the original's were, and
+            compared by position. A variant that can't be described is
+            reported as not checked, with the reason, and keeps its answer
+            from the values.
+            */
+            TRUNCATE TABLE #cqv_variant_types;
+
+            SET @type_error = @original_type_error;
+
+            INSERT INTO
+                #cqv_variant_types
+            WITH
+                (TABLOCK)
+            (
+                column_ordinal,
+                system_type_name,
+                error_message
+            )
+            SELECT
+                d.column_ordinal,
+                system_type_name =
+                    CASE
+                        WHEN d.system_type_name = N'xml'
+                        THEN N'nvarchar(max)'
+                        WHEN d.system_type_name = N'text'
+                        THEN N'varchar(max)'
+                        WHEN d.system_type_name = N'ntext'
+                        THEN N'nvarchar(max)'
+                        WHEN d.system_type_name = N'image'
+                        THEN N'varbinary(max)'
+                        WHEN d.system_type_name = N'timestamp'
+                        THEN N'binary(8)'
+                        ELSE d.system_type_name
+                    END,
+                d.error_message
+            FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d
+            WHERE d.is_hidden = 0
+OR    d.error_message IS NOT NULL;
+
+            SELECT TOP (1)
+                @type_error = vt.error_message
+            FROM #cqv_variant_types AS vt
+            WHERE vt.error_message IS NOT NULL
+            ORDER BY
+                vt.column_ordinal;
+
+            IF @type_error IS NOT NULL
+            BEGIN
+                SELECT
+                    @types_match = 'not checked',
+                    @type_differences = @type_error;
+            END;
+            ELSE
+            BEGIN
+                SELECT
+                    @type_differences =
+                        STUFF
+                        (
+                            (
+                                SELECT
+                                    N'; c' +
+                                    CONVERT(nvarchar(10), ISNULL(ot.column_ordinal, vt.column_ordinal)) +
+                                    N': ' +
+                                    CASE
+                                        WHEN ot.column_ordinal IS NULL
+                                        THEN N'not in the original, ' + vt.system_type_name + N' here'
+                                        WHEN vt.column_ordinal IS NULL
+                                        THEN ot.system_type_name + N' in the original, not here'
+                                        ELSE ot.system_type_name + N' in the original, ' + vt.system_type_name + N' here'
+                                    END
+                                FROM #cqv_original_types AS ot
+                                FULL JOIN #cqv_variant_types AS vt
+                                  ON vt.column_ordinal = ot.column_ordinal
+                                WHERE ot.column_ordinal IS NULL
+                                OR    vt.column_ordinal IS NULL
+                                OR    ot.system_type_name <> vt.system_type_name
+                                ORDER BY
+                                    ISNULL(ot.column_ordinal, vt.column_ordinal)
+                                FOR
+                                    XML
+                                    PATH(N''),
+                                    TYPE
+                            ).value('(./text())[1]', 'nvarchar(max)'),
+                            1,
+                            2,
+                            N''
+                        );
+
+                SET @types_match =
+                    CASE
+                        WHEN @type_differences IS NULL
+                        THEN 'yes'
+                        ELSE 'NO'
+                    END;
+            END;
+
+            INSERT INTO
                 #cqv_variant_results
+            WITH
+                (TABLOCK)
             EXECUTE sys.sp_executesql
                 @variant_sql;
 
@@ -725,10 +1082,14 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
 
         INSERT INTO
             #cqv_results
+        WITH
+            (TABLOCK)
         (
             variant_id,
             variant_name,
             results_match,
+            types_match,
+            type_differences,
             result_rows,
             missing_rows,
             extra_rows,
@@ -747,9 +1108,21 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
                 AND  @extra_rows = 0
                 AND  @counts_differ = 0
                 AND  @result_rows = @original_rows
+                AND  @types_match = 'NO'
+                THEN 'types differ'
+                WHEN @missing_rows = 0
+                AND  @extra_rows = 0
+                AND  @counts_differ = 0
+                AND  @result_rows = @original_rows
                 THEN 'yes'
                 ELSE 'NO'
             END,
+            CASE
+                WHEN @variant_id = @original_id
+                THEN 'original'
+                ELSE @types_match
+            END,
+            @type_differences,
             @result_rows,
             @missing_rows,
             @extra_rows,
@@ -775,8 +1148,10 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
 
             SET @start_time = SYSDATETIME();
 
-            INSERT
+            INSERT INTO
                 #cqv_variant_results
+            WITH
+                (TABLOCK)
             EXECUTE sys.sp_executesql
                 @variant_sql;
 
@@ -789,6 +1164,8 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
 
             INSERT INTO
                 #cqv_timings
+            WITH
+                (TABLOCK)
             (
                 variant_id,
                 run,
@@ -800,7 +1177,7 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
                 @variant_id,
                 @run,
                 @cpu_after - @cpu_before,
-                DATEDIFF_BIG(MILLISECOND, @start_time, @end_time)
+                DATEDIFF_BIG(MICROSECOND, @start_time, @end_time) / 1000.0
             );
 
             SET @run += 1;
@@ -833,10 +1210,14 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
 
         INSERT INTO
             #cqv_results
+        WITH
+            (TABLOCK)
         (
             variant_id,
             variant_name,
             results_match,
+            types_match,
+            type_differences,
             error_message
         )
         VALUES
@@ -844,6 +1225,8 @@ INSERT #cqv_variant_results SELECT TOP (1) * FROM #cqv_original_results;';
             @variant_id,
             @variant_name,
             'error',
+            'not checked',
+            N'the variant failed, see error_message',
             ERROR_MESSAGE()
         );
     END CATCH;
@@ -873,10 +1256,10 @@ WITH
 (
     SELECT
         t.variant_id,
-        AVG(t.cpu_ms),
+        CONVERT(decimal(19, 2), AVG(t.cpu_ms * 1.0)),
         MIN(t.cpu_ms),
         MAX(t.cpu_ms),
-        AVG(t.duration_ms),
+        CONVERT(decimal(19, 2), AVG(t.duration_ms)),
         MIN(t.duration_ms),
         MAX(t.duration_ms)
     FROM #cqv_timings AS t
@@ -924,6 +1307,8 @@ SELECT
     r.variant_id,
     r.variant_name,
     r.results_match,
+    r.types_match,
+    r.type_differences,
     control_caught = @control_caught,
     r.result_rows,
     r.missing_rows,

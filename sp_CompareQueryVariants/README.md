@@ -14,11 +14,26 @@ You put the original query and one or more rewrites in a temp table called `#var
 
 ## The check on the comparison
 
-A comparison that checks nothing reports every rewrite as a match. So after the original runs, the procedure compares its results to a copy with one row removed, and to a copy with one row added (a duplicate, which `EXCEPT` cannot see by itself). The comparison has to report both as different. The `control_caught` column says whether it did:
+A comparison that checks nothing reports every rewrite as a match. So after the original runs, the procedure compares its results to a copy with one row removed, a copy with one row added (a duplicate, which `EXCEPT` cannot see by itself), and a copy with one value set to NULL (which a comparison that only counted rows would miss). The comparison has to report both as different. The `control_caught` column says whether it did:
 
-* `yes`: both differences were found. A `yes` in `results_match` can be believed.
+* `yes`: all three differences were found. A `yes` in `results_match` can be believed.
 * `NO`: the comparison missed one of them, or failed while checking. `results_match` says `untrusted` for every rewrite, and a message is printed.
-* `could not run`: the original returned no rows, so there was nothing to remove. A rewrite that returns rows is still reported as different, but the comparison was not checked.
+* `could not run`: the original returned no rows, so there was nothing to remove, or every value in it is NULL, so there was no value to change. A rewrite that returns rows is still reported as different, but the comparison was not checked.
+
+## The check on the types
+
+The rows of each variant are captured into a table that has the original's column types, and that conversion can hide a difference: an original that returns the integer `1` and a rewrite that returns the decimal `1.5` are both stored as `1`. So for each rewrite the procedure also describes its result columns with `sys.dm_exec_describe_first_result_set`, maps `xml`, `text`, `ntext`, `image` and `timestamp` the way the original's columns are mapped (`nvarchar(max)`, `varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `binary(8)`), and compares them to the original's by position, using the full type name, so `decimal(10,2)` and `decimal(10,4)` differ, and so do `int` and `bigint`, `float` and `real`, or `datetime2(3)` and `datetime2(7)`. The original's types are read from the capture table, whether they were described or came from `@result_columns`.
+
+* `types_match` is `yes` or `NO`, or `not checked` when the variant can't be described, for example because it creates and reads its own temp table. `type_differences` lists the columns that differ (`c2: int in the original, decimal(10,2) here`), or says why the types were not checked.
+* If the values match after conversion but the types differ, `results_match` says `types differ`, never `yes`. A variant whose values differ stays `NO`.
+* If a variant is `not checked`, `results_match` comes from the values alone, so a match could still hide a type difference. Look at the types yourself.
+
+## What is compared
+
+* `binary` and `varbinary` values are compared with their length, because `EXCEPT` ignores trailing zero bytes.
+* `datetimeoffset` values are compared with their offset, because `EXCEPT` compares them as a moment in UTC, so `10:00 +00:00` and `11:00 +01:00` are different.
+* String columns are captured in the collation they have in the original, so characters outside `tempdb`'s code page are not lost.
+* `rowversion` columns are captured as `binary(8)`.
 
 ## Parameters
 
@@ -112,7 +127,9 @@ One row per variant, in `variant_id` order:
 |----------------------|---------------------------------------------------------------------------------------------------------------------------------|
 | variant_id           | the variant_id from `#variants`                                                                                                 |
 | variant_name         | the variant_name from `#variants`                                                                                               |
-| results_match        | `original` for the original; `yes` if the results are identical to the original's; `NO` if they differ; `error` if the variant failed; `untrusted` if the check on the comparison failed |
+| results_match        | `original` for the original; `yes` if the results and their types are identical to the original's; `types differ` if the values match but the types do not; `NO` if the values differ; `error` if the variant failed; `untrusted` if the check on the comparison failed |
+| types_match          | `original` for the original; `yes`, `NO` or `not checked`: see "The check on the types"                                           |
+| type_differences     | the columns whose types differ, or why the types were not checked                                                               |
 | control_caught       | `yes`, `NO` or `could not run`: see above                                                                                       |
 | result_rows          | rows the untimed run returned                                                                                                   |
 | missing_rows         | distinct rows in the original that are not in the variant                                                                       |
@@ -127,10 +144,14 @@ One row per variant, in `variant_id` order:
 
 * Every variant runs in the database you call the procedure from, even when the procedure is installed in `master`.
 * Columns are compared by position, not by name, and the order of the rows does not count.
-* A variant's columns are converted to the types of the original's columns when its rows are captured. A variant that returns a narrower type, such as `decimal(9,2)` where the original returns `decimal(9,4)`, can look the same when it is not. Check the types in the queries.
+* A variant's columns are converted to the types of the original's columns when its rows are captured, so a narrower type could hide a difference (1.5 stored as 1). The procedure checks the types itself: see "The check on the types" above. A variant it can't describe is reported as `not checked`, and its answer comes from the values alone.
 * A variant that fails is reported with its error, and the others still run. If the original fails, the procedure stops with that error.
 * Each variant has to be a single statement that returns one result set. The procedure reads the results with `INSERT ... EXECUTE`, so a variant that does `INSERT ... EXECUTE` itself fails.
-* Don't call it inside a transaction you want to keep: a variant that errors rolls back the open transaction.
+* Don't call it inside a transaction. A variant that errors rolls the transaction back, and the procedure's work tables with it, so the procedure refuses to run when `@@TRANCOUNT` is above zero.
+* Every `variant_id` in `#variants` has to be filled in and different from the others. The lowest one is the original.
+* A NULL `variant_name` is reported as an empty name.
+* Duration is measured in fractions of a millisecond, but the server's clock may tick in coarser steps, and CPU time is in whole milliseconds, so a very fast query can still show 0, and `duration_vs_original` is NULL when the original's average is 0.
+* A variant that returns two result sets of the same shape gets them merged by `INSERT ... EXECUTE`. Return one result set.
 * The procedure works on SQL Server 2016 and later.
 
 ## Tests
