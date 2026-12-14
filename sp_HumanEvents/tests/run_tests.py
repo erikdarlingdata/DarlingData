@@ -269,7 +269,7 @@ def sweep_he_sessions(server, password):
     sweeping them is safe and makes the suite idempotent."""
     sql = (
         "SET NOCOUNT ON; DECLARE @drop nvarchar(max) = N''; "
-        "SELECT @drop += N'DROP EVENT SESSION ' + s.name + N' ON SERVER;' + NCHAR(10) "
+        "SELECT @drop += N'DROP EVENT SESSION ' + QUOTENAME(s.name) + N' ON SERVER;' + NCHAR(10) "
         "FROM sys.server_event_sessions AS s WHERE " + SWEEP_PREDICATE + "; "
         "IF LEN(@drop) > 0 EXECUTE sys.sp_executesql @drop;"
     )
@@ -1477,6 +1477,124 @@ def group_collector_fixes(server, password, R, caps):
 
 
 
+def group_review_misc(server, password, R, caps):
+    """Cases from the December 2026 review.
+
+    1. A session made by hand with a space in its name (HumanEvents_hand made,
+       keeper_HumanEvents_hand made%d) must not break a normal run: the startup
+       sweep built DROP EVENT SESSION from the unquoted name and every run
+       failed with a syntax error. The keeper one is left alone by the sweep
+       and has to be removed by @cleanup = 1. The name carries a % so the
+       @debug line that prints the DROP also proves the text is not used as a
+       RAISERROR format string.
+    2. @keep_alive = 1 with a mistyped @output_schema_name must leave the
+       running keeper session in place: it was dropped before the schema
+       check rejected the call.
+    3. @wait_type = LCK_M_RIn_NL is a real wait that the case-sensitive
+       compare rejected. It has to be accepted and has to land in the session
+       filter as its wait_types map key.
+    4. @requested_memory_mb with @skip_plans = 1 raises a warning (severity
+       10, so the call still runs); without @skip_plans it does not."""
+    hand = ["HumanEvents_hand made", "keeper_HumanEvents_hand made%d"]
+    mk = ("CREATE EVENT SESSION [%s] ON SERVER ADD EVENT sqlos.wait_info(ACTION(sqlserver.session_id)) "
+          "ADD TARGET package0.ring_buffer WITH (STARTUP_STATE = OFF);")
+    cnt = ("SET NOCOUNT ON; SELECT line = 'RESULT|exists|' + CONVERT(varchar(11), COUNT_BIG(*)) "
+           "FROM sys.server_event_sessions AS s WHERE s.name IN (%s);")
+
+    def count(*names):
+        o, _ = _sqlcmd(server, password,
+                       cnt % ", ".join("N'" + _esc(n) + "'" for n in names))
+        m = re.search(r"RESULT\|exists\|(\d+)", o)
+        return int(m.group(1)) if m else -1
+
+    def drop_all():
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; DECLARE @d nvarchar(max) = N''; "
+                "SELECT @d += N'DROP EVENT SESSION ' + QUOTENAME(s.name) + N' ON SERVER;' + NCHAR(10) "
+                "FROM sys.server_event_sessions AS s WHERE s.name LIKE N'%hand made%' "
+                "OR s.name = N'keeper_HumanEvents_waits'; "
+                "IF LEN(@d) > 0 EXECUTE sys.sp_executesql @d;")
+
+    try:
+        # ----- case 1: hand-made session with a space in its name -------
+        out, err = _sqlcmd(server, password,
+                           "SET NOCOUNT ON;\n" + "\n".join(mk % n for n in hand) + "\n"
+                           "ALTER EVENT SESSION [" + hand[1] + "] ON SERVER STATE = START;")
+        setup_err = find_sql_errors(out + "\n" + err)
+        R.check("ReviewMisc", "setup: sessions with a space in the name created",
+                not setup_err and count(*hand) == 2, str(setup_err))
+        out, err = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'waits', "
+                           "@seconds_sample = 1, @wait_duration_ms = 100000;", subprocess_timeout=60)
+        R.check("ReviewMisc", "session with a space in its name: a normal run does not fail",
+                not find_sql_errors(out + "\n" + err) and "Incorrect syntax" not in out + err,
+                (out + err)[:200])
+        R.check("ReviewMisc", "session with a space in its name: the startup sweep drops the one-shot session",
+                count(hand[0]) == 0, "left=%d" % count(hand[0]))
+        R.check("ReviewMisc", "session with a space in its name: the sweep leaves the keeper session alone",
+                count(hand[1]) == 1, "left=%d" % count(hand[1]))
+        out, err = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'query', "
+                           "@cleanup = 1, @debug = 1, @output_database_name = N'master', "
+                           "@output_schema_name = N'dbo';", subprocess_timeout=60)
+        R.check("ReviewMisc", "@cleanup = 1 removes the keeper session with a space in its name",
+                count(hand[1]) == 0 and not find_sql_errors(out + "\n" + err),
+                "left=%d %s" % (count(hand[1]), (out + err)[:200]))
+        R.check("ReviewMisc", "@debug prints a session name that holds a % exactly as it is",
+                "DROP EVENT SESSION [" + hand[1] + "] ON SERVER;" in out,
+                "debug output did not carry the literal DROP line")
+
+        # ----- case 2: rejected call keeps the running keeper session ----
+        keeper = "keeper_HumanEvents_waits"
+        out, err = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'waits', "
+                           "@keep_alive = 1, @wait_duration_ms = 1;", subprocess_timeout=60)
+        R.check("ReviewMisc", "keeper session created for the rejected-call case",
+                count(keeper) == 1, (out + err)[:200])
+        out, err = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'waits', "
+                           "@keep_alive = 1, @wait_duration_ms = 1, @output_database_name = N'master', "
+                           "@output_schema_name = N'zz_no_such_schema';", subprocess_timeout=60)
+        R.check("ReviewMisc", "rejected call: the schema error is raised",
+                "zz_no_such_schema" in out + err, (out + err)[:200])
+        R.check("ReviewMisc", "rejected call: the running keeper session is still there",
+                count(keeper) == 1, "left=%d" % count(keeper))
+        drop_all()
+
+        # ----- case 3: mixed-case wait type ------------------------------
+        out, err = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'waits', "
+                           "@keep_alive = 1, @wait_type = N'LCK_M_RIn_NL';", subprocess_timeout=60)
+        R.check("ReviewMisc", "@wait_type = LCK_M_RIn_NL is accepted",
+                "invalid wait types" not in out + err and count(keeper) == 1, (out + err)[:200])
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT line = 'RESULT|event|' + CONVERT(nvarchar(10), "
+                         "(SELECT COUNT_BIG(*) FROM sys.server_event_session_events AS e "
+                         "JOIN sys.server_event_sessions AS s ON s.event_session_id = e.event_session_id "
+                         "CROSS JOIN sys.dm_xe_map_values AS m "
+                         "WHERE s.name = N'" + keeper + "' AND m.name = N'wait_types' "
+                         "AND m.map_value COLLATE Latin1_General_BIN2 = N'LCK_M_RIn_NL' "
+                         "AND e.predicate LIKE N'%[[]wait_type]=(' + CONVERT(nvarchar(10), m.map_key) + N')%'));")
+        R.check("ReviewMisc", "@wait_type = LCK_M_RIn_NL lands in the session filter",
+                "RESULT|event|1" in out, out[:200])
+        drop_all()
+
+        # ----- case 4: @requested_memory_mb with @skip_plans = 1 ---------
+        q = ("SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'query', "
+             "@seconds_sample = 1, @query_duration_ms = 100000, @requested_memory_mb = 100, "
+             "@skip_plans = %d;")
+        out, err = _sqlcmd(server, password, q % 1, subprocess_timeout=60)
+        R.check("ReviewMisc", "@requested_memory_mb with @skip_plans = 1: a warning is raised",
+                "@requested_memory_mb is ignored" in out + err, (out + err)[:200])
+        R.check("ReviewMisc", "@requested_memory_mb with @skip_plans = 1: the call still runs",
+                not find_sql_errors(out + "\n" + err), str(find_sql_errors(out + "\n" + err)))
+        out, err = _sqlcmd(server, password, q % 0, subprocess_timeout=60)
+        R.check("ReviewMisc", "@requested_memory_mb without @skip_plans: no warning",
+                "@requested_memory_mb is ignored" not in out + err, (out + err)[:200])
+    finally:
+        drop_all()
+
+
 def group_collector_collision(server, password, R, caps):
     """Logging-to-table mode when a view or synonym already holds the name of an
     output table. The collector has to stop with a clear message and leave the
@@ -1635,6 +1753,7 @@ def main():
         group_collector_blocking(args.server, args.password, R, caps)
         group_collector_views(args.server, args.password, R, caps)
         group_collector_collision(args.server, args.password, R, caps)
+        group_review_misc(args.server, args.password, R, caps)
         group_blockviewer_analysis(args.server, args.password, R, caps)
     finally:
         # ----- session hygiene: measure leaks, then sweep ----------------

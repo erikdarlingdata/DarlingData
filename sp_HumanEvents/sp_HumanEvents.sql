@@ -154,9 +154,9 @@ BEGIN
                 WHEN N'@username' THEN N'(inclusive) filter to only a specific user'
                 WHEN N'@object_name' THEN N'(inclusive) to only filter to a specific object name'
                 WHEN N'@object_schema' THEN N'(inclusive) the schema of the object you want to filter to; only needed with blocking events'
-                WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected'
+                WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected. has no effect when @skip_plans = 1, and a warning says so'
                 WHEN N'@seconds_sample' THEN N'the duration in seconds to run the event session for'
-                WHEN N'@gimme_danger' THEN N'used to override default duration minimums for wait events, including zero-duration waits. only use if you''re okay with potentially adding a lot of observer overhead on your system, or for testing purposes.'
+                WHEN N'@gimme_danger' THEN N'keeps wait events with a duration of zero, which are dropped otherwise. it does not lower the @wait_duration_ms minimum, so also pass @wait_duration_ms = 0 to collect them. it can add a lot of observer overhead on your system, so only use it for testing or if you accept that overhead.'
                 WHEN N'@debug' THEN N'use to print out dynamic SQL'
                 WHEN N'@keep_alive' THEN N'creates a permanent session, either to watch live or log to a table from'
                 WHEN N'@custom_name' THEN N'if you want to custom name a permanent session'
@@ -618,7 +618,7 @@ BEGIN
     )
     SELECT
         N'DROP EVENT SESSION ' +
-        ses.name +
+        QUOTENAME(ses.name) +
         N' ON SERVER;'
     FROM sys.server_event_sessions AS ses
     LEFT JOIN sys.dm_xe_sessions AS dxe
@@ -658,7 +658,7 @@ BEGIN
     )
     SELECT
         N'DROP EVENT SESSION ' +
-        ses.name +
+        QUOTENAME(ses.name) +
         N' ON DATABASE;'
     FROM sys.database_event_sessions AS ses
     LEFT JOIN sys.dm_xe_database_sessions AS dxe
@@ -1120,7 +1120,7 @@ BEGIN
               SELECT
                   1/0
               FROM sys.dm_xe_map_values AS dxmv
-              WHERE dxmv.map_value COLLATE Latin1_General_BIN2 = uw.wait_type COLLATE Latin1_General_BIN2
+              WHERE UPPER(dxmv.map_value) COLLATE Latin1_General_BIN2 = UPPER(uw.wait_type) COLLATE Latin1_General_BIN2
               AND   dxmv.name = N'wait_types'
           );
 
@@ -1275,46 +1275,6 @@ END;
 
 
 /* CH-CH-CH-CHECK-IT-OUT */
-
-/* check for existing session with the same name */
-IF @debug = 1 BEGIN RAISERROR(N'Make sure the session doesn''t exist already', 0, 1) WITH NOWAIT; END;
-
-IF @azure = 0
-BEGIN
-    IF EXISTS
-    (
-        SELECT
-            1/0
-        FROM sys.server_event_sessions AS ses
-        LEFT JOIN sys.dm_xe_sessions AS dxs
-          ON dxs.name = ses.name
-        WHERE ses.name = @session_name
-    )
-    BEGIN
-        RAISERROR(N'A session with the name %s already exists. dropping.', 0, 1, @session_name) WITH NOWAIT;
-
-        EXECUTE sys.sp_executesql
-            @drop_sql;
-    END;
-END;
-ELSE
-BEGIN
-    IF EXISTS
-    (
-        SELECT
-            1/0
-        FROM sys.database_event_sessions AS ses
-        LEFT JOIN sys.dm_xe_database_sessions AS dxs
-          ON dxs.name = ses.name
-        WHERE ses.name = @session_name
-    )
-    BEGIN
-        IF @debug = 1 BEGIN RAISERROR(N'A session with the name %s already exists. dropping.', 0, 1, @session_name) WITH NOWAIT; END;
-
-        EXECUTE sys.sp_executesql
-            @drop_sql;
-    END;
-END;
 
 /* check that the output database exists */
 IF @debug = 1 BEGIN RAISERROR(N'Does the output database exist?', 0, 1) WITH NOWAIT; END;
@@ -1521,6 +1481,12 @@ END;
 
 IF @requested_memory_mb > 0
 BEGIN
+    IF  @skip_plans = 1
+    AND LOWER(@event_type) LIKE N'%quer%'
+    BEGIN
+        RAISERROR(N'Warning: @requested_memory_mb is ignored when @skip_plans = 1, because the memory grant is read from the actual execution plan event that @skip_plans = 1 turns off.', 10, 1) WITH NOWAIT;
+    END;
+
     SET @requested_memory_kb = @requested_memory_mb * 1024.;
     SET @requested_memory_mb_filter += N'     AND requested_memory_kb >= ' + @requested_memory_kb + @nc10;
 END;
@@ -1621,11 +1587,13 @@ BEGIN
                 )
         FROM sys.dm_xe_map_values AS dxmv
         WHERE dxmv.name = N'wait_types'
-        AND   dxmv.map_value IN
+        AND   EXISTS
               (
                   SELECT
-                      w.wait_type
+                      1/0
                   FROM #wait AS w
+                  WHERE UPPER(w.wait_type) COLLATE Latin1_General_BIN2 =
+                        UPPER(dxmv.map_value) COLLATE Latin1_General_BIN2
               )
     ),
          grps AS
@@ -1958,6 +1926,52 @@ BEGIN
                 @print_pos += @print_take + CASE WHEN @print_break > 0 THEN 1 ELSE 0 END;
         END;
     END;
+    /*
+    An existing session with the same name is dropped here, right before
+    this run creates its replacement, and not during the checks above.
+    A call that a later check rejects (a mistyped @output_schema_name with
+    @keep_alive = 1, for example) used to drop the running keeper session
+    and its collected events first, and then raise.
+    */
+    IF @debug = 1 BEGIN RAISERROR(N'Make sure the session doesn''t exist already', 0, 1) WITH NOWAIT; END;
+
+    IF @azure = 0
+    BEGIN
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM sys.server_event_sessions AS ses
+            LEFT JOIN sys.dm_xe_sessions AS dxs
+              ON dxs.name = ses.name
+            WHERE ses.name = @session_name
+        )
+        BEGIN
+            RAISERROR(N'A session with the name %s already exists. dropping.', 0, 1, @session_name) WITH NOWAIT;
+
+            EXECUTE sys.sp_executesql
+                @drop_sql;
+        END;
+    END;
+    ELSE
+    BEGIN
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM sys.database_event_sessions AS ses
+            LEFT JOIN sys.dm_xe_database_sessions AS dxs
+              ON dxs.name = ses.name
+            WHERE ses.name = @session_name
+        )
+        BEGIN
+            IF @debug = 1 BEGIN RAISERROR(N'A session with the name %s already exists. dropping.', 0, 1, @session_name) WITH NOWAIT; END;
+
+            EXECUTE sys.sp_executesql
+                @drop_sql;
+        END;
+    END;
+
     EXECUTE (@session_sql);
 
     /* This starts the event session */
@@ -4319,7 +4333,7 @@ BEGIN
         SELECT
             @the_sleeper_must_awaken +=
                 N'ALTER EVENT SESSION ' +
-                ses.name +
+                QUOTENAME(ses.name) +
                 N' ON SERVER STATE = START;' +
                 @nc10
         FROM sys.server_event_sessions AS ses
@@ -4348,7 +4362,7 @@ BEGIN
         SELECT
             @the_sleeper_must_awaken +=
                 N'ALTER EVENT SESSION ' +
-                ses.name +
+                QUOTENAME(ses.name) +
                 N' ON DATABASE STATE = START;' +
                 @nc10
         FROM sys.database_event_sessions AS ses
@@ -4362,7 +4376,7 @@ BEGIN
     BEGIN
         IF @debug = 1
         BEGIN
-           RAISERROR(@the_sleeper_must_awaken, 0, 1) WITH NOWAIT;
+           RAISERROR(N'%s', 0, 1, @the_sleeper_must_awaken) WITH NOWAIT;
            RAISERROR(N'Starting keeper_HumanEvents... inactive sessions', 0, 1) WITH NOWAIT;
         END;
 
@@ -6072,7 +6086,7 @@ BEGIN
                   N'U'
               ) IS NOT NULL;
 
-        IF @debug = 1 BEGIN RAISERROR(@the_deleter_must_awaken, 0, 1) WITH NOWAIT; END;
+        IF @debug = 1 BEGIN RAISERROR(N'%s', 0, 1, @the_deleter_must_awaken) WITH NOWAIT; END;
 
         /* execute the delete */
         EXECUTE sys.sp_executesql
@@ -6117,7 +6131,7 @@ BEGIN
         SELECT
             @cleanup_sessions +=
                 N'DROP EVENT SESSION ' +
-                ses.name +
+                QUOTENAME(ses.name) +
                 N' ON SERVER;' +
                 @nc10
         FROM sys.server_event_sessions AS ses
@@ -6131,7 +6145,7 @@ BEGIN
         SELECT
             @cleanup_sessions +=
                 N'DROP EVENT SESSION ' +
-                ses.name +
+                QUOTENAME(ses.name) +
                 N' ON DATABASE;' +
                 @nc10
         FROM sys.database_event_sessions AS ses
@@ -6144,7 +6158,7 @@ BEGIN
     EXECUTE sys.sp_executesql
         @cleanup_sessions;
 
-    IF @debug = 1 BEGIN RAISERROR(@cleanup_sessions, 0, 1) WITH NOWAIT; END;
+    IF @debug = 1 BEGIN RAISERROR(N'%s', 0, 1, @cleanup_sessions) WITH NOWAIT; END;
 
 
     /*Clean up tables*/
@@ -6194,8 +6208,8 @@ BEGIN
 
     IF @debug = 1
     BEGIN
-        RAISERROR(@executer, 0, 1) WITH NOWAIT;
-        RAISERROR(@drop_holder, 0, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @executer) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @drop_holder) WITH NOWAIT;
     END;
 
     EXECUTE @executer @drop_holder;
@@ -6235,8 +6249,8 @@ BEGIN
 
     IF @debug = 1
     BEGIN
-        RAISERROR(@executer, 0, 1) WITH NOWAIT;
-        RAISERROR(@drop_holder, 0, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @executer) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @drop_holder) WITH NOWAIT;
     END;
 
     EXECUTE @executer @drop_holder;
