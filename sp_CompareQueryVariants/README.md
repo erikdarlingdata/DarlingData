@@ -14,7 +14,7 @@ You put the original query and one or more rewrites in a temp table called `#var
 
 ## The check on the comparison
 
-A comparison that checks nothing reports every rewrite as a match. So after the original runs, the procedure compares its results to a copy with one row removed, a copy with one row added (a duplicate, which `EXCEPT` cannot see by itself), and a copy with one value set to NULL (which a comparison that only counted rows would miss). The comparison has to report both as different. The `control_caught` column says whether it did:
+A comparison that checks nothing reports every rewrite as a match. So after the original runs, the procedure compares its results to a copy with one row removed, a copy with one row added (a duplicate, which `EXCEPT` cannot see by itself), and a copy with one value set to NULL (which a comparison that only counted rows would miss). The comparison has to report all three as different. The `control_caught` column says whether it did:
 
 * `yes`: all three differences were found. A `yes` in `results_match` can be believed.
 * `NO`: the comparison missed one of them, or failed while checking. `results_match` says `untrusted` for every rewrite, and a message is printed.
@@ -40,7 +40,7 @@ The rows of each variant are captured into a table that has the original's colum
 | parameter_name  | data_type     | description                                                                  | valid_inputs                                                                            | defaults                                        |
 |-----------------|---------------|------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------|-------------------------------------------------|
 | @runs           | integer       | timed runs per variant, after the untimed one                                | an integer between 1 and 20                                                             | 3                                               |
-| @result_columns | nvarchar(max) | only when the original can't be described, e.g. it uses temp tables          | a column list for a table definition, e.g. N'user_id integer NULL, display_name nvarchar(40) NULL' | NULL; worked out from the original query if NULL |
+| @result_columns | nvarchar(max) | only when the original can't be described, e.g. it uses temp tables          | a column list for a table definition, e.g. N'user_id integer NULL, display_name nvarchar(40) NULL' (every column has to allow NULL) | NULL; worked out from the original query if NULL |
 | @help           | bit           | return available parameter details, etc.                                     | 0 or 1                                                                                  | 0                                               |
 | @debug          | bit           | prints the generated table definition and comparison statement               | 0 or 1                                                                                  | 0                                               |
 | @version        | varchar(30)   | OUTPUT; for support                                                          | none; OUTPUT                                                                            | none; OUTPUT                                    |
@@ -153,6 +153,10 @@ One row per variant, in `variant_id` order:
 * A NULL `variant_name` is reported as an empty name.
 * Duration is measured in fractions of a millisecond, but the server's clock may tick in coarser steps, and CPU time is in whole milliseconds, so a very fast query can still show 0, and `duration_vs_original` is NULL when the original's average is 0.
 * A variant that returns two result sets of the same shape gets them merged by `INSERT ... EXECUTE`. Return one result set.
+* The procedure stops with an error when `@result_columns` cannot build the capture tables (a typo in a type, an empty list) or has a `NOT NULL` column.
+* A query that ends in `FOR JSON` or `FOR XML` cannot be captured, because it does not return a normal result set. For `FOR JSON`, wrap it so the JSON comes back as a column: `SELECT j = (SELECT ... FOR JSON PATH);`.
+* The procedure needs a database at compatibility level 110 or higher. At level 100 it fails when you install it.
+* The procedure turns `IMPLICIT_TRANSACTIONS` off for its own run, and your session's setting comes back when it finishes.
 * The procedure works on SQL Server 2016 and later.
 
 ## Tests

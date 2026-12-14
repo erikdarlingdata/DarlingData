@@ -122,7 +122,7 @@ def number(value):
 
 class Case:
     def __init__(self, name, variants, setup="", params="", checks=None,
-                 message=None, pre_exec=""):
+                 message=None, pre_exec="", no_result=False):
         self.name = name
         self.variants = variants  # list of (id, name, sql)
         self.setup = setup
@@ -130,6 +130,7 @@ class Case:
         self.checks = checks or []
         self.message = message  # text expected in the raw output
         self.pre_exec = pre_exec  # T-SQL that runs just before the procedure
+        self.no_result = no_result  # the procedure must return no result set
 
 
 def build_sql(case):
@@ -421,6 +422,34 @@ def make_cases():
         pre_exec="BEGIN TRANSACTION;",
         message="Don't call me inside a transaction"))
 
+    cases.append(Case(
+        "a session with IMPLICIT_TRANSACTIONS ON still reports a failing variant and runs the rest",
+        [(1, "original", BASE),
+         (2, "boom",
+          "SELECT id = CONVERT(integer, 1) / v.zero, name = 'x', amount = 1 "
+          "FROM (VALUES (0)) AS v (zero)"),
+         (3, "after the error", BASE)],
+        setup="SET IMPLICIT_TRANSACTIONS ON;",
+        pre_exec="COMMIT TRANSACTION;",
+        checks=[
+            ("variant 2 reports the error",
+             lambda rows: (by_id(rows)[2]["results_match"] == "error",
+                           str(by_id(rows).get(2)))),
+            matches(3)]))
+
+    # ---- @result_columns that can't build the capture tables
+    for label, columns, text in (
+            ("a typo in a type",
+             "N'n intger NULL'", "Check @result_columns"),
+            ("an empty list", "N''", "Check @result_columns"),
+            ("a NOT NULL column", "N'n integer NOT NULL'", "is NOT NULL")):
+        cases.append(Case(
+            "@result_columns with " + label + " stops the run and reports no match",
+            [(1, "original", "SELECT n = 5 UNION ALL SELECT 7"),
+             (2, "different", "SELECT n = 900 UNION ALL SELECT -3")],
+            params="@result_columns = " + columns,
+            message=text, no_result=True))
+
     # ---- value comparison gaps
     cases.append(Case(
         "datetimeoffset: same moment, different offset",
@@ -477,6 +506,9 @@ def run_case(case, server, password, res):
     if case.message is not None:
         res.check("output contains " + repr(case.message),
                   case.message in out, out[-600:])
+    if case.no_result:
+        res.check("the procedure returned no result set", len(rows) == 0,
+                  out[-600:])
     if case.checks:
         res.check("the procedure returned a result set", len(rows) > 0,
                   out[-600:])
