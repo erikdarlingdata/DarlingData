@@ -56,6 +56,7 @@ ALTER PROCEDURE
 (
     @runs integer = 3, /*timed runs per variant, after the untimed one*/
     @result_columns nvarchar(max) = NULL, /*only when the original can't be described, e.g. it uses temp tables: N'user_id integer NULL, display_name nvarchar(40) NULL'*/
+    @check_order bit = 0, /*1 also checks that a variant's rows come back in the same order as the original's*/
     @help bit = 0, /*return available parameter details, etc.*/
     @debug bit = 0, /*prints the generated table definition and comparison statement*/
     @version varchar(30) = NULL OUTPUT, /*OUTPUT; for support*/
@@ -120,10 +121,21 @@ BEGIN
     SELECT 'sql_variant values are compared with their base type, precision, scale and max length, so int 1 and smallmoney 1 are different' UNION ALL
     SELECT 'binary and varbinary values are compared with their length too, because EXCEPT ignores trailing zero bytes' UNION ALL
     SELECT 'datetimeoffset values are compared with their offset too, because EXCEPT compares them as a moment in UTC, so 10:00 +00:00 and 11:00 +01:00 are different' UNION ALL
-    SELECT 'column names and the order of the rows do not count; columns are compared by position' UNION ALL
+    SELECT 'column names do not count; columns are compared by position' UNION ALL
+    SELECT 'the order of the rows does not count either, unless you set @check_order = 1 (see how i check the order)' UNION ALL
     SELECT 'string columns are captured in the collation they have in the original, so characters outside tempdb''s code page are not lost' UNION ALL
     SELECT 'rowversion and timestamp columns are captured as binary(8), because a rowversion column can''t be inserted into' UNION ALL
     SELECT 'a variant''s columns are converted to the types of the original''s columns when its rows are captured, so a narrower type can hide a difference' UNION ALL
+    SELECT '' UNION ALL
+    SELECT 'how i check the order, only with @check_order = 1:' UNION ALL
+    SELECT 'every row is numbered as it arrives, and after the rows match as a set, row 1 is compared to row 1, row 2 to row 2, and so on, on the same compared values' UNION ALL
+    SELECT 'order_matches says if the order is the same: yes, NO, or not checked; a variant whose rows match but not in order gets order differs in results_match' UNION ALL
+    SELECT 'what this can tell you: the variant returned the rows in the same sequence as the original did on this run' UNION ALL
+    SELECT 'what it cannot tell you: if the original''s ORDER BY has ties (two rows equal on every sort column), the order of those rows can change from run to run,' UNION ALL
+    SELECT 'and a correct rewrite can be reported as order differs; if the original has no ORDER BY, its order is not guaranteed either' UNION ALL
+    SELECT 'a variant with no ORDER BY can match by luck: i do not read the query text, only the order the rows came back in' UNION ALL
+    SELECT 'only use it when the original''s ORDER BY is unique, e.g. it ends in a key column' UNION ALL
+    SELECT 'rows are numbered by an identity column, and SQL Server documents that order only for INSERT ... SELECT ... ORDER BY, not for INSERT ... EXECUTE, which is how i read the results' UNION ALL
     SELECT '' UNION ALL
     SELECT 'how i check types:' UNION ALL
     SELECT 'because that conversion can hide a difference (1.5 stored as 1), i also describe the result columns of every variant with sys.dm_exec_describe_first_result_set' UNION ALL
@@ -141,6 +153,8 @@ BEGIN
     SELECT 'if it did not, results_match says untrusted, and you should not believe any match' UNION ALL
     SELECT 'if the original returns no rows, there is nothing to remove, and control_caught says could not run' UNION ALL
     SELECT 'if every value in the original is NULL, there is no value to change, and control_caught says could not run' UNION ALL
+    SELECT 'with @check_order = 1 there is a fourth check: a copy of the original''s rows with the first row moved to the end must be reported as a different order' UNION ALL
+    SELECT 'if every row in the original is the same, there is no order to change, and control_caught says could not run' UNION ALL
     SELECT '' UNION ALL
     SELECT 'from your loving sql server consultant, erik darling: https://erikdarling.com';
 
@@ -153,6 +167,7 @@ BEGIN
                 ap.name
                 WHEN N'@runs' THEN 'timed runs per variant, after the untimed one'
                 WHEN N'@result_columns' THEN 'only when the original can''t be described, e.g. it uses temp tables'
+                WHEN N'@check_order' THEN 'also check that the rows come back in the same order as the original''s; needs a unique ORDER BY in the original'
                 WHEN N'@help' THEN 'how you got here'
                 WHEN N'@debug' THEN 'prints the generated table definition and comparison statement'
                 WHEN N'@version' THEN 'OUTPUT; for support'
@@ -164,6 +179,7 @@ BEGIN
                 ap.name
                 WHEN N'@runs' THEN 'an integer between 1 and 20'
                 WHEN N'@result_columns' THEN 'a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL'' (every column has to allow NULL)'
+                WHEN N'@check_order' THEN '0 or 1; NULL is treated as 0'
                 WHEN N'@help' THEN '0 or 1'
                 WHEN N'@debug' THEN '0 or 1'
                 WHEN N'@version' THEN 'none; OUTPUT'
@@ -175,6 +191,7 @@ BEGIN
                 ap.name
                 WHEN N'@runs' THEN '3'
                 WHEN N'@result_columns' THEN 'NULL; worked out from the original query if NULL'
+                WHEN N'@check_order' THEN '0'
                 WHEN N'@help' THEN '0'
                 WHEN N'@debug' THEN '0'
                 WHEN N'@version' THEN 'none; OUTPUT'
@@ -201,10 +218,11 @@ BEGIN
         VALUES
             ('variant_id', 'the variant_id from #variants'),
             ('variant_name', 'the variant_name from #variants'),
-            ('results_match', 'original for the original; yes if the results and their types are identical to the original''s; types differ if the values match but the types do not (see type_differences); NO if the values differ; error if the variant failed; untrusted if the comparison check failed (see control_caught)'),
+            ('results_match', 'original for the original; yes if the results and their types are identical to the original''s; types differ if the values match but the types do not (see type_differences); order differs if the rows match but not in order (only with @check_order = 1; see order_matches); NO if the values differ; error if the variant failed; untrusted if the comparison check failed (see control_caught)'),
             ('types_match', 'original for the original; yes if the variant''s result column types are the same as the original''s; NO if they differ; not checked if the variant could not be described (see type_differences), in which case results_match comes from the values alone'),
             ('type_differences', 'the columns whose types differ, e.g. c2: int in the original, decimal(10,2) here; or why the types were not checked'),
-            ('control_caught', 'yes if the comparison reported a removed row, an added row, and a changed value as different; NO if it did not, and no match can be trusted; could not run if the original returned no rows, or only NULLs'),
+            ('order_matches', 'original for the original; with @check_order = 1: yes if the rows come back in the same order as the original''s, NO if they do not, not checked if the values differ or the variant failed; not checked for every variant when @check_order = 0'),
+            ('control_caught', 'yes if the comparison reported a removed row, an added row, and a changed value as different (and, with @check_order = 1, a changed order); NO if it did not, and no match can be trusted; could not run if the original returned no rows, only NULLs, or (with @check_order = 1) only identical rows'),
             ('result_rows', 'rows the untimed run returned'),
             ('missing_rows', 'distinct rows in the original that are not in the variant'),
             ('extra_rows', 'distinct rows in the variant that are not in the original'),
@@ -267,6 +285,12 @@ DECLARE
     @control_change_sql nvarchar(max) = N'',
     @control_changed bit = 0,
     @control_changed_caught bit = NULL,
+    @control_order_caught bit = NULL,
+    @order_sql nvarchar(max) = N'',
+    @order_distinct_sql nvarchar(max) = N'',
+    @order_differs bigint = NULL,
+    @order_distinct bigint = NULL,
+    @order_matches varchar(11) = 'not checked',
     @describe_error nvarchar(4000) = NULL,
     @not_null_column sysname = NULL,
     @type_error nvarchar(4000) = NULL,
@@ -333,6 +357,11 @@ BEGIN
     RAISERROR(N'@runs has to be between 1 and 20.', 11, 1) WITH NOWAIT;
     RETURN;
 END;
+
+/*
+NULL is the same as off.
+*/
+SET @check_order = ISNULL(@check_order, 0);
 
 /*
 Two rows with the lowest variant_id would both run as the
@@ -477,6 +506,21 @@ ALTER TABLE #cqv_original_results DROP COLUMN harness_placeholder;
 ALTER TABLE #cqv_variant_results ADD ' + @result_columns + N';
 ALTER TABLE #cqv_variant_results DROP COLUMN harness_placeholder;';
 
+/*
+With @check_order on, each capture table also numbers its rows as they
+arrive. It is the last column, named cqv_arrival, and every read of the
+capture tables' columns below leaves it out, so it is never compared as
+data, inserted into, or checked for NULL. An INSERT ... EXECUTE with no
+column list skips an identity column, so the inserts need no change.
+*/
+IF @check_order = 1
+BEGIN
+    SET @sql +=
+        N'
+ALTER TABLE #cqv_original_results ADD cqv_arrival bigint IDENTITY(1, 1) NOT NULL;
+ALTER TABLE #cqv_variant_results ADD cqv_arrival bigint IDENTITY(1, 1) NOT NULL;';
+END;
+
 IF @debug = 1
 BEGIN
     PRINT @sql;
@@ -506,6 +550,7 @@ SELECT TOP (1)
 FROM tempdb.sys.columns AS c
 WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
 AND   c.is_nullable = 0
+AND   c.name <> N'cqv_arrival'
 ORDER BY
     c.column_id;
 
@@ -557,7 +602,11 @@ SELECT
     d.collation_name,
     d.error_message
 FROM sys.dm_exec_describe_first_result_set(N'SELECT * FROM #cqv_original_results', NULL, 0) AS d
-WHERE d.is_hidden = 0
+WHERE
+(
+    d.is_hidden = 0
+AND ISNULL(d.name, N'') <> N'cqv_arrival'
+)
 OR    d.error_message IS NOT NULL;
 
 SELECT TOP (1)
@@ -618,6 +667,7 @@ SELECT
                     END
                 FROM tempdb.sys.columns AS c
                 WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+                AND   c.name <> N'cqv_arrival'
                 ORDER BY
                     c.column_id
                 FOR
@@ -648,6 +698,7 @@ SELECT
                     END
                 FROM tempdb.sys.columns AS c
                 WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+                AND   c.name <> N'cqv_arrival'
                 ORDER BY
                     c.column_id
                 FOR
@@ -667,6 +718,7 @@ SELECT
                     N', ' + QUOTENAME(c.name)
                 FROM tempdb.sys.columns AS c
                 WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+                AND   c.name <> N'cqv_arrival'
                 ORDER BY
                     c.column_id
                 FOR
@@ -712,6 +764,7 @@ BEGIN
 END;'
             FROM tempdb.sys.columns AS c
             WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+            AND   c.name <> N'cqv_arrival'
             ORDER BY
                 c.column_id
             FOR
@@ -789,6 +842,51 @@ BEGIN
     PRINT @compare_sql;
 END;
 
+/*
+The order check. It only runs for a variant whose rows already match the
+original's as a set, with the same row count, so position n in the
+variant is compared to position n in the original, on the same compared
+values as above. The positions are the two cqv_arrival columns, and an
+EXCEPT with the position in it finds every row that is not in the same
+place. The second statement counts the distinct rows in the original,
+which the check on the order needs: if every row is the same, no
+reordering can be seen.
+*/
+IF @check_order = 1
+BEGIN
+    SELECT
+        @order_sql = N'
+SELECT
+    @order_differs = COUNT_BIG(*)
+FROM
+(
+    SELECT
+        cqv_arrival, ' + @compare_names + N'
+    FROM (SELECT cqv_arrival, ' + @compare_select + N' FROM #cqv_original_results) AS o
+
+    EXCEPT
+
+    SELECT
+        cqv_arrival, ' + @compare_names + N'
+    FROM (SELECT cqv_arrival, ' + @compare_select + N' FROM #cqv_variant_results) AS v
+) AS x;',
+        @order_distinct_sql = N'
+SELECT
+    @order_distinct = COUNT_BIG(*)
+FROM
+(
+    SELECT DISTINCT
+        ' + @compare_names + N'
+    FROM (SELECT ' + @compare_select + N' FROM #cqv_original_results) AS o
+) AS x;';
+
+    IF @debug = 1
+    BEGIN
+        PRINT @order_sql;
+        PRINT @order_distinct_sql;
+    END;
+END;
+
 CREATE TABLE
     #cqv_results
 (
@@ -801,6 +899,7 @@ CREATE TABLE
     missing_rows bigint NULL,
     extra_rows bigint NULL,
     counts_differ bigint NULL,
+    order_matches varchar(11) NULL,
     error_message nvarchar(4000) NULL
 );
 
@@ -844,6 +943,8 @@ BEGIN
         @missing_rows = NULL,
         @extra_rows = NULL,
         @counts_differ = NULL,
+        @order_differs = NULL,
+        @order_matches = 'not checked',
         @types_match = 'not checked',
         @type_differences = NULL;
 
@@ -969,15 +1070,68 @@ FROM #cqv_original_results AS o;';
                                 END;
                     END;
 
+                    /*
+                    The fourth check, only with @check_order = 1: the same rows
+                    with the first one moved to the end. A copy of the original
+                    in its own order would match, so this one has to be reported
+                    as a different order. When every row is the same, moving one
+                    changes nothing, and this check could not run. The
+                    INSERT ... SELECT ... ORDER BY is the one case where SQL
+                    Server documents the identity order.
+                    */
+                    IF @check_order = 1
+                    BEGIN
+                        TRUNCATE TABLE #cqv_variant_results;
+
+                        SET @sql = N'
+INSERT INTO #cqv_variant_results WITH (TABLOCK) (' + @column_list + N')
+SELECT ' + @column_list + N'
+FROM #cqv_original_results AS o
+ORDER BY
+    CASE
+        WHEN o.cqv_arrival = (SELECT MIN(o2.cqv_arrival) FROM #cqv_original_results AS o2)
+        THEN 1
+        ELSE 0
+    END,
+    o.cqv_arrival;';
+
+                        EXECUTE sys.sp_executesql
+                            @sql;
+
+                        EXECUTE sys.sp_executesql
+                            @order_sql,
+                            N'@order_differs bigint OUTPUT',
+                            @order_differs OUTPUT;
+
+                        EXECUTE sys.sp_executesql
+                            @order_distinct_sql,
+                            N'@order_distinct bigint OUTPUT',
+                            @order_distinct OUTPUT;
+
+                        SELECT
+                            @control_order_caught =
+                                CASE
+                                    WHEN @order_differs > 0
+                                    THEN 1
+                                    WHEN @order_distinct > 1
+                                    THEN 0
+                                    ELSE NULL
+                                END;
+
+                        TRUNCATE TABLE #cqv_variant_results;
+                    END;
+
                     SET @control_caught =
                         CASE
                             WHEN @control_removed_caught = 1
                             AND  @control_added_caught = 1
                             AND  @control_changed_caught = 1
+                            AND  ISNULL(@control_order_caught, 1 - @check_order) = 1
                             THEN 'yes'
                             WHEN @control_removed_caught = 1
                             AND  @control_added_caught = 1
-                            AND  @control_changed_caught IS NULL
+                            AND  ISNULL(@control_changed_caught, 1) = 1
+                            AND  ISNULL(@control_order_caught, 1) = 1
                             THEN 'could not run'
                             ELSE 'NO'
                         END;
@@ -998,7 +1152,8 @@ FROM #cqv_original_results AS o;';
                 SELECT
                     @missing_rows = NULL,
                     @extra_rows = NULL,
-                    @counts_differ = NULL;
+                    @counts_differ = NULL,
+                    @order_differs = NULL;
 
                 TRUNCATE TABLE #cqv_variant_results;
             END;
@@ -1149,6 +1304,28 @@ FROM #cqv_original_results AS o;';
                 @missing_rows OUTPUT,
                 @extra_rows OUTPUT,
                 @counts_differ OUTPUT;
+
+            /*
+            Same rows as a set, same row count: now the order
+            */
+            IF  @check_order = 1
+            AND @missing_rows = 0
+            AND @extra_rows = 0
+            AND @counts_differ = 0
+            AND @result_rows = @original_rows
+            BEGIN
+                EXECUTE sys.sp_executesql
+                    @order_sql,
+                    N'@order_differs bigint OUTPUT',
+                    @order_differs OUTPUT;
+
+                SET @order_matches =
+                    CASE
+                        WHEN @order_differs = 0
+                        THEN 'yes'
+                        ELSE 'NO'
+                    END;
+            END;
         END;
 
         INSERT INTO
@@ -1164,7 +1341,8 @@ FROM #cqv_original_results AS o;';
             result_rows,
             missing_rows,
             extra_rows,
-            counts_differ
+            counts_differ,
+            order_matches
         )
         VALUES
         (
@@ -1185,6 +1363,12 @@ FROM #cqv_original_results AS o;';
                 AND  @extra_rows = 0
                 AND  @counts_differ = 0
                 AND  @result_rows = @original_rows
+                AND  @order_matches = 'NO'
+                THEN 'order differs'
+                WHEN @missing_rows = 0
+                AND  @extra_rows = 0
+                AND  @counts_differ = 0
+                AND  @result_rows = @original_rows
                 THEN 'yes'
                 ELSE 'NO'
             END,
@@ -1197,7 +1381,12 @@ FROM #cqv_original_results AS o;';
             @result_rows,
             @missing_rows,
             @extra_rows,
-            @counts_differ
+            @counts_differ,
+            CASE
+                WHEN @variant_id = @original_id
+                THEN 'original'
+                ELSE @order_matches
+            END
         );
 
         /*
@@ -1289,6 +1478,7 @@ FROM #cqv_original_results AS o;';
             results_match,
             types_match,
             type_differences,
+            order_matches,
             error_message
         )
         VALUES
@@ -1298,6 +1488,7 @@ FROM #cqv_original_results AS o;';
             'error',
             'not checked',
             N'the variant failed, see error_message',
+            'not checked',
             ERROR_MESSAGE()
         );
     END CATCH;
@@ -1385,6 +1576,7 @@ SELECT
     r.missing_rows,
     r.extra_rows,
     r.counts_differ,
+    r.order_matches,
     ts.cpu_ms_avg,
     ts.cpu_ms_min,
     tm.cpu_ms_median,
