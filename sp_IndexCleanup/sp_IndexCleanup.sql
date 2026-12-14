@@ -697,6 +697,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (database_id, schema_id, object_id, index_id, partition_id)
     );
 
+    /*
+    One size and row count per index: #partition_stats rolled up across its
+    partitions, built once per database and joined wherever a result needs it.
+    */
+    CREATE TABLE
+        #partition_rollup
+    (
+        database_id integer NOT NULL,
+        object_id integer NOT NULL,
+        index_id integer NOT NULL,
+        index_hash varbinary(32) NOT NULL,
+        total_rows bigint NULL,
+        total_space_gb decimal(38, 4) NULL, /* Using 4 decimal places for GB to maintain precision */
+        PRIMARY KEY CLUSTERED
+            (database_id, object_id, index_id)
+    );
+
     CREATE TABLE
         #index_details
     (
@@ -2357,6 +2374,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         TRUNCATE TABLE
             #partition_stats;
         TRUNCATE TABLE
+            #partition_rollup;
+        TRUNCATE TABLE
             #index_details;
         TRUNCATE TABLE
             #compression_eligibility;
@@ -3866,12 +3885,46 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     WHERE ps.database_id = @current_database_id
     OPTION(RECOMPILE);
 
+    /* Roll the partition rows up to one size and row count per index, once */
+    INSERT INTO
+        #partition_rollup
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        object_id,
+        index_id,
+        index_hash,
+        total_rows,
+        total_space_gb
+    )
+    SELECT
+        ps.database_id,
+        ps.object_id,
+        ps.index_id,
+        ps.index_hash,
+        total_rows = SUM(ps.total_rows),
+        total_space_gb = SUM(ps.total_space_gb)
+    FROM #partition_stats AS ps
+    GROUP BY
+        ps.database_id,
+        ps.object_id,
+        ps.index_id,
+        ps.index_hash
+    OPTION(RECOMPILE);
+
     IF @debug = 1
     BEGIN
         SELECT
             table_name = '#partition_stats',
             *
         FROM #partition_stats AS ps
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name = '#partition_rollup',
+            pr.*
+        FROM #partition_rollup AS pr
         OPTION(RECOMPILE);
 
         RAISERROR('Performing #index_analysis insert', 0, 0) WITH NOWAIT;
@@ -7172,17 +7225,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN
-    (
-        /* Roll the partition rows up to one size and row count per index */
-        SELECT
-            ps_all.index_hash,
-            total_space_gb = SUM(ps_all.total_space_gb),
-            total_rows = SUM(ps_all.total_rows)
-        FROM #partition_stats AS ps_all
-        GROUP BY
-            ps_all.index_hash
-    ) AS ps_roll
+    LEFT JOIN #partition_rollup AS ps_roll
       ON ia.index_hash = ps_roll.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -7513,17 +7556,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN
-    (
-        /* Roll the partition rows up to one size and row count per index */
-        SELECT
-            ps.index_hash,
-            total_space_gb = SUM(ps.total_space_gb),
-            total_rows = SUM(ps.total_rows)
-        FROM #partition_stats AS ps
-        GROUP BY
-            ps.index_hash
-    ) AS ps
+    LEFT JOIN #partition_rollup AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -7991,17 +8024,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.partition_columns
     ) AS ps
       ON ia.index_hash = ps.index_hash
-    LEFT JOIN
-    (
-        /* Roll the partition rows up to one size and row count per index */
-        SELECT
-            ps_roll.index_hash,
-            total_space_gb = SUM(ps_roll.total_space_gb),
-            total_rows = SUM(ps_roll.total_rows)
-        FROM #partition_stats AS ps_roll
-        GROUP BY
-            ps_roll.index_hash
-    ) AS ps_full
+    LEFT JOIN #partition_rollup AS ps_full
       ON ia.index_hash = ps_full.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -8083,17 +8106,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       ON  id2.index_hash = ia_uc.index_hash
       AND id2.is_included_column = 0 /* Get only one row per index */
       AND id2.key_ordinal > 0
-    LEFT JOIN
-    (
-        /* Roll the partition rows up to one size and row count per index */
-        SELECT
-            ps_roll.index_hash,
-            total_space_gb = SUM(ps_roll.total_space_gb),
-            total_rows = SUM(ps_roll.total_rows)
-        FROM #partition_stats AS ps_roll
-        GROUP BY
-            ps_roll.index_hash
-    ) AS ps
+    LEFT JOIN #partition_rollup AS ps
       ON ia_uc.index_hash = ps.index_hash
     WHERE
         /* Only constraints that are marked for disabling */
@@ -8276,21 +8289,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #compression_eligibility AS ce
-    LEFT JOIN
-    (
-        /* Roll the partition rows up to one size and row count per index */
-        SELECT
-            ps_roll.database_id,
-            ps_roll.object_id,
-            ps_roll.index_id,
-            total_space_gb = SUM(ps_roll.total_space_gb),
-            total_rows = SUM(ps_roll.total_rows)
-        FROM #partition_stats AS ps_roll
-        GROUP BY
-            ps_roll.database_id,
-            ps_roll.object_id,
-            ps_roll.index_id
-    ) AS ps
+    LEFT JOIN #partition_rollup AS ps
       ON  ce.database_id = ps.database_id
       AND ce.object_id = ps.object_id
       AND ce.index_id = ps.index_id
@@ -8358,17 +8357,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN
-    (
-        /* Roll the partition rows up to one size and row count per index */
-        SELECT
-            ps.index_hash,
-            total_space_gb = SUM(ps.total_space_gb),
-            total_rows = SUM(ps.total_rows)
-        FROM #partition_stats AS ps
-        GROUP BY
-            ps.index_hash
-    ) AS ps
+    LEFT JOIN #partition_rollup AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -8452,17 +8441,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN
-    (
-        /* Roll the partition rows up to one size and row count per index */
-        SELECT
-            ps.index_hash,
-            total_space_gb = SUM(ps.total_space_gb),
-            total_rows = SUM(ps.total_rows)
-        FROM #partition_stats AS ps
-        GROUP BY
-            ps.index_hash
-    ) AS ps
+    LEFT JOIN #partition_rollup AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -8580,17 +8559,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ELSE NULL
             END
     FROM #index_analysis AS ia
-    LEFT JOIN
-    (
-        /* Roll the partition rows up to one size and row count per index */
-        SELECT
-            ps.index_hash,
-            total_space_gb = SUM(ps.total_space_gb),
-            total_rows = SUM(ps.total_rows)
-        FROM #partition_stats AS ps
-        GROUP BY
-            ps.index_hash
-    ) AS ps
+    LEFT JOIN #partition_rollup AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN
     (
@@ -9055,16 +9024,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             leaf_update_count = ISNULL(os.leaf_update_count, 0),
             leaf_delete_count = ISNULL(os.leaf_delete_count, 0)
         FROM #index_analysis AS ia
-        LEFT JOIN
-        (
-            /* Roll partition rows up to one size per index */
-            SELECT
-                ps.index_hash,
-                total_space_gb = SUM(ps.total_space_gb)
-            FROM #partition_stats AS ps
-            GROUP BY
-                ps.index_hash
-        ) AS pps
+        LEFT JOIN #partition_rollup AS pps
           ON pps.index_hash = ia.index_hash
         LEFT JOIN #compression_eligibility AS ce
           ON ce.index_hash = ia.index_hash
