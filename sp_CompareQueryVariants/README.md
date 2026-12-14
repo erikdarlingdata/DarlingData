@@ -22,7 +22,7 @@ A comparison that checks nothing reports every rewrite as a match. So after the 
 
 ## The check on the types
 
-The rows of each variant are captured into a table that has the original's column types, and that conversion can hide a difference: an original that returns the integer `1` and a rewrite that returns the decimal `1.5` are both stored as `1`. So for each rewrite the procedure also describes its result columns with `sys.dm_exec_describe_first_result_set`, maps `xml`, `text`, `ntext`, `image` and `timestamp` the way the original's columns are mapped (`nvarchar(max)`, `varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `binary(8)`), and compares them to the original's by position, using the full type name, so `decimal(10,2)` and `decimal(10,4)` differ, and so do `int` and `bigint`, `float` and `real`, or `datetime2(3)` and `datetime2(7)`. The original's types are read from the capture table, whether they were described or came from `@result_columns`.
+The rows of each variant are captured into a table that has the original's column types, and that conversion can hide a difference: an original that returns the integer `1` and a rewrite that returns the decimal `1.5` are both stored as `1`. So for each rewrite the procedure also describes its result columns with `sys.dm_exec_describe_first_result_set`, maps `text`, `ntext`, `image` and `timestamp` the way the original's columns are mapped (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `binary(8)`), and compares them to the original's by position, using the full type name, so `decimal(10,2)` and `decimal(10,4)` differ, and so do `int` and `bigint`, `float` and `real`, or `datetime2(3)` and `datetime2(7)`. The original's types are read from the capture table, whether they were described or came from `@result_columns`.
 
 * `types_match` is `yes` or `NO`, or `not checked` when the variant can't be described, for example because it creates and reads its own temp table. `type_differences` lists the columns that differ (`c2: int in the original, decimal(10,2) here`), or says why the types were not checked.
 * If the values match after conversion but the types differ, `results_match` says `types differ`, never `yes`. A variant whose values differ stays `NO`.
@@ -30,10 +30,13 @@ The rows of each variant are captured into a table that has the original's colum
 
 ## What is compared
 
+* `xml` columns are captured as `xml` and compared as their text in a binary collation, along with the length of that text in bytes.
+* `sql_variant` values are compared with their base type, precision, scale and maximum length, so `int` `1` and `smallmoney` `1` are different.
 * `binary` and `varbinary` values are compared with their length, because `EXCEPT` ignores trailing zero bytes.
 * `datetimeoffset` values are compared with their offset, because `EXCEPT` compares them as a moment in UTC, so `10:00 +00:00` and `11:00 +01:00` are different.
 * String columns are captured in the collation they have in the original, so characters outside `tempdb`'s code page are not lost.
 * `rowversion` columns are captured as `binary(8)`.
+* `char` and `varchar` columns are also compared by code page. A rewrite whose column uses a different code page than the original's (`Polish_CI_AS` against `Latin1_General_CI_AS`) has types that differ, because characters the original's code page lacks are lost when the rewrite's rows are captured. Two collations in the same code page are not reported.
 
 ## Parameters
 

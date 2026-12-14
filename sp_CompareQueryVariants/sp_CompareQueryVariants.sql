@@ -116,6 +116,8 @@ BEGIN
     SELECT 'how i compare results:' UNION ALL
     SELECT 'every variant''s rows are compared to the original''s with EXCEPT in both directions, plus a count of each distinct row, so duplicates count' UNION ALL
     SELECT 'strings are compared in a binary collation with their length in bytes, so case, accents and trailing spaces count' UNION ALL
+    SELECT 'xml columns are captured as xml and compared as their text in a binary collation, with the length of that text in bytes' UNION ALL
+    SELECT 'sql_variant values are compared with their base type, precision, scale and max length, so int 1 and smallmoney 1 are different' UNION ALL
     SELECT 'binary and varbinary values are compared with their length too, because EXCEPT ignores trailing zero bytes' UNION ALL
     SELECT 'datetimeoffset values are compared with their offset too, because EXCEPT compares them as a moment in UTC, so 10:00 +00:00 and 11:00 +01:00 are different' UNION ALL
     SELECT 'column names and the order of the rows do not count; columns are compared by position' UNION ALL
@@ -126,7 +128,8 @@ BEGIN
     SELECT 'how i check types:' UNION ALL
     SELECT 'because that conversion can hide a difference (1.5 stored as 1), i also describe the result columns of every variant with sys.dm_exec_describe_first_result_set' UNION ALL
     SELECT 'and compare them to the original''s by position, with the full type name: int vs bigint, decimal(10,2) vs decimal(10,4), datetime2(3) vs datetime2(7), float vs real' UNION ALL
-    SELECT 'xml, text, ntext and image are mapped to nvarchar(max), varchar(max), nvarchar(max) and varbinary(max) first, the way the original''s columns are' UNION ALL
+    SELECT 'text, ntext and image are mapped to varchar(max), nvarchar(max) and varbinary(max) first, the way the original''s columns are' UNION ALL
+    SELECT 'char and varchar columns are also compared by code page, so a variant in Polish_CI_AS against an original in Latin1_General_CI_AS is reported: characters the original''s code page lacks are lost on the way in' UNION ALL
     SELECT 'types_match says if the types are the same: yes, NO, or not checked' UNION ALL
     SELECT 'if the rows match after conversion but the types differ, results_match says types differ, never yes' UNION ALL
     SELECT 'if a variant can''t be described (for example it creates and reads its own temp table), types_match says not checked, type_differences says why,' UNION ALL
@@ -405,8 +408,6 @@ BEGIN
                         QUOTENAME(N'c' + CONVERT(nvarchar(10), d.column_ordinal)) +
                         N' ' +
                         CASE
-                            WHEN d.system_type_name = N'xml'
-                            THEN N'nvarchar(max)'
                             WHEN d.system_type_name = N'text'
                             THEN N'varchar(max)'
                             WHEN d.system_type_name = N'ntext'
@@ -527,6 +528,7 @@ CREATE TABLE
 (
     column_ordinal integer NOT NULL,
     system_type_name nvarchar(256) NULL,
+    collation_name sysname NULL,
     error_message nvarchar(4000) NULL
 );
 
@@ -535,6 +537,7 @@ CREATE TABLE
 (
     column_ordinal integer NOT NULL,
     system_type_name nvarchar(256) NULL,
+    collation_name sysname NULL,
     error_message nvarchar(4000) NULL
 );
 
@@ -545,11 +548,13 @@ WITH
 (
     column_ordinal,
     system_type_name,
+    collation_name,
     error_message
 )
 SELECT
     d.column_ordinal,
     d.system_type_name,
+    d.collation_name,
     d.error_message
 FROM sys.dm_exec_describe_first_result_set(N'SELECT * FROM #cqv_original_results', NULL, 0) AS d
 WHERE d.is_hidden = 0
@@ -574,8 +579,9 @@ collation. sql_variant columns keep their own comparison,
 plus the same exact-string one. Every column gets a new
 name (h1, h1_bytes, ...), so nothing can collide.
 167 varchar, 175 char, 231 nvarchar and sysname, 239 nchar,
-98 sql_variant, 240 the CLR types (hierarchyid, geometry,
-geography), which get compared as bytes. EXCEPT ignores trailing
+98 sql_variant, 241 xml, which gets compared as its text in
+the same way (EXCEPT and GROUP BY can't take xml), 240 the CLR types
+(hierarchyid, geometry, geography), which get compared as bytes. EXCEPT ignores trailing
 zero bytes in binary and varbinary, so those get their length too
 (165 varbinary, 173 binary), and it compares datetimeoffset as a
 moment in UTC, so 43 gets its offset (#970).
@@ -591,10 +597,14 @@ SELECT
                         WHEN c.system_type_id IN (167, 175, 231, 239)
                         THEN N'CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
+                        WHEN c.system_type_id = 241
+                        THEN N'CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N'))'
                         WHEN c.system_type_id = 98
                         THEN QUOTENAME(c.name) + N', ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_text = CASE WHEN SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'') IN (''varchar'', ''char'', ''nvarchar'', ''nchar'') THEN CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2 END, ' +
-                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N'), ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_props = CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Precision'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Scale'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''MaxLength''))'
                         WHEN c.system_type_id = 240
                         THEN N'CONVERT(varbinary(max), ' + QUOTENAME(c.name) + N'), ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
@@ -626,10 +636,10 @@ SELECT
                 SELECT
                     N', h' + CONVERT(nvarchar(10), c.column_id) +
                     CASE
-                        WHEN c.system_type_id IN (167, 175, 231, 239)
+                        WHEN c.system_type_id IN (167, 175, 231, 239, 241)
                         THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes'
                         WHEN c.system_type_id = 98
-                        THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_text, h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes'
+                        THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_text, h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes, h' + CONVERT(nvarchar(10), c.column_id) + N'_props'
                         WHEN c.system_type_id IN (165, 173, 240)
                         THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes'
                         WHEN c.system_type_id = 43
@@ -1020,14 +1030,13 @@ FROM #cqv_original_results AS o;';
             (
                 column_ordinal,
                 system_type_name,
+                collation_name,
                 error_message
             )
             SELECT
                 d.column_ordinal,
                 system_type_name =
                     CASE
-                        WHEN d.system_type_name = N'xml'
-                        THEN N'nvarchar(max)'
                         WHEN d.system_type_name = N'text'
                         THEN N'varchar(max)'
                         WHEN d.system_type_name = N'ntext'
@@ -1038,6 +1047,7 @@ FROM #cqv_original_results AS o;';
                         THEN N'binary(8)'
                         ELSE d.system_type_name
                     END,
+                d.collation_name,
                 d.error_message
             FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d
             WHERE d.is_hidden = 0
@@ -1072,6 +1082,12 @@ FROM #cqv_original_results AS o;';
                                         THEN N'not in the original, ' + vt.system_type_name + N' here'
                                         WHEN vt.column_ordinal IS NULL
                                         THEN ot.system_type_name + N' in the original, not here'
+                                        WHEN ot.system_type_name = vt.system_type_name
+                                        THEN ot.system_type_name + N' in both, but code page ' +
+                                             CONVERT(nvarchar(10), COLLATIONPROPERTY(ot.collation_name, N'CodePage')) +
+                                             N' in the original, ' +
+                                             CONVERT(nvarchar(10), COLLATIONPROPERTY(vt.collation_name, N'CodePage')) +
+                                             N' here'
                                         ELSE ot.system_type_name + N' in the original, ' + vt.system_type_name + N' here'
                                     END
                                 FROM #cqv_original_types AS ot
@@ -1080,6 +1096,22 @@ FROM #cqv_original_results AS o;';
                                 WHERE ot.column_ordinal IS NULL
                                 OR    vt.column_ordinal IS NULL
                                 OR    ot.system_type_name <> vt.system_type_name
+                                /*
+                                The same char or varchar type in a different code page:
+                                the capture converts the variant's text to the original's
+                                code page, and characters it doesn't have turn into
+                                something else, which can make two different values match.
+                                Collation names are not compared: they differ for harmless
+                                reasons, and nchar and nvarchar are not code page bound.
+                                */
+                                OR    (
+                                          ot.system_type_name = vt.system_type_name
+                                      AND (
+                                              ot.system_type_name LIKE N'char(%'
+                                          OR  ot.system_type_name LIKE N'varchar(%'
+                                          )
+                                      AND COLLATIONPROPERTY(ot.collation_name, N'CodePage') <> COLLATIONPROPERTY(vt.collation_name, N'CodePage')
+                                      )
                                 ORDER BY
                                     ISNULL(ot.column_ordinal, vt.column_ordinal)
                                 FOR
