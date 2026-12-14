@@ -75,8 +75,8 @@ BEGIN
 SET NOCOUNT ON;
 BEGIN TRY
     SELECT
-        @version = '2.12',
-        @version_date = '20261201';
+        @version = '3.0',
+        @version_date = '20270101';
 
     IF
     /* Check SQL Server 2012+ for FORMAT and CONCAT functions */

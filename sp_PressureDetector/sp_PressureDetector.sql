@@ -78,8 +78,8 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET LANGUAGE us_english;
 
 SELECT
-    @version = '6.12',
-    @version_date = '20261201';
+    @version = '7.0',
+    @version_date = '20270101';
 
 
 IF @help = 1

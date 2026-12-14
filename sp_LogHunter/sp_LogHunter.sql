@@ -73,8 +73,8 @@ SET DATEFORMAT MDY;
 
 BEGIN
     SELECT
-        @version = '3.12',
-        @version_date = '20261201';
+        @version = '4.0',
+        @version_date = '20270101';
 
     IF @help = 1
     BEGIN

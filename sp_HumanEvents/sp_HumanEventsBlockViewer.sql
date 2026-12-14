@@ -94,8 +94,8 @@ SET XACT_ABORT OFF;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 SELECT
-    @version = '5.12',
-    @version_date = '20261201';
+    @version = '6.0',
+    @version_date = '20270101';
 
 IF @help = 1
 BEGIN

@@ -92,8 +92,8 @@ BEGIN TRY
 
 /*Version*/
 SELECT
-    @version = '1.12',
-    @version_date = '20261201';
+    @version = '2.0',
+    @version_date = '20270101';
 
 /*Help*/
 IF @help = 1

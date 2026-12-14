@@ -90,8 +90,8 @@ SET IMPLICIT_TRANSACTIONS OFF;
 
 /*Version*/
 SELECT
-    @version = '1.12',
-    @version_date = '20261213';
+    @version = '1.0',
+    @version_date = '20270101';
 
 /*Help*/
 IF @help = 1

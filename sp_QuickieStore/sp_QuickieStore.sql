@@ -129,8 +129,8 @@ BEGIN TRY
 These are for your outputs.
 */
 SELECT
-    @version = '6.12',
-    @version_date = '20261201';
+    @version = '7.0',
+    @version_date = '20270101';
 
 /*
 Helpful section! For help.
