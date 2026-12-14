@@ -438,6 +438,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             WHERE pa.attribute = N'dbid'
         ) AS pa
         WHERE cp.cacheobjtype = N'Compiled Plan'
+        AND   cp.objtype IN (N'Adhoc', N'Prepared')
         AND   cp.usecounts = 1
         AND   (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4))
         AND   ISNULL(CONVERT(integer, pa.value), 0) < 32761
@@ -509,20 +510,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             sus.last_execution_time,
             plan_age =
                 CASE
-                    WHEN DATEDIFF(DAY, sus.creation_time, GETDATE()) > 0
-                    THEN CONVERT(varchar(10), DATEDIFF(DAY, sus.creation_time, GETDATE())) + 'd '
+                    WHEN ages.plan_age_minutes >= 1440
+                    THEN CONVERT(varchar(10), ages.plan_age_minutes / 1440) + 'd '
                     ELSE N''
                 END +
-                CONVERT(varchar(10), DATEDIFF(HOUR, sus.creation_time, GETDATE()) % 24) + 'h ' +
-                CONVERT(varchar(10), DATEDIFF(MINUTE, sus.creation_time, GETDATE()) % 60) + 'm',
+                CONVERT(varchar(10), (ages.plan_age_minutes / 60) % 24) + 'h ' +
+                CONVERT(varchar(10), ages.plan_age_minutes % 60) + 'm',
             time_since_last_execution =
                 CASE
-                    WHEN DATEDIFF(DAY, sus.last_execution_time, GETDATE()) > 0
-                    THEN CONVERT(varchar(10), DATEDIFF(DAY, sus.last_execution_time, GETDATE())) + 'd '
+                    WHEN ages.idle_minutes >= 1440
+                    THEN CONVERT(varchar(10), ages.idle_minutes / 1440) + 'd '
                     ELSE N''
                 END +
-                CONVERT(varchar(10), DATEDIFF(HOUR, sus.last_execution_time, GETDATE()) % 24) + 'h ' +
-                CONVERT(varchar(10), DATEDIFF(MINUTE, sus.last_execution_time, GETDATE()) % 60) + 'm',
+                CONVERT(varchar(10), (ages.idle_minutes / 60) % 24) + 'h ' +
+                CONVERT(varchar(10), ages.idle_minutes % 60) + 'm',
             cached_plan_size_kb =
                 sup.size_in_bytes / 1024,
             clear_plan_command =
@@ -578,6 +579,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         JOIN #single_use_statements AS sus
           ON sus.plan_handle = sup.plan_handle
         CROSS APPLY sys.dm_exec_sql_text(sus.sql_handle) AS st
+        /*
+        One elapsed-minutes figure per age, taken from a seconds
+        DATEDIFF, then split into days, hours and minutes. DATEDIFF
+        counts boundaries crossed, so taking the day, hour and minute
+        parts as three separate DATEDIFFs added a day or an hour to any
+        age that crossed midnight or the top of an hour.
+        */
+        CROSS APPLY
+        (
+            SELECT
+                plan_age_minutes =
+                    DATEDIFF(SECOND, sus.creation_time, GETDATE()) / 60,
+                idle_minutes =
+                    DATEDIFF(SECOND, sus.last_execution_time, GETDATE()) / 60
+        ) AS ages
         OUTER APPLY sys.dm_exec_text_query_plan
         (
             sup.plan_handle,
@@ -678,8 +694,26 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     FORMAT(MIN(qs.min_rows), N'N0'),
                 max_rows =
                     FORMAT(MAX(qs.max_rows), N'N0'),
+                /*
+                size_in_bytes is an integer, so SUM() over it overflows
+                past 2 GB for one group. It is also a per-plan value on a
+                statement-grained row: a plan holding the same query_hash
+                in two statements would be added twice, so only the first
+                statement row of each (query_hash, plan) pair counts it.
+                */
                 total_cached_size_mb =
-                    FORMAT(SUM(cp.size_in_bytes) / 1048576.0, N'N2'),
+                    FORMAT
+                    (
+                        SUM
+                        (
+                            CASE
+                                WHEN qs.plan_row = 1
+                                THEN CONVERT(bigint, cp.size_in_bytes)
+                                ELSE 0
+                            END
+                        ) / 1048576.0,
+                        N'N2'
+                    ),
                 oldest_plan =
                     MIN(qs.creation_time),
                 newest_plan =
@@ -708,7 +742,49 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     COUNT_BIG(DISTINCT qs.plan_handle),
                 sort_cpu =
                     SUM(qs.total_worker_time)
-            FROM sys.dm_exec_query_stats AS qs
+            FROM
+            (
+                SELECT
+                    qs0.query_hash,
+                    qs0.plan_handle,
+                    qs0.sql_handle,
+                    qs0.statement_start_offset,
+                    qs0.statement_end_offset,
+                    qs0.execution_count,
+                    qs0.total_worker_time,
+                    qs0.total_elapsed_time,
+                    qs0.total_logical_reads,
+                    qs0.total_logical_writes,
+                    qs0.total_physical_reads,
+                    qs0.total_rows,
+                    qs0.min_rows,
+                    qs0.max_rows,
+                    qs0.creation_time,
+                    /*
+                    Numbers the statement rows of one plan inside one
+                    query hash, after the date filters, so the size of
+                    the plan is counted on exactly one surviving row.
+                    */
+                    plan_row =
+                        ROW_NUMBER() OVER
+                        (
+                            PARTITION BY
+                                qs0.query_hash,
+                                qs0.plan_handle
+                            ORDER BY
+                                qs0.statement_start_offset,
+                                qs0.statement_end_offset
+                        )
+                FROM sys.dm_exec_query_stats AS qs0
+                WHERE qs0.query_hash <> 0x0000000000000000
+                /*
+                Honor @start_date / @end_date the same as the single-use-plans /
+                statement / procedure / function / trigger paths - this mode
+                was missed when those were fixed to stop silently ignoring them.
+                */
+                AND   (@start_date IS NULL OR qs0.creation_time >= @start_date)
+                AND   (@end_date   IS NULL OR qs0.creation_time <  @end_date)
+            ) AS qs
             JOIN sys.dm_exec_cached_plans AS cp
               ON cp.plan_handle = qs.plan_handle
             CROSS APPLY
@@ -719,17 +795,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 WHERE pa.attribute = N'dbid'
             ) AS pa
             CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st
-            WHERE qs.query_hash <> 0x0000000000000000
-            AND   (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4))
+            WHERE (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4))
             AND   ISNULL(CONVERT(integer, pa.value), 0) < 32761
             AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
-            /*
-            Honor @start_date / @end_date the same as the single-use-plans /
-            statement / procedure / function / trigger paths - this mode
-            was missed when those were fixed to stop silently ignoring them.
-            */
-            AND   (@start_date IS NULL OR qs.creation_time >= @start_date)
-            AND   (@end_date   IS NULL OR qs.creation_time <  @end_date)
             GROUP BY
                 qs.query_hash,
                 pa.value
@@ -791,6 +859,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     (
         database_id integer NULL,
         query_hash binary(8) NULL,
+        query_plan_hash binary(8) NULL,
         plan_handle varbinary(64) NULL,
         sql_handle varbinary(64) NULL,
         statement_start_offset integer NULL,
@@ -830,6 +899,7 @@ WITH
 (
     database_id,
     query_hash,
+    query_plan_hash,
     plan_handle,
     sql_handle,
     statement_start_offset,
@@ -863,6 +933,7 @@ SELECT
     database_id =
         CONVERT(integer, pa.value),
     qs.query_hash,
+    qs.query_plan_hash,
     qs.plan_handle,
     qs.sql_handle,
     qs.statement_start_offset,
@@ -1054,6 +1125,12 @@ OPTION(RECOMPILE, MAXDOP 1);';
     @oldest_plan_date still wants the true minimum, so the derived table
     carries both ends.
     */
+    /*
+    Each window is "compiled at or after now minus N hours". The buckets
+    used to compare DATEDIFF(HOUR, ...) <= N, which counts clock-hour
+    boundaries crossed, so a plan compiled 24 hours 59 minutes ago could
+    land in the 24 hour bucket (and one 1 h 59 m ago in the 1 hour one).
+    */
     SELECT
         @total_plans = COUNT_BIG(*),
         @plans_24h =
@@ -1062,7 +1139,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 SUM
                 (
                     CASE
-                        WHEN DATEDIFF(HOUR, p.newest_compile, GETDATE()) <= 24
+                        WHEN p.newest_compile >= DATEADD(HOUR, -24, GETDATE())
                         THEN 1
                         ELSE 0
                     END
@@ -1075,7 +1152,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 SUM
                 (
                     CASE
-                        WHEN DATEDIFF(HOUR, p.newest_compile, GETDATE()) <= 4
+                        WHEN p.newest_compile >= DATEADD(HOUR, -4, GETDATE())
                         THEN 1
                         ELSE 0
                     END
@@ -1088,7 +1165,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 SUM
                 (
                     CASE
-                        WHEN DATEDIFF(HOUR, p.newest_compile, GETDATE()) <= 1
+                        WHEN p.newest_compile >= DATEADD(HOUR, -1, GETDATE())
                         THEN 1
                         ELSE 0
                     END
@@ -1139,6 +1216,30 @@ OPTION(RECOMPILE, MAXDOP 1);';
             CONVERT(nvarchar(10), @pct_1h) + N'% in the last 1 hour. ' +
             N'This may indicate memory pressure, frequent recompiles, or plan cache flushes. ' +
             N'Oldest cached plan: ' + CONVERT(nvarchar(30), @oldest_plan_date, 120) + N'.'
+        );
+    END;
+    /*
+    An empty cache (every plan filtered out, or none with execution
+    stats) has no oldest plan date, and the healthy row's details came
+    back NULL because a NULL date nulls the whole concatenation.
+    */
+    ELSE IF @total_plans = 0
+    BEGIN
+        INSERT
+            #plan_cache_health
+        (
+            finding_group,
+            finding,
+            priority,
+            details
+        )
+        VALUES
+        (
+            N'Plan Cache Stability',
+            N'No cached plans with execution stats to measure',
+            254,
+            N'Of ' + FORMAT(@total_cached_plans, N'N0') +
+            N' cached compiled plans, none have execution stats, so there is no plan age to report.'
         );
     END;
     ELSE
@@ -1514,6 +1615,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         object_name nvarchar(517) NULL,
         query_hash binary(8) NULL,
         plan_count integer NOT NULL DEFAULT 0,
+        plan_shape_count integer NULL,
         total_executions bigint NOT NULL DEFAULT 0,
         total_cpu_ms decimal(38, 2) NOT NULL DEFAULT 0,
         total_duration_ms decimal(38, 2) NOT NULL DEFAULT 0,
@@ -1600,6 +1702,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name,
         query_hash,
         plan_count,
+        plan_shape_count,
         total_executions,
         total_cpu_ms,
         total_duration_ms,
@@ -1635,6 +1738,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name = DB_NAME(totals.database_id),
         query_hash = totals.query_hash,
         plan_count = totals.plan_count,
+        plan_shape_count = totals.plan_shape_count,
         total_executions = totals.total_executions,
         total_cpu_ms = totals.total_cpu_ms,
         total_duration_ms = totals.total_duration_ms,
@@ -1670,6 +1774,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             s.database_id,
             s.query_hash,
             plan_count = COUNT_BIG(DISTINCT s.plan_handle),
+            plan_shape_count = COUNT_BIG(DISTINCT s.query_plan_hash),
             total_executions = SUM(s.execution_count),
             total_cpu_ms = SUM(s.total_worker_time) / 1000.0,
             total_duration_ms = SUM(s.total_elapsed_time) / 1000.0,
@@ -2352,6 +2457,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         object_name nvarchar(517) NULL,
         query_hash binary(8) NULL,
         plan_count integer NOT NULL,
+        plan_shape_count integer NULL,
         total_executions bigint NOT NULL,
         total_cpu_ms decimal(38, 2) NOT NULL,
         total_duration_ms decimal(38, 2) NOT NULL,
@@ -2512,6 +2618,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         object_name,
         query_hash,
         plan_count,
+        plan_shape_count,
         total_executions,
         total_cpu_ms,
         total_duration_ms,
@@ -2563,6 +2670,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         object_name = r.object_name,
         query_hash = r.query_hash,
         plan_count = r.plan_count,
+        plan_shape_count = r.plan_shape_count,
         total_executions = r.total_executions,
         total_cpu_ms = r.total_cpu_ms,
         total_duration_ms = r.total_duration_ms,
@@ -2794,7 +2902,12 @@ OPTION(RECOMPILE, MAXDOP 1);';
     SET
         s.diagnostics =
             /*
-            Wait-bound: duration >> cpu indicates blocking, locks, I/O waits
+            Wait-bound: duration >> cpu indicates blocking, locks, I/O waits.
+            The ratio has no upper bound (a procedure that waits for minutes
+            on microseconds of CPU), so the text is as wide as the largest
+            decimal(38, 1) value, 40 characters with the sign and the point.
+            A ratio that did not fit the old nvarchar(10) raised error 8115,
+            the whole UPDATE rolled back, and every row lost its diagnostics.
             */
             CASE
                 WHEN s.total_cpu_ms > 0
@@ -2802,20 +2915,29 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 THEN N'Wait-bound (duration ' +
                      CONVERT
                      (
-                         nvarchar(10),
-                         CONVERT(decimal(10, 1), s.total_duration_ms / s.total_cpu_ms)
+                         nvarchar(40),
+                         CONVERT(decimal(38, 1), s.total_duration_ms / s.total_cpu_ms)
                      ) +
                      N'x CPU); '
                 ELSE N''
             END +
             /*
-            Plan instability: multiple cached plans for the same query
+            Plan instability: the same query compiled into more than one
+            plan shape. Statements count distinct query_plan_hash values:
+            plan handles also multiply for one shape (different SET options,
+            or a plan that was evicted and compiled again), which is not
+            instability. Procedures, functions, and triggers have no plan
+            hash in their stats DMVs, so they keep counting plan handles.
             */
             CASE
-                WHEN s.plan_count > 1
+                WHEN ISNULL(s.plan_shape_count, s.plan_count) > 1
                 THEN N'Plan instability (' +
-                     CONVERT(nvarchar(10), s.plan_count) +
-                     N' plans); '
+                     CONVERT(nvarchar(10), ISNULL(s.plan_shape_count, s.plan_count)) +
+                     CASE
+                         WHEN s.plan_shape_count IS NOT NULL
+                         THEN N' plan shapes); '
+                         ELSE N' plans); '
+                     END
                 ELSE N''
             END +
             /*
@@ -2838,12 +2960,16 @@ OPTION(RECOMPILE, MAXDOP 1);';
             Parameter sniffing: execution_count > 3 and either
             CPU or reads have > 30% variance between min and avg.
             Uses the same heuristic as sp_BlitzCache.
+
+            The CPU branch needs an average of at least 1 ms: the figures
+            print as whole milliseconds, and sub-millisecond queries came
+            out as "CPU 0-0 ms, avg 0 ms", variance with nothing to show.
             */
             CASE
                 WHEN s.total_executions > 3
                 AND  s.min_cpu_ms IS NOT NULL
                 AND  s.max_cpu_ms IS NOT NULL
-                AND  s.total_cpu_ms / s.total_executions > 0
+                AND  s.total_cpu_ms / s.total_executions >= 1.0
                 AND
                 (
                     s.min_cpu_ms < (s.total_cpu_ms / s.total_executions) * 0.70
