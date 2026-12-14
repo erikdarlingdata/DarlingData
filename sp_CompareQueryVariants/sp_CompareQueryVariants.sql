@@ -48,7 +48,9 @@ https://code.erikdarling.com
 */
 
 IF OBJECT_ID(N'dbo.sp_CompareQueryVariants', N'P') IS NULL
+BEGIN
     EXECUTE (N'CREATE PROCEDURE dbo.sp_CompareQueryVariants AS RETURN 138;');
+END;
 GO
 
 ALTER PROCEDURE
@@ -79,6 +81,10 @@ the values the capture columns hold, and the XML methods below fail with it
 OFF, so it is set ON for the whole procedure (#970).
 */
 SET ANSI_PADDING ON;
+/*
+XACT_ABORT stays OFF so that a variant that fails can be caught,
+and the loop can go on to the next variant.
+*/
 SET XACT_ABORT OFF;
 /*
 A caller with IMPLICIT_TRANSACTIONS ON would have every SELECT below open a
@@ -199,11 +205,11 @@ BEGIN
                 ELSE 'not documented'
             END
     FROM sys.all_parameters AS ap
-    INNER JOIN sys.all_objects AS o
-      ON ap.object_id = o.object_id
-    INNER JOIN sys.types AS t
-      ON  ap.system_type_id = t.system_type_id
-      AND ap.user_type_id = t.user_type_id
+    JOIN sys.all_objects AS o
+      ON o.object_id = ap.object_id
+    JOIN sys.types AS t
+      ON  t.system_type_id = ap.system_type_id
+      AND t.user_type_id = ap.user_type_id
     WHERE o.name = N'sp_CompareQueryVariants'
     ORDER BY
         ap.parameter_id
@@ -238,6 +244,27 @@ BEGIN
             ('duration_vs_original', 'average elapsed time divided by the original''s; under 1 is faster'),
             ('error_message', 'the error, when results_match is error')
     ) AS rc (result_column, description);
+
+    /*Example calls*/
+    SELECT
+        example_calls = N'EXAMPLE CALLS' UNION ALL
+    SELECT N'create #variants first, with the original in the row with the lowest variant_id and each rewrite in its own row' UNION ALL
+    SELECT N'to compare the rewrites to the original, with the default of 3 timed runs each' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants;' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'to set the number of timed runs per variant' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants @runs = 5;' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'to also check that the rows come back in the same order as the original''s (the original needs a unique ORDER BY)' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants @check_order = 1;' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'if the original uses a temp table, the columns of its results can''t be worked out, so list them' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants @result_columns = N''Id integer NULL, DisplayName nvarchar(40) NULL'';' UNION ALL
+    SELECT REPLICATE(N'-', 100);
 
     /*
     License to F5
@@ -605,7 +632,7 @@ FROM sys.dm_exec_describe_first_result_set(N'SELECT * FROM #cqv_original_results
 WHERE
 (
     d.is_hidden = 0
-AND ISNULL(d.name, N'') <> N'cqv_arrival'
+    AND ISNULL(d.name, N'') <> N'cqv_arrival'
 )
 OR    d.error_message IS NOT NULL;
 
@@ -739,7 +766,13 @@ column that has any value in it, and says if it found one to change.
 */
 SELECT
     @control_copy_sql = N'
-INSERT INTO #cqv_variant_results WITH (TABLOCK) (' + @column_list + N')
+INSERT INTO
+    #cqv_variant_results
+WITH
+    (TABLOCK)
+(
+    ' + @column_list + N'
+)
 SELECT ' + @column_list + N'
 FROM #cqv_original_results AS o;',
     @control_change_sql =
@@ -757,7 +790,7 @@ BEGIN
     FROM #cqv_variant_results AS cv
     WHERE cv.' + QUOTENAME(c.name) + N' IS NOT NULL;
 
-    IF @@ROWCOUNT > 0
+    IF ROWCOUNT_BIG() > 0
     BEGIN
         SET @control_changed = 1;
     END;
@@ -792,13 +825,23 @@ FROM
 (
     SELECT
         ' + @compare_names + N'
-    FROM (SELECT ' + @compare_select + N' FROM #cqv_original_results) AS o
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
 
     EXCEPT
 
     SELECT
         ' + @compare_names + N'
-    FROM (SELECT ' + @compare_select + N' FROM #cqv_variant_results) AS v
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_variant_results AS rv
+    ) AS v
 ) AS x;
 
 SELECT
@@ -807,13 +850,23 @@ FROM
 (
     SELECT
         ' + @compare_names + N'
-    FROM (SELECT ' + @compare_select + N' FROM #cqv_variant_results) AS v
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_variant_results AS rv
+    ) AS v
 
     EXCEPT
 
     SELECT
         ' + @compare_names + N'
-    FROM (SELECT ' + @compare_select + N' FROM #cqv_original_results) AS o
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
 ) AS x;
 
 SELECT
@@ -823,7 +876,12 @@ FROM
     SELECT
         ' + @compare_names + N',
         row_count = COUNT_BIG(*)
-    FROM (SELECT ' + @compare_select + N' FROM #cqv_original_results) AS o
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
     GROUP BY
         ' + @compare_names + N'
 
@@ -832,7 +890,12 @@ FROM
     SELECT
         ' + @compare_names + N',
         row_count = COUNT_BIG(*)
-    FROM (SELECT ' + @compare_select + N' FROM #cqv_variant_results) AS v
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_variant_results AS rv
+    ) AS v
     GROUP BY
         ' + @compare_names + N'
 ) AS x;';
@@ -862,13 +925,25 @@ FROM
 (
     SELECT
         cqv_arrival, ' + @compare_names + N'
-    FROM (SELECT cqv_arrival, ' + @compare_select + N' FROM #cqv_original_results) AS o
+    FROM
+    (
+        SELECT
+            cqv_arrival,
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
 
     EXCEPT
 
     SELECT
         cqv_arrival, ' + @compare_names + N'
-    FROM (SELECT cqv_arrival, ' + @compare_select + N' FROM #cqv_variant_results) AS v
+    FROM
+    (
+        SELECT
+            cqv_arrival,
+            ' + @compare_select + N'
+        FROM #cqv_variant_results AS rv
+    ) AS v
 ) AS x;',
         @order_distinct_sql = N'
 SELECT
@@ -877,7 +952,12 @@ FROM
 (
     SELECT DISTINCT
         ' + @compare_names + N'
-    FROM (SELECT ' + @compare_select + N' FROM #cqv_original_results) AS o
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
 ) AS x;';
 
     IF @debug = 1
@@ -988,7 +1068,9 @@ BEGIN
             BEGIN
                 BEGIN TRY
                     SET @sql = @control_copy_sql + N'
-DELETE TOP (1) cv FROM #cqv_variant_results AS cv;';
+DELETE TOP (1)
+    cv
+FROM #cqv_variant_results AS cv;';
 
                     EXECUTE sys.sp_executesql
                         @sql;
@@ -1013,7 +1095,13 @@ DELETE TOP (1) cv FROM #cqv_variant_results AS cv;';
                     TRUNCATE TABLE #cqv_variant_results;
 
                     SET @sql = @control_copy_sql + N'
-INSERT INTO #cqv_variant_results WITH (TABLOCK) (' + @column_list + N')
+INSERT INTO
+    #cqv_variant_results
+WITH
+    (TABLOCK)
+(
+    ' + @column_list + N'
+)
 SELECT TOP (1) ' + @column_list + N'
 FROM #cqv_original_results AS o;';
 
@@ -1084,12 +1172,23 @@ FROM #cqv_original_results AS o;';
                         TRUNCATE TABLE #cqv_variant_results;
 
                         SET @sql = N'
-INSERT INTO #cqv_variant_results WITH (TABLOCK) (' + @column_list + N')
+INSERT INTO
+    #cqv_variant_results
+WITH
+    (TABLOCK)
+(
+    ' + @column_list + N'
+)
 SELECT ' + @column_list + N'
 FROM #cqv_original_results AS o
 ORDER BY
     CASE
-        WHEN o.cqv_arrival = (SELECT MIN(o2.cqv_arrival) FROM #cqv_original_results AS o2)
+        WHEN o.cqv_arrival =
+        (
+            SELECT
+                MIN(o2.cqv_arrival)
+            FROM #cqv_original_results AS o2
+        )
         THEN 1
         ELSE 0
     END,
@@ -1259,14 +1358,16 @@ ORDER BY
                                 Collation names are not compared: they differ for harmless
                                 reasons, and nchar and nvarchar are not code page bound.
                                 */
-                                OR    (
-                                          ot.system_type_name = vt.system_type_name
-                                      AND (
-                                              ot.system_type_name LIKE N'char(%'
-                                          OR  ot.system_type_name LIKE N'varchar(%'
-                                          )
-                                      AND COLLATIONPROPERTY(ot.collation_name, N'CodePage') <> COLLATIONPROPERTY(vt.collation_name, N'CodePage')
-                                      )
+                                OR
+                                (
+                                    ot.system_type_name = vt.system_type_name
+                                    AND
+                                    (
+                                        ot.system_type_name LIKE N'char(%'
+                                        OR  ot.system_type_name LIKE N'varchar(%'
+                                    )
+                                    AND COLLATIONPROPERTY(ot.collation_name, N'CodePage') <> COLLATIONPROPERTY(vt.collation_name, N'CodePage')
+                                )
                                 ORDER BY
                                     ISNULL(ot.column_ordinal, vt.column_ordinal)
                                 FOR
@@ -1517,13 +1618,13 @@ WITH
 ) AS
 (
     SELECT
-        t.variant_id,
-        CONVERT(decimal(19, 2), AVG(t.cpu_ms * 1.0)),
-        MIN(t.cpu_ms),
-        MAX(t.cpu_ms),
-        CONVERT(decimal(19, 2), AVG(t.duration_ms)),
-        MIN(t.duration_ms),
-        MAX(t.duration_ms)
+        variant_id = t.variant_id,
+        cpu_ms_avg = CONVERT(decimal(19, 2), AVG(t.cpu_ms * 1.0)),
+        cpu_ms_min = MIN(t.cpu_ms),
+        cpu_ms_max = MAX(t.cpu_ms),
+        duration_ms_avg = CONVERT(decimal(19, 2), AVG(t.duration_ms)),
+        duration_ms_min = MIN(t.duration_ms),
+        duration_ms_max = MAX(t.duration_ms)
     FROM #cqv_timings AS t
     GROUP BY
         t.variant_id
@@ -1536,33 +1637,35 @@ WITH
 ) AS
 (
     SELECT DISTINCT
-        t.variant_id,
-        CONVERT
-        (
-            decimal(19, 2),
-            PERCENTILE_CONT(0.5) WITHIN GROUP
+        variant_id = t.variant_id,
+        cpu_ms_median =
+            CONVERT
             (
-                ORDER BY
-                    t.cpu_ms
-            ) OVER
+                decimal(19, 2),
+                PERCENTILE_CONT(0.5) WITHIN GROUP
+                (
+                    ORDER BY
+                        t.cpu_ms
+                ) OVER
+                (
+                    PARTITION BY
+                        t.variant_id
+                )
+            ),
+        duration_ms_median =
+            CONVERT
             (
-                PARTITION BY
-                    t.variant_id
+                decimal(19, 2),
+                PERCENTILE_CONT(0.5) WITHIN GROUP
+                (
+                    ORDER BY
+                        t.duration_ms
+                ) OVER
+                (
+                    PARTITION BY
+                        t.variant_id
+                )
             )
-        ),
-        CONVERT
-        (
-            decimal(19, 2),
-            PERCENTILE_CONT(0.5) WITHIN GROUP
-            (
-                ORDER BY
-                    t.duration_ms
-            ) OVER
-            (
-                PARTITION BY
-                    t.variant_id
-            )
-        )
     FROM #cqv_timings AS t
 )
 SELECT
