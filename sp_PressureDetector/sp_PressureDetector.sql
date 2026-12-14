@@ -678,6 +678,56 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @log_table_name_prefix,
             @debug;
 
+        /*
+        Upgrade path: _Waits tables created before the server_hours_uptime and
+        server_hours_cpu_time columns (they were hours_uptime and hours_cpu_time)
+        need the new columns added, or the insert below fails
+        */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Waits''
+                AND   s.name = @schema_name
+                AND   c.name = N''server_hours_uptime''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_waits + N' ADD server_hours_uptime integer NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added server_hours_uptime column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_waits, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Waits''
+                AND   s.name = @schema_name
+                AND   c.name = N''server_hours_cpu_time''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_waits + N' ADD server_hours_cpu_time decimal(38,2) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added server_hours_cpu_time column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_waits, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
         SET @create_sql = N'
             IF NOT EXISTS
             (
@@ -717,6 +767,108 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 );
                 IF @debug = 1 BEGIN RAISERROR(''Created table %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /*
+        Upgrade path: _FileMetrics tables created before these columns existed
+        need them added, or the insert below fails.
+        The statement is longer than 4000 characters, so the concatenation
+        starts from nvarchar(max) to keep it from being truncated
+        */
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''server_hours_uptime''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD server_hours_uptime integer NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added server_hours_uptime column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''avg_read_kb''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD avg_read_kb decimal(38,2) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added avg_read_kb column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''avg_write_kb''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD avg_write_kb decimal(38,2) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added avg_write_kb column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''num_of_bytes_read''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD num_of_bytes_read bigint NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added num_of_bytes_read column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''num_of_bytes_written''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD num_of_bytes_written bigint NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added num_of_bytes_written column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;';
 
         EXECUTE sys.sp_executesql
             @create_sql,
@@ -840,8 +992,6 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     total_active_parallel_thread_count integer NULL,
                     avg_runnable_tasks_count float NULL,
                     high_runnable_percent varchar(100) NULL,
-                    cpu_details_output xml NULL,
-                    cpu_utilization_over_threshold xml NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
                 IF @debug = 1 BEGIN RAISERROR(''Created table %s for CPU logging.'', 0, 1, ''' + REPLACE(@log_table_cpu, N'''', N'''''') + N''') WITH NOWAIT; END;
@@ -1709,6 +1859,19 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 CASE
                     WHEN f.physical_name LIKE N''http%''
                     THEN f.physical_name
+                    /* Linux paths: use the first directory, not the first two characters */
+                    WHEN f.physical_name LIKE N''/%''
+                    THEN
+                        CASE
+                            WHEN CHARINDEX(N''/'', f.physical_name, 2) > 0
+                            THEN
+                                LEFT
+                                (
+                                    f.physical_name,
+                                    CHARINDEX(N''/'', f.physical_name, 2) - 1
+                                )
+                            ELSE f.physical_name
+                        END
                     ELSE
                         UPPER
                         (
@@ -1750,11 +1913,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 SPACE(1) +
                 ISNULL
                 (
-                    QUOTENAME
-                    (
-                        f.physical_name COLLATE DATABASE_DEFAULT,
-                        N''()''
-                    ),
+                    N''('' +
+                    f.physical_name COLLATE DATABASE_DEFAULT +
+                    N'')'',
                     N''''
                 ),
             file_size_gb =
@@ -3439,13 +3600,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
         FROM sys.dm_exec_query_resource_semaphores AS deqrs
         CROSS APPLY
         (
-            SELECT TOP (1)
+            SELECT
                 total_reduced_memory_grant_count =
-                    wg.total_reduced_memgrant_count
+                    SUM(wg.total_reduced_memgrant_count)
             FROM sys.dm_resource_governor_workload_groups AS wg
             WHERE wg.pool_id = deqrs.pool_id
-            ORDER BY
-                wg.total_reduced_memgrant_count DESC
         ) AS wg
         WHERE deqrs.max_target_memory_kb IS NOT NULL
         ORDER BY
