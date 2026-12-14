@@ -128,7 +128,8 @@ Warnings are displayed in the executable_query script header and indicate potent
 * **temp table**: Query uses temporary tables that may need to be created
 * **table variable**: Query uses table variables that may need to be created
 * **parameter embedding optimization**: Query uses OPTION(RECOMPILE) with embedded constants
-* **parameter count mismatch**: Parameter declarations exist but no values found in plan (likely local variables)
+* **multiple statements in plan**: A plan passed in `@query_plan_xml` holds more than one statement with a query plan. The repro is the first one
+* **object header in statement text**: A plan passed in `@query_plan_xml` has a statement text that starts with `CREATE PROCEDURE`, `CREATE FUNCTION`, or `CREATE TRIGGER`. Running the repro would create the object, so remove the header up to the `AS`
 * **plan too large for XML parsing**: Query plan couldn't be cast to XML
 * **encrypted module**: Query is from an encrypted module
 * **restricted text**: Query text is restricted (contains passwords or sensitive information)
@@ -157,6 +158,7 @@ Warnings are displayed in the executable_query script header and indicate potent
 * Context settings (SET options) are decoded from binary and included in the script to match the original execution environment.
 * For queries using OPTION(RECOMPILE), parameter values are embedded in the plan as constants. These are extracted separately and displayed in the **embedded_constants** column.
 * Plans too large to cast to XML will have parameters extracted using string parsing on the ParameterList fragment.
+* With `@query_plan_xml`, the repro is the first statement that has a query plan, so the `CREATE PROCEDURE` header and `SET` statements at the top of a cached procedure plan are skipped. The `SET` options come from the plan. A plan does not carry the language, date format, or first day of the week, so the repro leaves those out.
 
 ## Resources
 * [Blog post](https://www.erikdarling.com/sp_queryreprobuilder/)

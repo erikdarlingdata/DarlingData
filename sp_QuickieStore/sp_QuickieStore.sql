@@ -3865,6 +3865,17 @@ BEGIN
         CROSS APPLY x.nodes(N'//i') AS t(c)
         WHERE LTRIM(RTRIM(c.value(N'(./text())[1]', N'sysname'))) <> N''
         OPTION(RECOMPILE);
+
+        /* A blank list (only separators or spaces) means no filter, not a filter that matches nothing */
+        IF NOT EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #include_databases AS id
+           )
+        BEGIN
+            SET @include_databases = NULL;
+        END;
     END;
 
     /* Parse @exclude_databases if specified using XML for compatibility */
@@ -3985,8 +3996,8 @@ BEGIN
     */
     AND   ISNULL
           (
-              HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
-              ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+              HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+              ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE STATE'), 0)
           ) = 1
     AND   (
             @include_databases IS NULL
@@ -4030,8 +4041,8 @@ BEGIN
                     THEN 'No database access'
                     WHEN ISNULL
                          (
-                             HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
-                             ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+                             HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+                             ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE STATE'), 0)
                          ) = 0
                     THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
@@ -4094,8 +4105,8 @@ BEGIN
     */
     AND   ISNULL
           (
-              HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
-              ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+              HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+              ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE STATE'), 0)
           ) = 1
     AND   (
             @include_databases IS NULL
@@ -4132,8 +4143,8 @@ BEGIN
                     WHEN ISNULL(HAS_DBACCESS(d.name), 0) = 0 THEN 'No database access'
                     WHEN ISNULL
                          (
-                             HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
-                             ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+                             HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+                             ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE STATE'), 0)
                          ) = 0
                     THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
@@ -4150,6 +4161,121 @@ BEGIN
               )
         OPTION(RECOMPILE);
     END;
+END;
+
+/*
+Convert @start_date and @end_date to UTC once, before the database loop.
+Inside the loop the second database would see the defaults the first pass
+filled in and shift them by the server's UTC offset.
+
+A date with a non-zero offset already says which instant it means,
+so it only gets switched to UTC. A date without an offset arrives
+here as +00:00 and is read as server local time.
+*/
+SELECT
+    @utc_minutes_difference =
+        DATEDIFF
+        (
+            MINUTE,
+            SYSDATETIME(),
+            SYSUTCDATETIME()
+        ),
+    @start_date =
+        CASE
+            WHEN @start_date IS NULL
+            THEN
+                DATEADD
+                (
+                    DAY,
+                    -7,
+                    DATEDIFF
+                    (
+                        DAY,
+                        '19000101',
+                        SYSUTCDATETIME()
+                    )
+                )
+            WHEN @start_date IS NOT NULL
+            AND  DATEPART(TZOFFSET, @start_date_original) <> 0
+            THEN
+                SWITCHOFFSET
+                (
+                    @start_date_original,
+                    '+00:00'
+                )
+            WHEN @start_date IS NOT NULL
+            THEN
+                DATEADD
+                (
+                    MINUTE,
+                    @utc_minutes_difference,
+                    @start_date_original
+                )
+        END,
+    @end_date =
+        CASE
+            WHEN @end_date IS NULL
+            THEN
+                DATEADD
+                (
+                    DAY,
+                    1,
+                    DATEADD
+                    (
+                        MINUTE,
+                        0,
+                        DATEDIFF
+                        (
+                            DAY,
+                            '19000101',
+                            SYSUTCDATETIME()
+                        )
+                    )
+                )
+            WHEN @end_date IS NOT NULL
+            AND  DATEPART(TZOFFSET, @end_date_original) <> 0
+            THEN
+                SWITCHOFFSET
+                (
+                    @end_date_original,
+                    '+00:00'
+                )
+            WHEN @end_date IS NOT NULL
+            THEN
+                DATEADD
+                (
+                    MINUTE,
+                    @utc_minutes_difference,
+                    @end_date_original
+                )
+        END;
+
+/*
+I need to tweak this so the WHERE clause on the last execution column
+works correctly as >= @start_date and < @end_date, otherwise there are no results
+*/
+IF @start_date >= @end_date
+BEGIN
+    SELECT
+        @end_date =
+            DATEADD
+            (
+                DAY,
+                7,
+                @start_date
+            ),
+        /*
+        Same seven days as @end_date above: these originals feed the
+        logging tables and debug output, so a different span here would
+        record a window the queries did not actually use
+        */
+        @end_date_original =
+            DATEADD
+            (
+                DAY,
+                7,
+                @start_date_original
+            );
 END;
 
 SET
@@ -4263,8 +4389,10 @@ TRUNCATE TABLE
 TRUNCATE TABLE
     #ignore_sql_handles;
 
-TRUNCATE TABLE
-    #query_hash_totals;
+/*
+#query_hash_totals is not cleared here: the final output joins it after the
+database loop, and each pass inserts only its own database_id.
+*/
 
 TRUNCATE TABLE
     #all_plan_ids;
@@ -4529,13 +4657,6 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
     @rc = 0,
     @em = @expert_mode,
     @fo = @format_output,
-    @utc_minutes_difference =
-        DATEDIFF
-        (
-            MINUTE,
-            SYSDATETIME(),
-            SYSUTCDATETIME()
-        ),
     /*
     There is no direct way to get the user's timezone in a
     format compatible with sys.time_zone_info.
@@ -4626,115 +4747,10 @@ SELECT
     @include_maintenance =
         ISNULL(@include_maintenance, 0),
     @plan_parsing =
-        ISNULL(@plan_parsing, 0),
-    /*
-        doing start and end date last because they're more complicated
-        if start or end date is null,
-
-        a date with a non-zero offset already says which instant it means,
-        so it only gets switched to UTC. a date without an offset arrives
-        here as +00:00 and is read as server local time.
-    */
-    @start_date =
-        CASE
-            WHEN @start_date IS NULL
-            THEN
-                DATEADD
-                (
-                    DAY,
-                    -7,
-                    DATEDIFF
-                    (
-                        DAY,
-                        '19000101',
-                        SYSUTCDATETIME()
-                    )
-                )
-            WHEN @start_date IS NOT NULL
-            AND  DATEPART(TZOFFSET, @start_date_original) <> 0
-            THEN
-                SWITCHOFFSET
-                (
-                    @start_date_original,
-                    '+00:00'
-                )
-            WHEN @start_date IS NOT NULL
-            THEN
-                DATEADD
-                (
-                    MINUTE,
-                    @utc_minutes_difference,
-                    @start_date_original
-                )
-        END,
-    @end_date =
-        CASE
-            WHEN @end_date IS NULL
-            THEN
-                DATEADD
-                (
-                    DAY,
-                    1,
-                    DATEADD
-                    (
-                        MINUTE,
-                        0,
-                        DATEDIFF
-                        (
-                            DAY,
-                            '19000101',
-                            SYSUTCDATETIME()
-                        )
-                    )
-                )
-            WHEN @end_date IS NOT NULL
-            AND  DATEPART(TZOFFSET, @end_date_original) <> 0
-            THEN
-                SWITCHOFFSET
-                (
-                    @end_date_original,
-                    '+00:00'
-                )
-            WHEN @end_date IS NOT NULL
-            THEN
-                DATEADD
-                (
-                    MINUTE,
-                    @utc_minutes_difference,
-                    @end_date_original
-                )
-        END;
+        ISNULL(@plan_parsing, 0);
 
 /*
-I need to tweak this so the WHERE clause on the last execution column
-works correctly as >= @start_date and < @end_date, otherwise there are no results
-*/
-IF @start_date >= @end_date
-BEGIN
-    SELECT
-        @end_date =
-            DATEADD
-            (
-                DAY,
-                7,
-                @start_date
-            ),
-        /*
-        Same seven days as @end_date above: these originals feed the
-        logging tables and debug output, so a different span here would
-        record a window the queries did not actually use
-        */
-        @end_date_original =
-            DATEADD
-            (
-                DAY,
-                7,
-                @start_date_original
-            );
-END;
-
-/*
-As above, but for @regression_baseline_start_date and @regression_baseline_end_date.
+Same conversion for @regression_baseline_start_date and @regression_baseline_end_date.
 */
 IF @regression_mode = 1
 BEGIN
@@ -14290,9 +14306,9 @@ SELECT
         CASE
             qsp.is_forced_plan
             WHEN 1
-            THEN ''EXECUTE ' + @database_name_quoted + '.sys.sp_query_store_unforce_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '';''
+            THEN ''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + '.sys.sp_query_store_unforce_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '';''
             WHEN 0
-            THEN ''EXECUTE ' + @database_name_quoted + '.sys.sp_query_store_force_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '', @disable_optimized_plan_forcing = ? ;''
+            THEN ''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + '.sys.sp_query_store_force_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '', @disable_optimized_plan_forcing = ? ;''
         END,
     qsp.is_natively_compiled,
     qsp.force_failure_count,

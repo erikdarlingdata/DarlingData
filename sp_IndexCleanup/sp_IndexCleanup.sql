@@ -57,7 +57,7 @@ ALTER PROCEDURE
     @table_name sysname = NULL, /*use when focusing on a single table or view*/
     @min_reads bigint = 0, /*only dedupe indexes with a minimum number of reads; an index clears by meeting this or @min_writes*/
     @min_writes bigint = 0, /*only dedupe indexes with a minimum number of writes; an index clears by meeting this or @min_reads*/
-    @min_size_gb decimal(10,2) = 0, /*only look at indexes with a minimum size*/
+    @min_size_gb decimal(10,2) = 0, /*only look at tables with a minimum size*/
     @min_rows bigint = 0, /*only look at indexes with a minimum number of rows*/
     @dedupe_only bit = 'false', /*only perform deduplication, don't mark unused indexes for removal*/
     @get_all_databases bit = 'false', /*looks for all accessible user databases and returns combined results*/
@@ -168,7 +168,7 @@ BEGIN TRY
                     WHEN N'@table_name' THEN 'the table or view name to filter indexes by, requires @schema_name if not dbo'
                     WHEN N'@min_reads' THEN 'minimum reads for an index to be deduped; applied per table AND per index, and an index clears by meeting this or @min_writes. Does not affect unused-index detection or compression'
                     WHEN N'@min_writes' THEN 'minimum writes for an index to be deduped; applied per table AND per index, and an index clears by meeting this or @min_reads. Does not affect unused-index detection or compression'
-                    WHEN N'@min_size_gb' THEN 'minimum size in GB for an index to be analyzed'
+                    WHEN N'@min_size_gb' THEN 'minimum size in GB for a table to be analyzed; the size is the whole table, all of its indexes together'
                     WHEN N'@min_rows' THEN 'minimum number of rows for a table to be analyzed'
                     WHEN N'@dedupe_only' THEN 'only perform index deduplication, do not mark unused indexes for removal'
                     WHEN N'@get_all_databases' THEN 'set to 1 to analyze all accessible user databases. Not supported on Azure SQL Database: it raises an error, so pass @database_name instead'
@@ -731,12 +731,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         is_eligible_for_dedupe bit NOT NULL,
         /* Hash columns for optimized matching */
         index_hash AS
-            HASHBYTES
+            CONVERT
             (
-                'SHA2_256',
-                CONVERT(varbinary(8), CONVERT(integer, database_id)) +
-                CONVERT(varbinary(8), CONVERT(integer, object_id)) +
-                CONVERT(varbinary(8), CONVERT(integer, index_id))
+                varbinary(32),
+                HASHBYTES
+                (
+                    'SHA2_256',
+                    CONVERT(varbinary(8), CONVERT(integer, database_id)) +
+                    CONVERT(varbinary(8), CONVERT(integer, object_id)) +
+                    CONVERT(varbinary(8), CONVERT(integer, index_id))
+                )
             ) PERSISTED,
         column_position_hash AS
             CONVERT
@@ -1181,6 +1185,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     */
     CREATE TABLE
         #ag_primary_readable_databases
+    (
+        database_name sysname NOT NULL PRIMARY KEY CLUSTERED
+    );
+
+    /*
+    Databases analyzed here that are availability group databases on a replica
+    that is not the primary. This replica's index usage stats only describe
+    reads on this replica, so the unused index rule is skipped for them.
+    */
+    CREATE TABLE
+        #ag_non_primary_databases
     (
         database_name sysname NOT NULL PRIMARY KEY CLUSTERED
     );
@@ -1690,6 +1705,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 )
         FROM sys.databases AS d
         WHERE d.database_id > 4 /* Skip system databases */
+        AND   d.name <> N'rdsadmin'
         AND   d.state = 0
         AND   d.is_in_standby = 0
         AND   d.is_read_only = 0
@@ -1732,6 +1748,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         LEFT JOIN #ag_secondary_databases AS ag
           ON ag.database_name = d.name
         WHERE d.database_id > 4
+        AND   d.name <> N'rdsadmin'
         AND   d.state = 0
         AND   d.is_in_standby = 0
         AND   d.is_read_only = 0
@@ -1950,6 +1967,53 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END;
 
     /*
+    On an availability group replica that is not the primary, the usage stats
+    only describe reads on this replica, not the primary where the writes and
+    most reads happen. Find the databases here that are not on their primary,
+    so the unused index rule can be skipped for them and the DATABASE row can
+    say why. Same dynamic SQL and TRY/CATCH reasoning as the lookups above: a
+    failure learns nothing and skips nothing.
+    */
+    IF @is_hadr_enabled = 1
+    BEGIN
+        BEGIN TRY
+            SELECT
+                @sql = N'
+            SELECT
+                d.name
+            FROM sys.databases AS d
+            WHERE d.replica_id IS NOT NULL
+            AND   sys.fn_hadr_is_primary_replica(d.name) = 0
+            AND   EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #databases AS db
+                      WHERE db.database_name = d.name
+                  )
+            OPTION(RECOMPILE);';
+
+            INSERT INTO
+                #ag_non_primary_databases
+            WITH
+                (TABLOCK)
+            (
+                database_name
+            )
+            EXECUTE sys.sp_executesql
+                @sql;
+        END TRY
+        BEGIN CATCH
+            IF @debug = 1
+            BEGIN
+                SET @error_msg = ERROR_MESSAGE();
+
+                RAISERROR('Availability group non-primary lookup failed: %s', 0, 0, @error_msg) WITH NOWAIT;
+            END;
+        END CATCH;
+    END;
+
+    /*
     The reason names the moment that set the window. A restore under a new
     name also creates the database a moment after the restore is logged, so
     a create_date within 60 seconds of the winning time is credited to the
@@ -2011,6 +2075,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     @dedupe_only is already 1 here when the server itself was started 7 days
     ago or less, or when the caller asked for it: those cases skip the rule for
     every database and are not repeated per database.
+
+    Two more reasons skip the rule for a database. With AUTO_CLOSE on, the
+    usage stats are emptied every time the database closes, which the window
+    above cannot see. On an availability group replica that is not the primary,
+    the usage stats only describe reads on that replica. An OFFLINE then ONLINE
+    cycle also empties the stats, and nothing in sys.databases records it, so it
+    cannot be detected (see the README).
     */
     UPDATE
         db
@@ -2018,7 +2089,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         db.skip_unused_rule =
             CASE
                 WHEN @dedupe_only = 0
-                AND  db.usage_window_days <= 7
+                AND  (
+                         db.usage_window_days <= 7
+                      OR sd.is_auto_close_on = 1
+                      OR EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #ag_non_primary_databases AS np
+                             WHERE np.database_name = db.database_name
+                         )
+                     )
                 THEN 1
                 ELSE 0
             END,
@@ -2033,6 +2114,24 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ELSE N''
             END +
             CASE
+                WHEN @dedupe_only = 0
+                AND  sd.is_auto_close_on = 1
+                THEN N'. Unused Index rule skipped for this database: AUTO_CLOSE is on, which empties the usage data each time the database closes'
+                ELSE N''
+            END +
+            CASE
+                WHEN @dedupe_only = 0
+                AND  EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #ag_non_primary_databases AS np
+                         WHERE np.database_name = db.database_name
+                     )
+                THEN N'. Unused Index rule skipped for this database: this replica is not the primary, and its usage data only covers reads on this replica'
+                ELSE N''
+            END +
+            CASE
                 WHEN EXISTS
                      (
                          SELECT
@@ -2044,6 +2143,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ELSE N''
             END
     FROM #databases AS db
+    LEFT JOIN sys.databases AS sd
+      ON sd.name = db.database_name
     OPTION(RECOMPILE);
 
     /* Show database list in debug mode */
@@ -2317,7 +2418,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 1/0
             FROM ' + QUOTENAME(@current_database_name) + N'.sys.tables AS t
             WHERE t.object_id = i.object_id
-            AND   t.temporal_type > 0
+            AND   t.temporal_type = 1 /* history tables only; the current table of a system-versioned pair is analyzed */
         )';
     END;
 

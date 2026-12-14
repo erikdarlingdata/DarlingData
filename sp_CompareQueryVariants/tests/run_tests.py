@@ -122,7 +122,7 @@ def number(value):
 
 class Case:
     def __init__(self, name, variants, setup="", params="", checks=None,
-                 message=None, pre_exec=""):
+                 message=None, pre_exec="", no_result=False):
         self.name = name
         self.variants = variants  # list of (id, name, sql)
         self.setup = setup
@@ -130,6 +130,7 @@ class Case:
         self.checks = checks or []
         self.message = message  # text expected in the raw output
         self.pre_exec = pre_exec  # T-SQL that runs just before the procedure
+        self.no_result = no_result  # the procedure must return no result set
 
 
 def build_sql(case):
@@ -421,6 +422,34 @@ def make_cases():
         pre_exec="BEGIN TRANSACTION;",
         message="Don't call me inside a transaction"))
 
+    cases.append(Case(
+        "a session with IMPLICIT_TRANSACTIONS ON still reports a failing variant and runs the rest",
+        [(1, "original", BASE),
+         (2, "boom",
+          "SELECT id = CONVERT(integer, 1) / v.zero, name = 'x', amount = 1 "
+          "FROM (VALUES (0)) AS v (zero)"),
+         (3, "after the error", BASE)],
+        setup="SET IMPLICIT_TRANSACTIONS ON;",
+        pre_exec="COMMIT TRANSACTION;",
+        checks=[
+            ("variant 2 reports the error",
+             lambda rows: (by_id(rows)[2]["results_match"] == "error",
+                           str(by_id(rows).get(2)))),
+            matches(3)]))
+
+    # ---- @result_columns that can't build the capture tables
+    for label, columns, text in (
+            ("a typo in a type",
+             "N'n intger NULL'", "Check @result_columns"),
+            ("an empty list", "N''", "Check @result_columns"),
+            ("a NOT NULL column", "N'n integer NOT NULL'", "is NOT NULL")):
+        cases.append(Case(
+            "@result_columns with " + label + " stops the run and reports no match",
+            [(1, "original", "SELECT n = 5 UNION ALL SELECT 7"),
+             (2, "different", "SELECT n = 900 UNION ALL SELECT -3")],
+            params="@result_columns = " + columns,
+            message=text, no_result=True))
+
     # ---- value comparison gaps
     cases.append(Case(
         "datetimeoffset: same moment, different offset",
@@ -454,6 +483,58 @@ def make_cases():
                "COLLATE Polish_CI_AS));"),
         checks=[mismatch(2)]))
 
+    # ---- xml columns: captured as xml, compared as text and byte length
+    xml_original = ("SELECT x = CONVERT(xml, N'<a>1</a>') UNION ALL "
+                    "SELECT CONVERT(xml, N'<b>x</b>')")
+    cases.append(Case(
+        "xml columns: equal values match, different values do not",
+        [(1, "original", xml_original),
+         (2, "same, other order",
+          "SELECT x = CONVERT(xml, N'<b>x</b>') UNION ALL "
+          "SELECT CONVERT(xml, N'<a>1</a>')"),
+         (3, "different value",
+          "SELECT x = CONVERT(xml, N'<b>y</b>') UNION ALL "
+          "SELECT CONVERT(xml, N'<a>1</a>')"),
+         (4, "trailing space in a text node",
+          "SELECT x = CONVERT(xml, N'<b>x </b>') UNION ALL "
+          "SELECT CONVERT(xml, N'<a>1</a>')")],
+        checks=[control_is("yes"), matches(2), mismatch(3), mismatch(4)]))
+
+    cases.append(Case(
+        "xml columns with @result_columns",
+        [(1, "original", xml_original),
+         (2, "same", xml_original),
+         (3, "different value", "SELECT x = CONVERT(xml, N'<a>2</a>')")],
+        params="@result_columns = N'x xml NULL'",
+        checks=[matches(2), mismatch(3)]))
+
+    # ---- char and varchar in a different code page (a harmless collation
+    # difference is not reported)
+    cases.append(Case(
+        "varchar in a different code page is reported, a different collation in the same code page is not",
+        [(1, "original", "SELECT s = p.s COLLATE Latin1_General_CI_AS FROM dbo.cqv_pol_cp AS p"),
+         (2, "polish", "SELECT s = p.s FROM dbo.cqv_pol_cp AS p"),
+         (3, "same code page", "SELECT s = p.s COLLATE Latin1_General_CS_AS FROM dbo.cqv_pol_cp AS p")],
+        setup=("CREATE TABLE dbo.cqv_pol_cp (s varchar(20) COLLATE Polish_CI_AS NOT NULL);\n"
+               "INSERT dbo.cqv_pol_cp VALUES (CONVERT(varchar(20), NCHAR(321) + N'od' + NCHAR(378) "
+               "COLLATE Polish_CI_AS));"),
+        checks=[("variant 2 reports the code pages and is not a match",
+                 lambda rows: (by_id(rows)[2]["types_match"] == "NO"
+                               and by_id(rows)[2]["results_match"] != "yes"
+                               and "code page 1252" in by_id(rows)[2]["type_differences"]
+                               and "1250" in by_id(rows)[2]["type_differences"],
+                               str(by_id(rows)[2]))),
+                matches(3)]))
+
+    # ---- sql_variant values with different base types
+    cases.append(Case(
+        "sql_variant: the same number in another base type is not a match",
+        [(1, "original", "SELECT v = CONVERT(sql_variant, CONVERT(integer, 1))"),
+         (2, "same", "SELECT v = CONVERT(sql_variant, CONVERT(integer, 1))"),
+         (3, "smallmoney", "SELECT v = CONVERT(sql_variant, CONVERT(smallmoney, 1))"),
+         (4, "decimal(10,2)", "SELECT v = CONVERT(sql_variant, CONVERT(decimal(10, 2), 1))")],
+        checks=[matches(2), mismatch(3), mismatch(4)]))
+
     cases.append(Case(
         "ANSI_PADDING OFF in the caller's session still runs, and compares trailing spaces",
         [(1, "original", "SELECT s = CONVERT(varchar(10), 'ab  ')"),
@@ -477,6 +558,9 @@ def run_case(case, server, password, res):
     if case.message is not None:
         res.check("output contains " + repr(case.message),
                   case.message in out, out[-600:])
+    if case.no_result:
+        res.check("the procedure returned no result set", len(rows) == 0,
+                  out[-600:])
     if case.checks:
         res.check("the procedure returned a result set", len(rows) > 0,
                   out[-600:])

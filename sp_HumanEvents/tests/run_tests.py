@@ -817,6 +817,141 @@ def group_collector(server, password, R, caps):
                 left == 0, "residual objects = %s" % left)
 
 
+def group_collector_views(server, password, R, caps):
+    """The logged views a collector run creates. Three checks on each of the
+    two Queries views:
+
+      * which Queries view exists follows the keeper session (does it carry
+        query_post_execution_showplan?), not the collector call's @skip_plans.
+        Case A makes the session with @skip_plans = 1 and collects with the
+        default; case B makes it with plans and collects with @skip_plans = 1.
+      * statement text with < or & comes back (the view used TRY_CAST to xml,
+        which turned any such text into NULL).
+      * the output table name is bracketed inside the stored view definition.
+
+    The log table is filled by hand after the collector is cancelled, so
+    nothing depends on what the server happened to run."""
+    db = "sp_HumanEvents_test_views"
+    sname = "keeper_HumanEvents_query"
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END;"
+    )
+
+    def kv(out, key):
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("RESULT|" + key + "|"):
+                try:
+                    return int(line.split("|", 2)[2])
+                except ValueError:
+                    return None
+        return None
+
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; " + drop_db + " CREATE DATABASE [" + db + "];")
+    setup_err = find_sql_errors(out) + find_sql_errors(err)
+    R.check("CollectorViews", "setup: scratch database created", not setup_err, str(setup_err))
+    if setup_err:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        return
+
+    cases = [
+        # label, session made with, collector passes, view that must exist, view that must not
+        ("A (session @skip_plans = 1, collector default)", ", @skip_plans = 1", "",
+         "HumanEvents_Queries_np", "HumanEvents_Queries"),
+        ("B (session with plans, collector @skip_plans = 1)", "", ", @skip_plans = 1",
+         "HumanEvents_Queries", "HumanEvents_Queries_np"),
+    ]
+    try:
+        for label, session_args, collector_args, want_view, other_view in cases:
+            out, err = _sqlcmd(server, password,
+                               "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents "
+                               "@event_type = N'query', @keep_alive = 1" + session_args + ";")
+            R.check("CollectorViews", "%s: keeper session created" % label,
+                    not find_sql_errors(out + "\n" + err), str(find_sql_errors(out + "\n" + err)))
+
+            # -t 15: the collector loop never returns on its own; the views and
+            # the table are created in the first pass.
+            out, err = _sqlcmd(server, password,
+                               "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents "
+                               "@event_type = N'query'" + collector_args + ", "
+                               "@output_database_name = N'" + db + "', @output_schema_name = N'dbo';",
+                               query_timeout=15, subprocess_timeout=60)
+            R.check("CollectorViews", "%s: collector run: no severe SQL error" % label,
+                    not find_sql_errors(out + "\n" + err), str(find_sql_errors(out + "\n" + err)))
+
+            out, _ = _sqlcmd(server, password,
+                             "SET NOCOUNT ON;\n"
+                             "SELECT line = 'RESULT|view|' + v.name FROM sys.views AS v;\n",
+                             database=db)
+            views = parse_results(out)["views"]
+            R.check("CollectorViews", "%s: %s was created" % (label, want_view),
+                    want_view in views, "views=%s" % sorted(views))
+            R.check("CollectorViews", "%s: %s was not created" % (label, other_view),
+                    other_view not in views, "views=%s" % sorted(views))
+
+            if want_view not in views:
+                continue
+
+            fill = (
+                "SET NOCOUNT ON;\n"
+                "INSERT dbo." + sname + "\n"
+                "(event_time, event_type, database_name, object_name, sql_text, statement,\n"
+                " showplan_xml, cpu_ms, query_plan_hash_signed, query_hash_signed, plan_handle)\n"
+                "VALUES\n"
+                "(SYSDATETIME(), N'sql_statement_completed', N'test', N'test',\n"
+                " N'SELECT a FROM t WHERE x < 5 AND y = ''a&b''',\n"
+                " N'SELECT a FROM t WHERE x < 5 AND y = ''a&b''',\n"
+                " CONVERT(xml, N'<p />'), 1, 0x01, 0x01, 0x01);\n"
+                "SELECT line = 'RESULT|rows|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
+                "FROM dbo." + want_view + " AS v;\n"
+                "SELECT line = 'RESULT|nulltext|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
+                "FROM dbo." + want_view + " AS v\n"
+                "WHERE v.statement_text IS NULL OR v.sql_text IS NULL;\n"
+                "SELECT line = 'RESULT|bracketed|' + CONVERT(varchar(11), "
+                "CHARINDEX(N'[dbo].[" + sname + "]', OBJECT_DEFINITION(OBJECT_ID(N'dbo." + want_view + "'))));\n"
+                "SELECT line = 'RESULT|bare|' + CONVERT(varchar(11), "
+                "CHARINDEX(N'[dbo]." + sname + "', OBJECT_DEFINITION(OBJECT_ID(N'dbo." + want_view + "'))));\n"
+            )
+            out, err = _sqlcmd(server, password, fill, database=db)
+            R.check("CollectorViews", "%s: %s returns the logged row" % (label, want_view),
+                    kv(out, "rows") == 1, "rows=%s %s" % (kv(out, "rows"), find_sql_errors(out + "\n" + err)))
+            R.check("CollectorViews", "%s: %s keeps statement and sql text that contain < and &" % (label, want_view),
+                    kv(out, "nulltext") == 0, "rows with NULL text=%s" % kv(out, "nulltext"))
+            R.check("CollectorViews", "%s: %s reads the output table by its bracketed name" % (label, want_view),
+                    (kv(out, "bracketed") or 0) > 0 and kv(out, "bare") == 0,
+                    "bracketed at=%s, unbracketed at=%s" % (kv(out, "bracketed"), kv(out, "bare")))
+
+            out, err = _sqlcmd(server, password,
+                               "SET NOCOUNT ON;\n"
+                               "BEGIN TRY\n"
+                               "    EXECUTE dbo.sp_HumanEvents @event_type = N'query', @cleanup = 1, "
+                               "@output_database_name = N'" + db + "', @output_schema_name = N'dbo';\n"
+                               "    SELECT line = 'RESULT|proc_ok|1';\n"
+                               "END TRY\n"
+                               "BEGIN CATCH\n"
+                               "    SELECT line = 'RESULT|proc_error|' + "
+                               "LEFT(REPLACE(REPLACE(ERROR_MESSAGE(), CHAR(13), N' '), CHAR(10), N' '), 240);\n"
+                               "END CATCH;\n")
+            dc = parse_results(out)
+            R.check("CollectorViews", "%s: @cleanup = 1 raised no error" % label,
+                    dc["proc_ok"] and not dc["proc_error"], "proc_error=%s" % dc["proc_error"])
+    finally:
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; "
+                "IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'" + sname + "') "
+                "DROP EVENT SESSION " + sname + " ON SERVER; " + drop_db)
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT line = 'RESULT|after|' + CONVERT(varchar(11), "
+                         "(SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'" + db + "') + "
+                         "(SELECT COUNT_BIG(*) FROM sys.server_event_sessions WHERE name = N'" + sname + "'));")
+        left = parse_results(out)["after"]
+        R.check("CollectorViews", "cleanup: scratch database and keeper session dropped",
+                left == 0, "residual objects = %s" % left)
+
+
 def _sqlcmd_popen(server, password, sql, database="master"):
     """Start a batch without waiting for it (blocking-chain fixtures)."""
     cmd = _sqlcmd_prefix() + [
@@ -983,6 +1118,213 @@ def group_collector_blocking(server, password, R, caps):
                 "residual objects = %s" % (mm.group(1) if mm else "?"))
 
 
+# ---------------------------------------------------------------- BlockViewer analysis
+
+def _bv_event(minutes_ago, wait_ms, loop, xid, vspid, vres, vtext,
+              bspid, bstatus, bres, bframes, btext):
+    """One blocked_process_report event as XML text, shaped like a real one
+    (blocked-process-report with a blocked-process and a blocking-process).
+    {dbid}, {dbname}, {t1} and {t2} are filled in by the batch (see
+    _bv_load_sql). bframes is the blocking process's execution stack: a sleeping
+    blocker (open transaction, nothing running) reports an empty stack."""
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
+                       time.gmtime(time.time() - minutes_ago * 60))
+    frames = ("<executionStack>%s</executionStack>" % bframes) if bframes else "<executionStack/>"
+    return (
+        '<event name="blocked_process_report" package="sqlserver" timestamp="%s">'
+        '<data name="duration"><type name="uint64" package="package0"/><value>%d</value></data>'
+        '<data name="database_id"><type name="int16" package="package0"/><value>{dbid}</value></data>'
+        '<data name="object_id"><type name="int32" package="package0"/><value>0</value></data>'
+        '<data name="transaction_id"><type name="int64" package="package0"/><value>%d</value></data>'
+        '<data name="resource_owner_type"><type name="resource_owner_type" package="sqlserver"/>'
+        '<value>0x00000001</value><text>LOCK</text></data>'
+        '<data name="blocked_process"><type name="xml" package="package0"/><value>'
+        '<blocked-process-report monitorLoop="%d"><blocked-process>'
+        '<process id="process%d" taskpriority="0" logused="0" waitresource="%s" waittime="%d" '
+        'ownerId="%d" transactionname="user_transaction" lasttranstarted="2026-12-01T10:00:00.000" '
+        'lockMode="X" status="suspended" spid="%d" sbid="0" ecid="0" priority="0" trancount="1" '
+        'lastbatchstarted="2026-12-01T10:00:00.000" lastbatchcompleted="2026-12-01T10:00:00.000" '
+        'clientapp="bv-test" hostname="testhost" loginname="testlogin" '
+        'isolationlevel="read committed (2)" xactid="%d" currentdb="{dbid}" currentdbname="{dbname}" '
+        'clientoption1="671088672" clientoption2="128056">'
+        '<executionStack/><inputbuf>%s</inputbuf></process></blocked-process>'
+        '<blocking-process><process status="%s" spid="%d" sbid="0" ecid="0" priority="0" '
+        'trancount="1" waitresource="%s" waittime="%d" lastbatchstarted="2026-12-01T09:00:00.000" '
+        'lastbatchcompleted="2026-12-01T09:00:00.000" clientapp="bv-test" hostname="testhost" '
+        'loginname="testlogin" isolationlevel="read committed (2)" xactid="%d" currentdb="{dbid}" '
+        'currentdbname="{dbname}" clientoption1="671088672" clientoption2="128056">'
+        '%s<inputbuf>%s</inputbuf></process></blocking-process>'
+        '</blocked-process-report></value></data></event>'
+    ) % (ts, wait_ms * 1000, xid, loop, vspid, vres, wait_ms, xid, vspid, xid, vtext,
+         bstatus, bspid, bres, wait_ms if bres else 0, xid + 1000, frames, btext)
+
+
+def _bv_load_sql(table, events):
+    """Batch that (re)creates a fixture table of events in the current
+    database and fills it. {t1} / {t2} are the OBJECT wait_resource strings
+    for dbo.t1 / dbo.t2, built from the real database and object ids."""
+    sql = [
+        "SET NOCOUNT ON; SET QUOTED_IDENTIFIER ON;",
+        "DROP TABLE IF EXISTS dbo." + table + ";",
+        "CREATE TABLE dbo." + table + " (x xml NOT NULL);",
+        "DECLARE @dbid nvarchar(20) = CONVERT(nvarchar(20), DB_ID()), @dbname sysname = DB_NAME(), "
+        "@t1 nvarchar(100) = N'OBJECT: ' + CONVERT(nvarchar(20), DB_ID()) + N':' + "
+        "CONVERT(nvarchar(20), OBJECT_ID(N'dbo.t1')) + N':0 ', "
+        "@t2 nvarchar(100) = N'OBJECT: ' + CONVERT(nvarchar(20), DB_ID()) + N':' + "
+        "CONVERT(nvarchar(20), OBJECT_ID(N'dbo.t2')) + N':0 ';",
+    ]
+    for ev in events:
+        sql.append(
+            "INSERT dbo." + table + " (x) SELECT CONVERT(xml, REPLACE(REPLACE(REPLACE(REPLACE("
+            "N'" + _esc(ev) + "', N'{dbid}', @dbid), N'{dbname}', @dbname), N'{t1}', @t1), N'{t2}', @t2));")
+    return "\n".join(sql)
+
+
+def _bv_fixture_h1():
+    """Two sleeping lead blockers (empty execution stack, open transaction) with
+    long waits behind them, and one short-lived running lead. Each event is one
+    blocked process and its blocker. Leads 55 and 56 sleep; 80 runs."""
+    sleepA = "update dbo.t1 set id = id; /* sleeping lead A */"
+    sleepB = "update dbo.t2 set id = id; /* sleeping lead B */"
+    frame = ('<frame line="1" stmtstart="0" stmtend="40" '
+             'sqlhandle="0x02000000AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+             '0000000000000000000000000000000000000000"/>')
+    return [
+        # lead 55 (sleeping) blocks 60, who blocks 70: one chain, loop 1
+        _bv_event(30, 600000, 1, 5001, 60, "{t1}", "select 60;", 55, "sleeping", "", "", sleepA),
+        _bv_event(30, 590000, 1, 5002, 70, "{t1}", "select 70;", 60, "suspended", "{t1}", frame, "select 60;"),
+        # lead 80 (running, has a handle) blocks 90 for ten seconds: loop 2
+        _bv_event(20, 10000, 2, 5003, 90, "{t1}", "select 90;", 80, "running", "", frame, "select 80;"),
+        # lead 56 (sleeping, different text) blocks 61: loop 3
+        _bv_event(10, 500000, 3, 5004, 61, "{t2}", "select 61;", 56, "sleeping", "", "", sleepB),
+    ]
+
+
+def _bv_fixture_h2():
+    """A chain: 59 holds t1 (sleeping); 61 waits on t1 but holds t2; 62 waits
+    on t2. The report for 62 names 61 as the blocker, and 61's own wait is on t1."""
+    frame = ('<frame line="1" stmtstart="0" stmtend="40" '
+             'sqlhandle="0x02000000BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
+             '0000000000000000000000000000000000000000"/>')
+    return [
+        _bv_event(30, 60000, 11, 6001, 61, "{t1}", "update dbo.t1 set id = 1;", 59, "sleeping", "", "",
+                  "update dbo.t1 set id = 0;"),
+        _bv_event(30, 50000, 11, 6002, 62, "{t2}", "update dbo.t2 set id = 1;", 61, "suspended", "{t1}", frame,
+                  "update dbo.t2 set id = 0;"),
+    ]
+
+
+def group_blockviewer_analysis(server, password, R, caps):
+    """sp_HumanEventsBlockViewer analysis findings, read from fixture XML in a
+    table (no Extended Events session, no blocked process threshold).
+
+    Top Lead Blocker keeps a lead whose execution stack is empty (a session
+    sleeping with an open transaction), and two different sleeping leads do not
+    merge into one row. Without that, only the short running lead was listed,
+    at 100 percent. A blocker in the middle of a chain is counted under the
+    object it holds, not the one it waits on. And an object name lookup stuck
+    behind another session's schema modification lock gives up after about a
+    second and labels the object by id, instead of hanging until the lock goes."""
+    db = "sp_HumanEvents_test_bva"
+    group = "BlockViewerAnalysis"
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END;"
+    )
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; " + drop_db + " CREATE DATABASE [" + db + "];")
+    setup_err = find_sql_errors(out) + find_sql_errors(err)
+    R.check(group, "setup: scratch database created", not setup_err, str(setup_err))
+    if setup_err:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        return
+
+    def run_viewer(table, extra=""):
+        sql = ("SET NOCOUNT ON; EXECUTE master.dbo.sp_HumanEventsBlockViewer "
+               "@target_type = N'table', @target_database = N'" + db + "', "
+               "@target_schema = N'dbo', @target_table = N'" + table + "', "
+               "@target_column = N'x'" + extra + ";")
+        t0 = time.time()
+        o, e = _sqlcmd(server, password, sql, subprocess_timeout=90)
+        return o + "\n" + e, time.time() - t0
+
+    procs = []
+    try:
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL); "
+                "INSERT dbo.t1 (id) VALUES (1); INSERT dbo.t2 (id) VALUES (1);", database=db)
+
+        # --- Top Lead Blocker keeps sleeping leads
+        _sqlcmd(server, password, _bv_load_sql("bv_h1", _bv_fixture_h1()), database=db)
+        o, _ = run_viewer("bv_h1")
+        R.check(group, "Top Lead Blocker: no severe SQL error",
+                not find_sql_errors(o), str(find_sql_errors(o)))
+        tops = [l for l in o.splitlines()
+                if l.startswith("findings") and "Top Lead Blocker" in l]
+        R.check(group, "Top Lead Blocker: both sleeping leads are listed",
+                any("sleeping lead A" in l for l in tops) and any("sleeping lead B" in l for l in tops),
+                "rows=%s" % [l[:160] for l in tops])
+        R.check(group, "Top Lead Blocker: the running lead (about 1 percent of the wait) is not listed",
+                not any("select 80" in l for l in tops),
+                "rows=%s" % [l[:160] for l in tops])
+        R.check(group, "Top Lead Blocker: two sleeping leads stay two rows (not merged)",
+                len(tops) == 2, "rows=%d" % len(tops))
+
+        # --- middle-of-chain blocker is charged to the object it holds
+        _sqlcmd(server, password, _bv_load_sql("bv_h2", _bv_fixture_h2()), database=db)
+        o, _ = run_viewer("bv_h2")
+        R.check(group, "middle blocker: no severe SQL error",
+                not find_sql_errors(o), str(find_sql_errors(o)))
+        mid = [l for l in o.splitlines()
+               if l.startswith("blocked_process_report") and re.search(r"\sblocking\s", l)
+               and re.search(r"\s61\s", l)]
+        R.check(group, "middle blocker 61 (waits on t1, holds t2): its blocking row is dbo.t2",
+                len(mid) == 1 and "dbo.t2" in mid[0] and "dbo.t1" not in mid[0],
+                "rows=%s" % [l[:200] for l in mid])
+        locks_t1 = [l for l in o.splitlines()
+                    if l.startswith("findings") and "Object Locks" in l and "dbo.t1" in l]
+        R.check(group, "middle blocker: dbo.t1 is involved in 1 blocking session (59), not 2",
+                len(locks_t1) == 1 and "involved in 1 blocking" in locks_t1[0],
+                "rows=%s" % [l[-120:] for l in locks_t1])
+
+        # --- name lookup behind a schema modification lock times out
+        _sqlcmd(server, password, _bv_load_sql("bv_h3", _bv_fixture_h2()), database=db)
+        hold = _sqlcmd_popen(
+            server, password,
+            "SET NOCOUNT ON; BEGIN TRANSACTION; ALTER TABLE dbo.t2 ADD c2 integer NULL; "
+            "WAITFOR DELAY '00:00:25'; ROLLBACK TRANSACTION;", db)
+        procs.append(hold)
+        time.sleep(3)
+        o, secs = run_viewer("bv_h3")
+        still_held = hold.poll() is None
+        R.check(group, "schema lock held: the viewer finished while the lock was still held",
+                still_held, "elapsed %.1f s, hold already ended" % secs)
+        R.check(group, "schema lock held: the viewer did not wait for the lock (under 15 seconds)",
+                secs < 15, "elapsed %.1f s" % secs)
+        R.check(group, "schema lock held: no severe SQL error (lock timeout is caught)",
+                not find_sql_errors(o), str(find_sql_errors(o)))
+        R.check(group, "schema lock held: the object is labelled by id when its name times out",
+                "name lookup timed out" in o, "no timed-out label in output")
+        try:
+            hold.communicate(timeout=40)
+        except subprocess.TimeoutExpired:
+            hold.kill()
+        procs = []
+    finally:
+        for p in procs:
+            p.kill()
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT line = 'RESULT|left|' + CONVERT(varchar(11), "
+                         "(SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'" + db + "'));")
+        mm = re.search(r"RESULT\|left\|(\d+)", out)
+        R.check(group, "cleanup: scratch database dropped",
+                mm is not None and mm.group(1) == "0",
+                "residual objects = %s" % (mm.group(1) if mm else "?"))
+
+
 # ---------------------------------------------------------------- main
 
 def group_collector_collision(server, password, R, caps):
@@ -1140,7 +1482,9 @@ def main():
         group_orphan_cleanup(args.server, args.password, R, caps)
         group_collector(args.server, args.password, R, caps)
         group_collector_blocking(args.server, args.password, R, caps)
+        group_collector_views(args.server, args.password, R, caps)
         group_collector_collision(args.server, args.password, R, caps)
+        group_blockviewer_analysis(args.server, args.password, R, caps)
     finally:
         # ----- session hygiene: measure leaks, then sweep ----------------
         after_tests = list_he_sessions(args.server, args.password)
