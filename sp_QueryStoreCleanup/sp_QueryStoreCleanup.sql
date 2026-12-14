@@ -95,9 +95,9 @@ BEGIN
                     WHEN N'@dedupe_by'
                     THEN 'deduplication strategy: all, query_hash, plan_hash, none. note: hash dedup removes ALL copies of duplicated hashes, not all-but-one. with a text filter, it only removes copies that match the filter'
                     WHEN N'@min_age_days'
-                    THEN 'only remove queries whose last execution is older than this many days; NULL = no age filter'
+                    THEN 'only remove queries whose last execution is older than this many days; NULL = no age filter. a plan that never finished a run has no last execution, so its compile time counts instead'
                     WHEN N'@report_only'
-                    THEN 'report what would be removed without removing: one summary row, then one row per query_hash, biggest first. @debug = 1 also lists every query_id. NULL is treated as 1, never as remove'
+                    THEN 'report what would be removed without removing: one summary row, then one row per query_hash, biggest first. @debug = 1 also lists every query_id. NULL is treated as 1, never as remove. removing queries (@report_only = 0) needs ALTER permission on the database; the procedure checks once and stops with one error if the caller lacks it'
                     WHEN N'@sort_direction'
                     THEN 'removal order by query_id. to split a long removal, run two sessions at once, one ASC and one DESC. each skips queries the other already removed'
                     WHEN N'@compact_tables'
@@ -129,7 +129,7 @@ BEGIN
                     WHEN N'@sort_direction'
                     THEN 'ASC, DESC'
                     WHEN N'@compact_tables'
-                    THEN '0 or 1'
+                    THEN '0 or 1; NULL is treated as 0'
                     WHEN N'@debug'
                     THEN '0 or 1'
                     WHEN N'@help'
@@ -259,7 +259,7 @@ SOFTWARE.
     */
     DECLARE
         @sql nvarchar(max) = N'',
-        @database_name_quoted sysname = N'',
+        @database_name_quoted nvarchar(258) = N'',
         @actual_state integer = NULL,
         @has_query_store_hints bit = 0,
         @include_system bit = 0,
@@ -353,6 +353,14 @@ OPTION(RECOMPILE);';
         RAISERROR('Query Store is not enabled for database %s.', 16, 1, @database_name) WITH NOWAIT;
         RETURN;
     END;
+
+    /*
+    A NULL @compact_tables never means compact: it means off, the way a NULL
+    @report_only means report. Left NULL, it would skip the READ_ONLY refusal
+    and the "would remove every query" check below, then do nothing.
+    */
+    SELECT
+        @compact_tables = ISNULL(@compact_tables, 0);
 
     /*
     Reject any state where Query Store cannot accept writes. sp_query_store_remove_query
@@ -559,6 +567,20 @@ OPTION(RECOMPILE);';
     */
     SELECT
         @report_only = ISNULL(@report_only, 1);
+
+    /*
+    Removing a query or compacting a table needs ALTER on the database. Check
+    once here, so a caller who can only read Query Store gets one clear error
+    instead of one "not removed" line per query. HAS_PERMS_BY_NAME parses the
+    database name as a multi-part name, so it gets the quoted form: a plain
+    name with a dot in it returns 0 even for a database owner.
+    */
+    IF  @report_only = 0
+    AND HAS_PERMS_BY_NAME(@database_name_quoted, N'DATABASE', N'ALTER') <> 1
+    BEGIN
+        RAISERROR('Removing queries or compacting tables needs ALTER permission on database %s. Run it as a user with ALTER on that database, or use @report_only = 1.', 16, 1, @database_name) WITH NOWAIT;
+        RETURN;
+    END;
 
     /*
     A READ_ONLY Query Store only gets here with @compact_tables = 1:
@@ -940,7 +962,7 @@ AND   NOT EXISTS
               1/0
           FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp_age
           WHERE qsp_age.query_id = qsq.query_id
-          AND   qsp_age.last_execution_time > @age_cutoff
+          AND   COALESCE(qsp_age.last_execution_time, qsp_age.last_compile_start_time) > @age_cutoff
       )';
     END;
 
