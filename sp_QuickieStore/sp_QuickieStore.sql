@@ -2819,6 +2819,11 @@ DECLARE
     @requires_secondary_processing bit,
     @split_sql nvarchar(max),
     @error_msg nvarchar(2000),
+    @error_number integer, /*the error the CATCH block caught, raised again after the debug output*/
+    @error_severity integer,
+    @error_state integer,
+    @error_line integer,
+    @error_message nvarchar(2048),
     @conflict_list nvarchar(max) = N'',
     @database_cursor CURSOR,
     @filter_cursor CURSOR,
@@ -18677,9 +18682,11 @@ BEGIN
         @pp_node_ids_shown integer = 3, /*node ids listed before "and N more"*/
         @pp_findings_shown integer = 3, /*findings and object names joined into one row before "and N more"*/
         @pp_window_minutes integer,
+        @pp_window_end datetimeoffset(7),
         @pp_workdays bigint = 0,
         @pp_engine_edition integer = CONVERT(integer, SERVERPROPERTY('EngineEdition')),
         @pp_server_maxdop integer,
+        @pp_schedulers integer,
         @pp_rg_maxdop_1 bit = 0,
         @pp_has_anti_join bit = 0,
         @pp_has_lasj bit = 0,
@@ -18737,8 +18744,22 @@ BEGIN
         ) AS wd;
     END;
 
+    /*
+    The default @end_date is tomorrow at midnight, but no runtime stats exist past now,
+    so the window ends at the earlier of @end_date and now. Otherwise the default window
+    counts a day that has not happened yet and executions per day come out low.
+    @start_date and @end_date are UTC here. No LEAST before SQL Server 2022.
+    */
     SELECT
         @current_table = 'plan parsing: converting plans to xml',
+        @pp_window_end =
+            CASE
+                WHEN @end_date > SYSUTCDATETIME()
+                THEN SYSUTCDATETIME()
+                ELSE @end_date
+            END;
+
+    SELECT
         @pp_window_minutes =
             CASE
                 WHEN @workdays = 1
@@ -18746,9 +18767,9 @@ BEGIN
                 THEN @pp_min_window_minutes
                 WHEN @workdays = 1
                 THEN @pp_workdays * 1440
-                WHEN DATEDIFF(MINUTE, @start_date, @end_date) < @pp_min_window_minutes
+                WHEN DATEDIFF(MINUTE, @start_date, @pp_window_end) < @pp_min_window_minutes
                 THEN @pp_min_window_minutes
-                ELSE DATEDIFF(MINUTE, @start_date, @end_date)
+                ELSE DATEDIFF(MINUTE, @start_date, @pp_window_end)
             END;
 
     IF @troubleshoot_performance = 1
@@ -21296,6 +21317,18 @@ BEGIN
     FROM sys.configurations AS c
     WHERE c.name = N'max degree of parallelism';
 
+    /*
+    Rule 17 needs the schedulers the server can use: a batch mode plan cannot run above that,
+    whatever MAXDOP says, so on a 2 core server DOP 2 is not the Standard Edition cap.
+    */
+    IF @pp_engine_edition = 2
+    BEGIN
+        SELECT
+            @pp_schedulers = COUNT_BIG(*)
+        FROM sys.dm_os_schedulers AS dos
+        WHERE dos.status = N'VISIBLE ONLINE';
+    END;
+
     IF @pp_engine_edition <> 5
     BEGIN
         BEGIN TRY
@@ -21698,8 +21731,9 @@ BEGIN
     functions do not force a serial plan, so they do not send the plan to rule 3.
     A cursor has a QueryPlan for each phase. Its fetch and refresh steps always say
     NonParallelizableIntrinsicFunction (the cursor's own machinery), so only the populate step is read.
-    MaxDOPSetToOne only counts when neither the server nor the database MAXDOP is 1 (and no Resource Governor
-    workload group has max_dop 1): then the MAXDOP 1 came from the query, a Query Store hint or a plan guide,
+    MaxDOPSetToOne only counts when the effective MAXDOP is not 1 (a database scoped MAXDOP above 0 wins,
+    otherwise the server setting; the same rule 17 uses) and no Resource Governor workload group has max_dop 1:
+    then the MAXDOP 1 came from the query, a Query Store hint or a plan guide,
     unless a setting was 1 when the plan compiled. The plan does not say, so the finding says so.
     */
     INSERT
@@ -21725,7 +21759,7 @@ BEGIN
             N') and averages ' + FORMAT(pf.avg_cpu_ms, 'N0') + N' ms of CPU. ' +
             CASE ps.non_parallel_reason
                 WHEN N'MaxDOPSetToOne'
-                THEN N'The server and database MAXDOP are not 1 now, so unless MAXDOP was 1 when the plan compiled, MAXDOP 1 was asked for in the query, a Query Store hint or a plan guide.'
+                THEN N'The effective MAXDOP (the database setting when it is set, otherwise the server setting) is not 1 now, so unless MAXDOP was 1 when the plan compiled, MAXDOP 1 was asked for in the query, a Query Store hint or a plan guide.'
                 WHEN N'NonParallelizableIntrinsicFunction'
                 THEN N'The query uses an intrinsic function that cannot run in parallel.'
                 WHEN N'CouldNotGenerateValidParallelPlan'
@@ -21738,6 +21772,16 @@ BEGIN
       AND pf.plan_id = ps.plan_id
     LEFT JOIN #plan_database_maxdop AS dm
       ON dm.database_id = ps.database_id
+    CROSS APPLY
+    (
+        SELECT
+            effective_maxdop =
+                CASE
+                    WHEN ISNULL(dm.maxdop, 0) > 0
+                    THEN dm.maxdop
+                    ELSE ISNULL(@pp_server_maxdop, 0)
+                END
+    ) AS em
     WHERE ps.non_parallel_reason IS NOT NULL
     AND   (ps.operation_type IS NULL OR ps.operation_type = N'PopulateQuery')
     AND   ps.non_parallel_reason NOT IN
@@ -21763,8 +21807,7 @@ BEGIN
          ps.non_parallel_reason <> N'MaxDOPSetToOne'
       OR
         (
-            ISNULL(@pp_server_maxdop, 0) <> 1
-        AND ISNULL(dm.maxdop, 0) <> 1
+            em.effective_maxdop <> 1
         AND @pp_rg_maxdop_1 = 0
         )
     )
@@ -22998,7 +23041,9 @@ BEGIN
     /*
     Rule 17: Standard Edition batch mode DOP 2
     Standard Edition caps batch mode at DOP 2. The plan used batch mode, Query Store saw DOP 2,
-    and the effective MAXDOP (server, database scoped) is 0 or higher than 2: then the cap is what did it.
+    and the effective MAXDOP (server, database scoped) is 0 or higher than 2, and the server has more than
+    2 visible online schedulers to give it (MAXDOP 0 or above the scheduler count means all schedulers):
+    then the cap is what did it.
     No Query Store hint and no plan guide asked for MAXDOP 2. The MAXDOP settings were read above.
     A MAXDOP 2 written in the query text cannot be told apart, so the finding says "likely".
     */
@@ -23029,7 +23074,8 @@ BEGIN
                     THEN N'0 (all cores)'
                     ELSE CONVERT(nvarchar(20), em.effective_maxdop)
                 END +
-                N', so the cap is the likely cause. Row mode plans can use more; whether that is better depends on the query.'
+                N' and the server has ' + CONVERT(nvarchar(20), @pp_schedulers) +
+                N' visible online schedulers, so the cap is the likely cause. Row mode plans can use more; whether that is better depends on the query.'
         FROM #plan_facts AS pf
         LEFT JOIN #plan_database_maxdop AS dm
           ON dm.database_id = pf.database_id
@@ -23043,6 +23089,17 @@ BEGIN
                         ELSE ISNULL(@pp_server_maxdop, 0)
                     END
         ) AS em
+        CROSS APPLY
+        (
+            SELECT
+                usable_dop =
+                    CASE
+                        WHEN em.effective_maxdop = 0
+                        OR   em.effective_maxdop > @pp_schedulers
+                        THEN @pp_schedulers
+                        ELSE em.effective_maxdop
+                    END
+        ) AS ud
         WHERE pf.max_dop = 2
         AND   pf.qs_hint_maxdop_2 = 0
         AND   NOT EXISTS
@@ -23054,8 +23111,7 @@ BEGIN
                   AND   ps.plan_id = pf.plan_id
                   AND   ps.plan_guide_name IS NOT NULL
               )
-        AND   em.effective_maxdop <> 1
-        AND   em.effective_maxdop <> 2
+        AND   ud.usable_dop > 2
         AND   EXISTS
               (
                   SELECT
@@ -23694,6 +23750,17 @@ END TRY
 /*Error handling!*/
 BEGIN CATCH
     /*
+    Keep the error: the debug section below runs more queries, and with @debug = 1
+    the error is raised again once the dumps are done
+    */
+    SELECT
+        @error_number = ERROR_NUMBER(),
+        @error_severity = ERROR_SEVERITY(),
+        @error_state = ERROR_STATE(),
+        @error_line = ERROR_LINE(),
+        @error_message = ERROR_MESSAGE();
+
+    /*
     Where the error happened and the message
     */
     IF @current_table IS NOT NULL
@@ -23975,6 +24042,16 @@ BEGIN
     FROM @FilterParameters AS fp
     ORDER BY
         fp.parameter_name;
+
+    /*
+    An error before the temp tables were created has nothing to dump.
+    Without this, the dumps fail with an invalid object name and hide the real error.
+    */
+    IF  @error_number IS NOT NULL
+    AND OBJECT_ID(N'tempdb..#requested_but_skipped_databases') IS NULL
+    BEGIN
+        GOTO RAISE_SAVED_ERROR;
+    END;
 
     IF EXISTS
        (
@@ -24690,7 +24767,7 @@ BEGIN
     BEGIN
         SELECT
             result =
-                '#database_query_store_options is empty';
+                '#query_store_trouble is empty';
     END;
 
     IF  @find_high_impact = 0
@@ -25468,7 +25545,16 @@ BEGIN
                     '#hi_query_stats is empty';
         END;
 
-        IF EXISTS
+        /*
+        #hi_scored is created partway through the high impact steps, so an error before that has no table to dump
+        */
+        IF OBJECT_ID(N'tempdb..#hi_scored') IS NULL
+        BEGIN
+            SELECT
+                result =
+                    '#hi_scored was not created yet';
+        END;
+        ELSE IF EXISTS
            (
               SELECT
                   1/0
@@ -26088,6 +26174,33 @@ BEGIN
                 result =
                     '#ps_plans is empty';
         END;
+    END;
+
+    /*
+    The CATCH block saved the error so the dumps could run first. Raise it now so the caller sees it.
+    THROW treats % in the message as a format code, so this is RAISERROR with the message passed as an argument.
+    An error that RAISERROR made (number 50000) keeps its message. A system error cannot be raised under
+    its own number, so the original number, severity and line go into the message text.
+    */
+    RAISE_SAVED_ERROR:
+    IF @error_number = 50000
+    BEGIN
+        RAISERROR('%s', @error_severity, @error_state, @error_message);
+    END;
+
+    IF @error_number <> 50000
+    BEGIN
+        RAISERROR
+        (
+            N'Msg %i, Level %i, State %i, Line %i: %s',
+            @error_severity,
+            @error_state,
+            @error_number,
+            @error_severity,
+            @error_state,
+            @error_line,
+            @error_message
+        );
     END;
 
     RETURN; /*Stop doing anything, I guess*/

@@ -4017,6 +4017,198 @@ def end_date_tests(server, password, R):
             "period line not found")
 
 
+# Plan rule fixes and error handling in debug mode
+PR_DB = TEST_DB + "_pr"
+
+PR_FIXTURE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, DATA_FLUSH_INTERVAL_SECONDS = 60,
+     INTERVAL_LENGTH_MINUTES = 1, QUERY_CAPTURE_MODE = ALL);
+""".format(db=PR_DB)
+
+# pr_t is a heap. pr_u has one row, so the join keeps pr_r7's plan from being
+# trivial (a trivial plan has no missing index request).
+PR_OBJECTS_SQL = """
+SET NOCOUNT ON;
+DECLARE @tries integer = 0;
+WHILE @tries < 30
+AND   NOT EXISTS (SELECT 1/0 FROM sys.database_query_store_options AS dqso
+                  WHERE dqso.actual_state_desc = N'READ_WRITE')
+BEGIN
+    WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+CREATE TABLE dbo.pr_t (id integer NOT NULL, b integer NOT NULL);
+INSERT dbo.pr_t WITH (TABLOCK) (id, b)
+SELECT TOP (300000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)),
+    ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 100
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS c;
+CREATE TABLE dbo.pr_u (id integer NOT NULL);
+INSERT dbo.pr_u (id) VALUES (12345);
+EXECUTE(N'CREATE PROCEDURE dbo.pr_r7 AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM dbo.pr_t AS t JOIN dbo.pr_u AS u ON u.id = t.id WHERE t.b = 7; END;');
+EXECUTE(N'CREATE PROCEDURE dbo.pr_r2 AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM dbo.pr_t AS a JOIN dbo.pr_t AS b ON ABS(a.id - b.id) = 3000 WHERE a.id <= 4500 AND b.id <= 4500 OPTION (MAXDOP 1, LOOP JOIN); END;');
+"""
+
+# pr_r7 runs 1,500 times: 1,500 a day over a one day window, 750 a day when the
+# window is counted as two days. pr_r2 burns a few seconds of CPU at MAXDOP 1.
+PR_WORKLOAD_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 0;
+WHILE @i < 1500
+BEGIN
+    EXECUTE dbo.pr_r7;
+    SET @i += 1;
+END;
+EXECUTE dbo.pr_r2;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+PR_IDS_SQL = """
+SET NOCOUNT ON;
+SELECT 'QID|' + OBJECT_NAME(q.object_id) + '|' + CONVERT(varchar(20), q.query_id)
+FROM sys.query_store_query AS q
+WHERE q.object_id IN (OBJECT_ID(N'dbo.pr_r7'), OBJECT_ID(N'dbo.pr_r2'));
+"""
+
+PR_CLEANUP_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+""".format(db=PR_DB)
+
+
+def pr_rules(stdout):
+    """(query_id, rule_id) pairs from the plan findings result set. A finding
+    row starts with the database name, the query id, the plan id and the rule id."""
+    found = set()
+    for line in stdout.splitlines():
+        parts = line.split("\t")
+        if (len(parts) >= 5 and parts[0] == PR_DB and parts[1].isdigit()
+                and parts[2].isdigit() and parts[3].isdigit()):
+            found.add((int(parts[1]), int(parts[3])))
+    return found
+
+
+def plan_rules_tests(server, password, R):
+    """Error handling with @debug = 1, and the plan parsing rules that read the
+    window (rule 7) and the MAXDOP settings (rule 2)."""
+    G = "PlanRules"
+
+    # An error with @debug = 1 used to end the run as a success: the CATCH block
+    # jumped to the debug section, which never raised it. An error before the
+    # temp tables exist also made the dumps fail with their own invalid object
+    # name error. @debug = 1 runs against master for the reason given in
+    # smoke_tests, and the error is raised before any Query Store work.
+    for debug in (0, 1):
+        out, combined = run_qs(server, password, ", @top = -1, @debug = %d" % debug,
+                               database_name="master")
+        R.check(G, "@top = -1 with @debug = %d raises its own error" % debug,
+                "@top must be 0 or greater" in combined,
+                combined[-300:])
+        R.check(G, "@top = -1 with @debug = %d has no invalid object name error" % debug,
+                "Invalid object name" not in combined,
+                combined[-300:])
+
+    original = None
+    try:
+        out, err = _sqlcmd(server, password, PR_FIXTURE_SQL)
+        errs = pp_sql_errors(out + "\n" + err)
+        R.check(G, "scratch database created with Query Store on", not errs, str(errs))
+        if errs:
+            return
+        out, err = _sqlcmd(server, password, PR_OBJECTS_SQL, database=PR_DB, timeout=900)
+        errs = pp_sql_errors(out + "\n" + err)
+        R.check(G, "objects built", not errs, str(errs[:2]))
+        if errs:
+            return
+        out, err = _sqlcmd(server, password, PR_WORKLOAD_SQL, database=PR_DB, timeout=900)
+        errs = pp_sql_errors(out + "\n" + err)
+        R.check(G, "workload ran", not errs, str(errs[:2]))
+        if errs:
+            return
+        out, _ = _sqlcmd(server, password, PR_IDS_SQL, database=PR_DB)
+        ids = {m.group(1): int(m.group(2))
+               for m in re.finditer(r"QID\|(\w+)\|(\d+)", out)}
+        R.check(G, "both fixture queries are in Query Store",
+                "pr_r7" in ids and "pr_r2" in ids, str(ids))
+        if "pr_r7" not in ids or "pr_r2" not in ids:
+            return
+
+        # A window from a day ago to a day ahead. No runtime stats exist past
+        # now, so the window is one day: 1,500 runs are 1,500 a day and rule 7
+        # fires (the gate is 1,000). Counted to the date given it was two days,
+        # 750 a day, and the rule stayed quiet.
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT 'WIN:' + CONVERT(varchar(19), "
+                         "DATEADD(HOUR, -24, SYSDATETIME()), 120) + '|' + CONVERT(varchar(19), "
+                         "DATEADD(HOUR, 24, SYSDATETIME()), 120);")
+        w = re.search(r"WIN:(\S+ \S+)\|(\S+ \S+)", out)
+        window = ", @start_date = '%s', @end_date = '%s'" % (w.group(1), w.group(2))
+
+        def run_rules(extra=""):
+            out, combined = run_qs(
+                server, password,
+                ", @plan_parsing = 1, @top = 1000, @include_query_ids = '%d,%d'%s"
+                % (ids["pr_r7"], ids["pr_r2"], extra),
+                timeout=600, database_name=PR_DB)
+            return out, combined, pr_rules(out)
+
+        out, combined, found = run_rules(window)
+        R.check(G, "@plan_parsing = 1 runs to the end",
+                completed(out) and not pp_sql_errors(combined),
+                str(pp_sql_errors(combined)[:2]))
+        R.check(G, "rule 7 counts executions per day over a window that ends at now",
+                (ids["pr_r7"], 7) in found,
+                "rule 7 did not fire for the query that ran 1,500 times in the last day")
+
+        # Rule 2, MaxDOPSetToOne from a query level MAXDOP 1. With a server MAXDOP
+        # of 1 and a database MAXDOP of 4 the effective MAXDOP is 4, so the 1
+        # came from the query. It used to be skipped, because the server setting
+        # was 1. With the database MAXDOP at 0 the server setting wins and the
+        # procedure cannot tell, so the rule stays quiet.
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT 'MAXDOP:' + CONVERT(varchar(10), c.value_in_use) "
+                         "FROM sys.configurations AS c WHERE c.name = N'max degree of parallelism';")
+        m = re.search(r"MAXDOP:(\d+)", out)
+        original = int(m.group(1)) if m else None
+        if original is None:
+            R.check(G, "server MAXDOP could be read", False, out[:200])
+            return
+        _sqlcmd(server, password,
+                "EXECUTE sys.sp_configure N'show advanced options', 1; RECONFIGURE; "
+                "EXECUTE sys.sp_configure N'max degree of parallelism', 1; RECONFIGURE;")
+        _sqlcmd(server, password,
+                "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 4;", database=PR_DB)
+        out, combined, found = run_rules(window)
+        R.check(G, "rule 2 flags MaxDOPSetToOne when the database MAXDOP overrides a server MAXDOP of 1",
+                (ids["pr_r2"], 2) in found,
+                "no rule 2 row for the query with MAXDOP 1")
+        _sqlcmd(server, password,
+                "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 0;", database=PR_DB)
+        out, combined, found = run_rules(window)
+        R.check(G, "rule 2 stays quiet when the server MAXDOP of 1 is the effective setting",
+                completed(out) and (ids["pr_r2"], 2) not in found,
+                "rule 2 fired or the run did not finish")
+    finally:
+        if original is not None:
+            _sqlcmd(server, password,
+                    "EXECUTE sys.sp_configure N'max degree of parallelism', %d; RECONFIGURE; "
+                    "EXECUTE sys.sp_configure N'show advanced options', 0; RECONFIGURE;" % original)
+        out, err = _sqlcmd(server, password, PR_CLEANUP_SQL)
+        R.check(G, "scratch database dropped",
+                not find_sql_errors(out + "\n" + err), "cleanup failed")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -4085,6 +4277,7 @@ def main():
         last_values_tests(args.server, args.password, R)
         misc_fix_tests(args.server, args.password, R)
         plan_parsing_tests(args.server, args.password, R)
+        plan_rules_tests(args.server, args.password, R)
     finally:
         out, err = _sqlcmd(args.server, args.password, CLEANUP_SQL + RM_CLEANUP_SQL + LV_CLEANUP_SQL + QM_CLEANUP_SQL)
         R.check("Fixture", "scratch databases dropped",
