@@ -554,8 +554,13 @@ BEGIN
         Comparing it exactly prunes archives that really do reach into
         the window. Since enum <= true_end < enum + 60s, one minute is
         exactly enough.
+
+        The search below starts at midnight @days_back days ago, so compare
+        against that date, not against now minus the days: an archive that
+        rolled between midnight and the current time of day still holds
+        entries inside the search window.
         */
-        WHERE DATEADD(MINUTE, 1, e.log_date) < DATEADD(DAY, @days_back, SYSDATETIME())
+        WHERE DATEADD(MINUTE, 1, e.log_date) < CONVERT(date, DATEADD(DAY, @days_back, SYSDATETIME()))
         AND   e.archive > 0
         OPTION(RECOMPILE);
     END;

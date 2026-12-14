@@ -101,10 +101,13 @@ EXECUTE dbo.sp_IndexCleanup
 - On an availability group primary with readable secondaries, the `DATABASE` row notes that reads on the secondaries are not counted.
 - Online index operations need Enterprise, Azure SQL DB or Managed Instance. Compression needs those, or Standard edition on SQL Server 2016 or later.
 - It is recommended to have a recent backup before making any index changes
+- The merge, compression and rebuild scripts set `FILLFACTOR = 100` on purpose, whatever the index's own fill factor was. The `original_index_definition` column shows the index's own options (data compression, fill factor and `PAD_INDEX`).
 - The multi-database processing feature (@get_all_databases) analyzes each database sequentially for better performance and resource management
 - @get_all_databases is not supported on Azure SQL Database. The procedure raises an error there, so pass @database_name instead
 - With @get_all_databases, the system databases (master, model, msdb, tempdb) and rdsadmin are excluded. A system database that you name in @database_name is analyzed.
 - System-versioned temporal tables are analyzed. Their history tables are not.
+- Indexes on graph tables that use a graph column (`$node_id`, `$from_id` or `$to_id`) are never merged or disabled as duplicates. SQL Server does not let a script name those columns. They can still be reported as unused.
+- The key index of a full-text index is never merged or disabled as a duplicate. The full-text index depends on it.
 - When using @get_all_databases, results for all databases are combined in a single result set
 - The index_count column on TABLE, DATABASE and SUMMARY rows counts only analyzed indexes. Clustered indexes, heaps, xml indexes and similar are not counted. The SUMMARY value is the sum of the DATABASE values.
 

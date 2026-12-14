@@ -122,7 +122,7 @@ BEGIN
                  WHEN N'@start_date' THEN 'filter by date'
                  WHEN N'@end_date' THEN 'filter by date'
                  WHEN N'@database_name' THEN 'filter by database name'
-                 WHEN N'@object_name' THEN 'filter by table name'
+                 WHEN N'@object_name' THEN 'filter by table name (ignored for the system_health session)'
                  WHEN N'@target_database' THEN 'database containing the table with blocked process report data'
                  WHEN N'@target_schema' THEN 'schema of the table containing blocked process report data'
                  WHEN N'@target_table' THEN 'table containing blocked process report data'
@@ -482,13 +482,17 @@ SELECT
     the raw bracketed name.
 
     The @fallback_date parameter covers the first (empty-table) logging
-    run, and two things about it were wrong before: it hardcoded one
-    day back, silently discarding older events inside the caller's
-    requested window, and it was UTC-shifted while MAX(event_time) —
-    the value it stands in for — is stored in server-local time, which
-    pushed the watermark into the future for west-of-UTC servers and
-    dropped that run's events entirely. The substitution site passes
-    the caller's local-domain start date instead.
+    run: it is the start of the requested window, in UTC like the
+    watermark it stands in for.
+
+    The watermark is the newest event_time_utc already logged. It used
+    to be MAX(event_time), a local time worked out with the UTC offset
+    in force on the day the run happened, so around a daylight saving
+    change the watermark was an hour off: an hour of events was skipped
+    in the autumn and logged twice in the spring. Rows logged before
+    event_time_utc existed have it NULL; for those the old local time
+    is converted back with today's offset, the same as before, and
+    every row logged from now on carries the exact UTC time.
     */
     @mdsql = N'
 IF OBJECT_ID(''{table_check_literal}'', ''U'') IS NOT NULL
@@ -497,7 +501,24 @@ BEGIN
         @max_event_time =
             ISNULL
             (
-                MAX({date_column}),
+                MAX
+                (
+                    ISNULL
+                    (
+                        event_time_utc,
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                SYSDATETIME(),
+                                GETUTCDATE()
+                            ),
+                            event_time
+                        )
+                    )
+                ),
                 @fallback_date
             )
     FROM {table_check};
@@ -583,6 +604,17 @@ BEGIN
     SELECT
         @target_type = 'event_file';
 END
+
+/*
+The system_health path reads its own, thinner report and does not apply
+@object_name. Say so, rather than return an unfiltered result for a
+filter the caller asked for.
+*/
+IF  @is_system_health = 1
+AND @object_name IS NOT NULL
+BEGIN
+    RAISERROR('@object_name is ignored for the system_health session, so the results are not filtered by it.', 0, 1) WITH NOWAIT;
+END;
 
 SELECT
     @azure_msg =
@@ -932,6 +964,7 @@ BEGIN
                 login_name nvarchar(256) NULL,
                 transaction_id bigint NULL,
                 blocked_process_report_xml xml NULL,
+                event_time_utc datetime2(7) NULL,
                 PRIMARY KEY CLUSTERED (collection_time, id)
             );
             /*
@@ -941,6 +974,39 @@ BEGIN
             the whole batch fails to compile.
             */
             IF @debug = 1 BEGIN RAISERROR(''Created table %s for blocked process report logging.'', 0, 1, ''' + REPLACE(@log_table_blocking, N'''', N'''''') + N''') WITH NOWAIT; END;
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /*
+    Log tables created before event_time_utc existed get the column
+    added. Their old rows keep it NULL, and the watermark read below
+    falls back to the old local event_time for those.
+    */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+              ON c.object_id = t.object_id
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_BlockedProcessReport''
+            AND   s.name = @schema_name
+            AND   c.name = N''event_time_utc''
+        )
+        BEGIN
+            ALTER TABLE ' + @log_table_blocking + N' ADD event_time_utc datetime2(7) NULL;
+            IF @debug = 1 BEGIN RAISERROR(''Added event_time_utc column to %s for blocked process report logging.'', 0, 1, ''' + REPLACE(@log_table_blocking, N'''', N'''''') + N''') WITH NOWAIT; END;
         END';
 
     EXECUTE sys.sp_executesql
@@ -1082,6 +1148,13 @@ drops older events under pressure), so a blocking report built from
 the file target has a better chance of covering the full window the
 caller asked for. Don't "fix" the ORDER BY to ring_buffer unless you
 want faster but less complete reads.
+
+Only those two target types can be read. A session that also has an
+event_counter, histogram, or pair_matching target used to have that one
+sorted ahead of ring_buffer and picked, which no read branch below
+handles, so the run read nothing and said nothing. Those targets are
+left out of the pick, so a session with ring_buffer and a counter
+reads the ring_buffer.
 */
 IF  @target_type IS NULL
 AND @is_system_health = 0
@@ -1095,6 +1168,7 @@ BEGIN
         JOIN sys.dm_xe_session_targets AS t
           ON s.address = t.event_session_address
         WHERE s.name = @session_name
+        AND   t.target_name IN (N'event_file', N'ring_buffer')
         ORDER BY
             t.target_name
         OPTION(RECOMPILE);
@@ -1109,6 +1183,7 @@ BEGIN
         JOIN sys.dm_xe_database_session_targets AS t
           ON s.address = t.event_session_address
         WHERE s.name = @session_name
+        AND   t.target_name IN (N'event_file', N'ring_buffer')
         ORDER BY
             t.target_name
         OPTION(RECOMPILE);
@@ -2247,6 +2322,13 @@ SELECT
             c.value('@timestamp', 'datetime2')
         ),
     /*
+    The XML timestamp is already UTC. Logging keeps it as event_time_utc
+    and compares its watermark on that, because event_time above is
+    shifted with today's UTC offset, which is wrong for any event on
+    the other side of a daylight saving change.
+    */
+    event_time_utc = c.value('@timestamp', 'datetime2'),
+    /*
     The name the event recorded comes first: reports can be days old,
     and by then the database may be dropped (DB_NAME returned NULL) or
     its id reused by another database (DB_NAME returned the wrong
@@ -2302,9 +2384,10 @@ INTO #blocked
 bd and bg are two independent APPLYs off the same event, not a chain, which looks
 like it could cross-join unrelated blocked/blocking pairs. Confirmed against live
 captures (separate unrelated pairs, and a genuine A-blocks-B-blocks-C chain) that a
-single blocked-process-report event always has exactly one blocked-process element,
-so this never cross products. Only blocking-process repeats, for one victim with
-multiple simultaneous blockers, which is a safe 1xN fan-out, not a cross product.
+single blocked-process-report event always has exactly one blocked-process element
+and exactly one blocking-process element, so this never cross products and each event
+gives one row. A victim with several simultaneous blockers does not put several
+blocking-process elements in one report.
 */
 FROM #blocking_xml AS bx
 OUTER APPLY bx.human_events_xml.nodes('/event') AS oa(c)
@@ -2497,6 +2580,13 @@ SELECT
             c.value('@timestamp', 'datetime2')
         ),
     /*
+    The XML timestamp is already UTC. Logging keeps it as event_time_utc
+    and compares its watermark on that, because event_time above is
+    shifted with today's UTC offset, which is wrong for any event on
+    the other side of a daylight saving change.
+    */
+    event_time_utc = c.value('@timestamp', 'datetime2'),
+    /*
     The name the event recorded comes first: reports can be days old,
     and by then the database may be dropped (DB_NAME returned NULL) or
     its id reused by another database (DB_NAME returned the wrong
@@ -2552,9 +2642,10 @@ INTO #blocking
 bd and bg are two independent APPLYs off the same event, not a chain, which looks
 like it could cross-join unrelated blocked/blocking pairs. Confirmed against live
 captures (separate unrelated pairs, and a genuine A-blocks-B-blocks-C chain) that a
-single blocked-process-report event always has exactly one blocked-process element,
-so this never cross products. Only blocking-process repeats, for one victim with
-multiple simultaneous blockers, which is a safe 1xN fan-out, not a cross product.
+single blocked-process-report event always has exactly one blocked-process element
+and exactly one blocking-process element, so this never cross products and each event
+gives one row. A victim with several simultaneous blockers does not put several
+blocking-process elements in one report.
 */
 FROM #blocking_xml AS bx
 OUTER APPLY bx.human_events_xml.nodes('/event') AS oa(c)
@@ -2832,6 +2923,7 @@ END;
 
 SELECT
     kheb.event_time,
+    kheb.event_time_utc,
     kheb.database_name,
     kheb.object_id,
     contentious_object = CONVERT(nvarchar(4000), NULL),
@@ -3493,7 +3585,7 @@ SELECT
     b.login_name,
     b.transaction_id,
     blocked_process_report_xml =
-        b.blocked_process_report
+        b.blocked_process_report{event_time_utc_column}
 FROM
 (
     SELECT
@@ -3517,13 +3609,14 @@ AND  (b.contentious_object = @object_name
 /* Add the WHERE clause only for table logging */
 IF @log_to_table = 1
 BEGIN
+    /*
+    The fallback is the window start in UTC, the same domain as the
+    watermark. @start_date has already been shifted to UTC, and when
+    the caller relied on the defaults it is the proc's own seven days
+    back.
+    */
     DECLARE
-        @start_date_fallback datetime2(7) =
-            ISNULL
-            (
-                @start_date_original,
-                DATEADD(DAY, -7, SYSDATETIME())
-            );
+        @start_date_fallback datetime2(7) = @start_date;
 
     /*
     Substituting into a separate variable keeps @mdsql a pristine
@@ -3538,28 +3631,16 @@ BEGIN
         (
             REPLACE
             (
-                REPLACE
-                (
-                    @mdsql,
-                    '{table_check_literal}',
-                    REPLACE(@log_table_blocking, N'''', N'''''')
-                ),
-                '{table_check}',
-                @log_table_blocking
+                @mdsql,
+                '{table_check_literal}',
+                REPLACE(@log_table_blocking, N'''', N'''''')
             ),
-            '{date_column}',
-            'event_time'
+            '{table_check}',
+            @log_table_blocking
         );
 
     IF @debug = 1 BEGIN PRINT @mdsql_execute; END;
 
-    /*
-    The fallback rides in as the caller's LOCAL-domain window start —
-    @start_date_original is the raw parameter before the UTC shift,
-    matching the local-time event_time column the watermark compares
-    against; when the caller relied on the defaults, seven days back
-    mirrors the proc's own default window.
-    */
     EXECUTE sys.sp_executesql
         @mdsql_execute,
       N'@max_event_time datetime2(7) OUTPUT,
@@ -3568,7 +3649,7 @@ BEGIN
         @fallback_date = @start_date_fallback;
 
     SET @dsql += N'
-AND   b.event_time > @max_event_time';
+AND   b.event_time_utc > @max_event_time';
 END;
 
 /* Add the ORDER BY clause */
@@ -3621,9 +3702,16 @@ INSERT INTO
     host_name,
     login_name,
     transaction_id,
-    blocked_process_report_xml
+    blocked_process_report_xml,
+    event_time_utc
 )' +
-    @dsql;
+    REPLACE
+    (
+        @dsql,
+        N'{event_time_utc_column}',
+        N',
+    b.event_time_utc'
+    );
 
     IF @debug = 1 BEGIN PRINT @insert_sql; END;
 
@@ -3638,6 +3726,8 @@ END;
 /* Execute the query for client results */
 IF @log_to_table = 0
 BEGIN
+    /*Only the log table carries event_time_utc*/
+    SET @dsql = REPLACE(@dsql, N'{event_time_utc_column}', N'');
 
     IF @debug = 1 BEGIN PRINT @dsql; END;
 
@@ -4939,7 +5029,17 @@ BEGIN
         JOIN #session_leads AS sl
           ON  sl.monitor_loop = b.monitor_loop
           AND sl.session_desc = b.blocking_desc
+        /*
+        Genuine lock contention only, the same filter as checks 1 and 2:
+        a non-lock report (memory grant, exchange) is not lock wait time
+        and is counted in check_id 10 instead.
+        */
         WHERE
+        (
+            b.resource_owner_type = N'LOCK'
+         OR b.resource_owner_type IS NULL
+        )
+        AND
         (
             b.database_name = @database_name
          OR @database_name IS NULL
@@ -5325,7 +5425,10 @@ BEGIN
             wait_time_ms =
                 MAX(b.wait_time_ms)
         FROM #blocks AS b
-        WHERE (b.database_name = @database_name
+        /* Genuine lock waits only, same as checks 1 and 2 */
+        WHERE (b.resource_owner_type = N'LOCK'
+               OR b.resource_owner_type IS NULL)
+        AND   (b.database_name = @database_name
                OR @database_name IS NULL)
         AND   (b.contentious_object = @object_name
                OR @object_name IS NULL)
@@ -5421,7 +5524,10 @@ BEGIN
             wait_time_ms =
                 MAX(b.wait_time_ms)
         FROM #blocks AS b
-        WHERE (b.database_name = @database_name
+        /* Genuine lock waits only, same as check_id 1000 above */
+        WHERE (b.resource_owner_type = N'LOCK'
+               OR b.resource_owner_type IS NULL)
+        AND   (b.database_name = @database_name
                OR @database_name IS NULL)
         AND   (b.contentious_object = @object_name
                OR @object_name IS NULL)

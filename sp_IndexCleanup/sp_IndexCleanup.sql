@@ -144,6 +144,9 @@ BEGIN TRY
             help = N'it will also help you add page compression to uncompressed indexes.'
           UNION ALL
         SELECT
+            help = N'the merge, compression and rebuild scripts it writes set fillfactor = 100 on purpose, whatever the index''s own fill factor was. the original_index_definition column shows the index''s own options.'
+          UNION ALL
+        SELECT
             help = N'always validate all changes against a non-production environment!'
           UNION ALL
         SELECT
@@ -379,6 +382,30 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                              2
                          )
                      ) >= 13
+                THEN 1
+                ELSE 0
+            END,
+        /* sys.columns.graph_type (SQL 2017+, Azure SQL DB, and Managed Instance) */
+        @supports_graph_tables bit =
+            CASE
+                /* Azure SQL DB or Managed Instance */
+                WHEN CONVERT(integer, SERVERPROPERTY('EngineEdition')) IN (5, 8)
+                THEN 1
+                /* SQL Server 2017+ */
+                WHEN CONVERT
+                     (
+                         integer,
+                         SUBSTRING
+                         (
+                             CONVERT
+                             (
+                                 varchar(20),
+                                 SERVERPROPERTY('ProductVersion')
+                             ),
+                             1,
+                             2
+                         )
+                     ) >= 14
                 THEN 1
                 ELSE 0
             END,
@@ -648,6 +675,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         built_on sysname NULL,
         partition_function_name sysname NULL,
         partition_columns nvarchar(max),
+        /* The index's own fill factor and pad_index setting, as sys.indexes holds them */
+        fill_factor integer NULL,
+        is_padded bit NULL,
+        /* The WITH (...) options of the index as it was, built once per index and repeated on each partition row */
+        index_options nvarchar(max) NULL,
         /* Hash column for optimized matching */
         index_hash AS
             CONVERT
@@ -804,10 +836,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         /*
         Whether this index cleared @min_reads / @min_writes on its own. Defaults
         to 1 and only drops to 0 when a caller sets a floor and this index misses
-        it. The dedupe rules ignore anything marked 0; Rule 1 and compression
-        analysis deliberately do not look at it, since an index can be too cold to
-        be worth deduping while still being worth reporting as unused or worth
-        compressing.
+        it. Also drops to 0 for a graph-column index and a full-text KEY INDEX,
+        which the dedupe rules must not rewrite or disable. The dedupe rules
+        ignore anything marked 0; Rule 1 and compression analysis deliberately
+        do not look at it, since an index can be too cold to be worth deduping
+        while still being worth reporting as unused or worth compressing.
         */
         meets_usage_floor bit NOT NULL DEFAULT 1,
         /* Priority score from 0-1 to determine which index to keep (higher is better) */
@@ -956,6 +989,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         #foreign_key_kept
     (
         index_hash varbinary(32) NOT NULL PRIMARY KEY CLUSTERED
+    );
+
+    /*
+    What Rule 7.5 overwrote when it promoted an index to MAKE UNIQUE: the rule,
+    action and target the index held just before. A row whose action was DISABLE
+    and whose target was a winner means a loser has been taken away from that
+    winner, so the winner is unwound with the winners the foreign key guard
+    leaves behind. Every row Rule 7.5 promotes is written here and the reader
+    filters on the previous action, because an OUTPUT clause cannot.
+
+    Accumulates across databases like #foreign_key_kept does. The reader matches
+    on database_id and object_id, so a row cannot match an index in another
+    database.
+    */
+    CREATE TABLE
+        #promoted_losers
+    (
+        database_id integer NOT NULL,
+        object_id integer NOT NULL,
+        previous_action nvarchar(100) NULL,
+        previous_rule nvarchar(256) NULL,
+        previous_target sysname NULL
     );
 
     /*
@@ -3535,6 +3590,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         x.reserved_lob_gb,
         x.reserved_row_overflow_gb,
         x.data_compression_desc,
+        x.fill_factor,
+        x.is_padded,
         built_on =
             ISNULL
             (
@@ -3556,9 +3613,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             p.partition_number,
             total_rows = ps.row_count,
             total_space_gb = SUM(a.total_pages) * 8 / 1024.0 / 1024.0, /* Convert directly to GB */
-            reserved_lob_gb = SUM(ps.lob_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
-            reserved_row_overflow_gb = SUM(ps.row_overflow_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
+            /* One dm_db_partition_stats row per partition, repeated for each allocation unit: MAX, not SUM */
+            reserved_lob_gb = MAX(ps.lob_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
+            reserved_row_overflow_gb = MAX(ps.row_overflow_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
             p.data_compression_desc,
+            fill_factor = CONVERT(integer, i.fill_factor),
+            i.is_padded,
             i.data_space_id
         FROM ' + QUOTENAME(@current_database_name) + N'.sys.indexes AS i
         JOIN ' + QUOTENAME(@current_database_name) + N'.sys.objects AS o
@@ -3607,6 +3667,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             p.partition_number,
             ps.row_count,
             p.data_compression_desc,
+            i.fill_factor,
+            i.is_padded,
             i.data_space_id
     ) AS x
     OUTER APPLY
@@ -3682,6 +3744,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         reserved_lob_gb,
         reserved_row_overflow_gb,
         data_compression_desc,
+        fill_factor,
+        is_padded,
         built_on,
         partition_function_name,
         partition_columns
@@ -3704,6 +3768,103 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             RAISERROR('No rows inserted into #partition_stats', 0, 0) WITH NOWAIT;
         END;
     END;
+
+    /*
+    Build the WITH (...) options of each index as it was, for the
+    original_index_definition column: its own fill factor and pad_index
+    setting, and its data compression. An index whose partitions differ in
+    compression gets one DATA_COMPRESSION ... ON PARTITIONS clause per
+    setting. The scripts this procedure generates set FILLFACTOR = 100 on
+    purpose and do not read this column.
+    */
+    UPDATE
+        ps
+    SET
+        ps.index_options =
+            STUFF
+            (
+                CASE
+                    WHEN ps.fill_factor NOT IN (0, 100)
+                    THEN N', FILLFACTOR = ' +
+                         CONVERT(nvarchar(10), ps.fill_factor)
+                    ELSE N''
+                END +
+                CASE
+                    WHEN ps.is_padded = 1
+                    THEN N', PAD_INDEX = ON'
+                    ELSE N''
+                END +
+                ISNULL
+                (
+                    (
+                        SELECT
+                            N', DATA_COMPRESSION = ' +
+                            dc.data_compression_desc +
+                            CASE
+                                WHEN dc.setting_count > 1
+                                THEN N' ON PARTITIONS (' +
+                                     STUFF
+                                     (
+                                       (
+                                         SELECT
+                                             N', ' +
+                                             CONVERT(nvarchar(10), pn.partition_number)
+                                         FROM #partition_stats AS pn
+                                         WHERE pn.database_id = ps.database_id
+                                         AND   pn.object_id = ps.object_id
+                                         AND   pn.index_id = ps.index_id
+                                         AND   pn.data_compression_desc = dc.data_compression_desc
+                                         ORDER BY
+                                             pn.partition_number
+                                         FOR
+                                             XML
+                                             PATH(''),
+                                             TYPE
+                                       ).value('text()[1]', 'nvarchar(max)'),
+                                       1,
+                                       2,
+                                       ''
+                                     ) +
+                                     N')'
+                                ELSE N''
+                            END
+                        FROM
+                        (
+                            SELECT
+                                pd.data_compression_desc,
+                                setting_count = COUNT_BIG(*) OVER ()
+                            FROM
+                            (
+                                SELECT DISTINCT
+                                    pc.data_compression_desc
+                                FROM #partition_stats AS pc
+                                WHERE pc.database_id = ps.database_id
+                                AND   pc.object_id = ps.object_id
+                                AND   pc.index_id = ps.index_id
+                            ) AS pd
+                        ) AS dc
+                        /* A plain uncompressed index has nothing to record */
+                        WHERE NOT
+                        (
+                            dc.setting_count = 1
+                        AND dc.data_compression_desc = N'NONE'
+                        )
+                        ORDER BY
+                            dc.data_compression_desc
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('text()[1]', 'nvarchar(max)'),
+                    N''
+                ),
+                1,
+                2,
+                N''
+            )
+    FROM #partition_stats AS ps
+    WHERE ps.database_id = @current_database_id
+    OPTION(RECOMPILE);
 
     IF @debug = 1
     BEGIN
@@ -3930,6 +4091,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 THEN N' WHERE ' + id1.filter_definition
                 ELSE N''
             END +
+            /* The index's own options: compression, fill factor, pad_index */
+            CASE
+                WHEN psfg.index_options > N''
+                THEN N' WITH (' +
+                     psfg.index_options +
+                     N')'
+                ELSE N''
+            END +
             /* Place the index back on its own filegroup or partition scheme */
             CASE
                 WHEN psfg.partition_function_name IS NOT NULL
@@ -3952,13 +4121,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.index_hash,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
         FROM #partition_stats AS ps
         GROUP BY
             ps.index_hash,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
     ) AS psfg
       ON psfg.index_hash = id1.index_hash
     WHERE id1.is_eligible_for_dedupe = 1
@@ -3975,7 +4146,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         id1.is_unique_constraint,
         psfg.built_on,
         psfg.partition_function_name,
-        psfg.partition_columns
+        psfg.partition_columns,
+        psfg.index_options
     OPTION(RECOMPILE);
 
     SET @rc = ROWCOUNT_BIG();
@@ -4257,6 +4429,72 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END;
     END;
 
+    /*
+    Keep two kinds of index out of the dedupe and merge rules, with the same
+    flag the floors above use, and for the same reasons: Rule 1 has already
+    run, and compression analysis does not look at it.
+
+      - An index on a graph pseudo-column ($node_id, $from_id, $to_id and so
+        on). Those columns reach #index_details under internal names, so a
+        MERGE script written from them fails with Msg 13908 while the paired
+        DISABLE of the narrower index still runs, and the index that carried
+        the INCLUDE is gone with no replacement. sys.columns.graph_type only
+        exists on SQL Server 2017 and later, so the test is added to the
+        statement only where it exists.
+      - The KEY INDEX of a full-text index. A duplicate unique index can pair
+        with it, and nothing stops ALTER INDEX ... DISABLE on it the way
+        DROP is refused (Msg 7613), which would break the full-text index.
+    */
+    SELECT
+        @sql = N'
+    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+    UPDATE
+        ia
+    SET
+        ia.meets_usage_floor = 0
+    FROM #index_analysis AS ia
+    WHERE ia.database_id = @current_database_id
+    AND
+    (
+        EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@current_database_name) + N'.sys.fulltext_indexes AS fi
+            WHERE fi.object_id = ia.object_id
+            AND   fi.unique_index_id = ia.index_id
+        )' +
+        CASE
+            WHEN @supports_graph_tables = 1
+            THEN N'
+        OR EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@current_database_name) + N'.sys.index_columns AS ic
+            JOIN ' + QUOTENAME(@current_database_name) + N'.sys.columns AS c
+              ON  c.object_id = ic.object_id
+              AND c.column_id = ic.column_id
+            WHERE ic.object_id = ia.object_id
+            AND   ic.index_id = ia.index_id
+            AND   c.graph_type IS NOT NULL
+        )'
+            ELSE N''
+        END + N'
+    )
+    OPTION(RECOMPILE);';
+
+    IF @debug = 1
+    BEGIN
+        PRINT SUBSTRING(@sql, 1, 4000);
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@current_database_id integer',
+        @current_database_id;
+
     /* Rule 2: Exact duplicates - matching key columns and includes */
     UPDATE
         ia1
@@ -4359,8 +4597,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             FROM #index_analysis AS ia2_inner
             WHERE ia2_inner.scope_hash = ia1.scope_hash
             AND   ia2_inner.index_name <> ia1.index_name
-            AND   ia2_inner.key_columns LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'
-            AND   ISNULL(ia2_inner.filter_definition, N'') = ISNULL(ia1.filter_definition, N'')
+            AND   ia2_inner.key_columns COLLATE Latin1_General_BIN2 LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'
+            AND   ISNULL(ia2_inner.filter_definition, N'') COLLATE Latin1_General_BIN2 = ISNULL(ia1.filter_definition, N'')
             AND   NOT (ia1.is_unique = 1 AND ia2_inner.is_unique = 0)
             AND   ia2_inner.consolidation_rule IS NULL
             /* Same usage floor as the outer join below: an index that missed
@@ -4404,8 +4642,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     JOIN #index_analysis AS ia2
       ON  ia1.scope_hash = ia2.scope_hash  /* Same database and object */
       AND ia1.index_name <> ia2.index_name
-      AND ia2.key_columns LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'  /* ia2 has wider key that starts with ia1's key */
-      AND ISNULL(ia1.filter_definition, '') = ISNULL(ia2.filter_definition, '')  /* Matching filters */
+      AND ia2.key_columns COLLATE Latin1_General_BIN2 LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'  /* ia2 has wider key that starts with ia1's key */
+      AND ISNULL(ia1.filter_definition, '') COLLATE Latin1_General_BIN2 = ISNULL(ia2.filter_definition, '')  /* Matching filters */
       /* Never disable a unique narrower index via supersession.
          A unique index on (A) enforces "A is unique" — a wider index on
          (A, B) only enforces "(A, B) is unique", which is a weaker guarantee.
@@ -4750,7 +4988,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_details AS idk
                         WHERE idk.index_hash = superset.index_hash
                         AND   idk.is_included_column = 0
-                        AND   idk.column_name = idc.column_name
+                        AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
                     )
                     GROUP BY
                         idc.column_name
@@ -4924,7 +5162,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                replacement that cannot actually back the same FK references.
             */
             SELECT
-                id2_inner.column_name
+                id2_inner.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id2_inner
             WHERE id2_inner.index_hash = id2.index_hash
             AND   id2_inner.is_included_column = 0
@@ -4932,7 +5170,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             EXCEPT
 
             SELECT
-                id1_inner.column_name
+                id1_inner.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id1_inner
             WHERE id1_inner.index_hash = ia1.index_hash
             AND   id1_inner.is_included_column = 0
@@ -4940,7 +5178,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND NOT EXISTS
         (
             SELECT
-                id1_inner.column_name
+                id1_inner.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id1_inner
             WHERE id1_inner.index_hash = ia1.index_hash
             AND   id1_inner.is_included_column = 0
@@ -4948,7 +5186,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             EXCEPT
 
             SELECT
-                id2_inner.column_name
+                id2_inner.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id2_inner
             WHERE id2_inner.index_hash = id2.index_hash
             AND   id2_inner.is_included_column = 0
@@ -4981,7 +5219,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     JOIN #index_analysis AS ia_nc /* Join to find nonclustered index */
       ON  ia_nc.scope_hash = ia_uc.scope_hash  /* Same database and object */
       AND ia_nc.index_name <> ia_uc.index_name /* Different index */
-      AND ia_uc.key_columns = ia_nc.key_columns  /* Verify key columns EXACT match */
+      AND ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia_nc.key_columns  /* Verify key columns EXACT match */
       /* A filtered index only enforces uniqueness inside its predicate;
          it can never replace a full-table unique constraint. */
       AND ia_nc.filter_definition IS NULL
@@ -5038,6 +5276,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia_nc.action = N'MAKE UNIQUE', /* Mark nonclustered index to be made unique */
         /* CRITICAL: Set target_index_name to NULL to ensure it gets a MERGE script */
         ia_nc.target_index_name = NULL
+    OUTPUT
+        deleted.database_id,
+        deleted.object_id,
+        deleted.action,
+        deleted.consolidation_rule,
+        deleted.target_index_name
+    INTO #promoted_losers
+        (
+            database_id,
+            object_id,
+            previous_action,
+            previous_rule,
+            previous_target
+        )
     FROM #index_analysis AS ia_nc /* Nonclustered index */
     JOIN #index_details AS id_nc /* Join to get nonclustered index details */
       ON  id_nc.index_hash = ia_nc.index_hash
@@ -5076,7 +5328,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
            leave a MAKE UNIQUE with no constraint to replace. */
         AND   ia_uc.meets_usage_floor = 1
         /* Check that both indexes have EXACTLY the same key columns */
-        AND   ia_uc.key_columns = ia_nc.key_columns
+        AND   ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia_nc.key_columns
     )
     AND   ia_nc.database_id = @current_database_id
     OPTION(RECOMPILE);
@@ -5098,7 +5350,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             1/0
         FROM #index_analysis AS ia_uc
         WHERE ia_uc.scope_hash = ia.scope_hash
-        AND   ia_uc.key_columns = ia.key_columns
+        AND   ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia.key_columns
         AND   ia_uc.action = N'DISABLE'
         AND   ia_uc.target_index_name = ia.index_name
     )
@@ -5152,8 +5404,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     JOIN #index_analysis AS ia_keeper
       ON  ia_keeper.scope_hash = ia_loser.scope_hash
       AND ia_keeper.index_name <> ia_loser.index_name
-      AND ia_keeper.key_columns = ia_loser.key_columns
-      AND ISNULL(ia_keeper.filter_definition, N'') = ISNULL(ia_loser.filter_definition, N'')
+      AND ia_keeper.key_columns COLLATE Latin1_General_BIN2 = ia_loser.key_columns
+      AND ISNULL(ia_keeper.filter_definition, N'') COLLATE Latin1_General_BIN2 = ISNULL(ia_loser.filter_definition, N'')
     WHERE ia_loser.action = N'KEEP'
     AND   ia_loser.consolidation_rule = N'Unique Constraint Replacement'
     AND   ia_keeper.action = N'KEEP'
@@ -5200,8 +5452,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM #index_analysis AS ia_better
         WHERE ia_better.scope_hash = ia_keeper.scope_hash
         AND   ia_better.index_name <> ia_keeper.index_name
-        AND   ia_better.key_columns = ia_keeper.key_columns
-        AND   ISNULL(ia_better.filter_definition, N'') = ISNULL(ia_keeper.filter_definition, N'')
+        AND   ia_better.key_columns COLLATE Latin1_General_BIN2 = ia_keeper.key_columns
+        AND   ISNULL(ia_better.filter_definition, N'') COLLATE Latin1_General_BIN2 = ISNULL(ia_keeper.filter_definition, N'')
         AND   ia_better.action = N'KEEP'
         AND   ia_better.consolidation_rule = N'Unique Constraint Replacement'
         AND EXISTS
@@ -5252,7 +5504,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     SET
         ia_dup.consolidation_rule = N'Key Duplicate',
         ia_dup.action = N'DISABLE',
-        ia_dup.target_index_name = ia_winner.index_name
+        ia_dup.target_index_name = ia_winner.index_name,
+        /* A loser claims to supersede nothing. Rule 5 wrote a "Supersedes" note on both sides of the pair, and Rule 7.5 reset this row without clearing it */
+        ia_dup.superseded_by = NULL
     FROM #index_analysis AS ia_dup
     JOIN #index_analysis AS ia_winner
       ON  ia_winner.scope_hash = ia_dup.scope_hash
@@ -5375,7 +5629,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_details AS idk
                         WHERE idk.index_hash = ia_winner.index_hash
                         AND   idk.is_included_column = 0
-                        AND   idk.column_name = idc.column_name
+                        AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
                     )
                     GROUP BY
                         idc.column_name
@@ -5390,56 +5644,84 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 2,
                 ''
             ),
+        /*
+        Rebuild the winner's note from the rows that point at it, the way the
+        unwind after the foreign key guard does, rather than appending to the
+        note an earlier rule left. Appending produced two defects: the
+        duplicates were listed without the word "Supersedes", and a duplicate
+        an earlier rule had already named (Rule 5 writes a note on both sides
+        of a key duplicate pair) was named twice.
+        */
         ia_winner.superseded_by =
-            CASE
-                WHEN ia_winner.superseded_by IS NULL
-                THEN N'Supersedes ' +
-                     STUFF
-                     (
-                         (
-                             SELECT
-                                 N', ' + ia_loser.index_name
-                             FROM #index_analysis AS ia_loser
-                             WHERE ia_loser.scope_hash = ia_winner.scope_hash
-                             AND   ia_loser.key_filter_hash = ia_winner.key_filter_hash
-                             AND   ia_loser.action = N'DISABLE'
-                             AND   ia_loser.consolidation_rule = N'Key Duplicate'
-                             AND   ia_loser.target_index_name = ia_winner.index_name
-                             /* TYPE plus .value() so an index named [a&b] isn't reported as [a&amp;b] */
-                             FOR
-                                 XML
-                                 PATH(''),
-                                 TYPE
-                         ).value('text()[1]', 'nvarchar(max)'),
-                         1,
-                         2,
-                         ''
-                     )
-                ELSE ia_winner.superseded_by +
-                     N', ' +
-                     STUFF
-                     (
-                         (
-                             SELECT
-                                 N', ' + ia_loser.index_name
-                             FROM #index_analysis AS ia_loser
-                             WHERE ia_loser.scope_hash = ia_winner.scope_hash
-                             AND   ia_loser.key_filter_hash = ia_winner.key_filter_hash
-                             AND   ia_loser.action = N'DISABLE'
-                             AND   ia_loser.consolidation_rule = N'Key Duplicate'
-                             AND   ia_loser.target_index_name = ia_winner.index_name
-                             /* TYPE plus .value() so an index named [a&b] isn't reported as [a&amp;b] */
-                             FOR
-                                 XML
-                                 PATH(''),
-                                 TYPE
-                         ).value('text()[1]', 'nvarchar(max)'),
-                         1,
-                         2,
-                         ''
-                     )
-            END
+            NULLIF
+            (
+                ISNULL(sp.constraint_part, N'') +
+                CASE
+                    WHEN sp.constraint_part IS NOT NULL
+                    AND  sp.loser_part IS NOT NULL
+                    THEN N', '
+                    ELSE N''
+                END +
+                ISNULL(N'Supersedes ' + sp.loser_part, N''),
+                N''
+            )
     FROM #index_analysis AS ia_winner
+    CROSS APPLY
+    (
+        SELECT
+            loser_part =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' +
+                            ia_loser.index_name
+                        FROM #index_analysis AS ia_loser
+                        WHERE ia_loser.scope_hash = ia_winner.scope_hash
+                        AND   ia_loser.action = N'DISABLE'
+                        AND   ia_loser.target_index_name = ia_winner.index_name
+                        AND   ia_loser.consolidation_rule IN
+                              (
+                                  N'Key Subset',
+                                  N'Key Duplicate'
+                              )
+                        ORDER BY
+                            ia_loser.index_name
+                        /* TYPE plus .value() so an index named [a&b] isn't reported as [a&amp;b] */
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('text()[1]', 'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                ),
+            constraint_part =
+                N'Will replace constraint ' +
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' +
+                            ia_uc.index_name
+                        FROM #index_analysis AS ia_uc
+                        WHERE ia_uc.scope_hash = ia_winner.scope_hash
+                        AND   ia_uc.action = N'DISABLE'
+                        AND   ia_uc.consolidation_rule = N'Unique Constraint Replacement'
+                        AND   ia_uc.target_index_name = ia_winner.index_name
+                        ORDER BY
+                            ia_uc.index_name
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('text()[1]', 'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+    ) AS sp
     WHERE ia_winner.action = N'MAKE UNIQUE'
     AND   ia_winner.consolidation_rule = N'Unique Constraint Replacement'
     AND EXISTS
@@ -5510,7 +5792,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         (
             /* Every key column of the first index is a key column of the second */
             SELECT
-                id1.column_name
+                id1.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id1
             WHERE id1.index_hash = ia1.index_hash
             AND   id1.is_included_column = 0
@@ -5519,7 +5801,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             EXCEPT
 
             SELECT
-                id2.column_name
+                id2.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id2
             WHERE id2.index_hash = ia2.index_hash
             AND   id2.is_included_column = 0
@@ -5529,7 +5811,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         (
             /* And every key column of the second index is a key column of the first */
             SELECT
-                id2.column_name
+                id2.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id2
             WHERE id2.index_hash = ia2.index_hash
             AND   id2.is_included_column = 0
@@ -5538,7 +5820,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             EXCEPT
 
             SELECT
-                id1.column_name
+                id1.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id1
             WHERE id1.index_hash = ia1.index_hash
             AND   id1.is_included_column = 0
@@ -5553,7 +5835,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             FROM #index_details AS id1
             JOIN #index_details AS id2
               ON  id2.scope_hash = id1.scope_hash
-              AND id2.column_name = id1.column_name
+              AND id2.column_name COLLATE Latin1_General_BIN2 = id1.column_name
               AND id2.key_ordinal <> id1.key_ordinal
               AND id1.key_ordinal > 1  /* After the first column */
               AND id2.key_ordinal > 1  /* After the first column */
@@ -6395,6 +6677,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     the same losers. A MERGE INCLUDES winner left with no loser goes back to KEEP.
     A MAKE UNIQUE winner is not reverted: it still replaces its constraint.
 
+    The same unwind covers the winner of an index Rule 7.5 promoted to MAKE
+    UNIQUE. That index was a Key Subset or Key Duplicate loser until Rule 7.5
+    rewrote its action and cleared its target, so the winner's include list and
+    "Supersedes <index>" text still count it as a loser, and the winner would be
+    rebuilt to take the includes of an index that is staying. The row Rule 7.5
+    left in #promoted_losers names the winner, since the loser's own target is
+    gone.
+
     Both strings come from #index_details and #index_analysis rows rather than
     from editing the old text, so a name that contains another index's name, or a
     comma, cannot be cut in the wrong place.
@@ -6440,7 +6730,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_details AS idk
                         WHERE idk.index_hash = ia.index_hash
                         AND   idk.is_included_column = 0
-                        AND   idk.column_name = idc.column_name
+                        AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
                     )
                     GROUP BY
                         idc.column_name
@@ -6533,20 +6823,38 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     ) AS sp
     WHERE ia.action IN (N'MERGE INCLUDES', N'MAKE UNIQUE')
     AND   ia.database_id = @current_database_id
-    AND   EXISTS
+    AND
     (
-        SELECT
-            1/0
-        FROM #index_analysis AS ia_kept
-        JOIN #foreign_key_kept AS fkk
-          ON fkk.index_hash = ia_kept.index_hash
-        WHERE ia_kept.scope_hash = ia.scope_hash
-        AND   ia_kept.target_index_name = ia.index_name
-        AND   ia_kept.consolidation_rule IN
-              (
-                  N'Key Subset',
-                  N'Key Duplicate'
-              )
+        EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_analysis AS ia_kept
+            JOIN #foreign_key_kept AS fkk
+              ON fkk.index_hash = ia_kept.index_hash
+            WHERE ia_kept.scope_hash = ia.scope_hash
+            AND   ia_kept.target_index_name = ia.index_name
+            AND   ia_kept.consolidation_rule IN
+                  (
+                      N'Key Subset',
+                      N'Key Duplicate'
+                  )
+        )
+        OR EXISTS
+        (
+            SELECT
+                1/0
+            FROM #promoted_losers AS pl
+            WHERE pl.database_id = ia.database_id
+            AND   pl.object_id = ia.object_id
+            AND   pl.previous_target = ia.index_name
+            AND   pl.previous_action = N'DISABLE'
+            AND   pl.previous_rule IN
+                  (
+                      N'Key Subset',
+                      N'Key Duplicate'
+                  )
+        )
     )
     OPTION(RECOMPILE);
 
@@ -6858,11 +7166,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia.superseded_by,
         /* Original index definition for validation */
         ia.original_index_definition,
-        NULL,
-        NULL,
-        NULL,
-        NULL
+        ps_roll.total_space_gb,
+        ps_roll.total_rows,
+        index_reads =
+            (id.user_seeks + id.user_scans + id.user_lookups),
+        id.user_updates
     FROM #index_analysis AS ia
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps_all.index_hash,
+            total_space_gb = SUM(ps_all.total_space_gb),
+            total_rows = SUM(ps_all.total_rows)
+        FROM #partition_stats AS ps_all
+        GROUP BY
+            ps_all.index_hash
+    ) AS ps_roll
+      ON ia.index_hash = ps_roll.index_hash
+    LEFT JOIN #index_details AS id
+      ON  id.index_hash = ia.index_hash
+      AND id.is_included_column = 0 /* Get only one row per index */
+      AND id.key_ordinal > 0
     LEFT JOIN
     (
         /* Get the partition info for each index */
@@ -7188,7 +7513,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps.index_hash,
+            total_space_gb = SUM(ps.total_space_gb),
+            total_rows = SUM(ps.total_rows)
+        FROM #partition_stats AS ps
+        GROUP BY
+            ps.index_hash
+    ) AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -7371,6 +7706,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     ) +
                     N')' +
                     CASE
+                        WHEN psfg.index_options > N''
+                        THEN N' WITH (' +
+                             psfg.index_options +
+                             N')'
+                        ELSE N''
+                    END +
+                    CASE
                         WHEN psfg.partition_function_name IS NOT NULL
                         THEN N' ON ' +
                              QUOTENAME(psfg.built_on) +
@@ -7438,6 +7780,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ) +
                 N')' +
                 CASE
+                    WHEN psfg.index_options > N''
+                    THEN N' WITH (' +
+                         psfg.index_options +
+                         N')'
+                    ELSE N''
+                END +
+                CASE
                     WHEN psfg.partition_function_name IS NOT NULL
                     THEN N' ON ' +
                          QUOTENAME(psfg.built_on) +
@@ -7471,7 +7820,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.index_id,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
         FROM #partition_stats AS ps
         GROUP BY
             ps.database_id,
@@ -7479,7 +7829,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.index_id,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
     ) AS psfg
       ON  psfg.database_id = fo.database_id
       AND psfg.object_id = fo.object_id
@@ -7640,7 +7991,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.partition_columns
     ) AS ps
       ON ia.index_hash = ps.index_hash
-    LEFT JOIN #partition_stats AS ps_full
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps_roll.index_hash,
+            total_space_gb = SUM(ps_roll.total_space_gb),
+            total_rows = SUM(ps_roll.total_rows)
+        FROM #partition_stats AS ps_roll
+        GROUP BY
+            ps_roll.index_hash
+    ) AS ps_full
       ON ia.index_hash = ps_full.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -7722,7 +8083,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       ON  id2.index_hash = ia_uc.index_hash
       AND id2.is_included_column = 0 /* Get only one row per index */
       AND id2.key_ordinal > 0
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps_roll.index_hash,
+            total_space_gb = SUM(ps_roll.total_space_gb),
+            total_rows = SUM(ps_roll.total_rows)
+        FROM #partition_stats AS ps_roll
+        GROUP BY
+            ps_roll.index_hash
+    ) AS ps
       ON ia_uc.index_hash = ps.index_hash
     WHERE
         /* Only constraints that are marked for disabling */
@@ -7905,7 +8276,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #compression_eligibility AS ce
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps_roll.database_id,
+            ps_roll.object_id,
+            ps_roll.index_id,
+            total_space_gb = SUM(ps_roll.total_space_gb),
+            total_rows = SUM(ps_roll.total_rows)
+        FROM #partition_stats AS ps_roll
+        GROUP BY
+            ps_roll.database_id,
+            ps_roll.object_id,
+            ps_roll.index_id
+    ) AS ps
       ON  ce.database_id = ps.database_id
       AND ce.object_id = ps.object_id
       AND ce.index_id = ps.index_id
@@ -7973,7 +8358,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps.index_hash,
+            total_space_gb = SUM(ps.total_space_gb),
+            total_rows = SUM(ps.total_rows)
+        FROM #partition_stats AS ps
+        GROUP BY
+            ps.index_hash
+    ) AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -8057,7 +8452,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps.index_hash,
+            total_space_gb = SUM(ps.total_space_gb),
+            total_rows = SUM(ps.total_rows)
+        FROM #partition_stats AS ps
+        GROUP BY
+            ps.index_hash
+    ) AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -8175,7 +8580,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ELSE NULL
             END
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps.index_hash,
+            total_space_gb = SUM(ps.total_space_gb),
+            total_rows = SUM(ps.total_rows)
+        FROM #partition_stats AS ps
+        GROUP BY
+            ps.index_hash
+    ) AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN
     (

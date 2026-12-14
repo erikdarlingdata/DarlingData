@@ -60,6 +60,9 @@ IF EXISTS (SELECT 1/0 FROM sys.tables AS t WHERE t.object_id = OBJECT_ID(N'dbo.t
     ALTER TABLE dbo.test_ic_temporal SET (SYSTEM_VERSIONING = OFF);
 DROP TABLE IF EXISTS dbo.test_ic_temporal;
 DROP TABLE IF EXISTS dbo.test_ic_temporal_hist;
+DROP TABLE IF EXISTS dbo.test_ic_part;
+IF EXISTS (SELECT 1/0 FROM sys.partition_schemes WHERE name = N'ps_ic20') DROP PARTITION SCHEME ps_ic20;
+IF EXISTS (SELECT 1/0 FROM sys.partition_functions WHERE name = N'pf_ic20') DROP PARTITION FUNCTION pf_ic20;
 DROP TABLE IF EXISTS dbo.test_ic_idk_fk_child;
 DROP TABLE IF EXISTS dbo.test_ic_idk_fk;
 DROP TABLE IF EXISTS dbo.test_ic_idk_pair;
@@ -645,6 +648,53 @@ CREATE INDEX ix_tmph_ab_1 ON dbo.test_ic_temporal_hist (col_a, col_b);
 CREATE INDEX ix_tmph_ab_2 ON dbo.test_ic_temporal_hist (col_a, col_b);
 GO
 
+/*
+Group 20: a partitioned table of very uneven partitions (10 / 490 / 7,500 rows).
+Two exact duplicates carry their own options (one PAGE compressed with a fill
+factor and PAD_INDEX, one with mixed per-partition compression), and a pair
+with the same keys and different includes produces a MERGE SCRIPT row.
+*/
+CREATE PARTITION FUNCTION pf_ic20 (integer) AS RANGE RIGHT FOR VALUES (11, 501);
+CREATE PARTITION SCHEME ps_ic20 AS PARTITION pf_ic20 ALL TO ([PRIMARY]);
+
+CREATE TABLE dbo.test_ic_part
+(
+    id integer NOT NULL,
+    col_a integer NOT NULL,
+    col_b integer NOT NULL,
+    col_c integer NOT NULL,
+    filler char(100) NOT NULL DEFAULT 'x'
+) ON ps_ic20 (id);
+
+CREATE CLUSTERED INDEX cx_test_ic_part ON dbo.test_ic_part (id) ON ps_ic20 (id);
+CREATE INDEX ix_pt_1 ON dbo.test_ic_part (col_a, col_b)
+    WITH (DATA_COMPRESSION = PAGE, FILLFACTOR = 80, PAD_INDEX = ON) ON ps_ic20 (id);
+CREATE INDEX ix_pt_2 ON dbo.test_ic_part (col_a, col_b)
+    WITH (DATA_COMPRESSION = ROW ON PARTITIONS (1), DATA_COMPRESSION = PAGE ON PARTITIONS (2, 3)) ON ps_ic20 (id);
+CREATE INDEX ix_pt_m1 ON dbo.test_ic_part (col_c) INCLUDE (col_a) ON ps_ic20 (id);
+CREATE INDEX ix_pt_m2 ON dbo.test_ic_part (col_c) INCLUDE (col_b) ON ps_ic20 (id);
+
+WITH
+    n AS
+(
+    SELECT TOP (8000)
+        rn = ROW_NUMBER() OVER (ORDER BY (SELECT NULL))
+    FROM sys.all_objects AS a
+    CROSS JOIN sys.all_objects AS b
+)
+INSERT INTO dbo.test_ic_part (id, col_a, col_b, col_c)
+SELECT n.rn, n.rn % 50, n.rn, n.rn % 7
+FROM n;
+
+DECLARE @c20 bigint, @i20 integer = 0;
+WHILE @i20 < 3
+BEGIN
+    SELECT @c20 = COUNT_BIG(*) FROM dbo.test_ic_part WITH (INDEX = ix_pt_m1) WHERE col_c = 1;
+    SELECT @c20 = COUNT_BIG(*) FROM dbo.test_ic_part WITH (INDEX = ix_pt_m2) WHERE col_c = 2;
+    SELECT @i20 += 1;
+END;
+GO
+
 /* ============================================= */
 /* Generate usage stats                          */
 /* ============================================= */
@@ -781,4 +831,7 @@ IF EXISTS (SELECT 1/0 FROM sys.tables AS t WHERE t.object_id = OBJECT_ID(N'dbo.t
     ALTER TABLE dbo.test_ic_temporal SET (SYSTEM_VERSIONING = OFF);
 DROP TABLE IF EXISTS dbo.test_ic_temporal;
 DROP TABLE IF EXISTS dbo.test_ic_temporal_hist;
+DROP TABLE IF EXISTS dbo.test_ic_part;
+IF EXISTS (SELECT 1/0 FROM sys.partition_schemes WHERE name = N'ps_ic20') DROP PARTITION SCHEME ps_ic20;
+IF EXISTS (SELECT 1/0 FROM sys.partition_functions WHERE name = N'pf_ic20') DROP PARTITION FUNCTION pf_ic20;
 GO

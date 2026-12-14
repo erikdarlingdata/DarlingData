@@ -26,7 +26,6 @@ Typical result set will show you:
 * Overall system health
 * Scheduler monitor health
 * Severe errors
-* CPU intensive requests
 * A limited version of the blocked process report
 * XML deadlock report
 * Query plans for queries involved in blocking and deadlocks (when available)

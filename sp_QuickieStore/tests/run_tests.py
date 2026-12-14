@@ -3737,6 +3737,245 @@ def last_values_tests(server, password, R):
         _sqlcmd(server, password, LV_CLEANUP_SQL)
 
 
+
+# Review fixes, one small database. Two statements in a procedure (the sort
+# gets a memory grant, the count after it does not), a function and a trigger
+# for the wildcard @procedure_name search, and a second database made READ_ONLY.
+QM_DB = TEST_DB + "_qm"
+QM_RO_DB = TEST_DB + "_qmro"
+QM_LONG_DB = (TEST_DB + "_qmlong_" + "q" * 127)[:127]
+
+QM_FIXTURE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
+     QUERY_CAPTURE_MODE = ALL);
+""".format(db=QM_DB)
+
+QM_WAIT_SQL = """
+SET NOCOUNT ON;
+DECLARE @tries integer = 0;
+WHILE @tries < 30
+AND   NOT EXISTS (SELECT 1/0 FROM sys.database_query_store_options AS dqso
+                  WHERE dqso.actual_state_desc = N'READ_WRITE')
+BEGIN
+    WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+"""
+
+QM_SCHEMA_SQL = QM_WAIT_SQL + """
+CREATE TABLE dbo.qm_t (id integer NOT NULL, v varchar(100) NOT NULL);
+INSERT dbo.qm_t (id, v)
+SELECT TOP (40000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), REPLICATE('x', 50)
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+EXECUTE (N'CREATE PROCEDURE dbo.qm_two_stmt AS BEGIN
+SELECT t.id, t.v FROM dbo.qm_t AS t ORDER BY t.v DESC, t.id;
+SELECT COUNT_BIG(*) AS qm_trivial FROM dbo.qm_t AS t;
+END;');
+EXECUTE (N'CREATE FUNCTION dbo.qm_tvf_fn (@n integer) RETURNS @r TABLE (id integer, v varchar(100)) AS BEGIN
+INSERT @r SELECT TOP (100) t.id, t.v FROM dbo.qm_t AS t WHERE t.id > @n ORDER BY t.v;
+RETURN;
+END;');
+EXECUTE (N'CREATE TRIGGER dbo.qm_trg_ins ON dbo.qm_t AFTER INSERT AS BEGIN
+SELECT COUNT_BIG(*) AS qm_trg_cnt FROM inserted AS i;
+END;');
+"""
+
+QM_RUNS_SQL = """
+SET NOCOUNT ON;
+EXECUTE dbo.qm_two_stmt;
+EXECUTE dbo.qm_two_stmt;
+EXECUTE dbo.qm_two_stmt;
+SELECT c = COUNT_BIG(*) FROM dbo.qm_tvf_fn(5);
+SELECT c = COUNT_BIG(*) FROM dbo.qm_tvf_fn(5);
+INSERT dbo.qm_t (id, v) VALUES (-1, 'trg');
+INSERT dbo.qm_t (id, v) VALUES (-2, 'trg');
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+QM_RO_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
+     QUERY_CAPTURE_MODE = ALL);
+""".format(db=QM_RO_DB)
+
+QM_RO_LOAD_SQL = QM_WAIT_SQL + """
+CREATE TABLE dbo.qm_ro (id integer NOT NULL);
+INSERT dbo.qm_ro (id) VALUES (1);
+EXECUTE (N'SELECT c = COUNT_BIG(*) FROM dbo.qm_ro AS r;');
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+# A 127 character name quotes to 129 characters, which the 128 character
+# variable the quoted name was kept in cut off. The files are named, because
+# the default file name would be too long for the path.
+QM_LONG_SQL = """
+SET NOCOUNT ON;
+DECLARE @path nvarchar(260) = CONVERT(nvarchar(260), SERVERPROPERTY('InstanceDefaultDataPath')),
+        @sql nvarchar(max);
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    SELECT @sql = N'ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}];';
+    EXECUTE (@sql);
+END;
+SELECT @sql = N'CREATE DATABASE [{db}] ON (NAME = qm_long_d, FILENAME = N''' + @path + N'qm_long.mdf'')'
+            + N' LOG ON (NAME = qm_long_l, FILENAME = N''' + @path + N'qm_long.ldf'');'
+            + N' ALTER DATABASE [{db}] SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);';
+EXECUTE (@sql);
+""".format(db=QM_LONG_DB)
+
+QM_LONG_LOAD_SQL = QM_WAIT_SQL + """
+CREATE TABLE dbo.qm_long (id integer NOT NULL);
+INSERT dbo.qm_long (id) VALUES (1);
+EXECUTE (N'SELECT c = COUNT_BIG(*) FROM dbo.qm_long AS l;');
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+QM_CLEANUP_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{a}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {a} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {a};
+END;
+IF DB_ID(N'{b}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {b} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {b};
+END;
+IF DB_ID(N'{c}') IS NOT NULL
+BEGIN
+    ALTER DATABASE [{c}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [{c}];
+END;
+""".format(a=QM_DB, b=QM_RO_DB, c=QM_LONG_DB)
+
+
+def misc_fix_tests(server, password, R):
+    """Smaller fixes found in review: the last grant and thread columns come
+    from their own statement, the read only reason is spelled out, the
+    @find_high_impact tie-break and Business label, no stray result sets, the
+    wildcard @procedure_name search, and a 127 character database name."""
+    G = "MiscFixes"
+    try:
+        _sqlcmd(server, password, QM_FIXTURE_SQL)
+        out, err = _sqlcmd(server, password, QM_SCHEMA_SQL, database=QM_DB, timeout=300)
+        errs = find_sql_errors(out + "\n" + err)
+        R.check(G, "fixture built", not errs, str(errs[:2]))
+        if errs:
+            return
+        out, err = _sqlcmd(server, password, QM_RUNS_SQL, database=QM_DB, timeout=300)
+        errs = find_sql_errors(out + "\n" + err)
+        R.check(G, "fixture queries ran", not errs, str(errs[:2]))
+        if errs:
+            return
+
+        # The sort statement's grant, with the cheaper count after it in the
+        # same procedure: the last grant was the count's, 0.
+        out, combined = run_qs(server, password,
+                               ", @expert_mode = 1, @procedure_name = 'qm_two_stmt'",
+                               database_name=QM_DB)
+        rows = []
+        for line in out.splitlines():
+            cols = line.split("\t")
+            if cols[0] == "resource_stats" and len(cols) > 5:
+                rows.append((cols[4].replace(",", ""), cols[5].replace(",", "")))
+        granted = [r for r in rows if r[0].isdigit() and int(r[0]) > 0]
+        R.check(G, "a statement with a grant is found (control for the check below)",
+                len(granted) >= 1, "resource_stats rows: %s" % rows)
+        R.check(G, "last_grant_mb is the statement's own, not the next statement's",
+                all(r[1].isdigit() and int(r[1]) > 0 for r in granted),
+                "total/last grant: %s" % granted)
+
+        # @find_high_impact: the tie-break maps the share columns that exist,
+        # a 'total ' sort order too, and the Business label handles a window
+        # that crosses midnight.
+        out, combined = run_qs(server, password,
+                               ", @find_high_impact = 1, @sort_order = 'total tempdb', "
+                               "@work_start = '22:00', @work_end = '06:00', @debug = 1",
+                               database_name=QM_DB)
+        R.check(G, "@find_high_impact breaks ties on the tempdb share for 'total tempdb'",
+                "o.tempdb_share DESC" in combined, "tie-break column not tempdb_share")
+        R.check(G, "@find_high_impact labels Business for a window that crosses midnight",
+                "@work_start > @work_end" in combined, "no wrapped-window test in the SQL")
+
+        # Only the hints switch, without expert mode: no resource stats set.
+        # The switch exists on SQL Server 2022 and later only.
+        vout, _ = _sqlcmd(server, password,
+                          "SET NOCOUNT ON; SELECT 'MAJOR:' + "
+                          "CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
+        vm = re.search(r"MAJOR:(\d+)", vout)
+        if vm and int(vm.group(1)) >= 16:
+            out, combined = run_qs(server, password,
+                                   ", @only_queries_with_hints = 1, "
+                                   "@procedure_name = 'qm_two_stmt'",
+                                   database_name=QM_DB)
+            R.check(G, "@only_queries_with_hints alone returns no resource stats set",
+                    completed(out) and "resource_stats" not in out
+                    and "#dm_exec_query_stats is empty" not in out,
+                    "resource stats output without expert mode")
+
+        # Wildcard @procedure_name: functions and triggers are found, and no
+        # match is a message, not an error that prints the dynamic SQL.
+        for pattern, label in (("qm[_]tvf%", "a function"), ("qm[_]trg%", "a trigger")):
+            out, combined = run_qs(server, password,
+                                   ", @procedure_name = '%s'" % pattern,
+                                   database_name=QM_DB)
+            R.check(G, "wildcard @procedure_name finds %s" % label,
+                    "No object_ids were found" not in combined and "runtime_stats" in out,
+                    "no rows for %s" % pattern)
+        out, combined = run_qs(server, password,
+                               ", @procedure_name = 'qm_nomatch%'",
+                               database_name=QM_DB)
+        R.check(G, "wildcard @procedure_name with no match says so",
+                "No object_ids were found" in combined, "message missing")
+        R.check(G, "wildcard @procedure_name with no match is not an error",
+                "Msg 50000" not in combined and "current dynamic sql" not in combined,
+                "raised an error and printed the dynamic SQL")
+
+        # A read only database shows why Query Store is read only.
+        _sqlcmd(server, password, QM_RO_SQL)
+        _sqlcmd(server, password, QM_RO_LOAD_SQL, database=QM_RO_DB)
+        out, err = _sqlcmd(server, password,
+                           "ALTER DATABASE %s SET READ_ONLY WITH ROLLBACK IMMEDIATE;" % QM_RO_DB)
+        R.check(G, "database set read only", not find_sql_errors(out + "\n" + err),
+                str(find_sql_errors(out + "\n" + err)[:2]))
+        out, combined = run_qs(server, password, ", @expert_mode = 1",
+                               database_name=QM_RO_DB)
+        R.check(G, "read only database: reason is spelled out",
+                "Database is read-only" in out and "WOAH" not in out,
+                "reason: %s" % [l for l in out.splitlines()
+                                if l.startswith("query_store_options")][:1])
+
+        # A 127 character database name.
+        out, err = _sqlcmd(server, password, QM_LONG_SQL)
+        errs = find_sql_errors(out + "\n" + err)
+        R.check(G, "127 character database created", not errs, str(errs[:2]))
+        if not errs:
+            _sqlcmd(server, password, QM_LONG_LOAD_SQL, database=QM_LONG_DB)
+            out, combined = run_qs(server, password, ", @expert_mode = 1",
+                                   database_name=QM_LONG_DB)
+            R.check(G, "a 127 character database name runs without a syntax error",
+                    completed(out) and not find_sql_errors(combined),
+                    str(find_sql_errors(combined)[:2]))
+    finally:
+        _sqlcmd(server, password, QM_CLEANUP_SQL)
+
+
 def end_date_tests(server, password, R):
     """Only @end_date given: the window is the seven days before it, with the
     offset it was given in. It used to start at the default start date, which
@@ -3844,9 +4083,10 @@ def main():
             id_list_tests(args.server, args.password, R)
             end_date_tests(args.server, args.password, R)
         last_values_tests(args.server, args.password, R)
+        misc_fix_tests(args.server, args.password, R)
         plan_parsing_tests(args.server, args.password, R)
     finally:
-        out, err = _sqlcmd(args.server, args.password, CLEANUP_SQL + RM_CLEANUP_SQL + LV_CLEANUP_SQL)
+        out, err = _sqlcmd(args.server, args.password, CLEANUP_SQL + RM_CLEANUP_SQL + LV_CLEANUP_SQL + QM_CLEANUP_SQL)
         R.check("Fixture", "scratch databases dropped",
                 not find_sql_errors(out + "\n" + err), "cleanup failed")
 
