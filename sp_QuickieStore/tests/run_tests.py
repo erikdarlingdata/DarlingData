@@ -901,6 +901,74 @@ def md_permission_tests(server, password, R):
                re.findall(r"Msg \d+, Level \d+[^\n]*", combined)[:2]))
 
 
+# A database whose name has a dot and an apostrophe. HAS_PERMS_BY_NAME reads a
+# bare name as a multi-part identifier, so the dot made every caller look like
+# it had no permission and the database was skipped. The apostrophe ended a
+# string literal in the plan collection query and stopped the whole run.
+MD_ODD_DB = "quickiestore_test.md_o'q"
+
+
+def md_odd_quoted():
+    return "[" + MD_ODD_DB.replace("]", "]]") + "]"
+
+
+def md_odd_cleanup(server, password):
+    _sqlcmd(server, password,
+            "SET NOCOUNT ON; IF DB_ID(N'%s') IS NOT NULL BEGIN "
+            "ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+            "DROP DATABASE %s; END;"
+            % (_esc(MD_ODD_DB), md_odd_quoted(), md_odd_quoted()))
+
+
+def md_odd_name_tests(server, password, R):
+    """A database named with a dot and an apostrophe is read, not skipped and
+    not a syntax error."""
+    quoted = md_odd_quoted()
+    out, err = _sqlcmd(server, password, MD_SETUP_SQL.format(db=quoted).replace(
+        "DB_ID(N'%s')" % quoted, "DB_ID(N'%s')" % _esc(MD_ODD_DB)))
+    errs = find_sql_errors(out + "\n" + err)
+    R.check("MultiDb", "%s created" % MD_ODD_DB, not errs, str(errs))
+    if errs:
+        return
+    use = "USE %s;\n" % quoted
+    out, err = _sqlcmd(server, password, use + MD_TABLE_SQL, timeout=600)
+    errs = find_sql_errors(out + "\n" + err)
+    missing = list(MD_MARKERS)
+    for _ in range(5):
+        if errs:
+            break
+        out, err = _sqlcmd(server, password, use + MD_QUERIES_SQL, timeout=600)
+        errs = find_sql_errors(out + "\n" + err)
+        out, _err = _sqlcmd(server, password, use + MD_PROBE_SQL)
+        found = {line.strip() for line in out.splitlines()}
+        missing = [m for m in MD_MARKERS if m not in found]
+        if not missing:
+            break
+        time.sleep(2)
+    R.check("MultiDb", "%s loaded and captured every marker query" % MD_ODD_DB,
+            not errs and not missing, "%s missing=%s" % (errs, missing))
+    if errs or missing:
+        return
+    out, err = _sqlcmd(
+        server, password,
+        "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+        "@include_databases = N'%s', @expert_mode = 1, @top = 50;"
+        % _esc(MD_ODD_DB))
+    combined = out + "\n" + err
+    runtime = sum(1 for line in out.splitlines()
+                  if line.startswith("runtime_stats"))
+    R.check("MultiDb",
+            "a database named with a dot and an apostrophe is not skipped",
+            "(No permission to read Query Store)" not in out and runtime >= 4,
+            "runtime_stats rows=%d %s"
+            % (runtime, re.findall(r"Msg \d+, Level \d+[^\n]*", combined)[:2]))
+    R.check("MultiDb",
+            "a database named with an apostrophe does not stop the run",
+            completed(out) and not find_sql_errors(combined),
+            "completed=%s %s" % (completed(out),
+                                 re.findall(r"Msg \d+, Level \d+[^\n]*", combined)[:2]))
+
+
 def multi_database_tests(server, password, R):
     """Two databases whose Query Store ids collide, read in one
     @get_all_databases run: expert mode has to return the compilation stats
@@ -938,6 +1006,36 @@ def multi_database_tests(server, password, R):
                 "when ids collide across databases",
                 compile_rows == runtime,
                 "runtime_stats=%d compilation_stats=%d" % (runtime, compile_rows))
+
+        # The query hash totals table is filled once per database. It must
+        # keep every database's rows, not only the last database's.
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+            "@include_databases = N'%s', @include_query_hash_totals = 1, "
+            "@top = 50;" % ",".join(MD_DBS))
+        combined = out + "\n" + err
+        runtime = sum(1 for line in out.splitlines()
+                      if line.startswith("runtime_stats"))
+        R.check("MultiDb",
+                "@include_query_hash_totals keeps the rows of every database",
+                completed(out) and not find_sql_errors(combined) and runtime >= 8,
+                "completed=%s runtime_stats rows=%d" % (completed(out), runtime))
+
+        # A list with only separators and spaces is no filter at all.
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+            "@include_databases = N' , ,', @expert_mode = 1, @top = 50;")
+        combined = out + "\n" + err
+        runtime = sum(1 for line in out.splitlines()
+                      if line.startswith("runtime_stats"))
+        R.check("MultiDb",
+                "a blank @include_databases reads every database",
+                completed(out) and not find_sql_errors(combined) and runtime >= 8,
+                "completed=%s runtime_stats rows=%d" % (completed(out), runtime))
+
+        md_odd_name_tests(server, password, R)
 
         # A listed database the caller cannot enter must be skipped and named,
         # not fail the whole run.
@@ -982,6 +1080,7 @@ def multi_database_tests(server, password, R):
         md_permission_cleanup(server, password)
         for db in MD_DBS + (MD_LOCKED_DB, MD_DENIED_DB):
             _sqlcmd(server, password, CLEANUP_SQL.replace(TEST_DB, db))
+        md_odd_cleanup(server, password)
 
 
 def id_list_tests(server, password, R):
@@ -3715,6 +3814,7 @@ def main():
             md_permission_cleanup(args.server, args.password)
             for db in MD_DBS + (MD_LOCKED_DB, MD_DENIED_DB):
                 _sqlcmd(args.server, args.password, CLEANUP_SQL.replace(TEST_DB, db))
+            md_odd_cleanup(args.server, args.password)
         for item in R.items:
             print("  [%s] %s: %s  (%s)" % ("PASS" if item["passed"] else "FAIL",
                                            item["group"], item["name"], item["detail"]))
