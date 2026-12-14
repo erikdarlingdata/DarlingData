@@ -111,5 +111,5 @@ EXECUTE dbo.sp_IndexCleanup
 - When using @get_all_databases, results for all databases are combined in a single result set
 - The index_count column on TABLE, DATABASE and SUMMARY rows counts only analyzed indexes. Clustered indexes, heaps, xml indexes and similar are not counted. The SUMMARY value is the sum of the DATABASE values.
 
-Copyright 2026 Darling Data, LLC  
+Copyright 2027 Darling Data, LLC  
 Released under MIT license

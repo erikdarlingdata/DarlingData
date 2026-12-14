@@ -13,7 +13,7 @@ GO
 
 Stored procedure to be used for logging performance information from dynamic SQL
 
-Copyright (c) 2025 Darling Data, LLC
+Copyright (c) 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"),

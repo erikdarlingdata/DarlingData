@@ -31,7 +31,7 @@ GO
 ██████╔╝╚██████╔╝██║███████╗██████╔╝███████╗██║  ██║
 ╚═════╝  ╚═════╝ ╚═╝╚══════╝╚═════╝ ╚══════╝╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -226,7 +226,7 @@ BEGIN
     RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 

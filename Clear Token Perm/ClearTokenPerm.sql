@@ -20,7 +20,7 @@ Install this procedure in the master database. This script creates it in whateve
 and the Agent job in ClearTokenPerm Agent Job.sql runs it in master.
 If you install it somewhere else, change @database_name in the job step to match.
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For support, head over to GitHub:

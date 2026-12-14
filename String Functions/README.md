@@ -100,5 +100,5 @@ The function builds its result with FOR XML, so the text it keeps must be valid 
 - String concatenation is implemented using XML PATH, making the functions independent of SQL Server version
 - The _cte variants don't require an external Numbers table, but may be less efficient for very large strings
 
-Copyright 2026 Darling Data, LLC  
+Copyright 2027 Darling Data, LLC  
 Released under MIT license
