@@ -41,7 +41,7 @@ EXECUTE dbo.sp_IndexCleanup
     @database_name = 'StackOverflow2013',
     @min_reads = 1000,    /* Only analyze indexes with at least 1000 reads */
     @min_writes = 500,    /* Only analyze indexes with at least 500 writes */
-    @min_size_gb = 0.01,  /* Only analyze indexes at least 10MB in size */
+    @min_size_gb = 0.01,  /* Only analyze tables at least 10MB in size */
     @min_rows = 10000,    /* Only analyze tables with at least 10,000 rows */
     @debug = 0;
 

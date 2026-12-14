@@ -483,6 +483,58 @@ def make_cases():
                "COLLATE Polish_CI_AS));"),
         checks=[mismatch(2)]))
 
+    # ---- xml columns: captured as xml, compared as text and byte length
+    xml_original = ("SELECT x = CONVERT(xml, N'<a>1</a>') UNION ALL "
+                    "SELECT CONVERT(xml, N'<b>x</b>')")
+    cases.append(Case(
+        "xml columns: equal values match, different values do not",
+        [(1, "original", xml_original),
+         (2, "same, other order",
+          "SELECT x = CONVERT(xml, N'<b>x</b>') UNION ALL "
+          "SELECT CONVERT(xml, N'<a>1</a>')"),
+         (3, "different value",
+          "SELECT x = CONVERT(xml, N'<b>y</b>') UNION ALL "
+          "SELECT CONVERT(xml, N'<a>1</a>')"),
+         (4, "trailing space in a text node",
+          "SELECT x = CONVERT(xml, N'<b>x </b>') UNION ALL "
+          "SELECT CONVERT(xml, N'<a>1</a>')")],
+        checks=[control_is("yes"), matches(2), mismatch(3), mismatch(4)]))
+
+    cases.append(Case(
+        "xml columns with @result_columns",
+        [(1, "original", xml_original),
+         (2, "same", xml_original),
+         (3, "different value", "SELECT x = CONVERT(xml, N'<a>2</a>')")],
+        params="@result_columns = N'x xml NULL'",
+        checks=[matches(2), mismatch(3)]))
+
+    # ---- char and varchar in a different code page (a harmless collation
+    # difference is not reported)
+    cases.append(Case(
+        "varchar in a different code page is reported, a different collation in the same code page is not",
+        [(1, "original", "SELECT s = p.s COLLATE Latin1_General_CI_AS FROM dbo.cqv_pol_cp AS p"),
+         (2, "polish", "SELECT s = p.s FROM dbo.cqv_pol_cp AS p"),
+         (3, "same code page", "SELECT s = p.s COLLATE Latin1_General_CS_AS FROM dbo.cqv_pol_cp AS p")],
+        setup=("CREATE TABLE dbo.cqv_pol_cp (s varchar(20) COLLATE Polish_CI_AS NOT NULL);\n"
+               "INSERT dbo.cqv_pol_cp VALUES (CONVERT(varchar(20), NCHAR(321) + N'od' + NCHAR(378) "
+               "COLLATE Polish_CI_AS));"),
+        checks=[("variant 2 reports the code pages and is not a match",
+                 lambda rows: (by_id(rows)[2]["types_match"] == "NO"
+                               and by_id(rows)[2]["results_match"] != "yes"
+                               and "code page 1252" in by_id(rows)[2]["type_differences"]
+                               and "1250" in by_id(rows)[2]["type_differences"],
+                               str(by_id(rows)[2]))),
+                matches(3)]))
+
+    # ---- sql_variant values with different base types
+    cases.append(Case(
+        "sql_variant: the same number in another base type is not a match",
+        [(1, "original", "SELECT v = CONVERT(sql_variant, CONVERT(integer, 1))"),
+         (2, "same", "SELECT v = CONVERT(sql_variant, CONVERT(integer, 1))"),
+         (3, "smallmoney", "SELECT v = CONVERT(sql_variant, CONVERT(smallmoney, 1))"),
+         (4, "decimal(10,2)", "SELECT v = CONVERT(sql_variant, CONVERT(decimal(10, 2), 1))")],
+        checks=[matches(2), mismatch(3), mismatch(4)]))
+
     cases.append(Case(
         "ANSI_PADDING OFF in the caller's session still runs, and compares trailing spaces",
         [(1, "original", "SELECT s = CONVERT(varchar(10), 'ab  ')"),
