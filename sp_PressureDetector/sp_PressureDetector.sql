@@ -237,6 +237,13 @@ END;
         @skip_perfmon = ISNULL(@skip_perfmon, 0),
         @sample_seconds = ISNULL(@sample_seconds, 0),
         @log_to_table = ISNULL(@log_to_table, 0),
+        /* A negative retention is read as its absolute value, so the cleanup still runs */
+        @log_retention_days =
+            CASE
+                WHEN @log_retention_days < 0
+                THEN ABS(@log_retention_days)
+                ELSE @log_retention_days
+            END,
         @troubleshoot_blocking = ISNULL(@troubleshoot_blocking, 0),
         @help = ISNULL(@help, 0),
         @debug = ISNULL(@debug, 0);
@@ -1699,20 +1706,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             decimal(38,2),
                             (w2.hours_wait_time - w.hours_wait_time) / 1000.
                         ),
+                    /*
+                    NULL when no wait started during the sample: the wait
+                    time of a wait that started earlier and ended inside the
+                    window has no count delta to average over.
+                    */
                     avg_ms_per_wait =
                         CONVERT
                         (
                             decimal(38,1),
-                            ISNULL
-                            (
-                                (w2.hours_wait_time - w.hours_wait_time) /
-                                    NULLIF
-                                    (
-                                        1. * (w2.waiting_tasks_count_n - w.waiting_tasks_count_n),
-                                        0.
-                                    ),
-                                0.
-                            )
+                            (w2.hours_wait_time - w.hours_wait_time) /
+                                NULLIF
+                                (
+                                    1. * (w2.waiting_tasks_count_n - w.waiting_tasks_count_n),
+                                    0.
+                                )
                         ),
                     /*
                     max_wait_time_ms is a cumulative high-water mark, not
@@ -1773,7 +1781,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 JOIN @waits AS w2
                   ON  w.wait_type = w2.wait_type
                   AND w.sample_time < w2.sample_time
-                  AND (w2.waiting_tasks_count_n - w.waiting_tasks_count_n) > 0
+                  /*
+                  The count goes up when a wait starts and the wait time
+                  goes up when it ends, so a long wait that ends inside the
+                  sample moves only the time. Keep a wait type when either moved.
+                  */
+                  AND
+                  (
+                       (w2.waiting_tasks_count_n - w.waiting_tasks_count_n) > 0
+                    OR (w2.wait_time_ms - w.wait_time_ms) > 0
+                  )
                 ORDER BY
                     wait_time_seconds DESC
                 OPTION(MAXDOP 1, RECOMPILE);
@@ -2060,12 +2077,23 @@ OPTION(MAXDOP 1, RECOMPILE);',
           ON  vfs.file_id = f.file_id
           AND vfs.database_id = f.database_id'
         END +
-        N'
+        /*
+        In sample mode every file is kept in both samples: a file whose
+        first I/O happens inside the sample has no row in the first one
+        and would drop out of the join. The final select filters on the
+        change in I/O.
+        */
+        CASE
+            WHEN @sample_seconds > 0
+            THEN N''
+            ELSE N'
         WHERE
         (
              vfs.num_of_reads  > 0
           OR vfs.num_of_writes > 0
-        )
+        )'
+        END +
+        N'
         OPTION(MAXDOP 1, RECOMPILE);'
         );
 
@@ -4899,9 +4927,15 @@ OPTION(MAXDOP 1, RECOMPILE);',
         /*
         Find lead blockers: sessions that are blocking others
         but not blocked themselves (includes idle sessions with open transactions).
-        A parallel query whose main thread (blocked = 0) waits on its workers,
-        while a worker waits on another session, is blocked, so it is checked
-        against the edge list rather than its own sysprocesses rows.
+        A session is blocked when the edge list has it as a blocked session.
+        Its own sysprocesses blocked value is not tested: it is 0 for a plain
+        head, but negative for a head waiting on an orphaned distributed
+        transaction, deferred recovery or an unknown latch owner, and equal to
+        its own session id on some latch waits, and none of those have an edge.
+        Likewise a parallel query whose main thread (blocked = 0) waits on its
+        workers, while a worker waits on another session, is blocked, and only
+        the edge list shows it. The head's own blocked value is kept as its
+        blocking_session_id so the output shows why it waits.
         */
         INSERT
             @lead_blockers
@@ -4920,8 +4954,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     CONVERT(nvarchar(20), sp.spid) + N' lead blocker'
                 )
         FROM sys.sysprocesses AS sp
-        WHERE sp.blocked = 0
-        AND   EXISTS
+        WHERE EXISTS
               (
                   SELECT
                       1/0
