@@ -4462,9 +4462,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         A RESTORING database that is a log shipping secondary, a mirroring
         partner, or an availability group member is restoring on purpose,
         so it gets no row. A RESTORING database that is none of those
-        (someone forgot WITH RECOVERY) still does. The msdb read is built
-        as dynamic SQL and left out on Managed Instance, which does not do
-        log shipping.
+        (someone forgot WITH RECOVERY) still does. The whole exclusion is
+        built as dynamic SQL and left out on Azure SQL DB. The msdb read is
+        also left out on Managed Instance, which does not do log shipping,
+        and when the caller cannot read that table: only sysadmin can by
+        default, and a denied read would fail the whole run.
         */
         IF @filter_database_id IS NULL
         BEGIN
@@ -4491,7 +4493,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N'', not ONLINE, so none of its checks ran.''
             FROM sys.databases AS d
             WHERE d.database_id > 4 /* Skip system databases */
-            AND   d.state <> 0 /* Not online */
+            AND   d.state <> 0 /* Not online */' +
+                CASE
+                    WHEN @azure_sql_db = 0
+                    THEN N'
             AND   NOT
             (
                 d.state = 1 /* RESTORING */
@@ -4507,7 +4512,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                            AND   dm.mirroring_guid IS NOT NULL
                        )' +
                 CASE
-                    WHEN @azure_managed_instance = 0
+                    WHEN  @azure_sql_db = 0
+                    AND   @azure_managed_instance = 0
+                    AND   HAS_PERMS_BY_NAME(N'msdb.dbo.log_shipping_secondary_databases', N'OBJECT', N'SELECT') = 1
                     THEN N'
                     OR EXISTS
                        (
@@ -4519,7 +4526,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     ELSE N''
                 END + N'
                 )
-            );';
+            )'
+                    ELSE N''
+                END + N';';
 
             IF @debug = 1
             BEGIN

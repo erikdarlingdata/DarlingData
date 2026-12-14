@@ -237,7 +237,8 @@ Two of them cover databases:
   The details give the state or the error. A database that is restoring on purpose
   gets no row: a log shipping secondary, a database mirroring partner, or an
   availability group database. A database stuck in RESTORING that is none of those
-  still gets the row.
+  still gets the row. A caller who cannot read msdb's log shipping table still sees
+  log shipping secondaries.
 - **9993, Database Check Failed**: one per-database check raised an error for that
   database. The details give the error. The rest of that database's checks still run.
 
