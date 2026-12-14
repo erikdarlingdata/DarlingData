@@ -586,6 +586,20 @@ def inaccessible_database_tests(server, password, R):
         errs = find_sql_errors(out) + find_sql_errors(err)
         R.check(grp, "whole-instance run with an OFFLINE database present does not crash",
                 not errs, str(errs))
+
+        # The skipped database must be reported, not dropped without a word: a
+        # skipped check must never be mistaken for a clean result.
+        rows = parse_result_rows(out)
+        skipped = find_db_finding(rows, "Database Not Checked", db)
+        R.check(grp, "OFFLINE database gets a 'Database Not Checked' row",
+                skipped is not None,
+                "no 9994 row for %s" % db)
+        R.check(grp, "'Database Not Checked' row is check 9994 in the Errors category and names the state",
+                skipped is not None
+                and skipped[0] == "9994"
+                and skipped[3] == "Errors"
+                and "OFFLINE" in skipped[7],
+                str(skipped))
     finally:
         _sqlcmd(server, password, drop_sql)
         R.check(grp, "cleanup: scratch database dropped",
