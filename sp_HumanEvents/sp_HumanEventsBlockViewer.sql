@@ -94,8 +94,8 @@ SET XACT_ABORT OFF;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 SELECT
-    @version = '5.12',
-    @version_date = '20261201';
+    @version = '6.0',
+    @version_date = '20270101';
 
 IF @help = 1
 BEGIN
@@ -997,9 +997,9 @@ BEGIN
                 1/0
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
-              ON c.object_id = t.object_id
+              ON t.object_id = c.object_id
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
-              ON t.schema_id = s.schema_id
+              ON s.schema_id = t.schema_id
             WHERE t.name = @table_name + N''_BlockedProcessReport''
             AND   s.name = @schema_name
             AND   c.name = N''event_time_utc''
@@ -4915,6 +4915,8 @@ BEGIN
 
     INSERT
         #lead_object_names
+    WITH
+        (TABLOCK)
     (
         query_text_pre
     )

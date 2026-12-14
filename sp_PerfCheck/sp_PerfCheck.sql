@@ -83,8 +83,8 @@ BEGIN
         Set version information
         */
     SELECT
-        @version = N'2.12',
-        @version_date = N'20261201';
+        @version = N'3.0',
+        @version_date = N'20270101';
 
     /*
     Help section, for help.

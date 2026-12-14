@@ -78,8 +78,8 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET LANGUAGE us_english;
 
 SELECT
-    @version = '6.12',
-    @version_date = '20261201';
+    @version = '7.0',
+    @version_date = '20270101';
 
 
 IF @help = 1
@@ -143,7 +143,7 @@ BEGIN
                 WHEN N'@log_database_name' THEN N'any valid database name'
                 WHEN N'@log_schema_name' THEN N'any valid schema name'
                 WHEN N'@log_table_name_prefix' THEN N'any valid identifier, 112 characters or fewer'
-                WHEN N'@log_retention_days' THEN N'a positive integer, or 0 to keep logs indefinitely'
+                WHEN N'@log_retention_days' THEN N'a positive integer, or 0 to keep logs indefinitely; a negative number counts as its positive value'
                 WHEN N'@help' THEN N'0 or 1'
                 WHEN N'@troubleshoot_blocking' THEN N'0 or 1'
                 WHEN N'@debug' THEN N'0 or 1'

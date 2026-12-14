@@ -19,6 +19,7 @@ The DarlingData.sql file includes all of the following stored procedures:
 
 | Procedure | Description | Source |
 |-----------|-------------|--------|
+| [sp_CompareQueryVariants](../sp_CompareQueryVariants) | Compares rewrites of a query for the same results and for speed | [Link](../sp_CompareQueryVariants) |
 | [sp_HealthParser](../sp_HealthParser) | Analyzes the system health extended event for performance information | [Link](../sp_HealthParser) |
 | [sp_HumanEvents](../sp_HumanEvents) | Makes extended events easy to use for common scenarios | [Link](../sp_HumanEvents) |
 | [sp_HumanEventsBlockViewer](../sp_HumanEvents) | Analyzes blocked process reports | [Link](../sp_HumanEvents) |

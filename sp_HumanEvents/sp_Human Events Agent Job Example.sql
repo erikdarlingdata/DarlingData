@@ -48,7 +48,7 @@ IF NOT EXISTS
     AND   category_class = 1
 )
 BEGIN
-    EXEC @ReturnCode = msdb.dbo.sp_add_category
+    EXECUTE @ReturnCode = msdb.dbo.sp_add_category
         @class = N'JOB',
         @type = N'LOCAL',
         @name = N'Data Collector';
@@ -57,7 +57,7 @@ BEGIN
     GOTO QuitWithRollback;
 END;
 
-EXEC @ReturnCode = msdb.dbo.sp_add_job @job_name = N'sp_HumanEvents Logging',
+EXECUTE @ReturnCode = msdb.dbo.sp_add_job @job_name = N'sp_HumanEvents Logging',
         @enabled = 1,
         @notify_level_eventlog = 0,
         @notify_level_email = 0,
@@ -72,7 +72,7 @@ EXEC @ReturnCode = msdb.dbo.sp_add_job @job_name = N'sp_HumanEvents Logging',
 IF (@@ERROR <> 0 OR @ReturnCode <> 0)
     GOTO QuitWithRollback;
 
-EXEC @ReturnCode = msdb.dbo.sp_add_jobstep @job_id = @jobId, @step_name = N'Log sp_HumanEvents To Tables',
+EXECUTE @ReturnCode = msdb.dbo.sp_add_jobstep @job_id = @jobId, @step_name = N'Log sp_HumanEvents To Tables',
         @step_id = 1,
         @cmdexec_success_code = 0,
         @on_success_action = 1,
@@ -82,14 +82,14 @@ EXEC @ReturnCode = msdb.dbo.sp_add_jobstep @job_id = @jobId, @step_name = N'Log 
         @retry_attempts = 0,
         @retry_interval = 0,
         @os_run_priority = 0, @subsystem = N'TSQL',                   /* R E P L A C E - T H E S E - P L E A S E*/
-        @command = N'EXEC sp_HumanEvents @output_database_name = N''YourDatabase'', @output_schema_name = N''dbo'';',
+        @command = N'EXECUTE sp_HumanEvents @output_database_name = N''YourDatabase'', @output_schema_name = N''dbo'';',
         @database_name = N'master',
         @flags = 4;
 
 IF (@@ERROR <> 0 OR @ReturnCode <> 0)
     GOTO QuitWithRollback;
 
-EXEC @ReturnCode = msdb.dbo.sp_update_job
+EXECUTE @ReturnCode = msdb.dbo.sp_update_job
     @job_id = @jobId,
     @start_step_id = 1;
 
@@ -104,7 +104,7 @@ one starts the job when SQL Server Agent starts, the other tries every minute.
 Agent does not start a job that is still running, so the minute schedule only
 does anything after the job has stopped.
 */
-EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id = @jobId, @name = N'sp_HumanEvents: Start When Agent Starts',
+EXECUTE @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id = @jobId, @name = N'sp_HumanEvents: Start When Agent Starts',
         @enabled = 1,
         @freq_type = 64,
         @freq_interval = 0,
@@ -121,7 +121,7 @@ EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id = @jobId, @name = N'sp_Hu
 IF (@@ERROR <> 0 OR @ReturnCode <> 0)
     GOTO QuitWithRollback;
 
-EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id = @jobId, @name = N'sp_HumanEvents: Check In Every Minute',
+EXECUTE @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id = @jobId, @name = N'sp_HumanEvents: Check In Every Minute',
         @enabled = 1,
         @freq_type = 4,
         @freq_interval = 1,
@@ -138,7 +138,7 @@ EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id = @jobId, @name = N'sp_Hu
 IF (@@ERROR <> 0 OR @ReturnCode <> 0)
     GOTO QuitWithRollback;
 
-EXEC @ReturnCode = msdb.dbo.sp_add_jobserver
+EXECUTE @ReturnCode = msdb.dbo.sp_add_jobserver
     @job_id = @jobId,
     @server_name = N'(local)';
 

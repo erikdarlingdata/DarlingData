@@ -92,8 +92,8 @@ BEGIN TRY
 
 /*Version*/
 SELECT
-    @version = '1.12',
-    @version_date = '20261201';
+    @version = '2.0',
+    @version_date = '20270101';
 
 /*Help*/
 IF @help = 1
@@ -1725,7 +1725,7 @@ BEGIN
     (
         N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
           (//StmtSimple[QueryPlan])[1]/StatementSetOptions'
-    ) AS o(n);
+    ) AS o (n);
 
     /*
     No StmtSimple node means this isn't a ShowPlanXML document we can build a
@@ -1746,6 +1746,8 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
     BEGIN
         INSERT
             #reproduction_warnings
+        WITH
+            (TABLOCK)
         (
             plan_id,
             warning_type,
@@ -1800,6 +1802,8 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
     BEGIN
         INSERT
             #reproduction_warnings
+        WITH
+            (TABLOCK)
         (
             plan_id,
             warning_type,

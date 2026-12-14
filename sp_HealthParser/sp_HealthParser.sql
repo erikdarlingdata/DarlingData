@@ -80,8 +80,8 @@ BEGIN
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
     SELECT
-        @version = '3.12',
-        @version_date = '20261201';
+        @version = '4.0',
+        @version_date = '20270101';
 
     IF @help = 1
     BEGIN
@@ -512,7 +512,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     SELECT
         @start_date_debug = @start_date,
         @end_date_debug = @end_date,
-        @fallback_date_utc = CONVERT(datetime2(7), SWITCHOFFSET(@start_date, '+00:00'));
+        @fallback_date_utc =
+            CONVERT
+            (
+                datetime2(7),
+                SWITCHOFFSET
+                (
+                    @start_date,
+                    '+00:00'
+                )
+            );
 
     IF @timestamp_utc_mode = 0
     BEGIN
