@@ -115,7 +115,7 @@ BEGIN
                     WHEN N'@skip_waits' THEN N'skip the wait stats section'
                     WHEN N'@use_ring_buffer' THEN N'use ring_buffer target instead of file target for faster collection'
                     WHEN N'@pending_task_threshold' THEN N'minimum number of pending tasks to display'
-                    WHEN N'@log_to_table' THEN N'enable logging to permanent tables instead of returning results'
+                    WHEN N'@log_to_table' THEN N'enable logging to permanent tables instead of returning results; each logging table keeps the UTC time of every event in event_time_utc, and each run logs only events newer than the newest one stored there, so a daylight saving change cannot lose or repeat events'
                     WHEN N'@log_database_name' THEN N'database to store logging tables'
                     WHEN N'@log_schema_name' THEN N'schema to store logging tables'
                     WHEN N'@log_table_name_prefix' THEN N'prefix for all logging tables'
@@ -298,8 +298,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @create_sql nvarchar(max) = N'',
         @insert_sql nvarchar(max) = N'',
         @log_database_schema nvarchar(1024),
-        @max_event_time datetime2(7),
-        @fallback_date datetime2(7),
+        @max_event_time_utc datetime2(7),
+        @fallback_date_utc datetime2(7),
         @dsql nvarchar(max) = N'',
         @mdsql_template nvarchar(max) = N'',
         @mdsql_execute nvarchar(max) = N'',
@@ -452,40 +452,67 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         site, and they cannot share a placeholder.
         */
         /*
-        @fallback_date covers the first logging run against empty
+        @fallback_date_utc covers the first logging run against empty
         tables. It used to be UTC now minus one day, which ignored
         @start_date and was compared with event_time columns stored in
         server local time, so a first run west of UTC logged only the
         last 19 hours or so. It is now the start of the requested
-        window, in server local time (set below).
+        window (set below).
+
+        The high-water mark is kept in UTC. Event times are shown in
+        server local time, converted with the offset in force when the
+        procedure runs, so a daylight saving change moved the stored
+        local maximum an hour away from the events it was compared
+        with: an hour of events was never logged after the clocks went
+        back, and an hour was logged twice after they went forward.
+        event_time_utc holds the raw UTC time, and the comparison uses it.
+
+        Rows logged before event_time_utc existed have no value in it.
+        For a table with no UTC value yet, the local maximum is
+        converted back with the current offset, which is exactly what
+        the old comparison did, so the first run after an upgrade
+        neither reloads nor skips history. From then on the rows carry
+        a UTC value.
         */
         @mdsql_template = N'
     IF OBJECT_ID(''{table_check_literal}'', ''U'') IS NOT NULL
     BEGIN
         SELECT
-            @max_event_time =
+            @max_event_time_utc = MAX(l.event_time_utc)
+        FROM {table_check} AS l;
+
+        IF @max_event_time_utc IS NULL
+        BEGIN
+            SELECT
+                @max_event_time_utc =
+                    DATEADD
+                    (
+                        MINUTE,
+                        0 - DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                        MAX(l.{date_column})
+                    )
+            FROM {table_check} AS l;
+        END;
+
+        SELECT
+            @max_event_time_utc =
                 ISNULL
                 (
-                    MAX({date_column}),
-                    @fallback_date
-                )
-        FROM {table_check};
+                    @max_event_time_utc,
+                    @fallback_date_utc
+                );
     END;
 ';
 
     SELECT
         @start_date_debug = @start_date,
         @end_date_debug = @end_date,
-        @fallback_date =
-            CONVERT
-            (
-                datetime2(7),
-                SWITCHOFFSET
-                (
-                    @start_date,
-                    DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
-                )
-            );
+        @fallback_date_utc = CONVERT(datetime2(7), SWITCHOFFSET(@start_date, '+00:00'));
 
     IF @timestamp_utc_mode = 0
     BEGIN
@@ -784,6 +811,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     wait_type nvarchar(60) NULL,
                     duration_ms nvarchar(30) NULL,
                     signal_duration_ms nvarchar(30) NULL,
@@ -822,6 +850,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time_rounded datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     wait_type nvarchar(60) NULL,
                     waits nvarchar(30) NULL,
                     average_wait_time_ms nvarchar(30) NULL,
@@ -858,6 +887,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time_rounded datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     wait_type nvarchar(60) NULL,
                     average_wait_time_ms nvarchar(30) NULL,
                     max_wait_time_ms nvarchar(30) NULL,
@@ -893,6 +923,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     state nvarchar(256) NULL,
                     ioLatchTimeouts bigint NULL,
                     intervalLongIos bigint NULL,
@@ -931,6 +962,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     state nvarchar(256) NULL,
                     maxWorkers bigint NULL,
                     workersCreated bigint NULL,
@@ -1005,6 +1037,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     lastNotification nvarchar(128) NULL,
                     outOfMemoryExceptions bigint NULL,
                     isAnyPoolOutOfMemory bit NULL,
@@ -1067,6 +1100,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     broker_id bigint NULL,
                     pool_metadata_id bigint NULL,
                     delta_time bigint NULL,
@@ -1111,6 +1145,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     node_id bigint NULL,
                     memory_node_id bigint NULL,
                     memory_utilization_pct bigint NULL,
@@ -1170,6 +1205,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     state nvarchar(256) NULL,
                     spinlockBackoffs bigint NULL,
                     sickSpinlockType nvarchar(256) NULL,
@@ -1242,6 +1278,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     sql_cpu_utilization integer NULL,
                     other_process_cpu integer NULL,
                     system_idle integer NULL,
@@ -1280,6 +1317,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     error_number integer NULL,
                     severity integer NULL,
                     state integer NULL,
@@ -1318,6 +1356,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     currentdbname nvarchar(128) NULL,
                     activity varchar(8) NULL,
                     spid integer NULL,
@@ -1385,6 +1424,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_date datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     is_victim integer NULL,
                     database_name sysname NULL,
                     current_database_name sysname NULL,
@@ -1420,6 +1460,49 @@ AND   ca.utc_timestamp < @end_date';
             @log_schema_name,
             @log_table_name_prefix,
             @debug;
+
+        /*
+        Tables created by older versions do not have event_time_utc,
+        the UTC event time the high-water mark is compared in. Add it
+        before the first use. Rows already in the table keep NULL.
+        */
+        SET @check_sql = N'';
+
+        SELECT
+            @check_sql +=
+                N'
+            ALTER TABLE ' + v.table_name + N'
+            ADD event_time_utc datetime2(7) NULL;'
+        FROM
+        (
+            VALUES
+                (@log_table_significant_waits),
+                (@log_table_waits_by_count),
+                (@log_table_waits_by_duration),
+                (@log_table_io_issues),
+                (@log_table_cpu_tasks),
+                (@log_table_memory_conditions),
+                (@log_table_memory_broker),
+                (@log_table_memory_node_oom),
+                (@log_table_system_health),
+                (@log_table_scheduler_issues),
+                (@log_table_severe_errors),
+                (@log_table_blocking),
+                (@log_table_deadlocks)
+        ) AS v (table_name)
+        WHERE OBJECT_ID(v.table_name, N'U') IS NOT NULL
+        AND   COL_LENGTH(v.table_name, N'event_time_utc') IS NULL;
+
+        IF @check_sql <> N''
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                PRINT @check_sql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @check_sql;
+        END;
 
         /* Handle log retention if specified */
         IF @log_to_table = 1 AND @log_retention_days > 0
@@ -1640,6 +1723,7 @@ AND   ca.utc_timestamp < @end_date';
         #blocking_xml
     (
         event_time datetime2 NOT NULL,
+        event_time_utc datetime2 NOT NULL,
         human_events_xml xml NOT NULL
     );
 
@@ -2299,6 +2383,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     w.x.value('@timestamp', 'datetime2')
                 ),
+            event_time_utc = w.x.value('@timestamp', 'datetime2'),
             wait_type = w.x.value('(data[@name="wait_type"]/text/text())[1]', 'nvarchar(60)'),
             duration_ms = CONVERT(bigint, w.x.value('(data[@name="duration"]/value/text())[1]', 'bigint')),
             signal_duration_ms = CONVERT(bigint, w.x.value('(data[@name="signal_duration"]/value/text())[1]', 'bigint')),
@@ -2399,6 +2484,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 wq.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'wq.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 wq.wait_type,
                 duration_ms =
                     REPLACE
@@ -2473,13 +2563,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE wq.event_time > @max_event_time';
+            WHERE wq.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -2497,6 +2587,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_significant_waits + N'
             (
                 event_time,
+                event_time_utc,
                 wait_type,
                 duration_ms,
                 signal_duration_ms,
@@ -2513,8 +2604,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -2684,6 +2775,22 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 t.event_time_rounded,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'
+                DATEADD
+                (
+                    MINUTE,
+                    0 - DATEDIFF
+                        (
+                            MINUTE,
+                            GETUTCDATE(),
+                            SYSDATETIME()
+                        ),
+                    t.event_time_rounded
+                ),'
+                        ELSE N''
+                    END + N'
                 t.wait_type,
                 waits =
                     REPLACE
@@ -2763,13 +2870,23 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE t.event_time_rounded > @max_event_time';
+            WHERE DATEADD
+                  (
+                      MINUTE,
+                      0 - DATEDIFF
+                          (
+                              MINUTE,
+                              GETUTCDATE(),
+                              SYSDATETIME()
+                          ),
+                      t.event_time_rounded
+                  ) > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -2788,6 +2905,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_waits_by_count + N'
             (
                 event_time_rounded,
+                event_time_utc,
                 wait_type,
                 waits,
                 average_wait_time_ms,
@@ -2802,8 +2920,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -2971,6 +3089,22 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 t.event_time_rounded,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'
+                DATEADD
+                (
+                    MINUTE,
+                    0 - DATEDIFF
+                        (
+                            MINUTE,
+                            GETUTCDATE(),
+                            SYSDATETIME()
+                        ),
+                    t.event_time_rounded
+                ),'
+                        ELSE N''
+                    END + N'
                 t.wait_type,
                 average_wait_time_ms =
                     REPLACE
@@ -3034,13 +3168,23 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE t.event_time_rounded > @max_event_time';
+            WHERE DATEADD
+                  (
+                      MINUTE,
+                      0 - DATEDIFF
+                          (
+                              MINUTE,
+                              GETUTCDATE(),
+                              SYSDATETIME()
+                          ),
+                      t.event_time_rounded
+                  ) > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3059,6 +3203,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_waits_by_duration + N'
             (
                 event_time_rounded,
+                event_time_utc,
                 wait_type,
                 average_wait_time_ms,
                 max_wait_time_ms
@@ -3072,8 +3217,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -3111,6 +3256,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
             ioLatchTimeouts = wi.sp_server_diagnostics_component_result.value('(/event/data/value/ioSubsystem/@ioLatchTimeouts)[1]', 'bigint'),
             intervalLongIos = wi.sp_server_diagnostics_component_result.value('(/event/data/value/ioSubsystem/@intervalLongIos)[1]', 'bigint'),
@@ -3143,6 +3289,7 @@ AND   ca.utc_timestamp < @end_date';
         SELECT
             finding = 'potential io issues',
             i.event_time,
+            event_time_utc = MIN(i.event_time_utc),
             i.state,
             i.ioLatchTimeouts,
             i.intervalLongIos,
@@ -3205,6 +3352,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 i.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'i.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 i.state,
                 i.ioLatchTimeouts,
                 i.intervalLongIos,
@@ -3257,13 +3409,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE i.event_time > @max_event_time';
+            WHERE i.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3281,6 +3433,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_io_issues + N'
             (
                 event_time,
+                event_time_utc,
                 state,
                 ioLatchTimeouts,
                 intervalLongIos,
@@ -3297,8 +3450,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -3336,6 +3489,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             name = wi.sp_server_diagnostics_component_result.value('(/event/@name)[1]', 'nvarchar(256)'),
             component = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="component"]/text/text())[1]', 'nvarchar(256)'),
             state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
@@ -3537,6 +3691,11 @@ AND   ca.utc_timestamp < @end_date';
                         END +
                   N'
                     sd.event_time,
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N'sd.event_time_utc,'
+                            ELSE N''
+                        END + N'
                     sd.state,
                     sd.maxWorkers,
                     sd.workersCreated,
@@ -3580,13 +3739,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE sd.event_time > @max_event_time';
+            WHERE sd.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3604,6 +3763,7 @@ AND   ca.utc_timestamp < @end_date';
                     ' + @log_table_cpu_tasks + N'
                 (
                     event_time,
+                    event_time_utc,
                     state,
                     maxWorkers,
                     workersCreated,
@@ -3626,8 +3786,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -3665,6 +3825,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     s.sp_server_diagnostics_component_result.value('(//@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = s.sp_server_diagnostics_component_result.value('(//@timestamp)[1]', 'datetime2'),
             lastNotification = r.c.value('@lastNotification', 'varchar(128)'),
             outOfMemoryExceptions = r.c.value('@outOfMemoryExceptions', 'bigint'),
             isAnyPoolOutOfMemory = r.c.value('@isAnyPoolOutOfMemory', 'bit'),
@@ -3838,6 +3999,11 @@ AND   ca.utc_timestamp < @end_date';
                         ELSE N'finding = ''memory conditions'','
                     END +
               N'm.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'm.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 m.lastNotification,
                 m.outOfMemoryExceptions,
                 m.isAnyPoolOutOfMemory,
@@ -3899,13 +4065,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE m.event_time > @max_event_time';
+            WHERE m.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3923,6 +4089,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_memory_conditions + N'
             (
                 event_time,
+                event_time_utc,
                 lastNotification,
                 outOfMemoryExceptions,
                 isAnyPoolOutOfMemory,
@@ -3964,8 +4131,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -4003,6 +4170,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     w.x.value('@timestamp', 'datetime2')
                 ),
+            event_time_utc = w.x.value('@timestamp', 'datetime2'),
             broker_id = w.x.value('(data[@name="id"]/value)[1]', 'bigint'),
             pool_metadata_id = w.x.value('(data[@name="pool_metadata_id"]/value)[1]', 'bigint'),
             delta_time = w.x.value('(data[@name="delta_time"]/value)[1]', 'bigint'),
@@ -4076,6 +4244,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + CASE
                         WHEN @log_to_table = 1
                         THEN N'mbi.event_time,
+                mbi.event_time_utc,
                 mbi.broker_id,
                 mbi.pool_metadata_id,
                 mbi.delta_time,
@@ -4210,13 +4379,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE mbi.event_time > @max_event_time';
+            WHERE mbi.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -4237,6 +4406,7 @@ AND   ca.utc_timestamp < @end_date';
                 + @log_table_memory_broker + N'
             (
                 event_time,
+                event_time_utc,
                 broker_id,
                 pool_metadata_id,
                 delta_time,
@@ -4259,8 +4429,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -4298,6 +4468,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     w.x.value('@timestamp', 'datetime2')
                 ),
+            event_time_utc = w.x.value('@timestamp', 'datetime2'),
             node_id = w.x.value('(data[@name="id"]/value)[1]', 'bigint'),
             memory_node_id = w.x.value('(data[@name="memory_node_id"]/value)[1]', 'bigint'),
             memory_utilization_pct = w.x.value('(data[@name="memory_utilization_pct"]/value)[1]', 'bigint'),
@@ -4383,6 +4554,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + CASE
                         WHEN @log_to_table = 1
                         THEN N'mnoi.event_time,
+                mnoi.event_time_utc,
                 mnoi.node_id,
                 mnoi.memory_node_id,
                 mnoi.memory_utilization_pct,
@@ -4620,13 +4792,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE mnoi.event_time > @max_event_time';
+            WHERE mnoi.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -4644,6 +4816,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_memory_node_oom + N'
             (
                 event_time,
+                event_time_utc,
                 node_id,
                 memory_node_id,
                 memory_utilization_pct,
@@ -4681,8 +4854,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -4720,6 +4893,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
             spinlockBackoffs = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@spinlockBackoffs)[1]', 'bigint'),
             sickSpinlockType = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@sickSpinlockType)[1]', 'nvarchar(256)'),
@@ -4800,6 +4974,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 h.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'h.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 h.state,
                 h.spinlockBackoffs,
                 h.sickSpinlockType,
@@ -4846,13 +5025,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql = @dsql + N'
-            WHERE h.event_time > @max_event_time';
+            WHERE h.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -4870,6 +5049,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_system_health + N'
             (
                 event_time,
+                event_time_utc,
                 state,
                 spinlockBackoffs,
                 sickSpinlockType,
@@ -4895,8 +5075,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -4951,6 +5131,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     sm.scheduler_monitor.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = sm.scheduler_monitor.value('(/event/@timestamp)[1]', 'datetime2'),
             sql_cpu_utilization = v.sql_cpu_utilization,
             other_process_cpu =
                 (100 - v.sql_cpu_utilization - v.system_idle),
@@ -5066,6 +5247,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 si.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'si.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 si.sql_cpu_utilization,
                 si.other_process_cpu,
                 si.system_idle,
@@ -5118,13 +5304,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql = @dsql + N'
-            WHERE si.event_time > @max_event_time';
+            WHERE si.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -5142,6 +5328,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_scheduler_issues + N'
             (
                 event_time,
+                event_time_utc,
                 sql_cpu_utilization,
                 other_process_cpu,
                 system_idle,
@@ -5158,8 +5345,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -5207,6 +5394,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     w.x.value('@timestamp', 'datetime2')
                 ),
+            event_time_utc = w.x.value('@timestamp', 'datetime2'),
             error_number = w.x.value('(data[@name="error_number"]/value)[1]', 'integer'),
             severity = w.x.value('(data[@name="severity"]/value)[1]', 'integer'),
             state = w.x.value('(data[@name="state"]/value)[1]', 'integer'),
@@ -5295,6 +5483,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 ei.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'ei.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 ei.error_number,
                 ei.severity,
                 ei.state,
@@ -5332,13 +5525,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql = @dsql + N'
-            WHERE ei.event_time > @max_event_time';
+            WHERE ei.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -5358,6 +5551,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_severe_errors + N'
             (
                 event_time,
+                event_time_utc,
                 error_number,
                 severity,
                 state,
@@ -5374,8 +5568,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -5503,6 +5697,7 @@ AND   ca.utc_timestamp < @end_date';
             (TABLOCK)
         (
             event_time,
+            event_time_utc,
             human_events_xml
         )
         SELECT
@@ -5518,6 +5713,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             human_events_xml = wi.sp_server_diagnostics_component_result.query('/event/data/value/queryProcessing/blockingTasks/blocked-process-report')
         FROM #sp_server_diagnostics_component_result AS wi
         WHERE wi.component = 'QUERY_PROCESSING'
@@ -5548,6 +5744,7 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             bx.event_time,
+            bx.event_time_utc,
             currentdbname = pa.currentdbname,
             spid = pa.spid,
             ecid = pa.ecid,
@@ -5713,6 +5910,7 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             bx.event_time,
+            bx.event_time_utc,
             currentdbname = pa.currentdbname,
             spid = pa.spid,
             ecid = pa.ecid,
@@ -5878,6 +6076,7 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             kheb.event_time,
+            kheb.event_time_utc,
             kheb.currentdbname,
             kheb.activity,
             kheb.spid,
@@ -6072,6 +6271,11 @@ AND   ca.utc_timestamp < @end_date';
                         END +
                   N'
                     b.event_time,
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N'b.event_time_utc,'
+                            ELSE N''
+                        END + N'
                     b.currentdbname,
                     b.activity,
                     b.spid,
@@ -6138,13 +6342,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-                WHERE b.event_time > @max_event_time';
+                WHERE b.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -6169,6 +6373,7 @@ AND   ca.utc_timestamp < @end_date';
                     ' + @log_table_blocking + N'
                 (
                     event_time,
+                    event_time_utc,
                     currentdbname,
                     activity,
                     spid,
@@ -6214,8 +6419,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -6333,6 +6538,7 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             x.event_date,
+            x.event_date_utc,
             x.id,
             x.victim_id,
             /*
@@ -6430,6 +6636,7 @@ AND   ca.utc_timestamp < @end_date';
                 d.victim_id,
                 d.deadlock_graph,
                 id = e.x.value('@id', 'sysname'),
+                event_date_utc = d.event_date,
                 database_id = e.x.value('@currentdb', 'bigint'),
                 current_database_name = e.x.value('@currentdbname', 'sysname'),
                 priority = e.x.value('@priority', 'smallint'),
@@ -6513,6 +6720,11 @@ AND   ca.utc_timestamp < @end_date';
                         END +
                   N'
                     dp.event_date,
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N'dp.event_date_utc,'
+                            ELSE N''
+                        END + N'
                     is_victim =
                         CASE
                             WHEN dp.id = dp.victim_id
@@ -6640,13 +6852,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-                WHERE dp.event_date > @max_event_time';
+                WHERE dp.event_date_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -6665,6 +6877,7 @@ AND   ca.utc_timestamp < @end_date';
                     ' + @log_table_deadlocks + N'
                 (
                     event_date,
+                    event_time_utc,
                     is_victim,
                     database_name,
                     current_database_name,
@@ -6697,8 +6910,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
