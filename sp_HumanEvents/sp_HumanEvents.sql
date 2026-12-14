@@ -406,6 +406,7 @@ CREATE TABLE
     is_view_created bit NOT NULL DEFAULT 0,
     last_checked datetime2(7) NOT NULL DEFAULT '19000101',
     last_updated datetime2(7) NOT NULL DEFAULT '19000101',
+    last_event_time datetime2(7) NOT NULL DEFAULT '19000101', /*UTC time of the newest event logged: the next pass reads events after it*/
     is_truncation_warned bit NOT NULL DEFAULT 0,
     output_database sysname NOT NULL,
     output_schema sysname NOT NULL,
@@ -535,6 +536,7 @@ DECLARE
     @view_sql nvarchar(max) = N'',
     @view_database sysname = N'',
     @date_filter datetime2(7),
+    @max_event_time datetime2(7),
     @Time time,
     @delete_tracker integer,
     @the_deleter_must_awaken nvarchar(max) = N'',
@@ -755,11 +757,18 @@ BEGIN
             );
 END;
 
+/*
+The collector matches keeper session names with patterns that are
+case-sensitive on a case-sensitive server, and it names the logging table
+after the session. @event_type is lower-cased further down, after this
+name is built, so lower-case it here: keeper_HumanEvents_Query would match
+no pattern, and no table would ever be made for it.
+*/
 IF @keep_alive = 1
 BEGIN
     SET @session_name +=
             N'keeper_HumanEvents_'  +
-            @event_type +
+            LOWER(@event_type) +
             CASE
                 WHEN @custom_name <> N''
                 THEN N'_' + @custom_name
@@ -4361,12 +4370,12 @@ BEGIN
             @the_sleeper_must_awaken;
     END;
 
-    IF
-    (
-        SELECT
-            COUNT_BIG(*)
-        FROM #human_events_worker AS hew
-    ) = 0
+    /*
+    Look for keeper sessions on every pass, not only while the worker table
+    is empty: a keeper session created after the collector started would
+    otherwise never be logged. Sessions already in the worker table are
+    skipped, so only new ones are added.
+    */
     BEGIN
     /*Insert any sessions we find*/
     IF @azure = 0
@@ -4397,7 +4406,14 @@ BEGIN
             FROM sys.server_event_sessions AS s
             JOIN sys.dm_xe_sessions AS r
               ON r.name = s.name
-            WHERE s.name LIKE N'keeper[_]HumanEvents[_]%';
+            WHERE s.name LIKE N'keeper[_]HumanEvents[_]%'
+            AND   NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #human_events_worker AS hew
+                WHERE hew.output_table = s.name
+            );
         END;
         ELSE
         BEGIN
@@ -4427,7 +4443,14 @@ BEGIN
             FROM sys.database_event_sessions AS s
             JOIN sys.dm_xe_database_sessions AS r
               ON r.name = s.name
-            WHERE s.name LIKE N'keeper[_]HumanEvents[_]%';
+            WHERE s.name LIKE N'keeper[_]HumanEvents[_]%'
+            AND   NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #human_events_worker AS hew
+                WHERE hew.output_table = s.name
+            );
         END;
 
         /*If we're getting compiles, and the parameterization event is available*/
@@ -4438,7 +4461,15 @@ BEGIN
                SELECT
                    1/0
                FROM #human_events_worker AS hew
-               WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]compiles%'
+               WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
+               AND   hew.event_type NOT LIKE N'%[_]parameterization'
+               AND   NOT EXISTS
+               (
+                   SELECT
+                       1/0
+                   FROM #human_events_worker AS hp
+                   WHERE hp.output_table = hew.output_table + N'_parameterization'
+               )
            )
         BEGIN
             INSERT
@@ -4450,6 +4481,7 @@ BEGIN
                 is_view_created,
                 last_checked,
                 last_updated,
+                last_event_time,
                 output_database,
                 output_schema,
                 output_table
@@ -4462,11 +4494,20 @@ BEGIN
                 0,
                 hew.last_checked,
                 hew.last_updated,
+                hew.last_event_time,
                 hew.output_database,
                 hew.output_schema,
                 hew.output_table + N'_parameterization'
             FROM #human_events_worker AS hew
-            WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]compiles%';
+            WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
+            AND   hew.event_type NOT LIKE N'%[_]parameterization'
+            AND   NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #human_events_worker AS hp
+                WHERE hp.output_table = hew.output_table + N'_parameterization'
+            );
         END;
 
         /*Update this column for when we see if we need to create views.*/
@@ -4695,6 +4736,23 @@ OR
 ) > DATEADD(HOUR, -1, SYSDATETIME())
 BEGIN
     IF @debug = 1 BEGIN RAISERROR(N'Found views to create, beginning!', 0, 1) WITH NOWAIT; END;
+
+    /*
+    A table with no view yet means a session was added after the views
+    were first built: clear the tracker so the view loop runs again for it.
+    */
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #human_events_worker AS hew
+        WHERE hew.is_table_created = 1
+        AND   hew.is_view_created = 0
+    )
+    BEGIN
+        SET @view_tracker = 0;
+    END;
+
     IF
     (
         SELECT
@@ -4806,7 +4864,13 @@ BEGIN
         SET
             output_database = @output_database_name,
             output_schema = @output_schema_name;
+    END;
 
+    /*
+    Point the views at their tables on every pass that has a worker row
+    without a view, so a session added later gets its views too.
+    */
+    BEGIN
         IF @debug = 1 BEGIN RAISERROR(N'Updating #view_check with table names', 0, 1) WITH NOWAIT; END;
         UPDATE
             vc
@@ -4833,7 +4897,7 @@ BEGIN
         FROM #view_check AS vc
         JOIN #human_events_worker AS hew
           ON  vc.view_name = N'HumanEvents_Parameterization'
-          AND hew.output_table LIKE N'keeper[_]HumanEvents[_]compiles%'
+          AND hew.output_table LIKE N'keeper[_]HumanEvents[_]comp%'
           AND hew.output_table NOT LIKE N'%[_]parameterization'
           AND hew.is_table_created = 1
           AND hew.is_view_created = 0;
@@ -4859,10 +4923,20 @@ BEGIN
             SELECT
                 1/0
             FROM #human_events_worker AS hew
-            WHERE vc.view_name LIKE N'%' + hew.event_type_short + N'%'
+            WHERE
+            (
+                   vc.view_name LIKE N'%' + hew.event_type_short + N'%'
+                /* the parameterization view name holds no session type, so match it to the compiles session */
+                OR (   vc.view_name = N'HumanEvents_Parameterization'
+                   AND hew.event_type_short = N'[_]Compiles'
+                   )
+            )
             AND   hew.is_table_created = 1
             AND   hew.is_view_created = 0
         );
+
+        /* The loop below leaves @spe prefixed with the database after its last pass: start from the plain form */
+        SET @spe = N'.sys.sp_executesql ';
 
         WHILE @min_id <= @max_id
         BEGIN
@@ -5015,18 +5089,14 @@ END;
                     QUOTENAME(hew.output_schema) +
                     N'.' +
                     QUOTENAME(REPLACE(hew.output_table, N'_parameterization', N'') + N'_parameterization'),
+                /*
+                The newest event time the last pass read, already UTC like the
+                event timestamps. It is not the time the last pass finished:
+                an event fired between reading the target and finishing the
+                pass would fall below that time and never be logged.
+                */
                 @date_filter =
-                    DATEADD
-                    (
-                        MINUTE,
-                        DATEDIFF
-                        (
-                            MINUTE,
-                            SYSDATETIME(),
-                            GETUTCDATE()
-                        ),
-                        hew.last_checked
-                    )
+                    hew.last_event_time
             FROM #human_events_worker AS hew
             WHERE hew.id = @min_id
             AND   hew.is_table_created = 1;
@@ -5855,6 +5925,17 @@ ORDER BY
                 WHERE e.x.exist('@timestamp[. > sql:variable("@date_filter")]') = 1;
             END;
 
+            /*
+            The newest event this pass read, in UTC. It becomes the mark for
+            the next pass. NULL when there was nothing new: the mark stays.
+            */
+            SET @max_event_time =
+            (
+                SELECT
+                    MAX(xet.human_events_xml.value('(/event/@timestamp)[1]', 'datetime2(7)'))
+                FROM #human_events_xml_internal AS xet
+            );
+
             IF @debug = 1
             BEGIN
                 /* SUBSTRING third arg is length, not end-position.
@@ -5894,7 +5975,9 @@ ORDER BY
                         WHEN ROWCOUNT_BIG() > 0
                         THEN SYSDATETIME()
                         ELSE hew.last_updated
-                    END
+                    END,
+                hew.last_event_time =
+                    ISNULL(@max_event_time, hew.last_event_time)
             FROM #human_events_worker AS hew
             WHERE hew.id = @min_id;
 
@@ -5907,7 +5990,19 @@ ORDER BY
             /*Clear the table out between runs*/
             TRUNCATE TABLE #human_events_xml_internal;
             TRUNCATE TABLE #x;
+            END;
+            ELSE
+            BEGIN
+                IF @debug = 1 BEGIN RAISERROR(N'No table found for %s, skipping it this pass', 0, 1, @event_type_check) WITH NOWAIT; END;
+            END;
 
+            /*
+            Move on to the next session whether or not its table exists. A
+            table dropped while the collector runs, or a session whose name
+            matched no table pattern, would otherwise leave @min_id where
+            it is and the loop would spin without a wait. The 5 second wait
+            below then covers the pass.
+            */
             IF @debug = 1
             BEGIN
                 RAISERROR(N'@min_id: %i', 0, 1, @min_id) WITH NOWAIT;
@@ -5928,7 +6023,6 @@ ORDER BY
             IF @debug = 1 BEGIN RAISERROR(N'new @min_id: %i', 0, 1, @min_id) WITH NOWAIT; END;
 
             IF @min_id IS NULL BREAK;
-            END;
         END;
     END;
 

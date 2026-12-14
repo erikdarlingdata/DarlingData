@@ -952,12 +952,17 @@ def group_collector_views(server, password, R, caps):
                 left == 0, "residual objects = %s" % left)
 
 
-def _sqlcmd_popen(server, password, sql, database="master"):
-    """Start a batch without waiting for it (blocking-chain fixtures)."""
+def _sqlcmd_popen(server, password, sql, database="master", query_timeout=None):
+    """Start a batch without waiting for it (blocking-chain fixtures).
+    query_timeout maps to sqlcmd -t, the backstop that cancels a collector
+    loop the case never stops itself."""
     cmd = _sqlcmd_prefix() + [
         "-S", server, "-U", "sa", "-P", password, "-d", database,
-        "-W", "-h", "-1", "-b", "-Q", sql,
+        "-W", "-h", "-1", "-b",
     ]
+    if query_timeout is not None:
+        cmd += ["-t", str(query_timeout)]
+    cmd += ["-Q", sql]
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -1326,6 +1331,151 @@ def group_blockviewer_analysis(server, password, R, caps):
 
 
 # ---------------------------------------------------------------- main
+def group_collector_fixes(server, password, R, caps):
+    """Collector cases from the December 2026 review.
+
+    1. A mixed-case @event_type ('Query') has to make the keeper session
+       keeper_HumanEvents_query. The name was built before @event_type was
+       lower-cased, so on a case-sensitive server it matched no table
+       pattern and no table was made. The session name is compared with a
+       binary collation so the check also fails on a case-insensitive server.
+    2. @event_type = 'compilations' (a spelling other than 'compiles') has
+       to get the parameterization table's worker row and view: the view
+       target and the worker row both looked for 'compiles'.
+    3. With the collector running, a logging table dropped by hand must not
+       leave it spinning (the insert loop never moved past a worker row
+       whose table was missing, and had no wait), and a keeper session
+       created after the collector started has to get its table and view
+       (the worker table was only filled while empty)."""
+    db = "sp_HumanEvents_test_fix"
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END;"
+    )
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; " + drop_db + " CREATE DATABASE [" + db + "];")
+    setup_err = find_sql_errors(out) + find_sql_errors(err)
+    R.check("CollectorFixes", "setup: scratch database created", not setup_err, str(setup_err))
+    if setup_err:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        return
+
+    obj_chk = (
+        "SET NOCOUNT ON;\n"
+        "SELECT line = 'RESULT|table|' + t.name FROM sys.tables AS t;\n"
+        "SELECT line = 'RESULT|view|' + v.name FROM sys.views AS v;\n"
+    )
+    ses_chk = (
+        "SET NOCOUNT ON; SELECT line = 'RESULT|ses|' + s.name FROM sys.server_event_sessions AS s "
+        "WHERE s.name LIKE N'keeper[_]HumanEvents[_]%';"
+    )
+
+    def collector(event_type, extra=""):
+        return ("SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents "
+                "@event_type = N'" + event_type + "', @keep_alive = 1" + extra + ", "
+                "@output_database_name = N'" + db + "', @output_schema_name = N'dbo';")
+
+    def cleanup():
+        return _sqlcmd(server, password,
+                       "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'query', "
+                       "@cleanup = 1, @output_database_name = N'" + db + "', "
+                       "@output_schema_name = N'dbo';")
+
+    p = None
+    try:
+        # ----- case 1: mixed-case @event_type ---------------------------
+        o, e = _sqlcmd(server, password, collector("Query", ", @skip_plans = 1"),
+                       query_timeout=15, subprocess_timeout=60)
+        R.check("CollectorFixes", "mixed-case @event_type: no severe SQL error",
+                not find_sql_errors(o + "\n" + e), str(find_sql_errors(o + "\n" + e)))
+        o, _ = _sqlcmd(server, password, ses_chk)
+        names = re.findall(r"RESULT\|ses\|(\S+)", o)
+        R.check("CollectorFixes", "mixed-case @event_type: keeper session name is lower case",
+                "keeper_HumanEvents_query" in names, "sessions=%s" % names)
+        o, _ = _sqlcmd(server, password, obj_chk, database=db)
+        d = parse_results(o)
+        R.check("CollectorFixes", "mixed-case @event_type: the collector made the logging table",
+                "keeper_HumanEvents_query" in d["tables"], "tables=%s" % sorted(d["tables"]))
+        cleanup()
+
+        # ----- case 2: 'compilations' parameterization view -------------
+        if caps["compile_events"] and caps["param_events"]:
+            o, e = _sqlcmd(server, password, collector("compilations"),
+                           query_timeout=15, subprocess_timeout=60)
+            R.check("CollectorFixes", "compilations: no severe SQL error",
+                    not find_sql_errors(o + "\n" + e), str(find_sql_errors(o + "\n" + e)))
+            o, _ = _sqlcmd(server, password, obj_chk, database=db)
+            d = parse_results(o)
+            R.check("CollectorFixes", "compilations: parameterization table made",
+                    "keeper_HumanEvents_compilations_parameterization" in d["tables"],
+                    "tables=%s" % sorted(d["tables"]))
+            R.check("CollectorFixes", "compilations: HumanEvents_Parameterization view made",
+                    "HumanEvents_Parameterization" in d["views"], "views=%s" % sorted(d["views"]))
+            cleanup()
+
+        # ----- case 3: dropped table, then a session added late ----------
+        p = _sqlcmd_popen(server, password, collector("waits", ", @wait_duration_ms = 1"),
+                          database="master", query_timeout=60)
+        time.sleep(10)
+        _sqlcmd(server, password, "SET NOCOUNT ON; DROP TABLE dbo.keeper_HumanEvents_waits;",
+                database=db)
+        o, e = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'query', "
+                       "@keep_alive = 1, @skip_plans = 1;", subprocess_timeout=60)
+        R.check("CollectorFixes", "second keeper session created while the collector runs: no severe SQL error",
+                not find_sql_errors(o + "\n" + e), str(find_sql_errors(o + "\n" + e)))
+        cpu_sql = (
+            "SET NOCOUNT ON; SELECT line = 'RESULT|cpu|' + CONVERT(varchar(20), r.cpu_time) + '|' + "
+            "CONVERT(varchar(20), r.total_elapsed_time) FROM sys.dm_exec_requests AS r "
+            "CROSS APPLY sys.dm_exec_input_buffer(r.session_id, r.request_id) AS ib "
+            "WHERE ib.event_info LIKE N'%keep_alive = 1%output_database_name = N''" + db + "''%' "
+            "AND r.session_id <> @@SPID;"
+        )
+
+        def sample():
+            out, _ = _sqlcmd(server, password, cpu_sql)
+            m = re.search(r"RESULT\|cpu\|(\d+)\|(\d+)", out)
+            return (int(m.group(1)), int(m.group(2))) if m else None
+
+        time.sleep(3)
+        s1 = sample()
+        time.sleep(7)
+        s2 = sample()
+        if s1 and s2 and s2[1] > s1[1]:
+            ratio = (s2[0] - s1[0]) / float(s2[1] - s1[1])
+            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 20 percent of elapsed)",
+                    ratio < 0.2, "cpu %d ms over %d ms" % (s2[0] - s1[0], s2[1] - s1[1]))
+        else:
+            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 20 percent of elapsed)",
+                    False, "collector request not found: %s %s" % (s1, s2))
+        o, _ = _sqlcmd(server, password, obj_chk, database=db)
+        d = parse_results(o)
+        R.check("CollectorFixes", "a keeper session created after the collector started gets its table",
+                "keeper_HumanEvents_query" in d["tables"], "tables=%s" % sorted(d["tables"]))
+        R.check("CollectorFixes", "a keeper session created after the collector started gets its view",
+                bool(d["views"] & {"HumanEvents_Queries", "HumanEvents_Queries_np"}),
+                "views=%s" % sorted(d["views"]))
+    finally:
+        if p is not None:
+            p.kill()
+        cleanup()
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; DECLARE @n sysname, @s nvarchar(400); "
+                "DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT s.name FROM sys.server_event_sessions AS s "
+                "WHERE s.name LIKE N'keeper[_]HumanEvents[_]%'; OPEN c; FETCH NEXT FROM c INTO @n; "
+                "WHILE @@FETCH_STATUS = 0 BEGIN SET @s = N'DROP EVENT SESSION ' + QUOTENAME(@n) + N' ON SERVER;'; "
+                "EXECUTE sys.sp_executesql @s; FETCH NEXT FROM c INTO @n; END; CLOSE c; DEALLOCATE c; " + drop_db)
+        o, _ = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; SELECT line = 'RESULT|left|' + CONVERT(varchar(11), "
+                       "(SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'" + db + "') + "
+                       "(SELECT COUNT_BIG(*) FROM sys.server_event_sessions WHERE name LIKE N'keeper[_]HumanEvents[_]%'));")
+        mm = re.search(r"RESULT\|left\|(\d+)", o)
+        R.check("CollectorFixes", "cleanup: scratch database and keeper sessions dropped",
+                mm is not None and mm.group(1) == "0",
+                "residual objects = %s" % (mm.group(1) if mm else "?"))
+
+
 
 def group_collector_collision(server, password, R, caps):
     """Logging-to-table mode when a view or synonym already holds the name of an
@@ -1481,6 +1631,7 @@ def main():
         group_live_sample(args.server, args.password, R, caps)
         group_orphan_cleanup(args.server, args.password, R, caps)
         group_collector(args.server, args.password, R, caps)
+        group_collector_fixes(args.server, args.password, R, caps)
         group_collector_blocking(args.server, args.password, R, caps)
         group_collector_views(args.server, args.password, R, caps)
         group_collector_collision(args.server, args.password, R, caps)
