@@ -2,6 +2,7 @@
 CI Test: Run default execution for procedures that are safe to execute without special setup.
 Procs requiring extended events, special data, or host features not available in Docker
 (sp_HumanEvents, sp_HumanEventsBlockViewer, sp_QueryReproBuilder, sp_PerfCheck)
+and sp_CompareQueryVariants (it needs a #variants table from the caller)
 are tested with @help = 1 only (see test_help_output.sql).
 sp_PerfCheck reads the default trace which does not exist in Docker containers.
 sp_QuickieCache has no harness of its own, so it also runs in each of its modes here.

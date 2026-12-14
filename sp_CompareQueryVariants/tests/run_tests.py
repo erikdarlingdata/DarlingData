@@ -1,0 +1,736 @@
+"""
+sp_CompareQueryVariants test harness
+====================================
+sp_CompareQueryVariants runs a query and its rewrites (the rows of #variants),
+checks each rewrite's results against the original's, and times them. A wrong
+"yes" in results_match sends someone off to ship a rewrite that returns
+different data, so the cases here try to make the comparison say "yes" when it
+should not, and check that a real match still says "yes".
+
+For every case the harness builds a #variants table, runs the procedure from a
+scratch database it creates (the procedure itself lives in master, as it does
+in the CI install), and asserts on the rows the procedure returns. The scratch
+database is dropped at the end, even when a case fails.
+
+Usage:
+    python run_tests.py [--server SQL2022] [--password PASSWORD] [--only SUBSTR] [--verbose]
+
+Environment (same contract as the other harnesses): SQLCMD_BIN names the
+sqlcmd binary (default: sqlcmd on PATH) and SQLCMD_CONN_ARGS holds extra
+connection arguments, e.g. "-C -N disable".
+
+Exits 1 if any assertion fails.
+"""
+
+import argparse
+import atexit
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROC_FILE = os.path.join(HERE, "..", "sp_CompareQueryVariants.sql")
+WORKDIR = tempfile.mkdtemp(prefix="cqv_tests_")
+atexit.register(lambda: shutil.rmtree(WORKDIR, ignore_errors=True))
+
+DB = "cqv_test_db"
+
+COLUMNS = [
+    "variant_id", "variant_name", "results_match", "types_match",
+    "type_differences", "control_caught",
+    "result_rows", "missing_rows", "extra_rows", "counts_differ",
+    "order_matches",
+    "cpu_ms_avg", "cpu_ms_min", "cpu_ms_median", "cpu_ms_max",
+    "duration_ms_avg", "duration_ms_min", "duration_ms_median",
+    "duration_ms_max", "duration_vs_original", "error_message",
+]
+
+# Three rows with a duplicate, one string column with a case and a trailing
+# space to lose, and one numeric column.
+def sel(rows):
+    """A query over literal rows. The column types are fixed wide enough that
+    a variant's longer string or bigger number is captured as it is, never
+    truncated or rounded into the original's column."""
+    return ("SELECT id = v.id, name = CONVERT(varchar(20), v.name), "
+            "amount = CONVERT(decimal(9, 2), v.amount) "
+            "FROM (VALUES {}) AS v (id, name, amount)".format(rows))
+
+
+BASE = sel("(1, 'Alpha', 10.5), (2, 'beta', 20.25), (2, 'beta', 20.25)")
+
+TEMP_ORIGINAL = ("CREATE TABLE #w (a integer NOT NULL, b varchar(10) NULL); "
+                 "INSERT #w VALUES (1, 'x'), (2, NULL), (3, 'z'); "
+                 "SELECT w.a, w.b FROM #w AS w;")
+
+HEAVY = ("SELECT total = SUM(CONVERT(bigint, c1.n) * c2.n) "
+         "FROM (SELECT TOP (2000) n = c.column_id FROM sys.all_columns AS c) AS c1 "
+         "CROSS JOIN (SELECT TOP (2000) n = c.column_id FROM sys.all_columns AS c) AS c2 "
+         "OPTION (MAXDOP 1)")
+
+
+# ------------------------------------------------------------------ sqlcmd plumbing
+
+def sqlcmd_prefix():
+    return [os.environ.get("SQLCMD_BIN", "sqlcmd")] + shlex.split(
+        os.environ.get("SQLCMD_CONN_ARGS", ""))
+
+
+def run_file(server, password, path, database="master"):
+    """Run a .sql file through sqlcmd. Returns stdout and stderr together."""
+    cmd = [*sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password,
+           "-d", database, "-i", path, "-s", "|", "-h", "-1"]
+    r = subprocess.run(cmd, capture_output=True, timeout=600)
+    out = (r.stdout or b"").decode("utf-8", errors="replace")
+    err = (r.stderr or b"").decode("utf-8", errors="replace")
+    return out + "\n" + err
+
+
+def run_sql(server, password, sql, name="batch.sql", database="master"):
+    path = os.path.join(WORKDIR, name)
+    with open(path, "w", encoding="utf-8-sig") as f:
+        f.write(sql)
+    return run_file(server, password, path, database)
+
+
+def q(text):
+    """A T-SQL string literal."""
+    return "N'" + text.replace("'", "''") + "'"
+
+
+def parse_rows(out):
+    """The procedure's final result set: lines with 20 | separated fields."""
+    rows = []
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) != len(COLUMNS):
+            continue
+        rows.append(dict(zip(COLUMNS, [p.strip() for p in parts])))
+    return rows
+
+
+def number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+# ------------------------------------------------------------------ cases
+
+class Case:
+    def __init__(self, name, variants, setup="", params="", checks=None,
+                 message=None, pre_exec="", no_result=False):
+        self.name = name
+        self.variants = variants  # list of (id, name, sql)
+        self.setup = setup
+        self.params = params
+        self.checks = checks or []
+        self.message = message  # text expected in the raw output
+        self.pre_exec = pre_exec  # T-SQL that runs just before the procedure
+        self.no_result = no_result  # the procedure must return no result set
+
+
+def build_sql(case):
+    # A name of None goes in as NULL.
+    values = ",\n".join(
+        "({}, {}, {})".format(i, "NULL" if n is None else q(n), q(s))
+        for (i, n, s) in case.variants)
+    return """SET NOCOUNT ON;
+USE [{db}];
+{setup}
+CREATE TABLE #variants
+(
+    variant_id integer NOT NULL,
+    variant_name nvarchar(100) NULL,
+    variant_sql nvarchar(max) NOT NULL
+);
+INSERT #variants (variant_id, variant_name, variant_sql)
+VALUES
+{values};
+{pre_exec}
+EXECUTE dbo.sp_CompareQueryVariants{params};
+""".format(db=DB, setup=case.setup, values=values, pre_exec=case.pre_exec,
+           params=(" " + case.params) if case.params else "")
+
+
+class Results:
+    def __init__(self, verbose):
+        self.passed = 0
+        self.failed = 0
+        self.verbose = verbose
+
+    def check(self, label, ok, detail=""):
+        if ok:
+            self.passed += 1
+            if self.verbose:
+                print("  PASS  " + label)
+        else:
+            self.failed += 1
+            print("  FAIL  {} {}".format(label, detail))
+
+
+def by_id(rows):
+    return {int(r["variant_id"]): r for r in rows}
+
+
+def mismatch(variant_id):
+    """The variant reports NO and the numbers say why: some difference."""
+    def check(rows):
+        r = by_id(rows).get(variant_id)
+        if r is None:
+            return False, "variant {} missing from results".format(variant_id)
+        ok = r["results_match"] == "NO"
+        return ok, "results_match={!r}".format(r["results_match"])
+    return "variant {} reports a mismatch".format(variant_id), check
+
+
+def matches(variant_id, types="yes"):
+    """The values match, and so do the types (or the types were not checked,
+    for a variant that can't be described)."""
+    def check(rows):
+        r = by_id(rows).get(variant_id)
+        if r is None:
+            return False, "variant {} missing from results".format(variant_id)
+        ok = (r["results_match"] == "yes" and r["types_match"] == types
+              and r["missing_rows"] == "0"
+              and r["extra_rows"] == "0" and r["counts_differ"] == "0")
+        return ok, "row={}".format(r)
+    return "variant {} reports a match, types_match {}".format(
+        variant_id, types), check
+
+
+def types_differ(variant_id, *fragments):
+    """The values match after conversion but the types do not: never yes."""
+    def check(rows):
+        r = by_id(rows).get(variant_id)
+        if r is None:
+            return False, "variant {} missing from results".format(variant_id)
+        ok = (r["results_match"] == "types differ" and r["types_match"] == "NO"
+              and all(f in r["type_differences"] for f in fragments))
+        return ok, "row={}".format(r)
+    return "variant {} reports types differ ({})".format(
+        variant_id, ", ".join(fragments)), check
+
+
+def order_is(variant_id, results_match, order_matches):
+    """The @check_order answer: what results_match and order_matches say."""
+    def check(rows):
+        r = by_id(rows).get(variant_id)
+        if r is None:
+            return False, "variant {} missing from results".format(variant_id)
+        ok = (r["results_match"] == results_match
+              and r["order_matches"] == order_matches)
+        return ok, "row={}".format(r)
+    return "variant {} reports results_match {}, order_matches {}".format(
+        variant_id, results_match, order_matches), check
+
+
+def control_is(value):
+    def check(rows):
+        seen = sorted({r["control_caught"] for r in rows})
+        return seen == [value], "control_caught values={}".format(seen)
+    return "control_caught is {}".format(value), check
+
+
+def make_cases():
+    cases = []
+
+    cases.append(Case(
+        "identical variant matches",
+        [(1, "original", BASE), (2, "same", BASE)],
+        checks=[matches(2), control_is("yes")]))
+
+    cases.append(Case(
+        "whitespace-only variant matches",
+        [(1, "original", BASE),
+         (2, "spaces",
+          "SELECT   id = v.id,\n\tname = CONVERT(varchar(20), v.name),   "
+          "amount = CONVERT(decimal(9, 2), v.amount)\n"
+          "FROM (VALUES (1, 'Alpha', 10.5), (2, 'beta', 20.25), "
+          "(2, 'beta', 20.25)) AS v (id, name, amount)  ;")],
+        checks=[matches(2)]))
+
+    cases.append(Case(
+        "variant missing one row",
+        [(1, "original", BASE),
+         (2, "missing",
+          sel("(1, 'Alpha', 10.5), (2, 'beta', 20.25)"))],
+        checks=[mismatch(2)]))
+
+    cases.append(Case(
+        "variant with one extra duplicate row",
+        [(1, "original", BASE),
+         (2, "extra duplicate",
+          sel("(1, 'Alpha', 10.5), (2, 'beta', 20.25), (2, 'beta', 20.25), (2, 'beta', 20.25)"))],
+        checks=[mismatch(2),
+                ("EXCEPT sees nothing, the counts see the duplicate",
+                 lambda rows: (by_id(rows)[2]["missing_rows"] == "0"
+                               and by_id(rows)[2]["extra_rows"] == "0"
+                               and number(by_id(rows)[2]["counts_differ"]) >= 1,
+                               str(by_id(rows)[2])))]))
+
+    cases.append(Case(
+        "variant differing only in case",
+        [(1, "original", BASE),
+         (2, "case",
+          sel("(1, 'Alpha', 10.5), (2, 'BETA', 20.25), (2, 'BETA', 20.25)"))],
+        checks=[mismatch(2)]))
+
+    cases.append(Case(
+        "variant differing only in a trailing space",
+        [(1, "original", BASE),
+         (2, "trailing space",
+          sel("(1, 'Alpha ', 10.5), (2, 'beta', 20.25), (2, 'beta', 20.25)"))],
+        checks=[mismatch(2)]))
+
+    cases.append(Case(
+        "variant differing only in a numeric value",
+        [(1, "original", BASE),
+         (2, "number",
+          sel("(1, 'Alpha', 10.5), (2, 'beta', 20.26), (2, 'beta', 20.25)"))],
+        checks=[mismatch(2)]))
+
+    cases.append(Case(
+        "a variant that errors does not stop the others",
+        [(1, "original", BASE),
+         (2, "boom",
+          "SELECT id = CONVERT(integer, 1) / v.zero, name = 'x', amount = 1 "
+          "FROM (VALUES (0)) AS v (zero)"),
+         (3, "after the error", BASE)],
+        checks=[
+            ("variant 2 reports the error",
+             lambda rows: (by_id(rows)[2]["results_match"] == "error"
+                           and "zero" in by_id(rows)[2]["error_message"].lower(),
+                           str(by_id(rows).get(2)))),
+            matches(3)]))
+
+    cases.append(Case(
+        "original that builds a temp table, with @result_columns",
+        [(1, "original", TEMP_ORIGINAL),
+         (2, "reordered", TEMP_ORIGINAL.replace("FROM #w AS w;", "FROM #w AS w ORDER BY w.a DESC;")),
+         (3, "filtered", TEMP_ORIGINAL.replace("FROM #w AS w;", "FROM #w AS w WHERE w.a > 1;"))],
+        params="@result_columns = N'a integer NULL, b varchar(10) NULL'",
+        checks=[matches(2, "not checked"), mismatch(3), control_is("yes")]))
+
+    cases.append(Case(
+        "temp table original without @result_columns is refused",
+        [(1, "original", TEMP_ORIGINAL)],
+        message="Pass the columns in @result_columns instead"))
+
+    cases.append(Case(
+        "original with zero rows: the check could not run",
+        [(1, "original", "SELECT id = 1 WHERE 1 = 0"),
+         (2, "also empty", "SELECT id = 1 WHERE 1 = 0"),
+         (3, "returns a row", "SELECT id = 1")],
+        checks=[control_is("could not run"), matches(2), mismatch(3)],
+        message="could not run"))
+
+    cases.append(Case(
+        "medians are present and lie between min and max",
+        [(1, "original", HEAVY), (2, "same", HEAVY)],
+        params="@runs = 5",
+        checks=[
+            ("cpu and duration medians sit between min and max",
+             lambda rows: (all(
+                 number(r["cpu_ms_median"]) is not None
+                 and number(r["duration_ms_median"]) is not None
+                 and number(r["cpu_ms_min"]) <= number(r["cpu_ms_median"])
+                 <= number(r["cpu_ms_max"])
+                 and number(r["duration_ms_min"]) <= number(r["duration_ms_median"])
+                 <= number(r["duration_ms_max"]) for r in rows),
+                 str(rows)))]))
+
+    cases.append(Case(
+        "CPU is non-zero for a CPU-heavy variant",
+        [(1, "original", "SELECT total = CONVERT(bigint, 1)"), (2, "heavy", HEAVY)],
+        params="@runs = 3",
+        checks=[
+            ("variant 2 reports CPU time",
+             lambda rows: (number(by_id(rows)[2]["cpu_ms_max"]) is not None
+                           and number(by_id(rows)[2]["cpu_ms_max"]) > 0,
+                           str(by_id(rows).get(2))))]))
+
+    cases.append(Case(
+        "variants run in the database the procedure is called from",
+        [(1, "original", "SELECT db = DB_NAME(), n = COUNT_BIG(*) FROM dbo.cqv_marker"),
+         (2, "literal",
+          "SELECT db = CONVERT(nvarchar(128), N'{}'), n = CONVERT(bigint, 2)".format(DB))],
+        setup=("CREATE TABLE dbo.cqv_marker (i integer NOT NULL);\n"
+               "INSERT dbo.cqv_marker VALUES (1), (2);"),
+        checks=[matches(2),
+                ("the original did not fail (the table is in the scratch database)",
+                 lambda rows: (by_id(rows)[1]["results_match"] == "original",
+                               str(by_id(rows).get(1))))]))
+
+    # ---- the type check (#970): the capture table converts a variant's
+    # columns to the original's types, which hid these differences.
+    cases.append(Case(
+        "decimal 1.5 in an integer column is not a match",
+        [(1, "original", "SELECT a = CONVERT(integer, 1), b = CONVERT(integer, 1)"),
+         (2, "decimal", "SELECT a = CONVERT(integer, 1), b = CONVERT(decimal(10, 2), 1.5)")],
+        checks=[types_differ(2, "c2", "int", "decimal(10,2)"),
+                ("the unchanged column is not listed",
+                 lambda rows: ("c1" not in by_id(rows)[2]["type_differences"],
+                               str(by_id(rows)[2])))]))
+
+    cases.append(Case(
+        "same values in a wider type is not a match",
+        [(1, "original", "SELECT a = CONVERT(integer, 1)"),
+         (2, "bigint", "SELECT a = CONVERT(bigint, 1)")],
+        checks=[types_differ(2, "c1", "int", "bigint")]))
+
+    cases.append(Case(
+        "a different decimal scale is not a match",
+        [(1, "original", "SELECT a = CONVERT(decimal(10, 2), 1.5)"),
+         (2, "scale 4", "SELECT a = CONVERT(decimal(10, 4), 1.5)")],
+        checks=[types_differ(2, "c1", "decimal(10,2)", "decimal(10,4)")]))
+
+    cases.append(Case(
+        "different values and different types stays NO",
+        [(1, "original", "SELECT a = CONVERT(integer, 1)"),
+         (2, "both", "SELECT a = CONVERT(bigint, 2)")],
+        checks=[("variant 2 reports NO with the types listed",
+                 lambda rows: (by_id(rows)[2]["results_match"] == "NO"
+                               and by_id(rows)[2]["types_match"] == "NO",
+                               str(by_id(rows)[2])))]))
+
+    cases.append(Case(
+        "a variant that can't be described is not checked",
+        [(1, "original", "SELECT a = CONVERT(integer, 1)"),
+         (2, "own temp table",
+          "CREATE TABLE #t (x integer NOT NULL); INSERT #t VALUES (1); "
+          "SELECT x FROM #t;")],
+        checks=[matches(2, "not checked"),
+                ("the reason is in type_differences",
+                 lambda rows: ("temp" in by_id(rows)[2]["type_differences"].lower(),
+                               str(by_id(rows)[2])))]))
+
+    cases.append(Case(
+        "a variant with a different column count is not described as a match",
+        [(1, "original", "SELECT a = CONVERT(integer, 1), b = CONVERT(integer, 2)"),
+         (2, "one column", "SELECT a = CONVERT(integer, 1)")],
+        checks=[("variant 2 reports an error, not a match",
+                 lambda rows: (by_id(rows)[2]["results_match"] == "error",
+                               str(by_id(rows)[2])))]))
+
+    cases.append(Case(
+        "duplicate lowest variant_id is refused",
+        [(1, "original", BASE), (1, "also lowest", BASE), (2, "same", BASE)],
+        message="variant_id has to be different"))
+
+    cases.append(Case(
+        "NULL variant_name does not stop the run",
+        [(1, None, BASE), (2, None, BASE)],
+        checks=[matches(2),
+                ("the original is reported too",
+                 lambda rows: (by_id(rows)[1]["results_match"] == "original",
+                               str(by_id(rows)[1])))]))
+
+    cases.append(Case(
+        "calling inside a transaction is refused",
+        [(1, "original", BASE), (2, "same", BASE)],
+        pre_exec="BEGIN TRANSACTION;",
+        message="Don't call me inside a transaction"))
+
+    cases.append(Case(
+        "a session with IMPLICIT_TRANSACTIONS ON still reports a failing variant and runs the rest",
+        [(1, "original", BASE),
+         (2, "boom",
+          "SELECT id = CONVERT(integer, 1) / v.zero, name = 'x', amount = 1 "
+          "FROM (VALUES (0)) AS v (zero)"),
+         (3, "after the error", BASE)],
+        setup="SET IMPLICIT_TRANSACTIONS ON;",
+        pre_exec="COMMIT TRANSACTION;",
+        checks=[
+            ("variant 2 reports the error",
+             lambda rows: (by_id(rows)[2]["results_match"] == "error",
+                           str(by_id(rows).get(2)))),
+            matches(3)]))
+
+    # ---- @result_columns that can't build the capture tables
+    for label, columns, text in (
+            ("a typo in a type",
+             "N'n intger NULL'", "Check @result_columns"),
+            ("an empty list", "N''", "Check @result_columns"),
+            ("a NOT NULL column", "N'n integer NOT NULL'", "is NOT NULL")):
+        cases.append(Case(
+            "@result_columns with " + label + " stops the run and reports no match",
+            [(1, "original", "SELECT n = 5 UNION ALL SELECT 7"),
+             (2, "different", "SELECT n = 900 UNION ALL SELECT -3")],
+            params="@result_columns = " + columns,
+            message=text, no_result=True))
+
+    # ---- value comparison gaps
+    cases.append(Case(
+        "datetimeoffset: same moment, different offset",
+        [(1, "original",
+          "SELECT d = CONVERT(datetimeoffset(0), '2026-01-01 10:00:00 +00:00')"),
+         (2, "other offset",
+          "SELECT d = CONVERT(datetimeoffset(0), '2026-01-01 11:00:00 +01:00')")],
+        checks=[mismatch(2)]))
+
+    cases.append(Case(
+        "varbinary: a trailing zero byte counts",
+        [(1, "original", "SELECT b = CONVERT(varbinary(10), 0x01)"),
+         (2, "trailing zero", "SELECT b = CONVERT(varbinary(10), 0x0100)")],
+        checks=[mismatch(2)]))
+
+    cases.append(Case(
+        "rowversion column in the original",
+        [(1, "original", "SELECT r.id, r.v FROM dbo.cqv_rv AS r"),
+         (2, "same", "SELECT r.id, r.v FROM dbo.cqv_rv AS r")],
+        setup=("CREATE TABLE dbo.cqv_rv (id integer NOT NULL, v rowversion);\n"
+               "INSERT dbo.cqv_rv (id) VALUES (1), (2);"),
+        checks=[matches(2)]))
+
+    cases.append(Case(
+        "characters outside tempdb's code page survive the capture",
+        [(1, "original", "SELECT s = p.s FROM dbo.cqv_pol AS p"),
+         (2, "folded",
+          "SELECT s = CONVERT(varchar(20), NCHAR(321) + N'od' + NCHAR(378))")],
+        setup=("CREATE TABLE dbo.cqv_pol (s varchar(20) COLLATE Polish_CI_AS NOT NULL);\n"
+               "INSERT dbo.cqv_pol VALUES (CONVERT(varchar(20), NCHAR(321) + N'od' + NCHAR(378) "
+               "COLLATE Polish_CI_AS));"),
+        checks=[mismatch(2)]))
+
+    # ---- xml columns: captured as xml, compared as text and byte length
+    xml_original = ("SELECT x = CONVERT(xml, N'<a>1</a>') UNION ALL "
+                    "SELECT CONVERT(xml, N'<b>x</b>')")
+    cases.append(Case(
+        "xml columns: equal values match, different values do not",
+        [(1, "original", xml_original),
+         (2, "same, other order",
+          "SELECT x = CONVERT(xml, N'<b>x</b>') UNION ALL "
+          "SELECT CONVERT(xml, N'<a>1</a>')"),
+         (3, "different value",
+          "SELECT x = CONVERT(xml, N'<b>y</b>') UNION ALL "
+          "SELECT CONVERT(xml, N'<a>1</a>')"),
+         (4, "trailing space in a text node",
+          "SELECT x = CONVERT(xml, N'<b>x </b>') UNION ALL "
+          "SELECT CONVERT(xml, N'<a>1</a>')")],
+        checks=[control_is("yes"), matches(2), mismatch(3), mismatch(4)]))
+
+    cases.append(Case(
+        "xml columns with @result_columns",
+        [(1, "original", xml_original),
+         (2, "same", xml_original),
+         (3, "different value", "SELECT x = CONVERT(xml, N'<a>2</a>')")],
+        params="@result_columns = N'x xml NULL'",
+        checks=[matches(2), mismatch(3)]))
+
+    # ---- char and varchar in a different code page (a harmless collation
+    # difference is not reported)
+    cases.append(Case(
+        "varchar in a different code page is reported, a different collation in the same code page is not",
+        [(1, "original", "SELECT s = p.s COLLATE Latin1_General_CI_AS FROM dbo.cqv_pol_cp AS p"),
+         (2, "polish", "SELECT s = p.s FROM dbo.cqv_pol_cp AS p"),
+         (3, "same code page", "SELECT s = p.s COLLATE Latin1_General_CS_AS FROM dbo.cqv_pol_cp AS p")],
+        setup=("CREATE TABLE dbo.cqv_pol_cp (s varchar(20) COLLATE Polish_CI_AS NOT NULL);\n"
+               "INSERT dbo.cqv_pol_cp VALUES (CONVERT(varchar(20), NCHAR(321) + N'od' + NCHAR(378) "
+               "COLLATE Polish_CI_AS));"),
+        checks=[("variant 2 reports the code pages and is not a match",
+                 lambda rows: (by_id(rows)[2]["types_match"] == "NO"
+                               and by_id(rows)[2]["results_match"] != "yes"
+                               and "code page 1252" in by_id(rows)[2]["type_differences"]
+                               and "1250" in by_id(rows)[2]["type_differences"],
+                               str(by_id(rows)[2]))),
+                matches(3)]))
+
+    # ---- sql_variant values with different base types
+    cases.append(Case(
+        "sql_variant: the same number in another base type is not a match",
+        [(1, "original", "SELECT v = CONVERT(sql_variant, CONVERT(integer, 1))"),
+         (2, "same", "SELECT v = CONVERT(sql_variant, CONVERT(integer, 1))"),
+         (3, "smallmoney", "SELECT v = CONVERT(sql_variant, CONVERT(smallmoney, 1))"),
+         (4, "decimal(10,2)", "SELECT v = CONVERT(sql_variant, CONVERT(decimal(10, 2), 1))")],
+        checks=[matches(2), mismatch(3), mismatch(4)]))
+
+    cases.append(Case(
+        "ANSI_PADDING OFF in the caller's session still runs, and compares trailing spaces",
+        [(1, "original", "SELECT s = CONVERT(varchar(10), 'ab  ')"),
+         (2, "no trailing spaces", "SELECT s = CONVERT(varchar(10), 'ab')")],
+        setup="SET ANSI_PADDING OFF;",
+        checks=[mismatch(2)]))
+
+    cases.append(Case(
+        "an original with only NULLs: the value check could not run",
+        [(1, "original", "SELECT a = CONVERT(integer, NULL)"),
+         (2, "same", "SELECT a = CONVERT(integer, NULL)")],
+        checks=[control_is("could not run"), matches(2)]))
+
+    # ---- @check_order (#972): the same rows in a different order
+    ordered = ("SELECT id = v.id, name = CONVERT(varchar(20), v.name) "
+               "FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c'), (3, 'c')) AS v (id, name) "
+               "ORDER BY v.id{}")
+    cases.append(Case(
+        "@check_order: the same order matches, a different order is reported",
+        [(1, "original", ordered.format("")),
+         (2, "same order", ordered.format(", v.name")),
+         (3, "reversed", ordered.format(" DESC")),
+         (4, "missing a row",
+          "SELECT id = v.id, name = CONVERT(varchar(20), v.name) "
+          "FROM (VALUES (1, 'a'), (2, 'b')) AS v (id, name) ORDER BY v.id"),
+         (5, "boom", "SELECT 1 / 0")],
+        params="@check_order = 1",
+        checks=[order_is(1, "original", "original"),
+                order_is(2, "yes", "yes"),
+                order_is(3, "order differs", "NO"),
+                order_is(4, "NO", "not checked"),
+                order_is(5, "error", "not checked"),
+                control_is("yes")]))
+
+    cases.append(Case(
+        "@check_order off (and NULL): a different order still matches",
+        [(1, "original", ordered.format("")),
+         (2, "reversed", ordered.format(" DESC"))],
+        checks=[order_is(2, "yes", "not checked"), control_is("yes")]))
+
+    cases.append(Case(
+        "@check_order NULL is treated as off",
+        [(1, "original", ordered.format("")),
+         (2, "reversed", ordered.format(" DESC"))],
+        params="@check_order = NULL",
+        checks=[order_is(2, "yes", "not checked"), control_is("yes")]))
+
+    # Three rows A, B, A against A, A, B: the same rows, a different order,
+    # and the original's order reads the same backwards.
+    cases.append(Case(
+        "@check_order: a difference that is not at the ends is caught",
+        [(1, "original", "SELECT a = 1 UNION ALL SELECT 2 UNION ALL SELECT 1"),
+         (2, "moved", "SELECT a = 1 UNION ALL SELECT 1 UNION ALL SELECT 2"),
+         (3, "same as the original", "SELECT a = 1 UNION ALL SELECT 2 UNION ALL SELECT 1")],
+        params="@check_order = 1",
+        checks=[order_is(2, "order differs", "NO"),
+                order_is(3, "yes", "yes"),
+                control_is("yes")]))
+
+    cases.append(Case(
+        "@check_order: the types are still reported when the order is right",
+        [(1, "original", "SELECT a = CONVERT(integer, 1) UNION ALL SELECT 2"),
+         (2, "bigint", "SELECT a = CONVERT(bigint, 1) UNION ALL SELECT 2")],
+        params="@check_order = 1",
+        checks=[order_is(2, "types differ", "yes")]))
+
+    cases.append(Case(
+        "@check_order: the control could not run when every row is the same",
+        [(1, "original", "SELECT a = 1 UNION ALL SELECT 1"),
+         (2, "same", "SELECT a = 1 UNION ALL SELECT 1")],
+        params="@check_order = 1",
+        checks=[control_is("could not run"), order_is(2, "yes", "yes")]))
+
+    cases.append(Case(
+        "@check_order with @result_columns",
+        [(1, "original", TEMP_ORIGINAL.replace("FROM #w AS w;", "FROM #w AS w ORDER BY w.a;")),
+         (2, "same order", TEMP_ORIGINAL.replace("FROM #w AS w;", "FROM #w AS w ORDER BY w.a;")),
+         (3, "reversed", TEMP_ORIGINAL.replace("FROM #w AS w;", "FROM #w AS w ORDER BY w.a DESC;"))],
+        params="@result_columns = N'a integer NULL, b varchar(10) NULL', @check_order = 1",
+        checks=[order_is(2, "yes", "yes"),
+                order_is(3, "order differs", "NO"),
+                control_is("yes")]))
+
+    return cases
+
+
+def run_case(case, server, password, res):
+    print("case: " + case.name)
+    out = run_sql(server, password, build_sql(case), "case.sql")
+    rows = parse_rows(out)
+    if case.message is not None:
+        res.check("output contains " + repr(case.message),
+                  case.message in out, out[-600:])
+    if case.no_result:
+        res.check("the procedure returned no result set", len(rows) == 0,
+                  out[-600:])
+    if case.checks:
+        res.check("the procedure returned a result set", len(rows) > 0,
+                  out[-600:])
+    for label, check in case.checks:
+        if not rows:
+            res.check(label, False, "no result set")
+            continue
+        try:
+            ok, detail = check(rows)
+        except Exception as e:  # a wrong shape is a failed assertion
+            ok, detail = False, "{}: {}".format(type(e).__name__, e)
+        res.check(label, ok, detail)
+
+
+def run_help_and_source(server, password, res):
+    print("case: @help = 1 works")
+    out = run_sql(server, password,
+                  "EXECUTE dbo.sp_CompareQueryVariants @help = 1;", "help.sql")
+    res.check("help introduces the procedure",
+              "sp_CompareQueryVariants" in out, out[-400:])
+    res.check("help lists @runs", "@runs" in out, out[-400:])
+    res.check("help describes control_caught", "control_caught" in out,
+              out[-400:])
+    res.check("help says to use a test copy", "test copy" in out, out[-400:])
+    res.check("help lists @check_order", "@check_order" in out, out[-400:])
+    res.check("help describes order_matches", "order_matches" in out,
+              out[-400:])
+    res.check("help says what a tie does to the order check",
+              "ties" in out, out[-400:])
+
+    print("case: version outputs")
+    out = run_sql(server, password,
+                  "DECLARE @v varchar(30), @d datetime;\n"
+                  "EXECUTE dbo.sp_CompareQueryVariants @help = 1, "
+                  "@version = @v OUTPUT, @version_date = @d OUTPUT;\n"
+                  "SELECT version_line = 'VERSION=' + @v;", "version.sql")
+    res.check("@version comes back", re.search(r"VERSION=\d+\.\d+", out) is not None,
+              out[-300:])
+
+    print("case: the procedure never clears the caches")
+    with open(PROC_FILE, encoding="utf-8") as f:
+        text = f.read().upper()
+    for banned in ("DROPCLEANBUFFERS", "FREEPROCCACHE", "FREESYSTEMCACHE",
+                   "FLUSHPROCINDB"):
+        res.check("source has no " + banned, banned not in text)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--server", default="SQL2022")
+    ap.add_argument("--password", default="")
+    ap.add_argument("--only", default="")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+
+    res = Results(args.verbose)
+    server, password = args.server, args.password
+
+    # The procedure must be in master, as the CI install leaves it.
+    probe = run_sql(server, password,
+                    "SELECT found = 'PROC=' + CONVERT(varchar(10), "
+                    "OBJECT_ID(N'master.dbo.sp_CompareQueryVariants'));")
+    if re.search(r"PROC=\d+", probe) is None:
+        print("sp_CompareQueryVariants is not installed in master")
+        return 1
+
+    run_sql(server, password,
+            "IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET "
+            "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}]; END;\n"
+            "CREATE DATABASE [{0}];".format(DB), "create_db.sql")
+    try:
+        for case in make_cases():
+            if args.only and args.only.lower() not in case.name.lower():
+                continue
+            run_case(case, server, password, res)
+        if not args.only or args.only.lower() in "help version source":
+            run_help_and_source(server, password, res)
+    finally:
+        run_sql(server, password,
+                "IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET "
+                "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}]; END;"
+                .format(DB), "drop_db.sql")
+
+    print("\n{} passed, {} failed".format(res.passed, res.failed))
+    return 1 if res.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

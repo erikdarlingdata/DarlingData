@@ -19,6 +19,7 @@ The DarlingData.sql file includes all of the following stored procedures:
 
 | Procedure | Description | Source |
 |-----------|-------------|--------|
+| [sp_CompareQueryVariants](../sp_CompareQueryVariants) | Compares rewrites of a query for the same results and for speed | [Link](../sp_CompareQueryVariants) |
 | [sp_HealthParser](../sp_HealthParser) | Analyzes the system health extended event for performance information | [Link](../sp_HealthParser) |
 | [sp_HumanEvents](../sp_HumanEvents) | Makes extended events easy to use for common scenarios | [Link](../sp_HumanEvents) |
 | [sp_HumanEventsBlockViewer](../sp_HumanEvents) | Analyzes blocked process reports | [Link](../sp_HumanEvents) |
@@ -70,5 +71,5 @@ The WhoIsActive Logging procedures are not included in this file, as they have a
 
 sp_QueryStoreCleanup is also not included, as it is a destructive procedure that removes queries from Query Store. Install it separately from the [sp_QueryStoreCleanup](../sp_QueryStoreCleanup) directory.
 
-Copyright 2026 Darling Data, LLC  
+Copyright 2027 Darling Data, LLC  
 Released under MIT license

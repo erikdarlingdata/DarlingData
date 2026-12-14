@@ -1,7 +1,7 @@
 /*
 MIT License
 
-Copyright (c) 2025 Darling Data, LLC
+Copyright (c) 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 

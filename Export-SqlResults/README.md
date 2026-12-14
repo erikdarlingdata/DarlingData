@@ -79,5 +79,5 @@ Spilled files are deduplicated by content hash. Procs like sp_HealthParser repea
 
 Exports are only as small as what you ask for. sp_HealthParser against a server with a deep system_health backlog can produce tens of thousands of distinct deadlock graphs and hundreds of megabytes of files. Aim it somewhere with disk space.
 
-Copyright 2026 Darling Data, LLC  
+Copyright 2027 Darling Data, LLC  
 Released under MIT license

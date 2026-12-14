@@ -24,7 +24,7 @@ GO
 ╚██████╗██║  ██║███████╗╚██████╗██║  ██╗
  ╚═════╝╚═╝  ╚═╝╚══════╝ ╚═════╝╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -83,8 +83,8 @@ BEGIN
         Set version information
         */
     SELECT
-        @version = N'2.12',
-        @version_date = N'20261201';
+        @version = N'3.0',
+        @version_date = N'20270101';
 
     /*
     Help section, for help.
@@ -191,7 +191,7 @@ BEGIN
         RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -1789,12 +1789,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                           t.EventClass = 116
                       AND
                       (
-                             t.TextData LIKE N'%FREEPROCCACHE%'
-                          OR t.TextData LIKE N'%FREESYSTEMCACHE%'
-                          OR t.TextData LIKE N'%DROPCLEANBUFFERS%'
-                          OR t.TextData LIKE N'%SHRINKDATABASE%'
-                          OR t.TextData LIKE N'%SHRINKFILE%'
-                          OR t.TextData LIKE N'%WRITEPAGE%'
+                             t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
                       )
                     )
                     /* Server memory change events */
@@ -1981,15 +1981,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         A quoted argument names a resource pool and flushes
                         that pool's whole cache, so it stays with the rest.
                         */
-                        WHEN te.text_data LIKE N'%FREEPROCCACHE%(%0x%'
-                        OR   te.text_data LIKE N'%FREEPROCCACHE%(%@%'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%(%0x%'
+                        OR   te.text_data COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%(%@%'
                         THEN N'DBCC FREEPROCCACHE (plan handle)'
-                        WHEN te.text_data LIKE N'%FREEPROCCACHE%' THEN N'DBCC FREEPROCCACHE'
-                        WHEN te.text_data LIKE N'%FREESYSTEMCACHE%' THEN N'DBCC FREESYSTEMCACHE'
-                        WHEN te.text_data LIKE N'%DROPCLEANBUFFERS%' THEN N'DBCC DROPCLEANBUFFERS'
-                        WHEN te.text_data LIKE N'%SHRINKDATABASE%' THEN N'DBCC SHRINKDATABASE'
-                        WHEN te.text_data LIKE N'%SHRINKFILE%' THEN N'DBCC SHRINKFILE'
-                        WHEN te.text_data LIKE N'%WRITEPAGE%' THEN N'DBCC WRITEPAGE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%' THEN N'DBCC FREEPROCCACHE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%' THEN N'DBCC FREESYSTEMCACHE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%' THEN N'DBCC DROPCLEANBUFFERS'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%' THEN N'DBCC SHRINKDATABASE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%' THEN N'DBCC SHRINKFILE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%' THEN N'DBCC WRITEPAGE'
                         ELSE LEFT(te.text_data, 40) /* Take first 40 chars for other commands just in case*/
                     END
             ) AS dbcc_cmd
@@ -2056,6 +2056,42 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             AND   te.duration_ms > @slow_autogrow_ms /* Only slow auto-grows */
             HAVING
                 COUNT_BIG(*) > 0;
+        END;
+        /*
+        The default trace is off: sys.traces has no default row, so there is
+        no path to read. Say so, rather than letting the trace-based checks
+        go missing without a word. The permissions case above already wrote
+        a 5000 row, so it is left alone here.
+        */
+        ELSE IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #results AS r
+            WHERE r.check_id = 5000
+        )
+        BEGIN
+            INSERT INTO
+                #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                details,
+                url
+            )
+            VALUES
+            (
+                5004,
+                50, /* Informational: skipped check, not a problem */
+                N'Default Trace',
+                N'Default Trace Disabled',
+                N'The default trace is disabled on this server, so the auto-grow, ' +
+                N'auto-shrink, and DBCC findings (5001 through 5003) were not checked. ' +
+                N'Enable it with sp_configure ''default trace enabled'', 1 to include them.',
+                N'https://erikdarling.com/sp_perfcheck/'
+            );
         END;
     END;
 
@@ -3602,7 +3638,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     CASE
                         WHEN tf.type_desc = N'ROWS'
-                        THEN tf.size_mb / 1024
+                        THEN tf.size_mb
                         ELSE NULL
                     END
                 ),
@@ -3611,7 +3647,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     CASE
                         WHEN tf.type_desc = N'ROWS'
-                        THEN tf.size_mb / 1024
+                        THEN tf.size_mb
                         ELSE NULL
                     END
                 ),
@@ -3761,9 +3797,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 CONVERT(nvarchar(10), CONVERT(integer, @size_difference_pct)) +
                 N'%. Smallest: ' +
                 CONVERT(nvarchar(10), CONVERT(integer, @min_data_file_size)) +
-                N' GB, Largest: ' +
+                N' MB, Largest: ' +
                 CONVERT(nvarchar(10), CONVERT(integer, @max_data_file_size)) +
-                N' GB. For best performance, TempDB data files should be the same size.',
+                N' MB. For best performance, TempDB data files should be the same size.',
                 N'https://erikdarling.com/sp_perfcheck/#TempDB'
             );
         END;
@@ -3844,7 +3880,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N'Server has spent ' +
                 CONVERT(nvarchar(20), CONVERT(decimal(10,2), @pagelatch_wait_hours)) +
                 N' hours (' +
-                CONVERT(nvarchar(10), CONVERT(decimal(5,2), @pagelatch_ratio_to_uptime)) +
+                CONVERT(nvarchar(10), CONVERT(decimal(38, 2), @pagelatch_ratio_to_uptime)) +
                 N'% of uptime) waiting on page latches. TempDB has ' +
                 CONVERT(nvarchar(10), @tempdb_data_file_count) +
                 N' data files. Consider adding files up to ' +
@@ -4418,6 +4454,91 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             AND   d.state = 0; /* Only online databases */
         END;
 
+        /*
+        Databases that are not ONLINE (offline, restoring, recovery pending,
+        and so on) are left out of the list above, so none of their checks
+        run. Say so, with the state, instead of dropping them silently.
+
+        A RESTORING database that is a log shipping secondary, a mirroring
+        partner, or an availability group member is restoring on purpose,
+        so it gets no row. A RESTORING database that is none of those
+        (someone forgot WITH RECOVERY) still does. The whole exclusion is
+        built as dynamic SQL and left out on Azure SQL DB. The msdb read is
+        also left out on Managed Instance, which does not do log shipping,
+        and when the caller cannot read that table: only sysadmin can by
+        default, and a denied read would fail the whole run.
+        */
+        IF @filter_database_id IS NULL
+        BEGIN
+            SET @sql = N'
+            INSERT INTO
+                #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                database_name,
+                details
+            )
+            SELECT
+                check_id = 9994,
+                priority = 50, /* Informational: database skipped */
+                category = N''Errors'',
+                finding = N''Database Not Checked'',
+                database_name = d.name,
+                details =
+                    N''The database is '' +
+                    d.state_desc +
+                    N'', not ONLINE, so none of its checks ran.''
+            FROM sys.databases AS d
+            WHERE d.database_id > 4 /* Skip system databases */
+            AND   d.state <> 0 /* Not online */' +
+                CASE
+                    WHEN @azure_sql_db = 0
+                    THEN N'
+            AND   NOT
+            (
+                d.state = 1 /* RESTORING */
+                AND
+                (
+                    d.replica_id IS NOT NULL
+                    OR EXISTS
+                       (
+                           SELECT
+                               1/0
+                           FROM sys.database_mirroring AS dm
+                           WHERE dm.database_id = d.database_id
+                           AND   dm.mirroring_guid IS NOT NULL
+                       )' +
+                CASE
+                    WHEN  @azure_sql_db = 0
+                    AND   @azure_managed_instance = 0
+                    AND   HAS_PERMS_BY_NAME(N'msdb.dbo.log_shipping_secondary_databases', N'OBJECT', N'SELECT') = 1
+                    THEN N'
+                    OR EXISTS
+                       (
+                           SELECT
+                               1/0
+                           FROM msdb.dbo.log_shipping_secondary_databases AS lss
+                           WHERE lss.secondary_database = d.name
+                       )'
+                    ELSE N''
+                END + N'
+                )
+            )'
+                    ELSE N''
+                END + N';';
+
+            IF @debug = 1
+            BEGIN
+                PRINT @sql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @sql;
+        END;
+
         /* Check each database for accessibility using three-part naming */
         DECLARE
             @db_cursor CURSOR;
@@ -4533,13 +4654,35 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     #database_list.can_access = 0
                 WHERE #database_list.database_id = @current_database_id;
 
+                /* Say so in the results: a database that cannot be opened gets none of the checks */
+                INSERT INTO
+                    #results
+                (
+                    check_id,
+                    priority,
+                    category,
+                    finding,
+                    database_name,
+                    details
+                )
+                VALUES
+                (
+                    9994,
+                    50, /* Informational: database skipped */
+                    N'Errors',
+                    N'Database Not Checked',
+                    @current_database_name,
+                    N'The database could not be opened, so none of its checks ran: ' +
+                    ERROR_MESSAGE()
+                );
+
                 IF @debug = 1
                 BEGIN
                     SET @message =
                         N'Cannot access database: ' +
                         @current_database_name;
 
-                    RAISERROR(@message, 0, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
                 END;
             END CATCH;
 
@@ -4588,7 +4731,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         IF @debug = 1
         BEGIN
             SET @message = N'Processing database: ' + @current_database_name;
-            RAISERROR(@message, 0, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
         END;
 
         /*
@@ -5116,6 +5259,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 AND   dsc.is_value_default = 0;
         END TRY
         BEGIN CATCH
+            /* Keep the failure in the results so the skipped check is not read as clean */
+            INSERT INTO
+                #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                database_name,
+                details
+            )
+            VALUES
+            (
+                9993,
+                50, /* Informational: collection error */
+                N'Errors',
+                N'Database Check Failed',
+                @current_database_name,
+                N'The database configuration check could not run: ' +
+                ERROR_MESSAGE()
+            );
+
             IF @debug = 1
             BEGIN
                 SET @message =
@@ -5124,7 +5289,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N': ' +
                     ERROR_MESSAGE();
 
-                RAISERROR(@message, 0, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
             END;
         END CATCH;
 
@@ -5437,6 +5602,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 @current_database_name;
         END TRY
         BEGIN CATCH
+            /* Keep the failure in the results so the skipped check is not read as clean */
+            INSERT INTO
+                #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                database_name,
+                details
+            )
+            VALUES
+            (
+                9993,
+                50, /* Informational: collection error */
+                N'Errors',
+                N'Database Check Failed',
+                @current_database_name,
+                N'The database file growth settings check could not run: ' +
+                ERROR_MESSAGE()
+            );
+
             IF @debug = 1
             BEGIN
                 SET @message =
@@ -5445,7 +5632,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N': ' +
                     ERROR_MESSAGE();
 
-                RAISERROR(@message, 0, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
             END;
         END CATCH;
 

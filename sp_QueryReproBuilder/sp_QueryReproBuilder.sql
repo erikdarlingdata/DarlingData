@@ -31,7 +31,7 @@ GO
 ██████╔╝╚██████╔╝██║███████╗██████╔╝███████╗██║  ██║
 ╚═════╝  ╚═════╝ ╚═╝╚══════╝╚═════╝ ╚══════╝╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -92,8 +92,8 @@ BEGIN TRY
 
 /*Version*/
 SELECT
-    @version = '1.12',
-    @version_date = '20261201';
+    @version = '2.0',
+    @version_date = '20270101';
 
 /*Help*/
 IF @help = 1
@@ -226,7 +226,7 @@ BEGIN
     RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -250,7 +250,7 @@ END;
 DECLARE
     @sql nvarchar(MAX) = N'',
     @database_id integer,
-    @database_name_quoted sysname =
+    @database_name_quoted nvarchar(258) =
         QUOTENAME(@database_name),
     @collation sysname,
     @text_search_column nvarchar(200),
@@ -943,11 +943,12 @@ BEGIN
             @sql += N'
 SELECT
     p.object_id
-FROM ' + @database_name_quoted + N'.sys.procedures AS p
+FROM ' + @database_name_quoted + N'.sys.objects AS p
 JOIN ' + @database_name_quoted + N'.sys.schemas AS s
   ON s.schema_id = p.schema_id
 WHERE s.name = @procedure_schema
 AND   p.name LIKE @procedure_name
+AND   p.type IN (N''P'', N''FN'', N''TF'', N''IF'', N''TR'', N''PC'', N''FS'', N''FT'')
 OPTION(RECOMPILE);' + @nc10;
 
         IF @debug = 1
@@ -972,7 +973,7 @@ OPTION(RECOMPILE);' + @nc10;
 
         IF ROWCOUNT_BIG() = 0
         BEGIN
-            RAISERROR('No procedures matching %s were found in schema %s', 11, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
+            RAISERROR('No procedures matching %s were found in schema %s', 10, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
             RETURN;
         END;
 
@@ -1333,9 +1334,9 @@ CREATE TABLE
     context_settings_id bigint NOT NULL,
     INDEX context_settings_id CLUSTERED (context_settings_id),
     set_options varbinary(8) NULL,
-    language_id smallint NOT NULL,
-    date_format smallint NOT NULL,
-    date_first tinyint NOT NULL,
+    language_id smallint NULL,
+    date_format smallint NULL,
+    date_first tinyint NULL,
     status varbinary(2) NULL,
     required_cursor_options integer NOT NULL,
     acceptable_cursor_options integer NOT NULL,
@@ -1453,7 +1454,7 @@ CREATE TABLE
     all_plan_ids varchar(max),
     plan_group_id bigint NULL,
     engine_version nvarchar(32) NULL,
-    compatibility_level smallint NOT NULL,
+    compatibility_level smallint NULL,
     query_plan_hash binary(8) NOT NULL,
     query_plan nvarchar(max) NULL,
     is_online_index_plan bit NOT NULL,
@@ -1634,17 +1635,97 @@ BEGIN
         @synthetic_context_settings_id bigint = -1,
         @synthetic_database_id integer = ISNULL(@database_id, -1),
         @synthetic_now datetimeoffset(7) = SYSDATETIMEOFFSET(),
-        @synthetic_query_text nvarchar(max);
+        @synthetic_query_text nvarchar(max),
+        @synthetic_statement_count integer,
+        @synthetic_header_text nvarchar(100),
+        @synthetic_context_settings nvarchar(256);
 
-    /*Extract the first StmtSimple statement text from the plan XML*/
+    /*
+    Extract the statement text from the plan XML. A cached plan of a
+    procedure starts with statements that have no query plan: the
+    CREATE PROCEDURE header, SET NOCOUNT ON, and so on. The repro needs the
+    first statement that has a plan, the one the parameters belong to. Only
+    a document with no statement that has a plan falls back to the first
+    statement.
+    */
     SELECT
         @synthetic_query_text =
+            ISNULL
+            (
+                @query_plan_xml.value
+                (
+                    N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                      (//StmtSimple[QueryPlan]/@StatementText)[1]',
+                    N'nvarchar(max)'
+                ),
+                @query_plan_xml.value
+                (
+                    N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                      (//StmtSimple/@StatementText)[1]',
+                    N'nvarchar(max)'
+                )
+            ),
+        @synthetic_statement_count =
             @query_plan_xml.value
             (
                 N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
-                  (//StmtSimple/@StatementText)[1]',
-                N'nvarchar(max)'
+                  count(//StmtSimple[QueryPlan])',
+                N'integer'
             );
+
+    /*
+    The SET options the plan was compiled under, in the same order and
+    spelling the Query Store path writes them. Language, DATEFORMAT and
+    DATEFIRST are not in a plan, so they are left out of the repro, and so
+    is any option the plan does not carry.
+    */
+    SELECT
+        @synthetic_context_settings =
+            SUBSTRING
+            (
+                N', ANSI_PADDING ' +
+                CASE o.n.value(N'@ANSI_PADDING', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', CONCAT_NULL_YIELDS_NULL ' +
+                CASE o.n.value(N'@CONCAT_NULL_YIELDS_NULL', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', ANSI_WARNINGS ' +
+                CASE o.n.value(N'@ANSI_WARNINGS', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', ANSI_NULLS ' +
+                CASE o.n.value(N'@ANSI_NULLS', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', QUOTED_IDENTIFIER ' +
+                CASE o.n.value(N'@QUOTED_IDENTIFIER', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', ARITHABORT ' +
+                CASE o.n.value(N'@ARITHABORT', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', NUMERIC_ROUNDABORT ' +
+                CASE o.n.value(N'@NUMERIC_ROUNDABORT', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END,
+                2,
+                256
+            )
+    FROM @query_plan_xml.nodes
+    (
+        N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+          (//StmtSimple[QueryPlan])[1]/StatementSetOptions'
+    ) AS o (n);
 
     /*
     No StmtSimple node means this isn't a ShowPlanXML document we can build a
@@ -1658,6 +1739,82 @@ BEGIN
 Pass a valid ShowPlanXML document (the output of an actual/estimated execution plan for a single statement)',
                    10, 1) WITH NOWAIT;
         RETURN;
+    END;
+
+    /*More than one statement has a plan: the repro is the first one only*/
+    IF @synthetic_statement_count > 1
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'multiple statements in plan',
+            N'The plan holds ' +
+            RTRIM(@synthetic_statement_count) +
+            N' statements that have a query plan. The repro is the first one, with its parameters. Pass the plan of a single statement for another.'
+        );
+    END;
+
+    /*
+    A header that is still attached to a statement that has a plan (a
+    procedure with no statement before its first query) is not removed:
+    where the header ends cannot be told safely, because of WITH EXECUTE AS
+    and parameter defaults. Say so, as running the repro would try to create
+    the object, not run the query.
+    */
+    SELECT
+        @synthetic_header_text =
+            LTRIM
+            (
+                REPLACE
+                (
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            LEFT(@synthetic_query_text, 100),
+                            NCHAR(13),
+                            N' '
+                        ),
+                        NCHAR(10),
+                        N' '
+                    ),
+                    NCHAR(9),
+                    N' '
+                )
+            );
+
+    IF @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE PROC%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE FUNC%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE TRIG%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'ALTER PROC%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'ALTER FUNC%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'ALTER TRIG%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE OR ALTER %'
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'object header in statement text',
+            N'The statement text starts with the CREATE or ALTER header of a procedure, function, or trigger, so this repro would define the object, not run the query. Remove the header, up to the AS that starts the body, before running it.'
+        );
     END;
 
     INSERT
@@ -1698,7 +1855,7 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         CONVERT(varchar(max), @synthetic_plan_id),
         NULL,
         NULL,
-        160,
+        NULL,
         0x0000000000000000,
         CONVERT(nvarchar(max), @query_plan_xml),
         0,
@@ -1788,9 +1945,9 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         @synthetic_database_id,
         @synthetic_context_settings_id,
         NULL,
-        0,
-        0,
-        7,
+        NULL,
+        NULL,
+        NULL,
         NULL,
         0,
         0,
@@ -1893,7 +2050,7 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         0,
         0,
         0,
-        NULL
+        @synthetic_context_settings
     );
 END;
 
@@ -5422,16 +5579,20 @@ SELECT
             text of the value, such as POINT (1 1), /1/2/ or Jan  5 2026 10:00AM.
             Pasted into the value list of sp_executesql that is a syntax
             error, or for sql_variant a number where a string was, so the
-            value goes in as an N'...' string with its quotes doubled.
+            value goes in as an N'...' string. A CLR value is written bare, so
+            its quotes are doubled here. A sql_variant string is written with
+            its quotes already doubled, so it is only wrapped; doubling it again
+            would bind a different value.
             The engine parses the string into the type. This comes first so a
             value with parentheses is not taken apart below. A NULL stays NULL.
             */
             WHEN ps.param_compiled_value COLLATE Latin1_General_100_BIN2 <> N'NULL'
-            AND
-            (
-                 ps.param_data_type LIKE N'%.%'
-              OR ps.param_data_type = N'sql_variant'
-            )
+            AND  ps.param_data_type = N'sql_variant'
+            THEN N'N''' +
+                 ps.param_compiled_value +
+                 N''''
+            WHEN ps.param_compiled_value COLLATE Latin1_General_100_BIN2 <> N'NULL'
+            AND  ps.param_data_type LIKE N'%.%'
             THEN N'N''' +
                  REPLACE(ps.param_compiled_value, N'''', N'''''') +
                  N''''
@@ -6553,46 +6714,6 @@ OR    qtn.query_sql_text_normalized LIKE N'%MERGE INTO @%'
 OPTION(RECOMPILE);
 
 /*
-Check for parameter count mismatch
-Only warn if query text starts with parameters but none found in plan
-*/
-SELECT
-    @current_table = N'checking for parameter count mismatch';
-
-INSERT
-    #reproduction_warnings
-WITH
-    (TABLOCK)
-(
-    plan_id,
-    warning_type,
-    warning_message
-)
-SELECT
-    qsp.plan_id,
-    warning_type = N'parameter count mismatch',
-    warning_message =
-        N'Query text has parameter declarations but no parameters found in plan XML. ' +
-        N'This typically indicates local variables that do not have sniffed values cached in the plan. ' +
-        N'Review the stored procedure or batch text to determine how these variables are assigned values.'
-FROM #query_store_plan AS qsp
-JOIN #query_store_query AS qsq
-  ON qsp.query_id = qsq.query_id
-JOIN #query_store_query_text AS qsqt
-  ON qsq.query_text_id = qsqt.query_text_id
-CROSS APPLY
-(
-    SELECT
-        plan_param_count =
-            COUNT_BIG(*)
-    FROM #query_parameters AS qp
-    WHERE qp.plan_id = qsp.plan_id
-) AS ppc
-WHERE qsqt.query_sql_text LIKE N'(@%'
-AND   ppc.plan_param_count = 0
-OPTION(RECOMPILE);
-
-/*
 Note the plans whose declarations come from the plan, not the query text
 (see has_plan_parameters in the repro builder below)
 */
@@ -6792,14 +6913,19 @@ SELECT
                 ISNULL
                 (
                     N'SET DATEFORMAT ' +
-                    CASE qcs.date_format
-                         WHEN 1 THEN N'mdy'
-                         WHEN 2 THEN N'dmy'
-                         WHEN 3 THEN N'ymd'
-                         WHEN 4 THEN N'ydm'
-                         WHEN 5 THEN N'myd'
-                         WHEN 6 THEN N'dym'
-                         ELSE N'mdy'
+                    CASE
+                        WHEN qcs.date_format IS NULL
+                        THEN NULL
+                        ELSE
+                            CASE qcs.date_format
+                                 WHEN 1 THEN N'mdy'
+                                 WHEN 2 THEN N'dmy'
+                                 WHEN 3 THEN N'ymd'
+                                 WHEN 4 THEN N'ydm'
+                                 WHEN 5 THEN N'myd'
+                                 WHEN 6 THEN N'dym'
+                                 ELSE N'mdy'
+                            END
                     END +
                     N';' +
                     NCHAR(10),

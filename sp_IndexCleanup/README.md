@@ -27,7 +27,7 @@ The procedure requires SQL Server 2012 (11.0) or later due to the use of FORMAT 
 | @table_name | sysname | NULL | The table or view name to filter indexes by. The schema defaults to dbo if @schema_name is NULL |
 | @min_reads | bigint | 0 | Minimum reads for an index to be deduped. Applied per table and per index. An index clears by meeting this or @min_writes. Does not affect unused-index detection or compression |
 | @min_writes | bigint | 0 | Minimum writes for an index to be deduped. Applied per table and per index. An index clears by meeting this or @min_reads. Does not affect unused-index detection or compression |
-| @min_size_gb | decimal(10,2) | 0 | Minimum size in GB for an index to be analyzed |
+| @min_size_gb | decimal(10,2) | 0 | Minimum size in GB for a table to be analyzed. The size is the whole table, all of its indexes together |
 | @min_rows | bigint | 0 | Minimum number of rows for a table to be analyzed |
 | @dedupe_only | bit | 0 | When set to 1, only performs index deduplication but does not mark unused indexes for removal |
 | @get_all_databases | bit | 0 | When set to 1, analyzes all eligible databases on the server. Not supported on Azure SQL Database: the procedure raises an error, so pass @database_name instead |
@@ -93,17 +93,23 @@ EXECUTE dbo.sp_IndexCleanup
 - Index usage statistics start over when SQL Server restarts. They also start over when a database is restored or created.
 - The `DATABASE` row in the summary shows `usage_since` and `usage_since_reason`. `usage_since` is the latest of the server start, the last restore of the database in `msdb.dbo.restorehistory`, and the `create_date` of the database. `usage_since_reason` says which of those it was.
 - If the usage window of a database is 7 days or less, Rule 1 (unused indexes) is skipped for that database only. Its `DATABASE` row says so.
+- Rule 1 is also skipped for a database that has AUTO_CLOSE on, because SQL Server empties the usage stats each time that database closes. It is also skipped for a database on an availability group replica that is not the primary. The usage stats on that replica only cover reads on that replica. The `DATABASE` row gives the reason.
+- SQL Server also empties the usage stats when a database goes OFFLINE and then ONLINE. The procedure cannot detect this, because `sys.databases` does not record it. After you bring a database back online, wait before you trust the Unused Index rows for that database.
 - If the server started 7 days ago or less, `@dedupe_only` is turned on automatically for every database. This prevents removing unused indexes with insufficient usage data.
 - Unused Index rows carry a warning while server uptime or the database usage window is under 14 days. Index usage stats are not representative over a short window.
 - `daily_write_ops_saved`, `daily_lock_waits_saved` and `daily_latch_waits_saved` on TABLE rows divide by the usage window of the database, not by server uptime.
 - On an availability group primary with readable secondaries, the `DATABASE` row notes that reads on the secondaries are not counted.
 - Online index operations need Enterprise, Azure SQL DB or Managed Instance. Compression needs those, or Standard edition on SQL Server 2016 or later.
 - It is recommended to have a recent backup before making any index changes
+- The merge, compression and rebuild scripts set `FILLFACTOR = 100` on purpose, whatever the index's own fill factor was. The `original_index_definition` column shows the index's own options (data compression, fill factor and `PAD_INDEX`).
 - The multi-database processing feature (@get_all_databases) analyzes each database sequentially for better performance and resource management
 - @get_all_databases is not supported on Azure SQL Database. The procedure raises an error there, so pass @database_name instead
-- System databases (master, model, msdb, tempdb, rdsadmin) are always excluded from processing
+- With @get_all_databases, the system databases (master, model, msdb, tempdb) and rdsadmin are excluded. A system database that you name in @database_name is analyzed.
+- System-versioned temporal tables are analyzed. Their history tables are not.
+- Indexes on graph tables that use a graph column (`$node_id`, `$from_id` or `$to_id`) are never merged or disabled as duplicates. SQL Server does not let a script name those columns. They can still be reported as unused.
+- The key index of a full-text index is never merged or disabled as a duplicate. The full-text index depends on it.
 - When using @get_all_databases, results for all databases are combined in a single result set
 - The index_count column on TABLE, DATABASE and SUMMARY rows counts only analyzed indexes. Clustered indexes, heaps, xml indexes and similar are not counted. The SUMMARY value is the sum of the DATABASE values.
 
-Copyright 2026 Darling Data, LLC  
+Copyright 2027 Darling Data, LLC  
 Released under MIT license

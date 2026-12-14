@@ -17,7 +17,7 @@ The dm_os_buffer_descriptors DMV especially can be really slow at times
 
 https://code.erikdarling.com
 
-Copyright (c) 2025 Darling Data, LLC
+Copyright (c) 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction,

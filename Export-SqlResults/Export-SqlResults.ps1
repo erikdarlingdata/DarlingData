@@ -53,7 +53,7 @@
     .\Export-SqlResults.ps1 -ServerInstance PROD02 -Database master -Query "EXEC dbo.sp_IndexCleanup @database_name = N'StackOverflow';" -OutDir C:\temp\prod02-indexcleanup -ReadOnlyIntent
 
 .NOTES
-    Copyright 2026 Darling Data, LLC
+    Copyright 2027 Darling Data, LLC
     https://www.erikdarling.com/
 
     Released under MIT license

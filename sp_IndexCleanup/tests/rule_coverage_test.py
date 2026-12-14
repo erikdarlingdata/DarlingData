@@ -1527,6 +1527,101 @@ END CATCH;
 """
 
 
+# Group O: dedupe rule fixes. Tables in the Crap database; the case-sensitive
+# fixture lives in its own database, built and dropped around the run.
+#
+#   ic_ib_f22      a unique constraint, a key subset carrying an include (which
+#                  Rule 7.5 promotes to replace the constraint) and the wider
+#                  index Rule 6 first merged that include into.
+#   ic_ib_f24      a unique constraint and two key duplicates with different
+#                  includes, so Rule 5 writes a note on both and Rule 7.6 finishes.
+#   ic_ib_node     a graph node table: a plain key subset pair (control) and a
+#                  unique index on $node_id that duplicates the table's own.
+#   ic_ib_edge     a graph edge table: two indexes on $from_id and $to_id.
+#                  Both graph tables are built only on SQL Server 2017 and later.
+CASE_DATABASE = "CrapCS"
+
+DEDUPE_FIX_TABLES = ("ic_ib_f22", "ic_ib_f24", "ic_ib_edge", "ic_ib_node")
+
+DEDUPE_FIX_CLEANUP_SQL = "SET NOCOUNT ON;\n" + "".join(
+    "DROP TABLE IF EXISTS dbo.%s;\n" % t for t in DEDUPE_FIX_TABLES)
+
+DEDUPE_FIX_SETUP_SQL = DEDUPE_FIX_CLEANUP_SQL + "GO\n" + """
+CREATE TABLE dbo.ic_ib_f22 (id integer NOT NULL CONSTRAINT pk_ic_ib_f22 PRIMARY KEY, c integer NOT NULL, b integer NOT NULL, d integer NOT NULL, CONSTRAINT uq_ib_f22 UNIQUE (c));
+""" + _sg_rows("ic_ib_f22", "id, c, b, d", ["RN", "RN", "1", "2"]) + """
+CREATE INDEX ix_ib_f22_c_d ON dbo.ic_ib_f22 (c) INCLUDE (d);
+CREATE INDEX ix_ib_f22_cb ON dbo.ic_ib_f22 (c, b);
+GO
+
+CREATE TABLE dbo.ic_ib_f24 (id integer NOT NULL CONSTRAINT pk_ic_ib_f24 PRIMARY KEY, c integer NOT NULL, d integer NOT NULL, e integer NOT NULL, CONSTRAINT uq_ib_f24 UNIQUE (c));
+""" + _sg_rows("ic_ib_f24", "id, c, d, e", ["RN", "RN", "1", "2"]) + """
+CREATE INDEX ix_ib_f24_c_d ON dbo.ic_ib_f24 (c) INCLUDE (d);
+CREATE INDEX ix_ib_f24_c_e ON dbo.ic_ib_f24 (c) INCLUDE (e);
+GO
+
+/* Graph tables need SQL Server 2017, so the DDL goes through EXECUTE: a 2016 server would refuse the AS NODE syntax when parsing the batch */
+IF CONVERT(integer, SERVERPROPERTY('ProductMajorVersion')) >= 14
+BEGIN
+    EXECUTE (N'CREATE TABLE dbo.ic_ib_node (id integer NOT NULL, nm integer NOT NULL) AS NODE;');
+    EXECUTE (N'CREATE TABLE dbo.ic_ib_edge (weight integer NOT NULL) AS EDGE;');
+    EXECUTE (N'INSERT dbo.ic_ib_node (id, nm) SELECT TOP (50) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 1 FROM sys.all_columns AS ac;');
+    EXECUTE (N'INSERT dbo.ic_ib_edge ($from_id, $to_id, weight) SELECT a.$node_id, b.$node_id, 1 FROM dbo.ic_ib_node AS a JOIN dbo.ic_ib_node AS b ON b.id = a.id + 1;');
+    EXECUTE (N'CREATE INDEX ix_ib_e_from ON dbo.ic_ib_edge ($from_id) INCLUDE (weight);');
+    EXECUTE (N'CREATE INDEX ix_ib_e_from_to ON dbo.ic_ib_edge ($from_id, $to_id);');
+    EXECUTE (N'CREATE INDEX ix_ib_n_a ON dbo.ic_ib_node (id) INCLUDE (nm);');
+    EXECUTE (N'CREATE INDEX ix_ib_n_b ON dbo.ic_ib_node (id, nm);');
+    EXECUTE (N'CREATE UNIQUE INDEX ux_ib_n_nodeid ON dbo.ic_ib_node ($node_id);');
+END;
+GO
+"""
+
+# Group O, case-sensitive database. On a case-insensitive server the temp tables
+# the procedure builds take the server collation, so a column [ab] and a column
+# [AB] of this database compared as the same column. Both tables below hold a
+# pair of indexes that are only "duplicates" under that comparison:
+#   ic_cs_sub  ix_cs_ab (ab) beside ix_cs_AB_x (AB, x): a false Key Subset
+#   ic_cs_uc   a unique constraint on (ab) beside a plain index on (AB): a false
+#              Unique Constraint Replacement, which would drop the constraint
+# ic_cs_real is the control: a real key subset in the same database.
+CASE_SETUP_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'%(db)s') IS NOT NULL
+BEGIN
+    ALTER DATABASE %(db)s SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE %(db)s;
+END;
+CREATE DATABASE %(db)s COLLATE Latin1_General_CS_AS;
+""" % {"db": CASE_DATABASE}
+
+CASE_FIXTURE_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.ic_cs_sub (id integer NOT NULL CONSTRAINT pk_ic_cs_sub PRIMARY KEY, ab integer NOT NULL, AB integer NOT NULL, x integer NOT NULL);
+""" + _sg_rows("ic_cs_sub", "id, ab, AB, x", ["RN", "RN", "RN", "1"]) + """
+CREATE INDEX ix_cs_ab ON dbo.ic_cs_sub (ab);
+CREATE INDEX ix_cs_AB_x ON dbo.ic_cs_sub (AB, x);
+GO
+
+CREATE TABLE dbo.ic_cs_uc (id integer NOT NULL CONSTRAINT pk_ic_cs_uc PRIMARY KEY, ab integer NOT NULL, AB integer NOT NULL, CONSTRAINT uq_cs_ab UNIQUE (ab));
+""" + _sg_rows("ic_cs_uc", "id, ab, AB", ["RN", "RN", "RN"]) + """
+CREATE INDEX ix_cs_AB ON dbo.ic_cs_uc (AB);
+GO
+
+CREATE TABLE dbo.ic_cs_real (id integer NOT NULL CONSTRAINT pk_ic_cs_real PRIMARY KEY, a integer NOT NULL, b integer NOT NULL);
+""" + _sg_rows("ic_cs_real", "id, a, b", ["RN", "RN", "1"]) + """
+CREATE INDEX ix_cs_real_a ON dbo.ic_cs_real (a);
+CREATE INDEX ix_cs_real_ab ON dbo.ic_cs_real (a, b);
+GO
+"""
+
+CASE_CLEANUP_SQL = """
+IF DB_ID(N'%(db)s') IS NOT NULL
+BEGIN
+    ALTER DATABASE %(db)s SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE %(db)s;
+END;
+""" % {"db": CASE_DATABASE}
+
+
 def exec_in_rolled_back_transaction(server, password, scripts, probe_sql):
     """
     Run generated scripts for real, then a probe, inside a transaction that is
@@ -1800,7 +1895,7 @@ def run_proc_all_databases(server, password, table_name, extra=""):
 
 WINDOW_PROC = "sp_IndexCleanup_zz_window"
 WINDOW_DATABASES = ["ic_win_old", "ic_win_mid", "ic_win_fresh",
-                    "ic_win_restored", "ic_win_replaced"]
+                    "ic_win_restored", "ic_win_replaced", "ic_win_autoclose"]
 WINDOW_SERVER_START_DAYS = 12
 # Days the scratch proc moves each database's create_date back, so a database
 # created seconds ago can stand in for an old one. A restored copy and a fresh
@@ -1809,6 +1904,7 @@ WINDOW_CREATE_SHIFT = {
     "ic_win_old": -30,
     "ic_win_mid": -10,
     "ic_win_replaced": -30,
+    "ic_win_autoclose": -30,
 }
 WINDOW_BACKUP = "ic_win_907.bak"
 
@@ -1863,7 +1959,9 @@ END;
 GO
 USE master;
 GO
-""" % {"n": name}
+""" % {"n": name} + ("""ALTER DATABASE %s SET AUTO_CLOSE ON;
+GO
+""" % name if name == "ic_win_autoclose" else "")
 
 
 def _window_restore_sql(target, replace):
@@ -2051,6 +2149,21 @@ def run_window_tests(server, password, assert_test):
             assert_test(grp, "%s: no Unused Index rows" % name,
                         len(unused(name, rows)) == 0,
                         "found %d" % len(unused(name, rows)))
+        # AUTO_CLOSE empties the usage stats each time the database closes, so a
+        # window that looks 30 days old cannot be trusted. The rule is skipped and
+        # the DATABASE row says why. Without that, this database would get an
+        # Unused Index row for the index that only looks unread.
+        assert_test(grp, "ic_win_autoclose: DATABASE row says AUTO_CLOSE skipped the unused rule",
+                    skip_note in reason("ic_win_autoclose")
+                    and "AUTO_CLOSE is on" in reason("ic_win_autoclose"),
+                    reason("ic_win_autoclose"))
+        assert_test(grp, "ic_win_autoclose: no Unused Index rows",
+                    len(unused("ic_win_autoclose", rows)) == 0,
+                    "found %d" % len(unused("ic_win_autoclose", rows)))
+        assert_test(grp, "AUTO_CLOSE note is not added to a database that has it off",
+                    "AUTO_CLOSE" not in reason("ic_win_old")
+                    and "AUTO_CLOSE" not in reason("ic_win_mid"),
+                    reason("ic_win_old") + " | " + reason("ic_win_mid"))
         assert_test(grp, "other databases in the same run are still judged: ic_win_old has an Unused row",
                     len(unused("ic_win_old", rows)) == 1,
                     "found %d" % len(unused("ic_win_old", rows)))
@@ -2967,6 +3080,98 @@ def run_tests(server, password, uptime_days, window_days):
                 len(merge) == 1 and "INCLUDE ([c], [d])" in merge[0]["script"],
                 "found %d: %s" % (len(merge), [r["script"] for r in merge]))
 
+    # ---- Group O: dedupe rule fixes ----
+    #
+    # Each case builds the shape that used to produce a wrong script or note, with
+    # a positive control beside it: an assertion of absence passes trivially when
+    # the index was never analyzed.
+
+    # O1: Rule 7.5 promotes ix_ib_f22_c_d to replace the constraint. It had been a
+    # key subset of ix_ib_f22_cb, which Rule 6 merged its include into, and the
+    # wider index kept its "Supersedes" note and its rebuild.
+    rows, _ = run_proc(server, password, "ic_ib_f22", extra=sg)
+    promoted = find_rows(rows, index_name="ix_ib_f22_c_d", script_type="MERGE SCRIPT")
+    assert_test("O-PromotedLoser",
+                "positive control: ix_ib_f22_c_d is promoted to replace uq_ib_f22",
+                len(promoted) == 1 and "CREATE UNIQUE INDEX" in promoted[0]["script"],
+                "found %d" % len(promoted))
+    wide = [r for r in rows if r.get("index_name") == "ix_ib_f22_cb"
+            and r.get("script_type") in DEDUPE_SCRIPT_TYPES]
+    assert_test("O-PromotedLoser",
+                "ix_ib_f22_cb is not rebuilt to absorb the index that stays, and does not claim to supersede it",
+                len(wide) == 0 and not any("ix_ib_f22_c_d" in r.get("superseded_info", "") for r in rows
+                                           if r.get("index_name") == "ix_ib_f22_cb"),
+                "found %s" % [(r.get("script_type"), r.get("superseded_info")) for r in wide])
+
+    # O2: Rule 7.6 adds the key duplicate to the note of the index that replaces
+    # the constraint. Rule 5 had already written "Supersedes" on both sides of the
+    # duplicate pair, and the note kept the duplicate twice, once without the word.
+    rows, _ = run_proc(server, password, "ic_ib_f24", extra=sg)
+    # Which of the two the constraint's replacement lands on is the engine's pick
+    # among equal candidates, so the assertions follow whichever one it is.
+    pair = ("ix_ib_f24_c_d", "ix_ib_f24_c_e")
+    merge = [r for r in find_rows(rows, script_type="MERGE SCRIPT") if r.get("index_name") in pair]
+    other = [i for i in pair if len(merge) == 1 and i != merge[0].get("index_name")]
+    assert_test("O-ReplacementNote",
+                "the index that replaces uq_ib_f24 names the constraint and its duplicate once, with the word Supersedes",
+                len(merge) == 1 and len(other) == 1
+                and merge[0].get("superseded_info")
+                == "Will replace constraint uq_ib_f24, Supersedes %s" % other[0],
+                "found %s" % [(r.get("index_name"), r.get("superseded_info")) for r in merge])
+    loser = find_rows(rows, index_name=other[0] if other else "", script_type="DISABLE SCRIPT")
+    assert_test("O-ReplacementNote",
+                "the disabled duplicate carries no note claiming it supersedes anything",
+                len(loser) == 1 and loser[0].get("superseded_info") in ("N/A", "NULL", ""),
+                "found %s" % [r.get("superseded_info") for r in loser])
+
+    # O3: graph tables. Their indexes carry internal pseudo-column names that no
+    # script can reference, so a MERGE script fails with Msg 13908 while the paired
+    # DISABLE still runs. They are left out of the dedupe rules only.
+    graph_built = run_sqlcmd(
+        server, password,
+        query="SET NOCOUNT ON; SELECT n = COUNT_BIG(*) FROM sys.tables AS t "
+              "WHERE t.name IN (N'ic_ib_node', N'ic_ib_edge');")[0]
+    if re.search(r"^\s*2\s*$", graph_built, re.MULTILINE):
+        rows, _ = run_proc(server, password, "ic_ib_node", extra=sg)
+        ctl = find_rows(rows, index_name="ix_ib_n_a", script_type="DISABLE SCRIPT")
+        assert_test("O-GraphTables",
+                    "positive control: the ordinary key subset on the node table is still disabled",
+                    len(ctl) == 1, "found %d" % len(ctl))
+        node = [r for r in rows if r.get("index_name") == "ux_ib_n_nodeid"
+                and r.get("script_type") in DEDUPE_SCRIPT_TYPES]
+        assert_test("O-GraphTables",
+                    "ux_ib_n_nodeid, a duplicate of the node table's own graph index, gets no DISABLE",
+                    len(node) == 0, "found %s" % [r.get("script") for r in node])
+        rows, _ = run_proc(server, password, "ic_ib_edge", extra=sg)
+        edge = [r for r in rows if r.get("index_name") in ("ix_ib_e_from", "ix_ib_e_from_to")
+                and r.get("script_type") in DEDUPE_SCRIPT_TYPES]
+        assert_test("O-GraphTables",
+                    "no MERGE or DISABLE script is written for indexes on $from_id and $to_id",
+                    len(edge) == 0, "found %s" % [r.get("script") for r in edge])
+    else:
+        assert_test("O-GraphTables", "graph tables are not built on this version, so nothing to check",
+                    True, "skipped")
+
+    # O4: column names that differ only in case, in a case-sensitive database. On
+    # a case-insensitive server, which is every CI container, they compared as the
+    # same column. The control proves the database was analyzed.
+    stdout, _ = run_sqlcmd(
+        server, password, database="master",
+        query="EXECUTE master.dbo.sp_IndexCleanup @database_name = '%s', @schema_name = 'dbo'%s;"
+              % (CASE_DATABASE, sg))
+    case_rows = parse_output(stdout)
+    ctl = find_rows(case_rows, table_name="ic_cs_real", index_name="ix_cs_real_a", script_type="DISABLE SCRIPT")
+    assert_test("O-CaseSensitiveColumns",
+                "positive control: the real key subset in the case-sensitive database is disabled",
+                len(ctl) == 1, "found %d" % len(ctl))
+    false_pairs = [r for r in case_rows if r.get("table_name") in ("ic_cs_sub", "ic_cs_uc")
+                   and r.get("script_type") in DEDUPE_SCRIPT_TYPES]
+    assert_test("O-CaseSensitiveColumns",
+                "[ab] and [AB] are different columns: no subset, no constraint replacement",
+                len(false_pairs) == 0,
+                "found %s" % [(r.get("table_name"), r.get("index_name"), r.get("script_type"))
+                              for r in false_pairs])
+
     # ---- Group K: who wins a pair when a foreign key is backed by one of them ----
     #
     # The guard keeps an index a foreign key is backed by even when a dedupe rule
@@ -3312,8 +3517,29 @@ def main():
             print("testing something other than what they claim.")
             sys.exit(1)
 
+        # Group O: dedupe rule fixes, in Crap and in a case-sensitive database.
+        stdout, stderr = run_sql_script(server, password, DEDUPE_FIX_SETUP_SQL)
+        errors = sql_errors(stdout, stderr)
+        stdout, stderr = run_sql_script(server, password, CASE_SETUP_SQL,
+                                        database="master")
+        errors += sql_errors(stdout, stderr)
+        stdout, stderr = run_sql_script(server, password, CASE_FIXTURE_SQL,
+                                        database=CASE_DATABASE)
+        errors += sql_errors(stdout, stderr)
+
+        if errors:
+            print("ERROR: SQL errors during Group O fixture setup:")
+            for e in errors:
+                print("  " + e)
+            print()
+            print("Their fixtures did not build, so the assertions would be")
+            print("testing something other than what they claim.")
+            sys.exit(1)
+
         results = run_tests(server, password, uptime_days, window_days)
     finally:
+        run_sql_script(server, password, DEDUPE_FIX_CLEANUP_SQL)
+        run_sql_script(server, password, CASE_CLEANUP_SQL, database="master")
         run_sql_script(server, password, SCRIPTGEN_CLEANUP_SQL)
         run_sql_script(server, password, CLEANUP_SQL)
         run_sql_script(server, password, MDB_CLEANUP_SQL, database="master")

@@ -1,6 +1,6 @@
 /*
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 */

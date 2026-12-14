@@ -67,7 +67,7 @@ GO
 
 /*
 
-Copyright 2024 Darling Data, LLC.
+Copyright 2027 Darling Data, LLC.
 
 License: Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0)
 More info: https://creativecommons.org/licenses/by-sa/3.0/

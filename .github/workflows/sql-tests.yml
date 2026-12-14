@@ -24,7 +24,8 @@ on:
   #     on every matrix run.
   #   - Each assertion harness has its own flag (perfcheck, humanevents,
   #     indexcleanup, queryreprobuilder, loghunter, quickiestore,
-  #     querystorecleanup) and runs only when that proc's folder changed, or a
+  #     querystorecleanup, comparequeryvariants) and runs only when that proc's
+  #     folder changed, or a
   #     shared input changed (this workflow, .github/sql/, Install-All/).
   #     sp_HumanEvents/ covers both sp_HumanEvents and sp_HumanEventsBlockViewer.
   #     The StackOverflow2013 fixture step follows the indexcleanup flag.
@@ -71,6 +72,7 @@ jobs:
       loghunter: ${{ steps.filter.outputs.loghunter }}
       quickiestore: ${{ steps.filter.outputs.quickiestore }}
       querystorecleanup: ${{ steps.filter.outputs.querystorecleanup }}
+      comparequeryvariants: ${{ steps.filter.outputs.comparequeryvariants }}
     steps:
       # Full history (the diff below needs the merge base) but no file contents
       # up front: blobs are fetched on demand, and only for the files diffed.
@@ -101,6 +103,7 @@ jobs:
               echo "loghunter=true"
               echo "quickiestore=true"
               echo "querystorecleanup=true"
+              echo "comparequeryvariants=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -127,6 +130,7 @@ jobs:
           loghunter=$start
           quickiestore=$start
           querystorecleanup=$start
+          comparequeryvariants=$start
 
           sql=false
           while IFS= read -r f; do
@@ -153,6 +157,7 @@ jobs:
                 loghunter=true
                 quickiestore=true
                 querystorecleanup=true
+                comparequeryvariants=true
                 ;;
               sp_PerfCheck/*)
                 echo "Matched (perfcheck): $f"
@@ -189,6 +194,11 @@ jobs:
                 sql=true
                 querystorecleanup=true
                 ;;
+              sp_CompareQueryVariants/*)
+                echo "Matched (comparequeryvariants): $f"
+                sql=true
+                comparequeryvariants=true
+                ;;
               # Any other SQL or test file runs the matrix and the always-on
               # steps, but no harness.
               *.sql | tests/* | */tests/*)
@@ -207,6 +217,7 @@ jobs:
             echo "loghunter=$loghunter"
             echo "quickiestore=$quickiestore"
             echo "querystorecleanup=$querystorecleanup"
+            echo "comparequeryvariants=$comparequeryvariants"
           } >> "$GITHUB_OUTPUT"
 
   test:
@@ -309,6 +320,7 @@ jobs:
           /usr/local/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -C -N disable -b -d DarlingData_CI_Test -Q "
             SET NOCOUNT ON;
             DECLARE @missing int = 0;
+            IF OBJECT_ID(N'dbo.sp_CompareQueryVariants', N'P') IS NULL BEGIN SET @missing += 1; PRINT 'MISSING: sp_CompareQueryVariants'; END;
             IF OBJECT_ID(N'dbo.sp_HealthParser', N'P') IS NULL BEGIN SET @missing += 1; PRINT 'MISSING: sp_HealthParser'; END;
             IF OBJECT_ID(N'dbo.sp_HumanEvents', N'P') IS NULL BEGIN SET @missing += 1; PRINT 'MISSING: sp_HumanEvents'; END;
             IF OBJECT_ID(N'dbo.sp_HumanEventsBlockViewer', N'P') IS NULL BEGIN SET @missing += 1; PRINT 'MISSING: sp_HumanEventsBlockViewer'; END;
@@ -322,7 +334,7 @@ jobs:
             IF @missing > 0
               RAISERROR('Missing %d procedure(s)', 16, 1, @missing);
             ELSE
-              PRINT 'All 10 procedures installed successfully';
+              PRINT 'All 11 procedures installed successfully';
           "
 
       - name: Test help output
@@ -457,6 +469,22 @@ jobs:
           SQLCMD_CONN_ARGS: "-C -N disable"
         run: |
           python3 sp_QueryStoreCleanup/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
+
+      # sp_CompareQueryVariants says whether query rewrites return the same
+      # results as the original, so a wrong "yes" is the bug that matters. The
+      # harness feeds it rewrites that differ by one row, one duplicate, case,
+      # a trailing space, or a number, checks each is reported as different,
+      # and checks the built-in positive control, the medians, the CPU time,
+      # and that variants run in the calling database. It creates and drops
+      # its own scratch database.
+      - name: sp_CompareQueryVariants assertion harness
+        if: needs.changes.outputs.comparequeryvariants == 'true'
+        env:
+          SA_PASSWORD: CI_Test#2026!
+          SQLCMD_BIN: /usr/local/bin/sqlcmd
+          SQLCMD_CONN_ARGS: "-C -N disable"
+        run: |
+          python3 sp_CompareQueryVariants/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
 
   # The one check the rulesets should require. It always runs, so it always
   # reports. It fails if the changes job broke (otherwise a broken changes job

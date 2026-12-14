@@ -38,7 +38,7 @@ GO
  ╚████╔╝ ██║███████╗╚███╔███╔╝███████╗██║  ██║
   ╚═══╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚══════╝╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -94,8 +94,8 @@ SET XACT_ABORT OFF;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 SELECT
-    @version = '5.12',
-    @version_date = '20261201';
+    @version = '6.0',
+    @version_date = '20270101';
 
 IF @help = 1
 BEGIN
@@ -122,7 +122,7 @@ BEGIN
                  WHEN N'@start_date' THEN 'filter by date'
                  WHEN N'@end_date' THEN 'filter by date'
                  WHEN N'@database_name' THEN 'filter by database name'
-                 WHEN N'@object_name' THEN 'filter by table name'
+                 WHEN N'@object_name' THEN 'filter by table name (ignored for the system_health session)'
                  WHEN N'@target_database' THEN 'database containing the table with blocked process report data'
                  WHEN N'@target_schema' THEN 'schema of the table containing blocked process report data'
                  WHEN N'@target_table' THEN 'table containing blocked process report data'
@@ -255,7 +255,7 @@ ON SERVER
     RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -482,13 +482,17 @@ SELECT
     the raw bracketed name.
 
     The @fallback_date parameter covers the first (empty-table) logging
-    run, and two things about it were wrong before: it hardcoded one
-    day back, silently discarding older events inside the caller's
-    requested window, and it was UTC-shifted while MAX(event_time) —
-    the value it stands in for — is stored in server-local time, which
-    pushed the watermark into the future for west-of-UTC servers and
-    dropped that run's events entirely. The substitution site passes
-    the caller's local-domain start date instead.
+    run: it is the start of the requested window, in UTC like the
+    watermark it stands in for.
+
+    The watermark is the newest event_time_utc already logged. It used
+    to be MAX(event_time), a local time worked out with the UTC offset
+    in force on the day the run happened, so around a daylight saving
+    change the watermark was an hour off: an hour of events was skipped
+    in the autumn and logged twice in the spring. Rows logged before
+    event_time_utc existed have it NULL; for those the old local time
+    is converted back with today's offset, the same as before, and
+    every row logged from now on carries the exact UTC time.
     */
     @mdsql = N'
 IF OBJECT_ID(''{table_check_literal}'', ''U'') IS NOT NULL
@@ -497,7 +501,24 @@ BEGIN
         @max_event_time =
             ISNULL
             (
-                MAX({date_column}),
+                MAX
+                (
+                    ISNULL
+                    (
+                        event_time_utc,
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                SYSDATETIME(),
+                                GETUTCDATE()
+                            ),
+                            event_time
+                        )
+                    )
+                ),
                 @fallback_date
             )
     FROM {table_check};
@@ -583,6 +604,17 @@ BEGIN
     SELECT
         @target_type = 'event_file';
 END
+
+/*
+The system_health path reads its own, thinner report and does not apply
+@object_name. Say so, rather than return an unfiltered result for a
+filter the caller asked for.
+*/
+IF  @is_system_health = 1
+AND @object_name IS NOT NULL
+BEGIN
+    RAISERROR('@object_name is ignored for the system_health session, so the results are not filtered by it.', 0, 1) WITH NOWAIT;
+END;
 
 SELECT
     @azure_msg =
@@ -932,6 +964,7 @@ BEGIN
                 login_name nvarchar(256) NULL,
                 transaction_id bigint NULL,
                 blocked_process_report_xml xml NULL,
+                event_time_utc datetime2(7) NULL,
                 PRIMARY KEY CLUSTERED (collection_time, id)
             );
             /*
@@ -941,6 +974,39 @@ BEGIN
             the whole batch fails to compile.
             */
             IF @debug = 1 BEGIN RAISERROR(''Created table %s for blocked process report logging.'', 0, 1, ''' + REPLACE(@log_table_blocking, N'''', N'''''') + N''') WITH NOWAIT; END;
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /*
+    Log tables created before event_time_utc existed get the column
+    added. Their old rows keep it NULL, and the watermark read below
+    falls back to the old local event_time for those.
+    */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+              ON t.object_id = c.object_id
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON s.schema_id = t.schema_id
+            WHERE t.name = @table_name + N''_BlockedProcessReport''
+            AND   s.name = @schema_name
+            AND   c.name = N''event_time_utc''
+        )
+        BEGIN
+            ALTER TABLE ' + @log_table_blocking + N' ADD event_time_utc datetime2(7) NULL;
+            IF @debug = 1 BEGIN RAISERROR(''Added event_time_utc column to %s for blocked process report logging.'', 0, 1, ''' + REPLACE(@log_table_blocking, N'''', N'''''') + N''') WITH NOWAIT; END;
         END';
 
     EXECUTE sys.sp_executesql
@@ -1082,6 +1148,13 @@ drops older events under pressure), so a blocking report built from
 the file target has a better chance of covering the full window the
 caller asked for. Don't "fix" the ORDER BY to ring_buffer unless you
 want faster but less complete reads.
+
+Only those two target types can be read. A session that also has an
+event_counter, histogram, or pair_matching target used to have that one
+sorted ahead of ring_buffer and picked, which no read branch below
+handles, so the run read nothing and said nothing. Those targets are
+left out of the pick, so a session with ring_buffer and a counter
+reads the ring_buffer.
 */
 IF  @target_type IS NULL
 AND @is_system_health = 0
@@ -1095,6 +1168,7 @@ BEGIN
         JOIN sys.dm_xe_session_targets AS t
           ON s.address = t.event_session_address
         WHERE s.name = @session_name
+        AND   t.target_name IN (N'event_file', N'ring_buffer')
         ORDER BY
             t.target_name
         OPTION(RECOMPILE);
@@ -1109,6 +1183,7 @@ BEGIN
         JOIN sys.dm_xe_database_session_targets AS t
           ON s.address = t.event_session_address
         WHERE s.name = @session_name
+        AND   t.target_name IN (N'event_file', N'ring_buffer')
         ORDER BY
             t.target_name
         OPTION(RECOMPILE);
@@ -2247,6 +2322,13 @@ SELECT
             c.value('@timestamp', 'datetime2')
         ),
     /*
+    The XML timestamp is already UTC. Logging keeps it as event_time_utc
+    and compares its watermark on that, because event_time above is
+    shifted with today's UTC offset, which is wrong for any event on
+    the other side of a daylight saving change.
+    */
+    event_time_utc = c.value('@timestamp', 'datetime2'),
+    /*
     The name the event recorded comes first: reports can be days old,
     and by then the database may be dropped (DB_NAME returned NULL) or
     its id reused by another database (DB_NAME returned the wrong
@@ -2302,9 +2384,10 @@ INTO #blocked
 bd and bg are two independent APPLYs off the same event, not a chain, which looks
 like it could cross-join unrelated blocked/blocking pairs. Confirmed against live
 captures (separate unrelated pairs, and a genuine A-blocks-B-blocks-C chain) that a
-single blocked-process-report event always has exactly one blocked-process element,
-so this never cross products. Only blocking-process repeats, for one victim with
-multiple simultaneous blockers, which is a safe 1xN fan-out, not a cross product.
+single blocked-process-report event always has exactly one blocked-process element
+and exactly one blocking-process element, so this never cross products and each event
+gives one row. A victim with several simultaneous blockers does not put several
+blocking-process elements in one report.
 */
 FROM #blocking_xml AS bx
 OUTER APPLY bx.human_events_xml.nodes('/event') AS oa(c)
@@ -2497,6 +2580,13 @@ SELECT
             c.value('@timestamp', 'datetime2')
         ),
     /*
+    The XML timestamp is already UTC. Logging keeps it as event_time_utc
+    and compares its watermark on that, because event_time above is
+    shifted with today's UTC offset, which is wrong for any event on
+    the other side of a daylight saving change.
+    */
+    event_time_utc = c.value('@timestamp', 'datetime2'),
+    /*
     The name the event recorded comes first: reports can be days old,
     and by then the database may be dropped (DB_NAME returned NULL) or
     its id reused by another database (DB_NAME returned the wrong
@@ -2552,9 +2642,10 @@ INTO #blocking
 bd and bg are two independent APPLYs off the same event, not a chain, which looks
 like it could cross-join unrelated blocked/blocking pairs. Confirmed against live
 captures (separate unrelated pairs, and a genuine A-blocks-B-blocks-C chain) that a
-single blocked-process-report event always has exactly one blocked-process element,
-so this never cross products. Only blocking-process repeats, for one victim with
-multiple simultaneous blockers, which is a safe 1xN fan-out, not a cross product.
+single blocked-process-report event always has exactly one blocked-process element
+and exactly one blocking-process element, so this never cross products and each event
+gives one row. A victim with several simultaneous blockers does not put several
+blocking-process elements in one report.
 */
 FROM #blocking_xml AS bx
 OUTER APPLY bx.human_events_xml.nodes('/event') AS oa(c)
@@ -2832,6 +2923,7 @@ END;
 
 SELECT
     kheb.event_time,
+    kheb.event_time_utc,
     kheb.database_name,
     kheb.object_id,
     contentious_object = CONVERT(nvarchar(4000), NULL),
@@ -2969,70 +3061,116 @@ BEGIN
     RAISERROR('Updating #blocks query_text column', 0, 1) WITH NOWAIT;
 END;
 
-UPDATE
-    kheb
-SET
-    kheb.query_text = qt.query_text
-FROM #blocks AS kheb
-CROSS APPLY
-(
-    SELECT
-        query_text =
-        CASE
-            WHEN kheb.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
-            THEN
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            OBJECT_SCHEMA_NAME
-                            (
-                                    SUBSTRING
-                                    (
-                                        kheb.query_text_pre,
-                                        CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
-                                        LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
-                                    )
-                                    ,
-                                    SUBSTRING
-                                    (
-                                        kheb.query_text_pre,
-                                        CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
-                                        CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
-                                    )
-                            ) +
-                            N'.' +
-                            OBJECT_NAME
-                            (
-                                 SUBSTRING
-                                 (
-                                     kheb.query_text_pre,
-                                     CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
-                                     LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
-                                 )
-                                 ,
-                                 SUBSTRING
-                                 (
-                                     kheb.query_text_pre,
-                                     CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
-                                     CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
-                                 )
-                            )
-                    FOR XML
-                        PATH(N''),
-                        TYPE
-                )
-            ELSE
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            kheb.query_text_pre
-                    FOR XML
-                        PATH(N''),
-                        TYPE
-                )
-        END
-) AS qt
-OPTION(RECOMPILE);
+/*
+Name resolution can wait behind a schema modification lock on the object, for
+as long as the DDL transaction holding it stays open, and the blocking being
+diagnosed is often that same DDL. Cap the wait at one second. Unless the
+caller already set a lock timeout, which then stays in force. A timeout fails
+the whole set based UPDATE, so the fallback labels each row with the raw
+inputbuf text, which has the database and object ids but not the name.
+*/
+DECLARE
+    @lock_timeout_changed bit = 0;
+
+IF @@LOCK_TIMEOUT = -1
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+    SET @lock_timeout_changed = 1;
+END;
+
+BEGIN TRY
+    UPDATE
+        kheb
+    SET
+        kheb.query_text = qt.query_text
+    FROM #blocks AS kheb
+    CROSS APPLY
+    (
+        SELECT
+            query_text =
+            CASE
+                WHEN kheb.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+                THEN
+                    (
+                        SELECT
+                            [processing-instruction(query)] =
+                                OBJECT_SCHEMA_NAME
+                                (
+                                        SUBSTRING
+                                        (
+                                            kheb.query_text_pre,
+                                            CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                            LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                        )
+                                        ,
+                                        SUBSTRING
+                                        (
+                                            kheb.query_text_pre,
+                                            CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                            CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                        )
+                                ) +
+                                N'.' +
+                                OBJECT_NAME
+                                (
+                                     SUBSTRING
+                                     (
+                                         kheb.query_text_pre,
+                                         CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                         LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                     )
+                                     ,
+                                     SUBSTRING
+                                     (
+                                         kheb.query_text_pre,
+                                         CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                         CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                     )
+                                )
+                        FOR XML
+                            PATH(N''),
+                            TYPE
+                    )
+                ELSE
+                    (
+                        SELECT
+                            [processing-instruction(query)] =
+                                kheb.query_text_pre
+                        FOR XML
+                            PATH(N''),
+                            TYPE
+                    )
+            END
+    ) AS qt
+    OPTION(RECOMPILE);
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() <> 1222
+    BEGIN
+        THROW;
+    END;
+
+    UPDATE
+        kheb
+    SET
+        kheb.query_text =
+            (
+                SELECT
+                    [processing-instruction(query)] =
+                        kheb.query_text_pre
+                FOR XML
+                    PATH(N''),
+                    TYPE
+            )
+    FROM #blocks AS kheb
+    OPTION(RECOMPILE);
+END CATCH;
+
+IF @lock_timeout_changed = 1
+BEGIN
+    SET LOCK_TIMEOUT -1;
+    SET @lock_timeout_changed = 0;
+END;
 
 IF @debug = 1
 BEGIN
@@ -3286,41 +3424,109 @@ END;
 /* Format (plain schema.object so the @object_name filter still matches) + label. Order:
    wait_resource-decoded object, then the event object_id (the previous behavior) as a fallback,
    then the 'Unresolved' sentinel the findings/output logic keys on. */
-UPDATE
-    b
-SET
-    b.contentious_object =
-        COALESCE
-        (
-            CASE
-                WHEN b.resource_object_id > 0
-                AND  OBJECT_NAME(b.resource_object_id, b.resource_database_id) IS NOT NULL
-                THEN CONCAT
-                     (
-                         OBJECT_SCHEMA_NAME(b.resource_object_id, b.resource_database_id),
-                         N'.',
-                         OBJECT_NAME(b.resource_object_id, b.resource_database_id)
-                     )
-            END,
-            CASE
-                WHEN b.object_id > 0
-                AND  OBJECT_NAME(b.object_id, b.database_id) IS NOT NULL
-                THEN CONCAT
-                     (
-                         OBJECT_SCHEMA_NAME(b.object_id, b.database_id),
-                         N'.',
-                         OBJECT_NAME(b.object_id, b.database_id)
-                     )
-            END,
+/*
+The name lookups below wait behind a schema modification lock the same way
+the query_text ones do, so the same one second cap applies. The fallback
+labels the row with the object id instead of its name, and keeps the
+database and lock type the usual label carries.
+*/
+IF @@LOCK_TIMEOUT = -1
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+    SET @lock_timeout_changed = 1;
+END;
+
+BEGIN TRY
+    UPDATE
+        b
+    SET
+        b.contentious_object =
+            COALESCE
+            (
+                CASE
+                    WHEN b.resource_object_id > 0
+                    AND  OBJECT_NAME(b.resource_object_id, b.resource_database_id) IS NOT NULL
+                    THEN CONCAT
+                         (
+                             OBJECT_SCHEMA_NAME(b.resource_object_id, b.resource_database_id),
+                             N'.',
+                             OBJECT_NAME(b.resource_object_id, b.resource_database_id)
+                         )
+                END,
+                CASE
+                    WHEN b.object_id > 0
+                    AND  OBJECT_NAME(b.object_id, b.database_id) IS NOT NULL
+                    THEN CONCAT
+                         (
+                             OBJECT_SCHEMA_NAME(b.object_id, b.database_id),
+                             N'.',
+                             OBJECT_NAME(b.object_id, b.database_id)
+                         )
+                END,
+                N'Unresolved: ' +
+                CASE
+                    WHEN b.lock_type IS NULL
+                    THEN N''
+                    ELSE LOWER(b.lock_type) + N' lock, '
+                END +
+                N'database: ' + ISNULL(b.database_name, N'unknown')
+            )
+    FROM #blocks AS b
+    OPTION(RECOMPILE);
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() <> 1222
+    BEGIN
+        THROW;
+    END;
+
+    UPDATE
+        b
+    SET
+        b.contentious_object =
             N'Unresolved: ' +
             CASE
                 WHEN b.lock_type IS NULL
                 THEN N''
                 ELSE LOWER(b.lock_type) + N' lock, '
             END +
+            CASE
+                WHEN b.resource_object_id > 0
+                THEN N'object id: ' + CONVERT(nvarchar(20), b.resource_object_id) + N' (name lookup timed out), '
+                WHEN b.object_id > 0
+                THEN N'object id: ' + CONVERT(nvarchar(20), b.object_id) + N' (name lookup timed out), '
+                ELSE N''
+            END +
             N'database: ' + ISNULL(b.database_name, N'unknown')
-        )
-FROM #blocks AS b
+    FROM #blocks AS b
+    OPTION(RECOMPILE);
+END CATCH;
+
+IF @lock_timeout_changed = 1
+BEGIN
+    SET LOCK_TIMEOUT -1;
+    SET @lock_timeout_changed = 0;
+END;
+
+/*
+A blocker in the middle of a chain waits on the object its own blocker
+holds, so decoding its own wait_resource names the wrong object: its
+victims were counted under the table it was waiting on, not the one it
+holds. A blocking row always takes the object from its paired blocked row
+(same report, same blocker and victim), whether or not it resolved on its
+own.
+*/
+UPDATE
+    blocking_row
+SET
+    blocking_row.contentious_object = blocked_row.contentious_object
+FROM #blocks AS blocking_row
+JOIN #blocks AS blocked_row
+  ON  blocked_row.monitor_loop = blocking_row.monitor_loop
+  AND blocked_row.blocking_desc = blocking_row.blocking_desc
+  AND blocked_row.blocked_desc = blocking_row.blocked_desc
+  AND blocked_row.activity = 'blocked'
+WHERE blocking_row.activity = 'blocking'
 OPTION(RECOMPILE);
 
 /*
@@ -3379,7 +3585,7 @@ SELECT
     b.login_name,
     b.transaction_id,
     blocked_process_report_xml =
-        b.blocked_process_report
+        b.blocked_process_report{event_time_utc_column}
 FROM
 (
     SELECT
@@ -3403,13 +3609,14 @@ AND  (b.contentious_object = @object_name
 /* Add the WHERE clause only for table logging */
 IF @log_to_table = 1
 BEGIN
+    /*
+    The fallback is the window start in UTC, the same domain as the
+    watermark. @start_date has already been shifted to UTC, and when
+    the caller relied on the defaults it is the proc's own seven days
+    back.
+    */
     DECLARE
-        @start_date_fallback datetime2(7) =
-            ISNULL
-            (
-                @start_date_original,
-                DATEADD(DAY, -7, SYSDATETIME())
-            );
+        @start_date_fallback datetime2(7) = @start_date;
 
     /*
     Substituting into a separate variable keeps @mdsql a pristine
@@ -3424,28 +3631,16 @@ BEGIN
         (
             REPLACE
             (
-                REPLACE
-                (
-                    @mdsql,
-                    '{table_check_literal}',
-                    REPLACE(@log_table_blocking, N'''', N'''''')
-                ),
-                '{table_check}',
-                @log_table_blocking
+                @mdsql,
+                '{table_check_literal}',
+                REPLACE(@log_table_blocking, N'''', N'''''')
             ),
-            '{date_column}',
-            'event_time'
+            '{table_check}',
+            @log_table_blocking
         );
 
     IF @debug = 1 BEGIN PRINT @mdsql_execute; END;
 
-    /*
-    The fallback rides in as the caller's LOCAL-domain window start —
-    @start_date_original is the raw parameter before the UTC shift,
-    matching the local-time event_time column the watermark compares
-    against; when the caller relied on the defaults, seven days back
-    mirrors the proc's own default window.
-    */
     EXECUTE sys.sp_executesql
         @mdsql_execute,
       N'@max_event_time datetime2(7) OUTPUT,
@@ -3454,7 +3649,7 @@ BEGIN
         @fallback_date = @start_date_fallback;
 
     SET @dsql += N'
-AND   b.event_time > @max_event_time';
+AND   b.event_time_utc > @max_event_time';
 END;
 
 /* Add the ORDER BY clause */
@@ -3507,9 +3702,16 @@ INSERT INTO
     host_name,
     login_name,
     transaction_id,
-    blocked_process_report_xml
+    blocked_process_report_xml,
+    event_time_utc
 )' +
-    @dsql;
+    REPLACE
+    (
+        @dsql,
+        N'{event_time_utc_column}',
+        N',
+    b.event_time_utc'
+    );
 
     IF @debug = 1 BEGIN PRINT @insert_sql; END;
 
@@ -3524,6 +3726,8 @@ END;
 /* Execute the query for client results */
 IF @log_to_table = 0
 BEGIN
+    /*Only the log table carries event_time_utc*/
+    SET @dsql = REPLACE(@dsql, N'{event_time_utc_column}', N'');
 
     IF @debug = 1 BEGIN PRINT @dsql; END;
 
@@ -4694,6 +4898,100 @@ BEGIN
     )
     OPTION(RECOMPILE);
 
+    /*
+    Resolve the lead blockers' stored procedure names here, once per
+    distinct inputbuf, instead of inline in the finding query. The lookup
+    waits behind a schema modification lock the way the other name
+    lookups do, so it gets the same one second cap. A timeout leaves the
+    name NULL and the finding shows the raw inputbuf text, which carries
+    the database and object ids.
+    */
+    CREATE TABLE
+        #lead_object_names
+    (
+        query_text_pre nvarchar(max) NOT NULL,
+        lead_object_name nvarchar(1000) NULL
+    );
+
+    INSERT
+        #lead_object_names
+    WITH
+        (TABLOCK)
+    (
+        query_text_pre
+    )
+    SELECT DISTINCT
+        b.query_text_pre
+    FROM #blocking AS b
+    WHERE b.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #session_leads AS sl
+        WHERE sl.monitor_loop = b.monitor_loop
+        AND   sl.lead_desc = b.blocking_desc
+    )
+    OPTION(RECOMPILE);
+
+    IF @@LOCK_TIMEOUT = -1
+    BEGIN
+        SET LOCK_TIMEOUT 1000;
+        SET @lock_timeout_changed = 1;
+    END;
+
+    BEGIN TRY
+        UPDATE
+            lon
+        SET
+            lon.lead_object_name =
+                OBJECT_SCHEMA_NAME
+                (
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12,
+                        LEN(lon.query_text_pre) - (CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12)
+                    ),
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14,
+                        CHARINDEX(N'Object Id', lon.query_text_pre) - (CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14)
+                    )
+                ) +
+                N'.' +
+                OBJECT_NAME
+                (
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12,
+                        LEN(lon.query_text_pre) - (CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12)
+                    ),
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14,
+                        CHARINDEX(N'Object Id', lon.query_text_pre) - (CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14)
+                    )
+                )
+        FROM #lead_object_names AS lon
+        OPTION(RECOMPILE);
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() <> 1222
+        BEGIN
+            THROW;
+        END;
+    END CATCH;
+
+    IF @lock_timeout_changed = 1
+    BEGIN
+        SET LOCK_TIMEOUT -1;
+        SET @lock_timeout_changed = 0;
+    END;
+
     IF @debug = 1
     BEGIN
         SELECT
@@ -4733,7 +5031,17 @@ BEGIN
         JOIN #session_leads AS sl
           ON  sl.monitor_loop = b.monitor_loop
           AND sl.session_desc = b.blocking_desc
+        /*
+        Genuine lock contention only, the same filter as checks 1 and 2:
+        a non-lock report (memory grant, exchange) is not lock wait time
+        and is counted in check_id 10 instead.
+        */
         WHERE
+        (
+            b.resource_owner_type = N'LOCK'
+         OR b.resource_owner_type IS NULL
+        )
+        AND
         (
             b.database_name = @database_name
          OR @database_name IS NULL
@@ -4844,6 +5152,11 @@ BEGIN
             ls.sql_handle,
             ls.stmtstart,
             ls.stmtend,
+            lead_text =
+                CASE
+                    WHEN ls.sql_handle IS NULL
+                    THEN ls.query_text_pre
+                END,
             bl.transaction_id,
             wait_time_ms =
                 MAX(bl.victim_wait_time_ms),
@@ -4853,72 +5166,46 @@ BEGIN
         JOIN lead_sql AS ls
           ON  ls.monitor_loop = bl.monitor_loop
           AND ls.lead_desc = bl.lead_desc
-        WHERE ls.sql_handle IS NOT NULL
+        /*
+        No WHERE on sql_handle: a sleeping lead (open transaction, no
+        running statement) has an empty execution stack and so no
+        handle. Those leads are the classic culprit, so they stay, and
+        are told apart by their inputbuf text (lead_text) so that
+        different sleeping leads in one database do not merge.
+        */
         GROUP BY
             bl.database_name,
             ls.sql_handle,
             ls.stmtstart,
             ls.stmtend,
+            CASE
+                WHEN ls.sql_handle IS NULL
+                THEN ls.query_text_pre
+            END,
             bl.transaction_id
     ),
         per_victim_named AS
     (
         /*
-        Resolve the lead blocker's identity the same way the detail
-        output does (see the #blocks query_text resolution above): when
-        the captured inputbuf is a stored procedure call of the form
-        "Proc [Database Id = N Object Id = M]", turn it into
-        schema.procedure via OBJECT_SCHEMA_NAME / OBJECT_NAME instead of
-        dropping the raw "Proc [Database Id = ...]" marker into the
-        rollup. Falls back to the raw inputbuf text for ad hoc
-        statements, or when the object can't be resolved (procedure
-        dropped, different database context, etc.).
+        The lead blocker's identity, the same way the detail output
+        shows it: when the captured inputbuf is a stored procedure call
+        of the form "Proc [Database Id = N Object Id = M]", the
+        schema.procedure name resolved above in #lead_object_names.
+        Falls back to the raw inputbuf text for ad hoc statements, or
+        when the object can't be resolved (procedure dropped, different
+        database context, name lookup timed out, etc.).
         */
         SELECT
             pv.*,
             lead_object_name =
-                CASE
-                    WHEN pv.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
-                    THEN
-                        ISNULL
-                        (
-                            OBJECT_SCHEMA_NAME
-                            (
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12,
-                                    LEN(pv.query_text_pre) - (CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12)
-                                ),
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14,
-                                    CHARINDEX(N'Object Id', pv.query_text_pre) - (CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14)
-                                )
-                            ) +
-                            N'.' +
-                            OBJECT_NAME
-                            (
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12,
-                                    LEN(pv.query_text_pre) - (CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12)
-                                ),
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14,
-                                    CHARINDEX(N'Object Id', pv.query_text_pre) - (CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14)
-                                )
-                            ),
-                            pv.query_text_pre
-                        )
-                    ELSE
-                        pv.query_text_pre
-                END
+                ISNULL
+                (
+                    lon.lead_object_name,
+                    pv.query_text_pre
+                )
         FROM per_victim AS pv
+        LEFT JOIN #lead_object_names AS lon
+          ON lon.query_text_pre = pv.query_text_pre
     )
     INSERT
         #block_findings
@@ -5058,7 +5345,8 @@ BEGIN
         pv.database_name,
         pv.sql_handle,
         pv.stmtstart,
-        pv.stmtend
+        pv.stmtend,
+        pv.lead_text
     HAVING
         SUM(CONVERT(bigint, pv.wait_time_ms)) * 10 >=
         (
@@ -5139,7 +5427,10 @@ BEGIN
             wait_time_ms =
                 MAX(b.wait_time_ms)
         FROM #blocks AS b
-        WHERE (b.database_name = @database_name
+        /* Genuine lock waits only, same as checks 1 and 2 */
+        WHERE (b.resource_owner_type = N'LOCK'
+               OR b.resource_owner_type IS NULL)
+        AND   (b.database_name = @database_name
                OR @database_name IS NULL)
         AND   (b.contentious_object = @object_name
                OR @object_name IS NULL)
@@ -5235,7 +5526,10 @@ BEGIN
             wait_time_ms =
                 MAX(b.wait_time_ms)
         FROM #blocks AS b
-        WHERE (b.database_name = @database_name
+        /* Genuine lock waits only, same as check_id 1000 above */
+        WHERE (b.resource_owner_type = N'LOCK'
+               OR b.resource_owner_type IS NULL)
+        AND   (b.database_name = @database_name
                OR @database_name IS NULL)
         AND   (b.contentious_object = @object_name
                OR @object_name IS NULL)

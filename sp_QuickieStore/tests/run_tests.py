@@ -901,6 +901,74 @@ def md_permission_tests(server, password, R):
                re.findall(r"Msg \d+, Level \d+[^\n]*", combined)[:2]))
 
 
+# A database whose name has a dot and an apostrophe. HAS_PERMS_BY_NAME reads a
+# bare name as a multi-part identifier, so the dot made every caller look like
+# it had no permission and the database was skipped. The apostrophe ended a
+# string literal in the plan collection query and stopped the whole run.
+MD_ODD_DB = "quickiestore_test.md_o'q"
+
+
+def md_odd_quoted():
+    return "[" + MD_ODD_DB.replace("]", "]]") + "]"
+
+
+def md_odd_cleanup(server, password):
+    _sqlcmd(server, password,
+            "SET NOCOUNT ON; IF DB_ID(N'%s') IS NOT NULL BEGIN "
+            "ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+            "DROP DATABASE %s; END;"
+            % (_esc(MD_ODD_DB), md_odd_quoted(), md_odd_quoted()))
+
+
+def md_odd_name_tests(server, password, R):
+    """A database named with a dot and an apostrophe is read, not skipped and
+    not a syntax error."""
+    quoted = md_odd_quoted()
+    out, err = _sqlcmd(server, password, MD_SETUP_SQL.format(db=quoted).replace(
+        "DB_ID(N'%s')" % quoted, "DB_ID(N'%s')" % _esc(MD_ODD_DB)))
+    errs = find_sql_errors(out + "\n" + err)
+    R.check("MultiDb", "%s created" % MD_ODD_DB, not errs, str(errs))
+    if errs:
+        return
+    use = "USE %s;\n" % quoted
+    out, err = _sqlcmd(server, password, use + MD_TABLE_SQL, timeout=600)
+    errs = find_sql_errors(out + "\n" + err)
+    missing = list(MD_MARKERS)
+    for _ in range(5):
+        if errs:
+            break
+        out, err = _sqlcmd(server, password, use + MD_QUERIES_SQL, timeout=600)
+        errs = find_sql_errors(out + "\n" + err)
+        out, _err = _sqlcmd(server, password, use + MD_PROBE_SQL)
+        found = {line.strip() for line in out.splitlines()}
+        missing = [m for m in MD_MARKERS if m not in found]
+        if not missing:
+            break
+        time.sleep(2)
+    R.check("MultiDb", "%s loaded and captured every marker query" % MD_ODD_DB,
+            not errs and not missing, "%s missing=%s" % (errs, missing))
+    if errs or missing:
+        return
+    out, err = _sqlcmd(
+        server, password,
+        "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+        "@include_databases = N'%s', @expert_mode = 1, @top = 50;"
+        % _esc(MD_ODD_DB))
+    combined = out + "\n" + err
+    runtime = sum(1 for line in out.splitlines()
+                  if line.startswith("runtime_stats"))
+    R.check("MultiDb",
+            "a database named with a dot and an apostrophe is not skipped",
+            "(No permission to read Query Store)" not in out and runtime >= 4,
+            "runtime_stats rows=%d %s"
+            % (runtime, re.findall(r"Msg \d+, Level \d+[^\n]*", combined)[:2]))
+    R.check("MultiDb",
+            "a database named with an apostrophe does not stop the run",
+            completed(out) and not find_sql_errors(combined),
+            "completed=%s %s" % (completed(out),
+                                 re.findall(r"Msg \d+, Level \d+[^\n]*", combined)[:2]))
+
+
 def multi_database_tests(server, password, R):
     """Two databases whose Query Store ids collide, read in one
     @get_all_databases run: expert mode has to return the compilation stats
@@ -938,6 +1006,36 @@ def multi_database_tests(server, password, R):
                 "when ids collide across databases",
                 compile_rows == runtime,
                 "runtime_stats=%d compilation_stats=%d" % (runtime, compile_rows))
+
+        # The query hash totals table is filled once per database. It must
+        # keep every database's rows, not only the last database's.
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+            "@include_databases = N'%s', @include_query_hash_totals = 1, "
+            "@top = 50;" % ",".join(MD_DBS))
+        combined = out + "\n" + err
+        runtime = sum(1 for line in out.splitlines()
+                      if line.startswith("runtime_stats"))
+        R.check("MultiDb",
+                "@include_query_hash_totals keeps the rows of every database",
+                completed(out) and not find_sql_errors(combined) and runtime >= 8,
+                "completed=%s runtime_stats rows=%d" % (completed(out), runtime))
+
+        # A list with only separators and spaces is no filter at all.
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+            "@include_databases = N' , ,', @expert_mode = 1, @top = 50;")
+        combined = out + "\n" + err
+        runtime = sum(1 for line in out.splitlines()
+                      if line.startswith("runtime_stats"))
+        R.check("MultiDb",
+                "a blank @include_databases reads every database",
+                completed(out) and not find_sql_errors(combined) and runtime >= 8,
+                "completed=%s runtime_stats rows=%d" % (completed(out), runtime))
+
+        md_odd_name_tests(server, password, R)
 
         # A listed database the caller cannot enter must be skipped and named,
         # not fail the whole run.
@@ -982,6 +1080,7 @@ def multi_database_tests(server, password, R):
         md_permission_cleanup(server, password)
         for db in MD_DBS + (MD_LOCKED_DB, MD_DENIED_DB):
             _sqlcmd(server, password, CLEANUP_SQL.replace(TEST_DB, db))
+        md_odd_cleanup(server, password)
 
 
 def id_list_tests(server, password, R):
@@ -3638,6 +3737,245 @@ def last_values_tests(server, password, R):
         _sqlcmd(server, password, LV_CLEANUP_SQL)
 
 
+
+# Review fixes, one small database. Two statements in a procedure (the sort
+# gets a memory grant, the count after it does not), a function and a trigger
+# for the wildcard @procedure_name search, and a second database made READ_ONLY.
+QM_DB = TEST_DB + "_qm"
+QM_RO_DB = TEST_DB + "_qmro"
+QM_LONG_DB = (TEST_DB + "_qmlong_" + "q" * 127)[:127]
+
+QM_FIXTURE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
+     QUERY_CAPTURE_MODE = ALL);
+""".format(db=QM_DB)
+
+QM_WAIT_SQL = """
+SET NOCOUNT ON;
+DECLARE @tries integer = 0;
+WHILE @tries < 30
+AND   NOT EXISTS (SELECT 1/0 FROM sys.database_query_store_options AS dqso
+                  WHERE dqso.actual_state_desc = N'READ_WRITE')
+BEGIN
+    WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+"""
+
+QM_SCHEMA_SQL = QM_WAIT_SQL + """
+CREATE TABLE dbo.qm_t (id integer NOT NULL, v varchar(100) NOT NULL);
+INSERT dbo.qm_t (id, v)
+SELECT TOP (40000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), REPLICATE('x', 50)
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+EXECUTE (N'CREATE PROCEDURE dbo.qm_two_stmt AS BEGIN
+SELECT t.id, t.v FROM dbo.qm_t AS t ORDER BY t.v DESC, t.id;
+SELECT COUNT_BIG(*) AS qm_trivial FROM dbo.qm_t AS t;
+END;');
+EXECUTE (N'CREATE FUNCTION dbo.qm_tvf_fn (@n integer) RETURNS @r TABLE (id integer, v varchar(100)) AS BEGIN
+INSERT @r SELECT TOP (100) t.id, t.v FROM dbo.qm_t AS t WHERE t.id > @n ORDER BY t.v;
+RETURN;
+END;');
+EXECUTE (N'CREATE TRIGGER dbo.qm_trg_ins ON dbo.qm_t AFTER INSERT AS BEGIN
+SELECT COUNT_BIG(*) AS qm_trg_cnt FROM inserted AS i;
+END;');
+"""
+
+QM_RUNS_SQL = """
+SET NOCOUNT ON;
+EXECUTE dbo.qm_two_stmt;
+EXECUTE dbo.qm_two_stmt;
+EXECUTE dbo.qm_two_stmt;
+SELECT c = COUNT_BIG(*) FROM dbo.qm_tvf_fn(5);
+SELECT c = COUNT_BIG(*) FROM dbo.qm_tvf_fn(5);
+INSERT dbo.qm_t (id, v) VALUES (-1, 'trg');
+INSERT dbo.qm_t (id, v) VALUES (-2, 'trg');
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+QM_RO_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
+     QUERY_CAPTURE_MODE = ALL);
+""".format(db=QM_RO_DB)
+
+QM_RO_LOAD_SQL = QM_WAIT_SQL + """
+CREATE TABLE dbo.qm_ro (id integer NOT NULL);
+INSERT dbo.qm_ro (id) VALUES (1);
+EXECUTE (N'SELECT c = COUNT_BIG(*) FROM dbo.qm_ro AS r;');
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+# A 127 character name quotes to 129 characters, which the 128 character
+# variable the quoted name was kept in cut off. The files are named, because
+# the default file name would be too long for the path.
+QM_LONG_SQL = """
+SET NOCOUNT ON;
+DECLARE @path nvarchar(260) = CONVERT(nvarchar(260), SERVERPROPERTY('InstanceDefaultDataPath')),
+        @sql nvarchar(max);
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    SELECT @sql = N'ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}];';
+    EXECUTE (@sql);
+END;
+SELECT @sql = N'CREATE DATABASE [{db}] ON (NAME = qm_long_d, FILENAME = N''' + @path + N'qm_long.mdf'')'
+            + N' LOG ON (NAME = qm_long_l, FILENAME = N''' + @path + N'qm_long.ldf'');'
+            + N' ALTER DATABASE [{db}] SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);';
+EXECUTE (@sql);
+""".format(db=QM_LONG_DB)
+
+QM_LONG_LOAD_SQL = QM_WAIT_SQL + """
+CREATE TABLE dbo.qm_long (id integer NOT NULL);
+INSERT dbo.qm_long (id) VALUES (1);
+EXECUTE (N'SELECT c = COUNT_BIG(*) FROM dbo.qm_long AS l;');
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+QM_CLEANUP_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{a}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {a} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {a};
+END;
+IF DB_ID(N'{b}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {b} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {b};
+END;
+IF DB_ID(N'{c}') IS NOT NULL
+BEGIN
+    ALTER DATABASE [{c}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [{c}];
+END;
+""".format(a=QM_DB, b=QM_RO_DB, c=QM_LONG_DB)
+
+
+def misc_fix_tests(server, password, R):
+    """Smaller fixes found in review: the last grant and thread columns come
+    from their own statement, the read only reason is spelled out, the
+    @find_high_impact tie-break and Business label, no stray result sets, the
+    wildcard @procedure_name search, and a 127 character database name."""
+    G = "MiscFixes"
+    try:
+        _sqlcmd(server, password, QM_FIXTURE_SQL)
+        out, err = _sqlcmd(server, password, QM_SCHEMA_SQL, database=QM_DB, timeout=300)
+        errs = find_sql_errors(out + "\n" + err)
+        R.check(G, "fixture built", not errs, str(errs[:2]))
+        if errs:
+            return
+        out, err = _sqlcmd(server, password, QM_RUNS_SQL, database=QM_DB, timeout=300)
+        errs = find_sql_errors(out + "\n" + err)
+        R.check(G, "fixture queries ran", not errs, str(errs[:2]))
+        if errs:
+            return
+
+        # The sort statement's grant, with the cheaper count after it in the
+        # same procedure: the last grant was the count's, 0.
+        out, combined = run_qs(server, password,
+                               ", @expert_mode = 1, @procedure_name = 'qm_two_stmt'",
+                               database_name=QM_DB)
+        rows = []
+        for line in out.splitlines():
+            cols = line.split("\t")
+            if cols[0] == "resource_stats" and len(cols) > 5:
+                rows.append((cols[4].replace(",", ""), cols[5].replace(",", "")))
+        granted = [r for r in rows if r[0].isdigit() and int(r[0]) > 0]
+        R.check(G, "a statement with a grant is found (control for the check below)",
+                len(granted) >= 1, "resource_stats rows: %s" % rows)
+        R.check(G, "last_grant_mb is the statement's own, not the next statement's",
+                all(r[1].isdigit() and int(r[1]) > 0 for r in granted),
+                "total/last grant: %s" % granted)
+
+        # @find_high_impact: the tie-break maps the share columns that exist,
+        # a 'total ' sort order too, and the Business label handles a window
+        # that crosses midnight.
+        out, combined = run_qs(server, password,
+                               ", @find_high_impact = 1, @sort_order = 'total tempdb', "
+                               "@work_start = '22:00', @work_end = '06:00', @debug = 1",
+                               database_name=QM_DB)
+        R.check(G, "@find_high_impact breaks ties on the tempdb share for 'total tempdb'",
+                "o.tempdb_share DESC" in combined, "tie-break column not tempdb_share")
+        R.check(G, "@find_high_impact labels Business for a window that crosses midnight",
+                "@work_start > @work_end" in combined, "no wrapped-window test in the SQL")
+
+        # Only the hints switch, without expert mode: no resource stats set.
+        # The switch exists on SQL Server 2022 and later only.
+        vout, _ = _sqlcmd(server, password,
+                          "SET NOCOUNT ON; SELECT 'MAJOR:' + "
+                          "CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
+        vm = re.search(r"MAJOR:(\d+)", vout)
+        if vm and int(vm.group(1)) >= 16:
+            out, combined = run_qs(server, password,
+                                   ", @only_queries_with_hints = 1, "
+                                   "@procedure_name = 'qm_two_stmt'",
+                                   database_name=QM_DB)
+            R.check(G, "@only_queries_with_hints alone returns no resource stats set",
+                    completed(out) and "resource_stats" not in out
+                    and "#dm_exec_query_stats is empty" not in out,
+                    "resource stats output without expert mode")
+
+        # Wildcard @procedure_name: functions and triggers are found, and no
+        # match is a message, not an error that prints the dynamic SQL.
+        for pattern, label in (("qm[_]tvf%", "a function"), ("qm[_]trg%", "a trigger")):
+            out, combined = run_qs(server, password,
+                                   ", @procedure_name = '%s'" % pattern,
+                                   database_name=QM_DB)
+            R.check(G, "wildcard @procedure_name finds %s" % label,
+                    "No object_ids were found" not in combined and "runtime_stats" in out,
+                    "no rows for %s" % pattern)
+        out, combined = run_qs(server, password,
+                               ", @procedure_name = 'qm_nomatch%'",
+                               database_name=QM_DB)
+        R.check(G, "wildcard @procedure_name with no match says so",
+                "No object_ids were found" in combined, "message missing")
+        R.check(G, "wildcard @procedure_name with no match is not an error",
+                "Msg 50000" not in combined and "current dynamic sql" not in combined,
+                "raised an error and printed the dynamic SQL")
+
+        # A read only database shows why Query Store is read only.
+        _sqlcmd(server, password, QM_RO_SQL)
+        _sqlcmd(server, password, QM_RO_LOAD_SQL, database=QM_RO_DB)
+        out, err = _sqlcmd(server, password,
+                           "ALTER DATABASE %s SET READ_ONLY WITH ROLLBACK IMMEDIATE;" % QM_RO_DB)
+        R.check(G, "database set read only", not find_sql_errors(out + "\n" + err),
+                str(find_sql_errors(out + "\n" + err)[:2]))
+        out, combined = run_qs(server, password, ", @expert_mode = 1",
+                               database_name=QM_RO_DB)
+        R.check(G, "read only database: reason is spelled out",
+                "Database is read-only" in out and "WOAH" not in out,
+                "reason: %s" % [l for l in out.splitlines()
+                                if l.startswith("query_store_options")][:1])
+
+        # A 127 character database name.
+        out, err = _sqlcmd(server, password, QM_LONG_SQL)
+        errs = find_sql_errors(out + "\n" + err)
+        R.check(G, "127 character database created", not errs, str(errs[:2]))
+        if not errs:
+            _sqlcmd(server, password, QM_LONG_LOAD_SQL, database=QM_LONG_DB)
+            out, combined = run_qs(server, password, ", @expert_mode = 1",
+                                   database_name=QM_LONG_DB)
+            R.check(G, "a 127 character database name runs without a syntax error",
+                    completed(out) and not find_sql_errors(combined),
+                    str(find_sql_errors(combined)[:2]))
+    finally:
+        _sqlcmd(server, password, QM_CLEANUP_SQL)
+
+
 def end_date_tests(server, password, R):
     """Only @end_date given: the window is the seven days before it, with the
     offset it was given in. It used to start at the default start date, which
@@ -3679,6 +4017,198 @@ def end_date_tests(server, password, R):
             "period line not found")
 
 
+# Plan rule fixes and error handling in debug mode
+PR_DB = TEST_DB + "_pr"
+
+PR_FIXTURE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, DATA_FLUSH_INTERVAL_SECONDS = 60,
+     INTERVAL_LENGTH_MINUTES = 1, QUERY_CAPTURE_MODE = ALL);
+""".format(db=PR_DB)
+
+# pr_t is a heap. pr_u has one row, so the join keeps pr_r7's plan from being
+# trivial (a trivial plan has no missing index request).
+PR_OBJECTS_SQL = """
+SET NOCOUNT ON;
+DECLARE @tries integer = 0;
+WHILE @tries < 30
+AND   NOT EXISTS (SELECT 1/0 FROM sys.database_query_store_options AS dqso
+                  WHERE dqso.actual_state_desc = N'READ_WRITE')
+BEGIN
+    WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+CREATE TABLE dbo.pr_t (id integer NOT NULL, b integer NOT NULL);
+INSERT dbo.pr_t WITH (TABLOCK) (id, b)
+SELECT TOP (300000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)),
+    ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 100
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS c;
+CREATE TABLE dbo.pr_u (id integer NOT NULL);
+INSERT dbo.pr_u (id) VALUES (12345);
+EXECUTE(N'CREATE PROCEDURE dbo.pr_r7 AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM dbo.pr_t AS t JOIN dbo.pr_u AS u ON u.id = t.id WHERE t.b = 7; END;');
+EXECUTE(N'CREATE PROCEDURE dbo.pr_r2 AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM dbo.pr_t AS a JOIN dbo.pr_t AS b ON ABS(a.id - b.id) = 3000 WHERE a.id <= 4500 AND b.id <= 4500 OPTION (MAXDOP 1, LOOP JOIN); END;');
+"""
+
+# pr_r7 runs 1,500 times: 1,500 a day over a one day window, 750 a day when the
+# window is counted as two days. pr_r2 burns a few seconds of CPU at MAXDOP 1.
+PR_WORKLOAD_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 0;
+WHILE @i < 1500
+BEGIN
+    EXECUTE dbo.pr_r7;
+    SET @i += 1;
+END;
+EXECUTE dbo.pr_r2;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+PR_IDS_SQL = """
+SET NOCOUNT ON;
+SELECT 'QID|' + OBJECT_NAME(q.object_id) + '|' + CONVERT(varchar(20), q.query_id)
+FROM sys.query_store_query AS q
+WHERE q.object_id IN (OBJECT_ID(N'dbo.pr_r7'), OBJECT_ID(N'dbo.pr_r2'));
+"""
+
+PR_CLEANUP_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+""".format(db=PR_DB)
+
+
+def pr_rules(stdout):
+    """(query_id, rule_id) pairs from the plan findings result set. A finding
+    row starts with the database name, the query id, the plan id and the rule id."""
+    found = set()
+    for line in stdout.splitlines():
+        parts = line.split("\t")
+        if (len(parts) >= 5 and parts[0] == PR_DB and parts[1].isdigit()
+                and parts[2].isdigit() and parts[3].isdigit()):
+            found.add((int(parts[1]), int(parts[3])))
+    return found
+
+
+def plan_rules_tests(server, password, R):
+    """Error handling with @debug = 1, and the plan parsing rules that read the
+    window (rule 7) and the MAXDOP settings (rule 2)."""
+    G = "PlanRules"
+
+    # An error with @debug = 1 used to end the run as a success: the CATCH block
+    # jumped to the debug section, which never raised it. An error before the
+    # temp tables exist also made the dumps fail with their own invalid object
+    # name error. @debug = 1 runs against master for the reason given in
+    # smoke_tests, and the error is raised before any Query Store work.
+    for debug in (0, 1):
+        out, combined = run_qs(server, password, ", @top = -1, @debug = %d" % debug,
+                               database_name="master")
+        R.check(G, "@top = -1 with @debug = %d raises its own error" % debug,
+                "@top must be 0 or greater" in combined,
+                combined[-300:])
+        R.check(G, "@top = -1 with @debug = %d has no invalid object name error" % debug,
+                "Invalid object name" not in combined,
+                combined[-300:])
+
+    original = None
+    try:
+        out, err = _sqlcmd(server, password, PR_FIXTURE_SQL)
+        errs = pp_sql_errors(out + "\n" + err)
+        R.check(G, "scratch database created with Query Store on", not errs, str(errs))
+        if errs:
+            return
+        out, err = _sqlcmd(server, password, PR_OBJECTS_SQL, database=PR_DB, timeout=900)
+        errs = pp_sql_errors(out + "\n" + err)
+        R.check(G, "objects built", not errs, str(errs[:2]))
+        if errs:
+            return
+        out, err = _sqlcmd(server, password, PR_WORKLOAD_SQL, database=PR_DB, timeout=900)
+        errs = pp_sql_errors(out + "\n" + err)
+        R.check(G, "workload ran", not errs, str(errs[:2]))
+        if errs:
+            return
+        out, _ = _sqlcmd(server, password, PR_IDS_SQL, database=PR_DB)
+        ids = {m.group(1): int(m.group(2))
+               for m in re.finditer(r"QID\|(\w+)\|(\d+)", out)}
+        R.check(G, "both fixture queries are in Query Store",
+                "pr_r7" in ids and "pr_r2" in ids, str(ids))
+        if "pr_r7" not in ids or "pr_r2" not in ids:
+            return
+
+        # A window from a day ago to a day ahead. No runtime stats exist past
+        # now, so the window is one day: 1,500 runs are 1,500 a day and rule 7
+        # fires (the gate is 1,000). Counted to the date given it was two days,
+        # 750 a day, and the rule stayed quiet.
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT 'WIN:' + CONVERT(varchar(19), "
+                         "DATEADD(HOUR, -24, SYSDATETIME()), 120) + '|' + CONVERT(varchar(19), "
+                         "DATEADD(HOUR, 24, SYSDATETIME()), 120);")
+        w = re.search(r"WIN:(\S+ \S+)\|(\S+ \S+)", out)
+        window = ", @start_date = '%s', @end_date = '%s'" % (w.group(1), w.group(2))
+
+        def run_rules(extra=""):
+            out, combined = run_qs(
+                server, password,
+                ", @plan_parsing = 1, @top = 1000, @include_query_ids = '%d,%d'%s"
+                % (ids["pr_r7"], ids["pr_r2"], extra),
+                timeout=600, database_name=PR_DB)
+            return out, combined, pr_rules(out)
+
+        out, combined, found = run_rules(window)
+        R.check(G, "@plan_parsing = 1 runs to the end",
+                completed(out) and not pp_sql_errors(combined),
+                str(pp_sql_errors(combined)[:2]))
+        R.check(G, "rule 7 counts executions per day over a window that ends at now",
+                (ids["pr_r7"], 7) in found,
+                "rule 7 did not fire for the query that ran 1,500 times in the last day")
+
+        # Rule 2, MaxDOPSetToOne from a query level MAXDOP 1. With a server MAXDOP
+        # of 1 and a database MAXDOP of 4 the effective MAXDOP is 4, so the 1
+        # came from the query. It used to be skipped, because the server setting
+        # was 1. With the database MAXDOP at 0 the server setting wins and the
+        # procedure cannot tell, so the rule stays quiet.
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT 'MAXDOP:' + CONVERT(varchar(10), c.value_in_use) "
+                         "FROM sys.configurations AS c WHERE c.name = N'max degree of parallelism';")
+        m = re.search(r"MAXDOP:(\d+)", out)
+        original = int(m.group(1)) if m else None
+        if original is None:
+            R.check(G, "server MAXDOP could be read", False, out[:200])
+            return
+        _sqlcmd(server, password,
+                "EXECUTE sys.sp_configure N'show advanced options', 1; RECONFIGURE; "
+                "EXECUTE sys.sp_configure N'max degree of parallelism', 1; RECONFIGURE;")
+        _sqlcmd(server, password,
+                "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 4;", database=PR_DB)
+        out, combined, found = run_rules(window)
+        R.check(G, "rule 2 flags MaxDOPSetToOne when the database MAXDOP overrides a server MAXDOP of 1",
+                (ids["pr_r2"], 2) in found,
+                "no rule 2 row for the query with MAXDOP 1")
+        _sqlcmd(server, password,
+                "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 0;", database=PR_DB)
+        out, combined, found = run_rules(window)
+        R.check(G, "rule 2 stays quiet when the server MAXDOP of 1 is the effective setting",
+                completed(out) and (ids["pr_r2"], 2) not in found,
+                "rule 2 fired or the run did not finish")
+    finally:
+        if original is not None:
+            _sqlcmd(server, password,
+                    "EXECUTE sys.sp_configure N'max degree of parallelism', %d; RECONFIGURE; "
+                    "EXECUTE sys.sp_configure N'show advanced options', 0; RECONFIGURE;" % original)
+        out, err = _sqlcmd(server, password, PR_CLEANUP_SQL)
+        R.check(G, "scratch database dropped",
+                not find_sql_errors(out + "\n" + err), "cleanup failed")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -3715,6 +4245,7 @@ def main():
             md_permission_cleanup(args.server, args.password)
             for db in MD_DBS + (MD_LOCKED_DB, MD_DENIED_DB):
                 _sqlcmd(args.server, args.password, CLEANUP_SQL.replace(TEST_DB, db))
+            md_odd_cleanup(args.server, args.password)
         for item in R.items:
             print("  [%s] %s: %s  (%s)" % ("PASS" if item["passed"] else "FAIL",
                                            item["group"], item["name"], item["detail"]))
@@ -3744,9 +4275,11 @@ def main():
             id_list_tests(args.server, args.password, R)
             end_date_tests(args.server, args.password, R)
         last_values_tests(args.server, args.password, R)
+        misc_fix_tests(args.server, args.password, R)
         plan_parsing_tests(args.server, args.password, R)
+        plan_rules_tests(args.server, args.password, R)
     finally:
-        out, err = _sqlcmd(args.server, args.password, CLEANUP_SQL + RM_CLEANUP_SQL + LV_CLEANUP_SQL)
+        out, err = _sqlcmd(args.server, args.password, CLEANUP_SQL + RM_CLEANUP_SQL + LV_CLEANUP_SQL + QM_CLEANUP_SQL)
         R.check("Fixture", "scratch databases dropped",
                 not find_sql_errors(out + "\n" + err), "cleanup failed")
 

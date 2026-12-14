@@ -1,0 +1,181 @@
+<img src="https://erikdarling.com/wp-content/uploads/2025/08/darling-data-logo_RGB.jpg" width="300px" />
+
+# sp_CompareQueryVariants
+
+This procedure runs a query and its rewrites, tells you whether each rewrite returns exactly the same results as the original, and times them.
+
+You put the original query and one or more rewrites in a temp table called `#variants`, and run the procedure from the database the queries belong to. For each variant it:
+* runs the query once, untimed, and captures the results;
+* checks the results against the original's: `EXCEPT` in both directions, plus a count of each distinct row, so duplicate rows count. Strings are compared in a binary collation along with their length in bytes, so case, accents and trailing spaces count;
+* runs it `@runs` more times, timed, reading the session's own CPU time and the clock in the same batch;
+* returns one row per variant: whether the results match, the CPU and elapsed time (average, minimum, median and maximum), and the error if it failed.
+
+**Run it on a test copy of the database, never on production.** It executes the text in `#variants` as you, with your permissions, and runs every variant `@runs + 1` times. A rewrite that modifies data modifies it that many times. The procedure never clears the buffer pool or the plan cache, so the first untimed run warms the cache for the timed runs.
+
+## The check on the comparison
+
+A comparison that checks nothing reports every rewrite as a match. So after the original runs, the procedure compares its results to a copy with one row removed, a copy with one row added (a duplicate, which `EXCEPT` cannot see by itself), and a copy with one value set to NULL (which a comparison that only counted rows would miss). The comparison has to report all three as different. With `@check_order = 1` there is a fourth: a copy of the original's rows with the first row moved to the end, which has to be reported as a different order. The `control_caught` column says whether it did:
+
+* `yes`: every difference was found. A `yes` in `results_match` can be believed.
+* `NO`: the comparison missed one of them, or failed while checking. `results_match` says `untrusted` for every rewrite, and a message is printed.
+* `could not run`: the original returned no rows, so there was nothing to remove, or every value in it is NULL, so there was no value to change, or (with `@check_order = 1`) every row in it is the same, so there was no order to change. A rewrite that returns rows is still reported as different, but the comparison was not checked.
+
+## The check on the order
+
+By default the order of the rows does not count: a rewrite that returns the right rows in a different order is reported as a match. That is wrong for a query that feeds a paged grid, a "top N" screen or a report. With `@check_order = 1` the procedure numbers each row as it arrives, for the original and for every rewrite. After a rewrite's rows match the original's as a set, it compares row 1 to row 1, row 2 to row 2, and so on, on the same compared values as above.
+
+* `order_matches` is `yes` or `NO`, and `original` for the original. It is `not checked` when `@check_order` is 0, when the rewrite's values differ (its order means nothing then), and when the rewrite failed.
+* If the rows match as a set but not in order, `results_match` says `order differs`. A rewrite whose values differ stays `NO`. A rewrite that has both different types and a different order says `types differ`, and `order_matches` still says `NO`.
+* The check compares the sequence of rows as they came back. It does not know what the original's `ORDER BY` is. If that `ORDER BY` has ties (two rows that are equal on every sort column), SQL Server can return the tied rows in a different order from one run to the next, and a correct rewrite can be reported as `order differs`. If the original has no `ORDER BY`, its order is not guaranteed at all. Only turn the check on when the original's `ORDER BY` is unique, for example when it ends in a key column.
+* A rewrite with no `ORDER BY` can match by luck, because the procedure reads the order the rows came back in on this run, not the text of the query.
+* The numbering is an `IDENTITY` column on the capture tables. SQL Server documents the identity order only for `INSERT ... SELECT ... ORDER BY`, not for `INSERT ... EXECUTE`, which is how the rows are read. In practice the rows are numbered in the order they come back (tested with ordered result sets of 200,000 rows, in both directions), but that is observed behavior, not a guarantee. The fourth check on the comparison uses `INSERT ... SELECT ... ORDER BY`, so it proves the comparison can see an order change, not that `INSERT ... EXECUTE` numbers the rows in arrival order.
+* The order is checked once, on the untimed run.
+
+## The check on the types
+
+The rows of each variant are captured into a table that has the original's column types, and that conversion can hide a difference: an original that returns the integer `1` and a rewrite that returns the decimal `1.5` are both stored as `1`. So for each rewrite the procedure also describes its result columns with `sys.dm_exec_describe_first_result_set`, maps `text`, `ntext`, `image` and `timestamp` the way the original's columns are mapped (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `binary(8)`), and compares them to the original's by position, using the full type name, so `decimal(10,2)` and `decimal(10,4)` differ, and so do `int` and `bigint`, `float` and `real`, or `datetime2(3)` and `datetime2(7)`. The original's types are read from the capture table, whether they were described or came from `@result_columns`.
+
+* `types_match` is `yes` or `NO`, or `not checked` when the variant can't be described, for example because it creates and reads its own temp table. `type_differences` lists the columns that differ (`c2: int in the original, decimal(10,2) here`), or says why the types were not checked.
+* If the values match after conversion but the types differ, `results_match` says `types differ`, never `yes`. A variant whose values differ stays `NO`.
+* If a variant is `not checked`, `results_match` comes from the values alone, so a match could still hide a type difference. Look at the types yourself.
+
+## What is compared
+
+* `xml` columns are captured as `xml` and compared as their text in a binary collation, along with the length of that text in bytes.
+* `sql_variant` values are compared with their base type, precision, scale and maximum length, so `int` `1` and `smallmoney` `1` are different.
+* `binary` and `varbinary` values are compared with their length, because `EXCEPT` ignores trailing zero bytes.
+* `datetimeoffset` values are compared with their offset, because `EXCEPT` compares them as a moment in UTC, so `10:00 +00:00` and `11:00 +01:00` are different.
+* String columns are captured in the collation they have in the original, so characters outside `tempdb`'s code page are not lost.
+* `rowversion` columns are captured as `binary(8)`.
+* A `char` or `varchar` column listed in `@result_columns` without a `COLLATE` clause takes `tempdb`'s collation, so a rewrite in another code page is reported as a type difference. Put `COLLATE` in `@result_columns` to choose.
+* `char` and `varchar` columns are also compared by code page. A rewrite whose column uses a different code page than the original's (`Polish_CI_AS` against `Latin1_General_CI_AS`) has types that differ, because characters the original's code page lacks are lost when the rewrite's rows are captured. Two collations in the same code page are not reported.
+
+## Parameters
+
+| parameter_name  | data_type     | description                                                                  | valid_inputs                                                                            | defaults                                        |
+|-----------------|---------------|------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------|-------------------------------------------------|
+| @runs           | integer       | timed runs per variant, after the untimed one                                | an integer between 1 and 20                                                             | 3                                               |
+| @result_columns | nvarchar(max) | only when the original can't be described, e.g. it uses temp tables          | a column list for a table definition, e.g. N'user_id integer NULL, display_name nvarchar(40) NULL' (every column has to allow NULL) | NULL; worked out from the original query if NULL |
+| @check_order    | bit           | also check that the rows come back in the same order as the original's; needs a unique ORDER BY in the original | 0 or 1; NULL is treated as 0 | 0 |
+| @help           | bit           | return available parameter details, etc.                                     | 0 or 1                                                                                  | 0                                               |
+| @debug          | bit           | prints the generated table definition and comparison statement               | 0 or 1                                                                                  | 0                                               |
+| @version        | varchar(30)   | OUTPUT; for support                                                          | none; OUTPUT                                                                            | none; OUTPUT                                    |
+| @version_date   | datetime      | OUTPUT; for support                                                          | none; OUTPUT                                                                            | none; OUTPUT                                    |
+
+## The #variants table
+
+| column       | data_type     | description                                                       |
+|--------------|---------------|-------------------------------------------------------------------|
+| variant_id   | integer       | the lowest variant_id is the original; the rest are compared to it |
+| variant_name | nvarchar(100) | a label for the result                                            |
+| variant_sql  | nvarchar(max) | the query to run, as a single statement that returns one result set |
+
+## Example
+
+Does the rewrite of a `NOT IN` into a `NOT EXISTS` return the same rows, and is it faster? Run this in the database you want to test, with the procedure installed in `master` (or in that database):
+
+```sql
+CREATE TABLE
+    #variants
+(
+    variant_id integer NOT NULL,
+    variant_name nvarchar(100) NOT NULL,
+    variant_sql nvarchar(max) NOT NULL
+);
+
+INSERT INTO
+    #variants
+(
+    variant_id,
+    variant_name,
+    variant_sql
+)
+VALUES
+(
+    1,
+    N'original: NOT IN',
+    N'
+SELECT
+    u.Id,
+    u.DisplayName
+FROM dbo.Users AS u
+WHERE u.Id NOT IN
+(
+    SELECT
+        p.OwnerUserId
+    FROM dbo.Posts AS p
+    WHERE p.OwnerUserId IS NOT NULL
+);'
+),
+(
+    2,
+    N'rewrite: NOT EXISTS',
+    N'
+SELECT
+    u.Id,
+    u.DisplayName
+FROM dbo.Users AS u
+WHERE NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM dbo.Posts AS p
+    WHERE p.OwnerUserId = u.Id
+);'
+);
+
+EXECUTE dbo.sp_CompareQueryVariants
+    @runs = 3;
+```
+
+If the original uses a temp table, the procedure can't work out the columns of its results, so list them:
+
+```sql
+EXECUTE dbo.sp_CompareQueryVariants
+    @result_columns = N'Id integer NULL, DisplayName nvarchar(40) NULL';
+```
+
+## Output
+
+One row per variant, in `variant_id` order:
+
+| column               | description                                                                                                                     |
+|----------------------|---------------------------------------------------------------------------------------------------------------------------------|
+| variant_id           | the variant_id from `#variants`                                                                                                 |
+| variant_name         | the variant_name from `#variants`                                                                                               |
+| results_match        | `original` for the original; `yes` if the results and their types are identical to the original's; `types differ` if the values match but the types do not; `order differs` if the rows match but not in order (only with `@check_order = 1`); `NO` if the values differ; `error` if the variant failed; `untrusted` if the check on the comparison failed |
+| types_match          | `original` for the original; `yes`, `NO` or `not checked`: see "The check on the types"                                           |
+| type_differences     | the columns whose types differ, or why the types were not checked                                                               |
+| control_caught       | `yes`, `NO` or `could not run`: see above                                                                                       |
+| result_rows          | rows the untimed run returned                                                                                                   |
+| missing_rows         | distinct rows in the original that are not in the variant                                                                       |
+| extra_rows           | distinct rows in the variant that are not in the original                                                                       |
+| counts_differ        | distinct rows that appear a different number of times in the variant, which finds duplicates                                    |
+| order_matches        | `original` for the original; `yes`, `NO` or `not checked`: see "The check on the order"                                         |
+| cpu_ms_avg, cpu_ms_min, cpu_ms_median, cpu_ms_max | CPU time of the timed runs, in milliseconds                                                      |
+| duration_ms_avg, duration_ms_min, duration_ms_median, duration_ms_max | elapsed time of the timed runs, in milliseconds                                      |
+| duration_vs_original | average elapsed time divided by the original's; under 1 is faster                                                               |
+| error_message        | the error, when `results_match` is `error`                                                                                      |
+
+## Notes
+
+* Every variant runs in the database you call the procedure from, even when the procedure is installed in `master`. Call it as `dbo.sp_CompareQueryVariants`. A call as `master.dbo.sp_CompareQueryVariants` runs every variant in `master`.
+* If the database you call it from has its own `dbo.sp_CompareQueryVariants`, that one runs, not the one in `master`. On a copy where other people or agents can create procedures, check for one before you trust the results.
+* Columns are compared by position, not by name, and the order of the rows does not count unless you set `@check_order = 1`.
+* A variant's columns are converted to the types of the original's columns when its rows are captured, so a narrower type could hide a difference (1.5 stored as 1). The procedure checks the types itself: see "The check on the types" above. A variant it can't describe is reported as `not checked`, and its answer comes from the values alone.
+* A variant that fails is reported with its error, and the others still run. If the original fails, the procedure stops with that error.
+* Each variant has to be a single statement that returns one result set. The procedure reads the results with `INSERT ... EXECUTE`, so a variant that does `INSERT ... EXECUTE` itself fails.
+* Don't call it inside a transaction. A variant that errors rolls the transaction back, and the procedure's work tables with it, so the procedure refuses to run when `@@TRANCOUNT` is above zero.
+* Every `variant_id` in `#variants` has to be filled in and different from the others. The lowest one is the original.
+* A NULL `variant_name` is reported as an empty name.
+* Duration is measured in fractions of a millisecond, but the server's clock may tick in coarser steps, and CPU time is in whole milliseconds, so a very fast query can still show 0, and `duration_vs_original` is NULL when the original's average is 0.
+* A variant that returns two result sets of the same shape gets them merged by `INSERT ... EXECUTE`. Return one result set.
+* The procedure stops with an error when `@result_columns` cannot build the capture tables (a typo in a type, an empty list) or has a `NOT NULL` column.
+* A query that ends in `FOR JSON` or `FOR XML` cannot be captured, because it does not return a normal result set. For `FOR JSON`, wrap it so the JSON comes back as a column: `SELECT j = (SELECT ... FOR JSON PATH);`.
+* The procedure needs a database at compatibility level 110 or higher. At level 100 it fails when you install it.
+* The procedure turns `IMPLICIT_TRANSACTIONS` off for its own run, and your session's setting comes back when it finishes.
+* The procedure works on SQL Server 2016 and later.
+
+## Tests
+
+See [tests/README.md](tests/README.md). The harness runs in the SQL Tests workflow on SQL Server 2017 through 2025.

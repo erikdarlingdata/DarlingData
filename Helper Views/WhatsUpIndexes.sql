@@ -14,7 +14,7 @@ This is a quick one-off script I use in some presentations to look at index size
 
 https://code.erikdarling.com
 
-Copyright (c) 2025 Darling Data, LLC
+Copyright (c) 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction,

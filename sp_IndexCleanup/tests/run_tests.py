@@ -721,6 +721,71 @@ def run_tests(rows, findings=()):
                 ok, f"found {len(matches)} rows, index={matches[0].get('index_name') if matches else None}, "
                     f"target={matches[0].get('target_index_name') if matches else None}")
 
+    # ---- Group 18: system-versioned temporal tables ----
+
+    # 18a: the current table of a system-versioned pair is analyzed. The filter
+    # used to drop every temporal table, so its duplicate index was never seen.
+    matches = find_rows(rows, table_name="test_ic_temporal",
+                        index_name__in={"ix_tmp_ab_1", "ix_tmp_ab_2"},
+                        script_type="DISABLE SCRIPT")
+    assert_test("18-Temporal", "18a: current table of a system-versioned pair is analyzed",
+                len(matches) == 1, f"found {len(matches)} (expected 1)")
+
+    # 18b: the history table stays excluded, even with an identical index pair on it.
+    matches = find_rows(rows, table_name="test_ic_temporal_hist")
+    assert_test("18-Temporal", "18b: history table is NOT analyzed",
+                len(matches) == 0, f"found {len(matches)} (expected 0)")
+
+    # ---- Group 20: partitioned indexes in the output rows ----
+    # test_ic_part has three partitions of 10 / 490 / 7,500 rows, so a row built
+    # from one partition shows 10, 490 or 7,500 instead of 8,000.
+
+    # 20a: the DISABLE row of a partitioned index carries the whole index's row count.
+    matches = find_rows(rows, table_name="test_ic_part", index_name="ix_pt_2",
+                        script_type="DISABLE SCRIPT")
+    assert_test("20-Partitioned", "20a: DISABLE row shows the whole index's rows, not one partition's",
+                len(matches) == 1 and matches[0].get("index_rows") == "8,000",
+                f"found {len(matches)} rows, index_rows={matches[0].get('index_rows') if matches else None}")
+
+    # 20b: the KEPT row does too.
+    matches = find_rows(rows, table_name="test_ic_part", index_name="ix_pt_1",
+                        script_type="KEPT")
+    assert_test("20-Partitioned", "20b: KEPT row shows the whole index's rows, not one partition's",
+                len(matches) == 1 and matches[0].get("index_rows") == "8,000",
+                f"found {len(matches)} rows, index_rows={matches[0].get('index_rows') if matches else None}")
+
+    # 20c: the MERGE SCRIPT row carries the index's real rows, reads and writes, not zeros.
+    matches = find_rows(rows, table_name="test_ic_part", index_name="ix_pt_m1",
+                        script_type="MERGE SCRIPT")
+    ok = (len(matches) == 1
+          and matches[0].get("index_rows") == "8,000"
+          and matches[0].get("index_size_gb") != "0.0000"
+          and matches[0].get("index_reads") not in ("0", None)
+          and matches[0].get("index_writes") not in ("0", None))
+    assert_test("20-Partitioned", "20c: MERGE SCRIPT row shows size, rows, reads and writes, not zeros",
+                ok, f"found {len(matches)} rows, "
+                    f"{({k: matches[0].get(k) for k in ('index_size_gb', 'index_rows', 'index_reads', 'index_writes')}) if matches else None}")
+
+    # 20d: original_index_definition records the index's own options: page
+    # compression, a fill factor that is not 0 or 100, and PAD_INDEX = ON.
+    matches = find_rows(rows, table_name="test_ic_part", index_name="ix_pt_1",
+                        script_type="KEPT")
+    definition = matches[0].get("original_index_definition", "") if matches else ""
+    assert_test("20-Partitioned", "20d: original_index_definition has DATA_COMPRESSION, FILLFACTOR and PAD_INDEX",
+                "DATA_COMPRESSION = PAGE" in definition
+                and "FILLFACTOR = 80" in definition
+                and "PAD_INDEX = ON" in definition,
+                definition[:200])
+
+    # 20e: an index whose partitions differ in compression gets one clause per setting.
+    matches = find_rows(rows, table_name="test_ic_part", index_name="ix_pt_2",
+                        script_type="DISABLE SCRIPT")
+    definition = matches[0].get("original_index_definition", "") if matches else ""
+    assert_test("20-Partitioned", "20e: mixed per-partition compression is recorded per partition",
+                "DATA_COMPRESSION = ROW ON PARTITIONS (1)" in definition
+                and "DATA_COMPRESSION = PAGE ON PARTITIONS (2, 3)" in definition,
+                definition[:240])
+
     return results
 
 
@@ -768,6 +833,17 @@ def main():
         sys.exit(1)
 
     results = run_tests(rows, findings)
+
+    # Group 19: the hash columns of the procedure's own temp tables are varbinary(32).
+    # A column built from HASHBYTES with no CONVERT is varbinary(8000), and creating an
+    # index on it prints "The index 'index_hash' has maximum length of 8000 bytes".
+    warned = "The index 'index_hash' has maximum length" in stdout + stderr
+    results.append({
+        "group": "19-Hash-Width",
+        "name": "19a: no index_hash maximum key length warning on a run",
+        "passed": not warned,
+        "detail": "warning printed" if warned else "no warning",
+    })
 
     # Report
     passed = sum(1 for r in results if r["passed"])

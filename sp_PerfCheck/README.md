@@ -153,12 +153,14 @@ unactionable.
 | 5002 | Data File / Log File Auto Shrink | Low (40) | Harmful config actually executing |
 | 5003 | Potentially Disruptive DBCC Commands | Medium (30) / Informational (50) | FREEPROCCACHE (whole cache or a pool), FREESYSTEMCACHE, DROPCLEANBUFFERS and WRITEPAGE = Medium. FREEPROCCACHE for a single plan handle and other commands = Informational |
 | 5004 | Default Trace Not Readable | Informational (50) | Default trace is registered but cannot be read; expected on Linux |
+| 5004 | Default Trace Disabled | Informational (50) | The default trace is turned off, so checks 5001 through 5003 did not run |
 | 5103 | High Number of Deadlocks | High (20) / Medium (30) | More than 50/day = High, more than 9/day = Medium |
 
 Checks 5001 through 5003 read the default trace and look back at most 7 days.
-Check 5004 exists so that a server where the default trace cannot be read is
-distinguishable from a server that genuinely has nothing to report: on Linux,
-`fn_trace_gettable` cannot read the default trace at all.
+Check 5004 tells a server that has nothing to report from a server where these
+checks did not run. It appears when the default trace cannot be read, or when the
+default trace is turned off. On Linux, `fn_trace_gettable` cannot read the default
+trace at all.
 
 ### Resource Performance
 
@@ -227,6 +229,18 @@ Results are organized by check_id ranges:
 Findings in the `Errors` category are not health checks. They record that a
 collection step could not run (missing permissions, an unreadable DMV) so that a
 skipped check is never mistaken for a clean result.
+
+Two of them cover databases:
+
+- **9994, Database Not Checked**: a user database was left out. Either it is not
+  ONLINE (offline, restoring, and so on), or the procedure was unable to open it.
+  The details give the state or the error. A database that is restoring on purpose
+  gets no row: a log shipping secondary, a database mirroring partner, or an
+  availability group database. A database stuck in RESTORING that is none of those
+  still gets the row. A caller who cannot read msdb's log shipping table still sees
+  log shipping secondaries.
+- **9993, Database Check Failed**: one per-database check raised an error for that
+  database. The details give the error. The rest of that database's checks still run.
 
 Results are returned in two result sets:
 

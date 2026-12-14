@@ -19,7 +19,11 @@ What it covers:
   - A real removal removes exactly the listed query_ids and nothing else, in
     both @sort_direction orders.
   - A READ_ONLY Query Store: the error without @compact_tables, parameter
-    checks with it (#886), and compaction.
+    checks with it (#886), and compaction. A NULL @compact_tables counts as 0.
+  - @min_age_days keeps a query whose plans never finished a run (no
+    last_execution_time) while it is newer than the cutoff.
+  - A caller with no ALTER on the database gets one error, not one "not
+    removed" line per query, when @report_only = 0.
   - Msg 12402 counts as skipped, not failed (#875), using a generated copy of
     the procedure that removes each query twice.
   - SQL Server 2022 and up: a parameter sensitive plan (PSP) parent and its
@@ -54,12 +58,14 @@ DEFAULT_PROC_FILE = os.path.normpath(
 DUPES_DB = "qsc_dupes"          # duplicate fixture, Latin1_General_100_CS_AS
 PSP_DB = "qsc_psp"              # PSP parent and variants, 2022+ only
 READONLY_DB = "qsc_readonly"    # Query Store in READ_ONLY
+AGE_DB = "qsc_age"              # a query that compiled and is still running
+VIEWER_LOGIN = "qsc_viewer"     # VIEW DATABASE STATE only, no ALTER
 NOQS_DB = "qsc_noqs"            # Query Store off
 TOOLS_DB = "qsc_tools_%d"       # procedure installed at one compat level
 TOOLS_140 = TOOLS_DB % 140      # also home to the remove-twice copy
 MISSING_DB = "qsc_missing_db"   # never created
 ALL_COMPAT_LEVELS = range(100, 180, 10)
-ALL_DBS = ([DUPES_DB, PSP_DB, READONLY_DB, NOQS_DB] +
+ALL_DBS = ([DUPES_DB, PSP_DB, READONLY_DB, NOQS_DB, AGE_DB] +
            [TOOLS_DB % level for level in ALL_COMPAT_LEVELS])
 
 PROC = "dbo.sp_QueryStoreCleanup"
@@ -99,6 +105,7 @@ GROUP_SIZES = {"S1": 8, "S2": 8, "X": 1, "M": 4, "C1": 4, "C1T": 1,
                "C2": 2, "C3": 1, "U": 4, "T": 2}
 
 CUSTOM_FILTER = "%qsc_custom_marker%"
+AGE_FILTER = "%qsc_age_running%"
 TWICE_FILTER = "%qsc_twice_marker%"
 PSP_FILTER = "%qsc_psp_rows%"
 
@@ -699,6 +706,15 @@ def report_tests(server, password, R):
         # groups would run on a broken fixture. Build a fresh one.
         build_dupes(server, password, R)
 
+    # A NULL @compact_tables counts as 0, not as a pass on the "would remove
+    # every query" check.
+    out, all_text = run_qsc(server, password, DUPES_DB,
+                            ", @cleanup_targets = 'none', @dedupe_by = 'none', "
+                            "@compact_tables = NULL, @report_only = 1")
+    R.check(G, "@compact_tables = NULL still refuses none + none",
+            raised(all_text, "would remove every query in query store"),
+            "no 'would remove every query' error")
+
 
 def case_tests(server, password, R):
     G = "Text case (#882)"
@@ -872,6 +888,10 @@ def readonly_tests(server, password, R):
         R.check(G, "@compact_tables = 1 with %s still raises an error" % name,
                 raised(all_text, needle), "no '%s' error" % needle)
 
+    _, all_text = run_qsc(server, password, READONLY_DB, ", @compact_tables = NULL")
+    R.check(G, "@compact_tables = NULL raises the same error as 0",
+            raised(all_text, "READ_ONLY state"), "no READ_ONLY error")
+
     out, all_text = run_qsc(server, password, READONLY_DB,
                             ", @compact_tables = 1, @report_only = 1")
     R.check(G, "@compact_tables = 1, report mode lists what it would compact",
@@ -883,6 +903,123 @@ def readonly_tests(server, password, R):
             not find_sql_errors(all_text) and "Compacting finished" in out
             and "failed" not in out,
             (find_sql_errors(all_text) or [""])[0])
+
+
+def permission_tests(server, password, R):
+    """A login with VIEW DATABASE STATE and no ALTER on the database: removal
+    mode raises one error up front instead of one "not removed" line per
+    query. The login exists only for this test and is dropped with the
+    scratch databases."""
+    G = "ALTER permission"
+    sql = """
+SET NOCOUNT ON;
+IF SUSER_ID(N'{login}') IS NOT NULL DROP LOGIN [{login}];
+CREATE LOGIN [{login}] WITH PASSWORD = N'Qsc!viewer-7f3a9c21d4', CHECK_POLICY = OFF;
+CREATE USER [{login}] FOR LOGIN [{login}];
+GRANT EXECUTE ON {proc} TO [{login}];
+USE [{db}];
+CREATE USER [{login}] FOR LOGIN [{login}];
+GRANT VIEW DATABASE STATE TO [{login}];
+""".format(login=VIEWER_LOGIN, proc=PROC, db=DUPES_DB)
+    out, err = _sqlcmd(server, password, sql)
+    errors = find_sql_errors(out + "\n" + err)
+    if errors:
+        R.check(G, "viewer login created", False, errors[0])
+        return
+
+    def as_viewer(extra):
+        call = ("SET NOCOUNT ON; EXECUTE AS LOGIN = N'%s'; EXECUTE %s "
+                "@database_name = N'%s'%s; REVERT;"
+                % (VIEWER_LOGIN, PROC, _esc(DUPES_DB), extra))
+        o, e = _sqlcmd(server, password, call)
+        return o, o + "\n" + e
+
+    before = query_ids(server, password, DUPES_DB)
+    out, all_text = as_viewer(", @report_only = 0")
+    R.check(G, "removal mode without ALTER raises one error up front",
+            raised(all_text, "needs ALTER permission on database")
+            and len(find_sql_errors(all_text)) == 1,
+            "got %s" % (find_sql_errors(all_text)[:2] or [all_text[:200]]))
+    R.check(G, "removal mode without ALTER lists no per-query lines",
+            "not removed" not in out and not FOUND_REMOVE.search(out)
+            and query_ids(server, password, DUPES_DB) == before)
+
+    out, all_text = as_viewer(", @report_only = 1")
+    R.check(G, "report mode without ALTER still works",
+            not find_sql_errors(all_text) and found_to_remove(out) == 20,
+            "errors %s, found %s" % (find_sql_errors(all_text)[:1], found_to_remove(out)))
+
+
+def age_tests(server, password, R):
+    """S4-1: a query that compiled but has not finished a run has plans with
+    no last_execution_time. It is new, so @min_age_days must keep it."""
+    G = "Never-finished query"
+    errors = create_db(server, password, AGE_DB)
+    ok, state = False, "?"
+    if not errors:
+        ok, state, errors = query_store_on(server, password, AGE_DB)
+    if errors or not ok:
+        R.check(G, "age database Query Store READ_WRITE", False,
+                "actual_state_desc = %s %s" % (state, errors[:1]))
+        return
+
+    # One session holds an exclusive lock on a table and a second runs a
+    # query against it: the query compiles, then waits on the lock, so its
+    # plans have no last_execution_time for as long as the lock is held. The
+    # marker is only in the second query's text. Both processes are killed at
+    # the end; dropping the database would also disconnect them.
+    made = _sqlcmd(server, password,
+                 "SET NOCOUNT ON; CREATE TABLE dbo.qsc_age_lock (id integer NOT NULL); "
+                 "INSERT dbo.qsc_age_lock (id) VALUES (1);", AGE_DB)
+    errors = find_sql_errors(made[0] + "\n" + made[1])
+    if errors:
+        R.check(G, "lock table created", False, errors[0])
+        return
+    base = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", AGE_DB, "-Q"]
+    holder = subprocess.Popen(
+        base + ["BEGIN TRANSACTION; UPDATE dbo.qsc_age_lock WITH (TABLOCKX) SET id = id + 1; "
+                "WAITFOR DELAY '00:10:00';"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(3)
+    proc = subprocess.Popen(
+        base + ["SELECT /* qsc_age_running */ c = COUNT_BIG(*) FROM dbo.qsc_age_lock AS l;"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        # The marker is split in the check query so it does not match itself.
+        check = ("SELECT null_plans = COUNT_BIG(*) FROM sys.query_store_plan AS qsp "
+                 "JOIN sys.query_store_query AS qsq ON qsq.query_id = qsp.query_id "
+                 "JOIN sys.query_store_query_text AS qsqt "
+                 "ON qsqt.query_text_id = qsq.query_text_id "
+                 "WHERE qsqt.query_sql_text LIKE N'%qsc_age_' + N'running%' "
+                 "AND qsp.last_execution_time IS NULL;")
+        null_plans = 0
+        for _ in range(30):
+            rows, _ = query(server, password, check, AGE_DB)
+            null_plans = int(rows[0][0]) if rows and rows[0][0].isdigit() else 0
+            if null_plans:
+                break
+            time.sleep(1)
+        R.check(G, "the running query has a plan with no last_execution_time",
+                null_plans > 0, "no such plan after 30 seconds")
+        if not null_plans:
+            return
+
+        extra = (", @cleanup_targets = 'custom', @custom_query_filter = N'%s', "
+                 "@dedupe_by = 'none', @report_only = 1" % AGE_FILTER)
+        out, all_text = run_qsc(server, password, AGE_DB, extra)
+        baseline = found_to_remove(out)
+        R.check(G, "without @min_age_days the running query is listed",
+                not find_sql_errors(all_text) and (baseline or 0) >= 1,
+                "errors %s, found %s" % (find_sql_errors(all_text)[:1], baseline))
+
+        out, all_text = run_qsc(server, password, AGE_DB, extra + ", @min_age_days = 30")
+        R.check(G, "@min_age_days keeps a query that never finished a run",
+                not find_sql_errors(all_text) and found_to_remove(out) == 0,
+                "errors %s, found %s" % (find_sql_errors(all_text)[:1], found_to_remove(out)))
+    finally:
+        for p in (proc, holder):
+            p.kill()
+            p.wait()
 
 
 PSP_TABLE_SQL = """
@@ -1031,6 +1168,7 @@ def main():
         if build_dupes(server, password, R) and build_noqs(server, password, R):
             parameter_tests(server, password, R)
             report_tests(server, password, R)
+            permission_tests(server, password, R)
             case_tests(server, password, R)
             if tools_ok:
                 compat_tests(server, password, R, major, proc_text)
@@ -1039,10 +1177,13 @@ def main():
                 msg12402_tests(server, password, R, proc_text)
         if build_readonly(server, password, R):
             readonly_tests(server, password, R)
+        age_tests(server, password, R)
         psp_tests(server, password, R, major)
     finally:
         out, err = _sqlcmd(server, password,
-                           "SET NOCOUNT ON; " + " ".join(drop_db_sql(db) for db in ALL_DBS))
+                           "SET NOCOUNT ON; " + " ".join(drop_db_sql(db) for db in ALL_DBS) +
+                           " IF SUSER_ID(N'%s') IS NOT NULL DROP LOGIN [%s];"
+                           % (VIEWER_LOGIN, VIEWER_LOGIN))
         R.check("Fixture", "scratch databases dropped",
                 not find_sql_errors(out + "\n" + err), "cleanup failed")
 

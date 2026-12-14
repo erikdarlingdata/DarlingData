@@ -25,7 +25,7 @@ GO
 ██████╔╝███████╗   ██║   ███████╗╚██████╗   ██║   ╚██████╔╝██║  ██║
 ╚═════╝ ╚══════╝   ╚═╝   ╚══════╝ ╚═════╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -78,8 +78,8 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET LANGUAGE us_english;
 
 SELECT
-    @version = '6.12',
-    @version_date = '20261201';
+    @version = '7.0',
+    @version_date = '20270101';
 
 
 IF @help = 1
@@ -143,7 +143,7 @@ BEGIN
                 WHEN N'@log_database_name' THEN N'any valid database name'
                 WHEN N'@log_schema_name' THEN N'any valid schema name'
                 WHEN N'@log_table_name_prefix' THEN N'any valid identifier, 112 characters or fewer'
-                WHEN N'@log_retention_days' THEN N'a positive integer, or 0 to keep logs indefinitely'
+                WHEN N'@log_retention_days' THEN N'a positive integer, or 0 to keep logs indefinitely; a negative number counts as its positive value'
                 WHEN N'@help' THEN N'0 or 1'
                 WHEN N'@troubleshoot_blocking' THEN N'0 or 1'
                 WHEN N'@debug' THEN N'0 or 1'
@@ -196,7 +196,7 @@ BEGIN
     RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -237,6 +237,13 @@ END;
         @skip_perfmon = ISNULL(@skip_perfmon, 0),
         @sample_seconds = ISNULL(@sample_seconds, 0),
         @log_to_table = ISNULL(@log_to_table, 0),
+        /* A negative retention is read as its absolute value, so the cleanup still runs */
+        @log_retention_days =
+            CASE
+                WHEN @log_retention_days < 0
+                THEN ABS(@log_retention_days)
+                ELSE @log_retention_days
+            END,
         @troubleshoot_blocking = ISNULL(@troubleshoot_blocking, 0),
         @help = ISNULL(@help, 0),
         @debug = ISNULL(@debug, 0);
@@ -678,6 +685,56 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @log_table_name_prefix,
             @debug;
 
+        /*
+        Upgrade path: _Waits tables created before the server_hours_uptime and
+        server_hours_cpu_time columns (they were hours_uptime and hours_cpu_time)
+        need the new columns added, or the insert below fails
+        */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Waits''
+                AND   s.name = @schema_name
+                AND   c.name = N''server_hours_uptime''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_waits + N' ADD server_hours_uptime integer NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added server_hours_uptime column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_waits, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Waits''
+                AND   s.name = @schema_name
+                AND   c.name = N''server_hours_cpu_time''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_waits + N' ADD server_hours_cpu_time decimal(38,2) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added server_hours_cpu_time column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_waits, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
         SET @create_sql = N'
             IF NOT EXISTS
             (
@@ -717,6 +774,108 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 );
                 IF @debug = 1 BEGIN RAISERROR(''Created table %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /*
+        Upgrade path: _FileMetrics tables created before these columns existed
+        need them added, or the insert below fails.
+        The statement is longer than 4000 characters, so the concatenation
+        starts from nvarchar(max) to keep it from being truncated
+        */
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''server_hours_uptime''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD server_hours_uptime integer NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added server_hours_uptime column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''avg_read_kb''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD avg_read_kb decimal(38,2) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added avg_read_kb column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''avg_write_kb''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD avg_write_kb decimal(38,2) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added avg_write_kb column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''num_of_bytes_read''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD num_of_bytes_read bigint NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added num_of_bytes_read column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''num_of_bytes_written''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD num_of_bytes_written bigint NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added num_of_bytes_written column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;';
 
         EXECUTE sys.sp_executesql
             @create_sql,
@@ -840,8 +999,6 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     total_active_parallel_thread_count integer NULL,
                     avg_runnable_tasks_count float NULL,
                     high_runnable_percent varchar(100) NULL,
-                    cpu_details_output xml NULL,
-                    cpu_utilization_over_threshold xml NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
                 IF @debug = 1 BEGIN RAISERROR(''Created table %s for CPU logging.'', 0, 1, ''' + REPLACE(@log_table_cpu, N'''', N'''''') + N''') WITH NOWAIT; END;
@@ -1549,20 +1706,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             decimal(38,2),
                             (w2.hours_wait_time - w.hours_wait_time) / 1000.
                         ),
+                    /*
+                    NULL when no wait started during the sample: the wait
+                    time of a wait that started earlier and ended inside the
+                    window has no count delta to average over.
+                    */
                     avg_ms_per_wait =
                         CONVERT
                         (
                             decimal(38,1),
-                            ISNULL
-                            (
-                                (w2.hours_wait_time - w.hours_wait_time) /
-                                    NULLIF
-                                    (
-                                        1. * (w2.waiting_tasks_count_n - w.waiting_tasks_count_n),
-                                        0.
-                                    ),
-                                0.
-                            )
+                            (w2.hours_wait_time - w.hours_wait_time) /
+                                NULLIF
+                                (
+                                    1. * (w2.waiting_tasks_count_n - w.waiting_tasks_count_n),
+                                    0.
+                                )
                         ),
                     /*
                     max_wait_time_ms is a cumulative high-water mark, not
@@ -1623,7 +1781,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 JOIN @waits AS w2
                   ON  w.wait_type = w2.wait_type
                   AND w.sample_time < w2.sample_time
-                  AND (w2.waiting_tasks_count_n - w.waiting_tasks_count_n) > 0
+                  /*
+                  The count goes up when a wait starts and the wait time
+                  goes up when it ends, so a long wait that ends inside the
+                  sample moves only the time. Keep a wait type when either moved.
+                  */
+                  AND
+                  (
+                       (w2.waiting_tasks_count_n - w.waiting_tasks_count_n) > 0
+                    OR (w2.wait_time_ms - w.wait_time_ms) > 0
+                  )
                 ORDER BY
                     wait_time_seconds DESC
                 OPTION(MAXDOP 1, RECOMPILE);
@@ -1709,6 +1876,19 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 CASE
                     WHEN f.physical_name LIKE N''http%''
                     THEN f.physical_name
+                    /* Linux paths: use the first directory, not the first two characters */
+                    WHEN f.physical_name LIKE N''/%''
+                    THEN
+                        CASE
+                            WHEN CHARINDEX(N''/'', f.physical_name, 2) > 0
+                            THEN
+                                LEFT
+                                (
+                                    f.physical_name,
+                                    CHARINDEX(N''/'', f.physical_name, 2) - 1
+                                )
+                            ELSE f.physical_name
+                        END
                     ELSE
                         UPPER
                         (
@@ -1750,11 +1930,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 SPACE(1) +
                 ISNULL
                 (
-                    QUOTENAME
-                    (
-                        f.physical_name COLLATE DATABASE_DEFAULT,
-                        N''()''
-                    ),
+                    N''('' +
+                    f.physical_name COLLATE DATABASE_DEFAULT +
+                    N'')'',
                     N''''
                 ),
             file_size_gb =
@@ -1899,12 +2077,23 @@ OPTION(MAXDOP 1, RECOMPILE);',
           ON  vfs.file_id = f.file_id
           AND vfs.database_id = f.database_id'
         END +
-        N'
+        /*
+        In sample mode every file is kept in both samples: a file whose
+        first I/O happens inside the sample has no row in the first one
+        and would drop out of the join. The final select filters on the
+        change in I/O.
+        */
+        CASE
+            WHEN @sample_seconds > 0
+            THEN N''
+            ELSE N'
         WHERE
         (
              vfs.num_of_reads  > 0
           OR vfs.num_of_writes > 0
-        )
+        )'
+        END +
+        N'
         OPTION(MAXDOP 1, RECOMPILE);'
         );
 
@@ -3439,13 +3628,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
         FROM sys.dm_exec_query_resource_semaphores AS deqrs
         CROSS APPLY
         (
-            SELECT TOP (1)
+            SELECT
                 total_reduced_memory_grant_count =
-                    wg.total_reduced_memgrant_count
+                    SUM(wg.total_reduced_memgrant_count)
             FROM sys.dm_resource_governor_workload_groups AS wg
             WHERE wg.pool_id = deqrs.pool_id
-            ORDER BY
-                wg.total_reduced_memgrant_count DESC
         ) AS wg
         WHERE deqrs.max_target_memory_kb IS NOT NULL
         ORDER BY
@@ -4740,9 +4927,15 @@ OPTION(MAXDOP 1, RECOMPILE);',
         /*
         Find lead blockers: sessions that are blocking others
         but not blocked themselves (includes idle sessions with open transactions).
-        A parallel query whose main thread (blocked = 0) waits on its workers,
-        while a worker waits on another session, is blocked, so it is checked
-        against the edge list rather than its own sysprocesses rows.
+        A session is blocked when the edge list has it as a blocked session.
+        Its own sysprocesses blocked value is not tested: it is 0 for a plain
+        head, but negative for a head waiting on an orphaned distributed
+        transaction, deferred recovery or an unknown latch owner, and equal to
+        its own session id on some latch waits, and none of those have an edge.
+        Likewise a parallel query whose main thread (blocked = 0) waits on its
+        workers, while a worker waits on another session, is blocked, and only
+        the edge list shows it. The head's own blocked value is kept as its
+        blocking_session_id so the output shows why it waits.
         */
         INSERT
             @lead_blockers
@@ -4761,8 +4954,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     CONVERT(nvarchar(20), sp.spid) + N' lead blocker'
                 )
         FROM sys.sysprocesses AS sp
-        WHERE sp.blocked = 0
-        AND   EXISTS
+        WHERE EXISTS
               (
                   SELECT
                       1/0

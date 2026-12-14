@@ -26,7 +26,6 @@ Typical result set will show you:
 * Overall system health
 * Scheduler monitor health
 * Severe errors
-* CPU intensive requests
 * A limited version of the blocked process report
 * XML deadlock report
 * Query plans for queries involved in blocking and deadlocks (when available)
@@ -46,7 +45,7 @@ Typical result set will show you:
 | @skip_waits                  | bit            | skip the wait stats section                                         | 0 or 1                                                                | 0               |
 | @pending_task_threshold      | integer        | minimum number of pending tasks to display                          | a valid integer                                                       | 10              |
 | @use_ring_buffer             | bit            | use ring_buffer target instead of file target for faster collection | 0 or 1                                                                | 0               |
-| @log_to_table                | bit            | enable logging to permanent tables instead of returning results     | 0 or 1                                                                | 0               |
+| @log_to_table                | bit            | enable logging to permanent tables instead of returning results. Each logging table keeps the UTC time of every event in event_time_utc. Each run logs only the events newer than the newest one stored there, so a daylight saving change does not lose or repeat events. Tables made by older versions get the column on the next run | 0 or 1                                                                | 0               |
 | @log_database_name           | sysname        | database to store logging tables                                    | valid database name                                                   | NULL (current database) |
 | @log_schema_name             | sysname        | schema to store logging tables                                      | valid schema name                                                     | NULL (dbo)      |
 | @log_table_name_prefix       | sysname        | prefix for all logging tables                                       | valid identifier, 111 characters or fewer                             | 'HealthParser'  |

@@ -27,6 +27,7 @@
     - [sp_QuickieStore](#quickie-store): The fastest and most configurable way to navigate Query Store data
     - [sp_QuickieCache](#quickie-cache): High-impact query detection from the plan cache using Pareto analysis
     - [sp_QueryReproBuilder](#query-repro-builder): Generate executable reproduction scripts from Query Store data
+    - [sp_CompareQueryVariants](#compare-query-variants): Compare a query and its rewrites for identical results and for speed
     - [sp_HealthParser](#health-parser): Pull all the performance-related data from the system health Extended Event
     - [sp_LogHunter](#log-hunter): Get all of the worst stuff out of your error log
     - [sp_IndexCleanup](#index-cleanup): Identify unused and duplicate indexes
@@ -117,7 +118,7 @@ Current valid parameter details:
 | @log_database_name         | sysname   | database to store logging tables                                               | valid database name                                  | NULL (current database) |
 | @log_schema_name           | sysname   | schema to store logging tables                                                 | valid schema name                                    | NULL (dbo)   |
 | @log_table_name_prefix     | sysname   | prefix for all logging tables                                                  | any valid identifier, 112 characters or fewer        | 'PressureDetector' |
-| @log_retention_days        | integer   | Number of days to keep logs, 0 = keep indefinitely                             | integer                                              | 30           |
+| @log_retention_days        | integer   | Number of days to keep logs, 0 = keep indefinitely; a negative number counts as its positive value | integer                                              | 30           |
 | @troubleshoot_blocking       | bit       | show blocking chains instead of pressure analysis                              | 0 or 1                                               | 0            |
 | @help                      | bit       | how you got here                                                               | 0 or 1                                               | 0            |
 | @debug                     | bit       | prints dynamic sql, displays parameter and variable values, and table contents | 0 or 1                                               | 0            |
@@ -172,9 +173,9 @@ Current valid parameter details:
 | @username              | sysname  | (inclusive) filter to only a specific user                                                   | a stringy thing                                                                                                     | intentionally left blank                        |
 | @object_name           | sysname  | (inclusive) to only filter to a specific object name. With the blocking event, also pass @database_name | a stringy thing                                                                                                     | intentionally left blank                        |
 | @object_schema         | sysname  | (inclusive) the schema of the object you want to filter to; only needed with blocking events | a stringy thing                                                                                                     | dbo                                             |
-| @requested_memory_mb   | integer  | (>=) the memory grant a query must ask for to have data collected                            | an integer                                                                                                          | 0                                               |
+| @requested_memory_mb   | integer  | (>=) the memory grant a query must ask for to have data collected. It has no effect when @skip_plans = 1, and a warning says so | an integer                                                                                                          | 0                                               |
 | @seconds_sample        | tinyint  | the duration in seconds to run the event session for                                         | an integer                                                                                                          | 10                                              |
-| @gimme_danger          | bit      | used to override default duration minimums for wait events, including zero-duration waits. only use if you're okay with potentially adding a lot of observer overhead on your system, or for testing purposes. | 1 or 0                                                                                                              | 0                                               |
+| @gimme_danger          | bit      | keeps wait events with a duration of zero, which are dropped otherwise. It does not lower the @wait_duration_ms minimum, so also pass @wait_duration_ms = 0 to collect them. It can add a lot of observer overhead on your system, so only use it for testing or if you accept that overhead. | 1 or 0                                                                                                              | 0                                               |
 | @target_output         | sysname  | output target for extended events                                                            | "ring_buffer" or "event_file" (event_file not available for Azure SQL DB or Managed Instance)                       | "ring_buffer"                                   |
 | @keep_alive            | bit      | creates a permanent session, either to watch live or log to a table from                     | 1 or 0                                                                                                              | 0                                               |
 | @custom_name           | sysname | if you want to custom name a permanent session                                               | a stringy thing                                                                                                     | intentionally left blank                        |
@@ -258,7 +259,7 @@ Current valid parameter details:
 | @start_date           | datetime2 | filter by date                                  | a reasonable date                                                      | NULL; will shortcut to last 7 days |
 | @end_date             | datetime2 | filter by date                                  | a reasonable date                                                      | NULL                               |
 | @database_name        | sysname   | filter by database name                         | a database name. A name not on this server gives a warning and matches only reports recorded under that name                                  | NULL                               |
-| @object_name          | sysname   | filter by table name                            | a schema-prefixed table name                                           | NULL                               |
+| @object_name          | sysname   | filter by table name (ignored for system_health) | a schema-prefixed table name                                           | NULL                               |
 | @target_database      | sysname   | database containing the table with BPR data     | a valid database name                                                  | NULL                               |
 | @target_schema        | sysname   | schema of the table containing blocked process report data                             | a schema in the target database                                                    | NULL                               |
 | @target_table         | sysname   | table containing blocked process report data                                      | a table in the target schema                                                     | NULL                               |
@@ -358,7 +359,7 @@ Current valid parameter details:
 | @regression_comparator                  | varchar        | what difference to use ('relative' or 'absolute') when comparing @sort_order's metric for the normal time period with any regression time period. | relative, absolute                                                                                                                                                                                                                                                                                                                                                | NULL; absolute if @regression_baseline_start_date is specified            |
 | @regression_direction                   | varchar        | when comparing against any regression baseline, what do you want the results sorted by ('magnitude', 'improved', or 'regressed')?                 | regressed, worse, improved, better, magnitude, absolute, whatever                                                                                                                                                                                                                                                                                                 | NULL; regressed if @regression_baseline_start_date is specified           |
 | @include_query_hash_totals             | bit            | will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides | 0 or 1                                                                                                                                                                                                                                                                                                                                                            | 0                                                                         |
-| @find_high_impact                      | bit            | finds the vital few queries consuming disproportionate resources across cpu, duration, reads, writes, memory, and executions. Cannot be combined with @get_all_databases, @log_to_table, or @find_parameter_sensitive. | 0 or 1                                                                                                                                                                                                                                                                                                                                                            | 0                                                                         |
+| @find_high_impact                      | bit            | finds the vital few queries consuming disproportionate resources across cpu, duration, reads, writes, memory, and executions. Cannot be combined with @get_all_databases, @log_to_table, or @find_parameter_sensitive. The results include tempdb_share and rows_share, and the workload summary includes top_n_tempdb_pct and top_n_rows_pct. | 0 or 1                                                                                                                                                                                                                                                                                                                                                            | 0                                                                         |
 | @primary_window                        | nvarchar       | with @find_high_impact, restricts results to queries whose majority activity is in this window (business, off-hours, or weekend). Requires @find_high_impact = 1. | business, off-hours, or weekend (any unambiguous prefix works: b, biz, off, overnight, w, wknd, etc.)                                                                                                                                                                                                                                                             | NULL                                                                      |
 | @find_parameter_sensitive              | bit            | finds plan shapes whose runtime metrics swing wildly across executions of the same plan: classic parameter sensitivity. Cannot be combined with @get_all_databases, @log_to_table, or @find_high_impact. | 0 or 1                                                                                                                                                                                                                                                                                                                                                            | 0                                                                         |
 | @include_maintenance                   | bit            | add maintenance operations such as index creation to the result set                                                                               | 0 or 1                                                                                                                                                                                                                                                                                                                                                            | 0                                                                         |
@@ -493,6 +494,38 @@ Current valid parameter details:
 
 [*Back to top*](#navigatory)
 
+## Compare Query Variants
+
+This procedure runs a query and its rewrites, tells you whether each rewrite returns exactly the same results as the original, and times them.
+
+You put the original and the rewrites in a `#variants` temp table (`variant_id`, `variant_name`, `variant_sql`, where the lowest `variant_id` is the original) and run the procedure from the database the queries belong to. For each variant it:
+* captures the results of an untimed run and checks them against the original's: `EXCEPT` in both directions plus a count of each distinct row, with strings compared in a binary collation and by length in bytes, so duplicates, case and trailing spaces count;
+* runs it `@runs` more times and reads the session's own CPU time and the clock in the same batch;
+* returns one row per variant with whether the results match, and the average, minimum, median and maximum CPU and elapsed time.
+
+Every execution also checks the comparison itself: it has to report a copy of the original's results with a row removed, and a copy with a row added, as different. The `control_caught` column says whether it did, and `results_match` says `untrusted` when it did not.
+
+The results also say whether each variant's result column types are the same as the original's (`types_match`, with `type_differences` listing the columns that differ). By default the order of the rows does not count. Set `@check_order = 1` to also check that the rows come back in the same order as the original's: `order_matches` says `yes` or `NO`, and the original needs a unique `ORDER BY` for that to be reliable.
+
+Run it on a test copy of the database, never on production. It executes the text in `#variants` as you, and every variant runs `@runs + 1` times. It never clears the buffer pool or the plan cache.
+
+More resources:
+ * See the [procedure's README](sp_CompareQueryVariants/README.md) for a worked example and the output columns.
+
+Current valid parameter details:
+
+| parameter_name  | data_type     | description                                                         | valid_inputs                                                                  | defaults                                         |
+|-----------------|---------------|---------------------------------------------------------------------|-------------------------------------------------------------------------------|--------------------------------------------------|
+| @runs           | integer       | timed runs per variant, after the untimed one                       | an integer between 1 and 20                                                   | 3                                                |
+| @result_columns | nvarchar(max) | only when the original can't be described, e.g. it uses temp tables | a column list for a table definition, e.g. N'user_id integer NULL, display_name nvarchar(40) NULL' | NULL; worked out from the original query if NULL |
+| @check_order    | bit           | also check that the rows come back in the same order as the original's; needs a unique ORDER BY in the original | 0 or 1; NULL is treated as 0 | 0 |
+| @help           | bit           | return available parameter details, etc.                            | 0 or 1                                                                        | 0                                                |
+| @debug          | bit           | prints the generated table definition and comparison statement      | 0 or 1                                                                        | 0                                                |
+| @version        | varchar(30)   | OUTPUT; for support                                                 | none; OUTPUT                                                                  | none; OUTPUT                                     |
+| @version_date   | datetime      | OUTPUT; for support                                                 | none; OUTPUT                                                                  | none; OUTPUT                                     |
+
+[*Back to top*](#navigatory)
+
 ## Health Parser
 
 The system health extended event has been around for a while, hiding in the shadows, and collecting all sorts of crazy information about your SQL Server.
@@ -540,7 +573,7 @@ Current valid parameter details:
 | @skip_waits                  | bit            | skip the wait stats section                                         | 0 or 1                                                                | 0               |
 | @pending_task_threshold      | integer        | minimum number of pending tasks to display                          | a valid integer                                                       | 10              |
 | @use_ring_buffer             | bit            | use ring_buffer target instead of file target for faster collection | 0 or 1                                                                | 0               |
-| @log_to_table                | bit            | enable logging to permanent tables instead of returning results     | 0 or 1                                                                | 0               |
+| @log_to_table                | bit            | enable logging to permanent tables instead of returning results. Each logging table keeps the UTC time of every event in event_time_utc. Each run logs only the events newer than the newest one stored there, so a daylight saving change does not lose or repeat events. Tables made by older versions get the column on the next run | 0 or 1                                                                | 0               |
 | @log_database_name           | sysname        | database to store logging tables                                    | valid database name                                                   | NULL (current database) |
 | @log_schema_name             | sysname        | schema to store logging tables                                      | valid schema name                                                     | NULL (dbo)      |
 | @log_table_name_prefix       | sysname        | prefix for all logging tables                                       | valid identifier, 111 characters or fewer                             | 'HealthParser'  |
@@ -685,10 +718,10 @@ Current valid parameter details:
 | @cleanup_targets | varchar(100) | what to target for cleanup | all, system, maintenance (or maint), custom, none, or comma-separated combination | all |
 | @custom_query_filter | nvarchar(1024) | custom LIKE pattern for query text filtering; also applied when @cleanup_targets = all | a valid LIKE pattern | NULL |
 | @dedupe_by | varchar(50) | deduplication strategy | all, query_hash, plan_hash, none | all |
-| @min_age_days | integer | only remove queries whose last execution is older than this many days | a positive integer | NULL; no age filter |
-| @report_only | bit | report what would be removed without removing | 0 or 1 | 0 |
+| @min_age_days | integer | only remove queries whose last execution is older than this many days. A plan that never finished a run has no last execution, so its compile time counts instead | a positive integer | NULL; no age filter |
+| @report_only | bit | report what would be removed without removing. NULL is treated as 1. Removing queries (`@report_only = 0`) needs `ALTER` permission on the database; without it the procedure stops with one error | 0 or 1 | 0 |
 | @sort_direction | varchar(10) | removal order by query_id | ASC, DESC | ASC |
-| @compact_tables | bit | afterwards, compact Query Store's internal tables | 0 or 1 | 0 |
+| @compact_tables | bit | afterwards, compact Query Store's internal tables. NULL is treated as 0 | 0 or 1 | 0 |
 | @help | bit | how you got here | 0 or 1 | 0 |
 | @debug | bit | prints dynamic sql and diagnostics | 0 or 1 | 0 |
 | @version | varchar(30) | OUTPUT; for support | none; OUTPUT | none; OUTPUT |

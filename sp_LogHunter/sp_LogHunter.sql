@@ -24,7 +24,7 @@ GO
 ██║  ██║╚██████╔╝██║ ╚████║   ██║   ███████╗██║  ██║
 ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═══╝   ╚═╝   ╚══════╝╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -73,8 +73,8 @@ SET DATEFORMAT MDY;
 
 BEGIN
     SELECT
-        @version = '3.12',
-        @version_date = '20261201';
+        @version = '4.0',
+        @version_date = '20270101';
 
     IF @help = 1
     BEGIN
@@ -153,7 +153,7 @@ BEGIN
         RAISERROR('
     MIT License
 
-    Copyright 2026 Darling Data, LLC
+    Copyright 2027 Darling Data, LLC
 
     https://www.erikdarling.com/
 
@@ -554,8 +554,13 @@ BEGIN
         Comparing it exactly prunes archives that really do reach into
         the window. Since enum <= true_end < enum + 60s, one minute is
         exactly enough.
+
+        The search below starts at midnight @days_back days ago, so compare
+        against that date, not against now minus the days: an archive that
+        rolled between midnight and the current time of day still holds
+        entries inside the search window.
         */
-        WHERE DATEADD(MINUTE, 1, e.log_date) < DATEADD(DAY, @days_back, SYSDATETIME())
+        WHERE DATEADD(MINUTE, 1, e.log_date) < CONVERT(date, DATEADD(DAY, @days_back, SYSDATETIME()))
         AND   e.archive > 0
         OPTION(RECOMPILE);
     END;
