@@ -43,6 +43,7 @@ COLUMNS = [
     "variant_id", "variant_name", "results_match", "types_match",
     "type_differences", "control_caught",
     "result_rows", "missing_rows", "extra_rows", "counts_differ",
+    "order_matches",
     "cpu_ms_avg", "cpu_ms_min", "cpu_ms_median", "cpu_ms_max",
     "duration_ms_avg", "duration_ms_min", "duration_ms_median",
     "duration_ms_max", "duration_vs_original", "error_message",
@@ -213,6 +214,19 @@ def types_differ(variant_id, *fragments):
         return ok, "row={}".format(r)
     return "variant {} reports types differ ({})".format(
         variant_id, ", ".join(fragments)), check
+
+
+def order_is(variant_id, results_match, order_matches):
+    """The @check_order answer: what results_match and order_matches say."""
+    def check(rows):
+        r = by_id(rows).get(variant_id)
+        if r is None:
+            return False, "variant {} missing from results".format(variant_id)
+        ok = (r["results_match"] == results_match
+              and r["order_matches"] == order_matches)
+        return ok, "row={}".format(r)
+    return "variant {} reports results_match {}, order_matches {}".format(
+        variant_id, results_match, order_matches), check
 
 
 def control_is(value):
@@ -548,6 +562,76 @@ def make_cases():
          (2, "same", "SELECT a = CONVERT(integer, NULL)")],
         checks=[control_is("could not run"), matches(2)]))
 
+    # ---- @check_order (#972): the same rows in a different order
+    ordered = ("SELECT id = v.id, name = CONVERT(varchar(20), v.name) "
+               "FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c'), (3, 'c')) AS v (id, name) "
+               "ORDER BY v.id{}")
+    cases.append(Case(
+        "@check_order: the same order matches, a different order is reported",
+        [(1, "original", ordered.format("")),
+         (2, "same order", ordered.format(", v.name")),
+         (3, "reversed", ordered.format(" DESC")),
+         (4, "missing a row",
+          "SELECT id = v.id, name = CONVERT(varchar(20), v.name) "
+          "FROM (VALUES (1, 'a'), (2, 'b')) AS v (id, name) ORDER BY v.id"),
+         (5, "boom", "SELECT 1 / 0")],
+        params="@check_order = 1",
+        checks=[order_is(1, "original", "original"),
+                order_is(2, "yes", "yes"),
+                order_is(3, "order differs", "NO"),
+                order_is(4, "NO", "not checked"),
+                order_is(5, "error", "not checked"),
+                control_is("yes")]))
+
+    cases.append(Case(
+        "@check_order off (and NULL): a different order still matches",
+        [(1, "original", ordered.format("")),
+         (2, "reversed", ordered.format(" DESC"))],
+        checks=[order_is(2, "yes", "not checked"), control_is("yes")]))
+
+    cases.append(Case(
+        "@check_order NULL is treated as off",
+        [(1, "original", ordered.format("")),
+         (2, "reversed", ordered.format(" DESC"))],
+        params="@check_order = NULL",
+        checks=[order_is(2, "yes", "not checked"), control_is("yes")]))
+
+    # Three rows A, B, A against A, A, B: the same rows, a different order,
+    # and the original's order reads the same backwards.
+    cases.append(Case(
+        "@check_order: a difference that is not at the ends is caught",
+        [(1, "original", "SELECT a = 1 UNION ALL SELECT 2 UNION ALL SELECT 1"),
+         (2, "moved", "SELECT a = 1 UNION ALL SELECT 1 UNION ALL SELECT 2"),
+         (3, "same as the original", "SELECT a = 1 UNION ALL SELECT 2 UNION ALL SELECT 1")],
+        params="@check_order = 1",
+        checks=[order_is(2, "order differs", "NO"),
+                order_is(3, "yes", "yes"),
+                control_is("yes")]))
+
+    cases.append(Case(
+        "@check_order: the types are still reported when the order is right",
+        [(1, "original", "SELECT a = CONVERT(integer, 1) UNION ALL SELECT 2"),
+         (2, "bigint", "SELECT a = CONVERT(bigint, 1) UNION ALL SELECT 2")],
+        params="@check_order = 1",
+        checks=[order_is(2, "types differ", "yes")]))
+
+    cases.append(Case(
+        "@check_order: the control could not run when every row is the same",
+        [(1, "original", "SELECT a = 1 UNION ALL SELECT 1"),
+         (2, "same", "SELECT a = 1 UNION ALL SELECT 1")],
+        params="@check_order = 1",
+        checks=[control_is("could not run"), order_is(2, "yes", "yes")]))
+
+    cases.append(Case(
+        "@check_order with @result_columns",
+        [(1, "original", TEMP_ORIGINAL.replace("FROM #w AS w;", "FROM #w AS w ORDER BY w.a;")),
+         (2, "same order", TEMP_ORIGINAL.replace("FROM #w AS w;", "FROM #w AS w ORDER BY w.a;")),
+         (3, "reversed", TEMP_ORIGINAL.replace("FROM #w AS w;", "FROM #w AS w ORDER BY w.a DESC;"))],
+        params="@result_columns = N'a integer NULL, b varchar(10) NULL', @check_order = 1",
+        checks=[order_is(2, "yes", "yes"),
+                order_is(3, "order differs", "NO"),
+                control_is("yes")]))
+
     return cases
 
 
@@ -585,6 +669,11 @@ def run_help_and_source(server, password, res):
     res.check("help describes control_caught", "control_caught" in out,
               out[-400:])
     res.check("help says to use a test copy", "test copy" in out, out[-400:])
+    res.check("help lists @check_order", "@check_order" in out, out[-400:])
+    res.check("help describes order_matches", "order_matches" in out,
+              out[-400:])
+    res.check("help says what a tie does to the order check",
+              "ties" in out, out[-400:])
 
     print("case: version outputs")
     out = run_sql(server, password,
