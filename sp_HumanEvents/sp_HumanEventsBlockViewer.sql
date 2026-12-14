@@ -2969,70 +2969,116 @@ BEGIN
     RAISERROR('Updating #blocks query_text column', 0, 1) WITH NOWAIT;
 END;
 
-UPDATE
-    kheb
-SET
-    kheb.query_text = qt.query_text
-FROM #blocks AS kheb
-CROSS APPLY
-(
-    SELECT
-        query_text =
-        CASE
-            WHEN kheb.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
-            THEN
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            OBJECT_SCHEMA_NAME
-                            (
-                                    SUBSTRING
-                                    (
-                                        kheb.query_text_pre,
-                                        CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
-                                        LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
-                                    )
-                                    ,
-                                    SUBSTRING
-                                    (
-                                        kheb.query_text_pre,
-                                        CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
-                                        CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
-                                    )
-                            ) +
-                            N'.' +
-                            OBJECT_NAME
-                            (
-                                 SUBSTRING
-                                 (
-                                     kheb.query_text_pre,
-                                     CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
-                                     LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
-                                 )
-                                 ,
-                                 SUBSTRING
-                                 (
-                                     kheb.query_text_pre,
-                                     CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
-                                     CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
-                                 )
-                            )
-                    FOR XML
-                        PATH(N''),
-                        TYPE
-                )
-            ELSE
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            kheb.query_text_pre
-                    FOR XML
-                        PATH(N''),
-                        TYPE
-                )
-        END
-) AS qt
-OPTION(RECOMPILE);
+/*
+Name resolution can wait behind a schema modification lock on the object, for
+as long as the DDL transaction holding it stays open, and the blocking being
+diagnosed is often that same DDL. Cap the wait at one second. Unless the
+caller already set a lock timeout, which then stays in force. A timeout fails
+the whole set based UPDATE, so the fallback labels each row with the raw
+inputbuf text, which has the database and object ids but not the name.
+*/
+DECLARE
+    @lock_timeout_changed bit = 0;
+
+IF @@LOCK_TIMEOUT = -1
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+    SET @lock_timeout_changed = 1;
+END;
+
+BEGIN TRY
+    UPDATE
+        kheb
+    SET
+        kheb.query_text = qt.query_text
+    FROM #blocks AS kheb
+    CROSS APPLY
+    (
+        SELECT
+            query_text =
+            CASE
+                WHEN kheb.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+                THEN
+                    (
+                        SELECT
+                            [processing-instruction(query)] =
+                                OBJECT_SCHEMA_NAME
+                                (
+                                        SUBSTRING
+                                        (
+                                            kheb.query_text_pre,
+                                            CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                            LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                        )
+                                        ,
+                                        SUBSTRING
+                                        (
+                                            kheb.query_text_pre,
+                                            CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                            CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                        )
+                                ) +
+                                N'.' +
+                                OBJECT_NAME
+                                (
+                                     SUBSTRING
+                                     (
+                                         kheb.query_text_pre,
+                                         CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                         LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                     )
+                                     ,
+                                     SUBSTRING
+                                     (
+                                         kheb.query_text_pre,
+                                         CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                         CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                     )
+                                )
+                        FOR XML
+                            PATH(N''),
+                            TYPE
+                    )
+                ELSE
+                    (
+                        SELECT
+                            [processing-instruction(query)] =
+                                kheb.query_text_pre
+                        FOR XML
+                            PATH(N''),
+                            TYPE
+                    )
+            END
+    ) AS qt
+    OPTION(RECOMPILE);
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() <> 1222
+    BEGIN
+        THROW;
+    END;
+
+    UPDATE
+        kheb
+    SET
+        kheb.query_text =
+            (
+                SELECT
+                    [processing-instruction(query)] =
+                        kheb.query_text_pre
+                FOR XML
+                    PATH(N''),
+                    TYPE
+            )
+    FROM #blocks AS kheb
+    OPTION(RECOMPILE);
+END CATCH;
+
+IF @lock_timeout_changed = 1
+BEGIN
+    SET LOCK_TIMEOUT -1;
+    SET @lock_timeout_changed = 0;
+END;
 
 IF @debug = 1
 BEGIN
@@ -3286,41 +3332,109 @@ END;
 /* Format (plain schema.object so the @object_name filter still matches) + label. Order:
    wait_resource-decoded object, then the event object_id (the previous behavior) as a fallback,
    then the 'Unresolved' sentinel the findings/output logic keys on. */
-UPDATE
-    b
-SET
-    b.contentious_object =
-        COALESCE
-        (
-            CASE
-                WHEN b.resource_object_id > 0
-                AND  OBJECT_NAME(b.resource_object_id, b.resource_database_id) IS NOT NULL
-                THEN CONCAT
-                     (
-                         OBJECT_SCHEMA_NAME(b.resource_object_id, b.resource_database_id),
-                         N'.',
-                         OBJECT_NAME(b.resource_object_id, b.resource_database_id)
-                     )
-            END,
-            CASE
-                WHEN b.object_id > 0
-                AND  OBJECT_NAME(b.object_id, b.database_id) IS NOT NULL
-                THEN CONCAT
-                     (
-                         OBJECT_SCHEMA_NAME(b.object_id, b.database_id),
-                         N'.',
-                         OBJECT_NAME(b.object_id, b.database_id)
-                     )
-            END,
+/*
+The name lookups below wait behind a schema modification lock the same way
+the query_text ones do, so the same one second cap applies. The fallback
+labels the row with the object id instead of its name, and keeps the
+database and lock type the usual label carries.
+*/
+IF @@LOCK_TIMEOUT = -1
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+    SET @lock_timeout_changed = 1;
+END;
+
+BEGIN TRY
+    UPDATE
+        b
+    SET
+        b.contentious_object =
+            COALESCE
+            (
+                CASE
+                    WHEN b.resource_object_id > 0
+                    AND  OBJECT_NAME(b.resource_object_id, b.resource_database_id) IS NOT NULL
+                    THEN CONCAT
+                         (
+                             OBJECT_SCHEMA_NAME(b.resource_object_id, b.resource_database_id),
+                             N'.',
+                             OBJECT_NAME(b.resource_object_id, b.resource_database_id)
+                         )
+                END,
+                CASE
+                    WHEN b.object_id > 0
+                    AND  OBJECT_NAME(b.object_id, b.database_id) IS NOT NULL
+                    THEN CONCAT
+                         (
+                             OBJECT_SCHEMA_NAME(b.object_id, b.database_id),
+                             N'.',
+                             OBJECT_NAME(b.object_id, b.database_id)
+                         )
+                END,
+                N'Unresolved: ' +
+                CASE
+                    WHEN b.lock_type IS NULL
+                    THEN N''
+                    ELSE LOWER(b.lock_type) + N' lock, '
+                END +
+                N'database: ' + ISNULL(b.database_name, N'unknown')
+            )
+    FROM #blocks AS b
+    OPTION(RECOMPILE);
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() <> 1222
+    BEGIN
+        THROW;
+    END;
+
+    UPDATE
+        b
+    SET
+        b.contentious_object =
             N'Unresolved: ' +
             CASE
                 WHEN b.lock_type IS NULL
                 THEN N''
                 ELSE LOWER(b.lock_type) + N' lock, '
             END +
+            CASE
+                WHEN b.resource_object_id > 0
+                THEN N'object id: ' + CONVERT(nvarchar(20), b.resource_object_id) + N' (name lookup timed out), '
+                WHEN b.object_id > 0
+                THEN N'object id: ' + CONVERT(nvarchar(20), b.object_id) + N' (name lookup timed out), '
+                ELSE N''
+            END +
             N'database: ' + ISNULL(b.database_name, N'unknown')
-        )
-FROM #blocks AS b
+    FROM #blocks AS b
+    OPTION(RECOMPILE);
+END CATCH;
+
+IF @lock_timeout_changed = 1
+BEGIN
+    SET LOCK_TIMEOUT -1;
+    SET @lock_timeout_changed = 0;
+END;
+
+/*
+A blocker in the middle of a chain waits on the object its own blocker
+holds, so decoding its own wait_resource names the wrong object: its
+victims were counted under the table it was waiting on, not the one it
+holds. A blocking row always takes the object from its paired blocked row
+(same report, same blocker and victim), whether or not it resolved on its
+own.
+*/
+UPDATE
+    blocking_row
+SET
+    blocking_row.contentious_object = blocked_row.contentious_object
+FROM #blocks AS blocking_row
+JOIN #blocks AS blocked_row
+  ON  blocked_row.monitor_loop = blocking_row.monitor_loop
+  AND blocked_row.blocking_desc = blocking_row.blocking_desc
+  AND blocked_row.blocked_desc = blocking_row.blocked_desc
+  AND blocked_row.activity = 'blocked'
+WHERE blocking_row.activity = 'blocking'
 OPTION(RECOMPILE);
 
 /*
@@ -4694,6 +4808,98 @@ BEGIN
     )
     OPTION(RECOMPILE);
 
+    /*
+    Resolve the lead blockers' stored procedure names here, once per
+    distinct inputbuf, instead of inline in the finding query. The lookup
+    waits behind a schema modification lock the way the other name
+    lookups do, so it gets the same one second cap. A timeout leaves the
+    name NULL and the finding shows the raw inputbuf text, which carries
+    the database and object ids.
+    */
+    CREATE TABLE
+        #lead_object_names
+    (
+        query_text_pre nvarchar(max) NOT NULL,
+        lead_object_name nvarchar(1000) NULL
+    );
+
+    INSERT
+        #lead_object_names
+    (
+        query_text_pre
+    )
+    SELECT DISTINCT
+        b.query_text_pre
+    FROM #blocking AS b
+    WHERE b.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #session_leads AS sl
+        WHERE sl.monitor_loop = b.monitor_loop
+        AND   sl.lead_desc = b.blocking_desc
+    )
+    OPTION(RECOMPILE);
+
+    IF @@LOCK_TIMEOUT = -1
+    BEGIN
+        SET LOCK_TIMEOUT 1000;
+        SET @lock_timeout_changed = 1;
+    END;
+
+    BEGIN TRY
+        UPDATE
+            lon
+        SET
+            lon.lead_object_name =
+                OBJECT_SCHEMA_NAME
+                (
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12,
+                        LEN(lon.query_text_pre) - (CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12)
+                    ),
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14,
+                        CHARINDEX(N'Object Id', lon.query_text_pre) - (CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14)
+                    )
+                ) +
+                N'.' +
+                OBJECT_NAME
+                (
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12,
+                        LEN(lon.query_text_pre) - (CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12)
+                    ),
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14,
+                        CHARINDEX(N'Object Id', lon.query_text_pre) - (CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14)
+                    )
+                )
+        FROM #lead_object_names AS lon
+        OPTION(RECOMPILE);
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() <> 1222
+        BEGIN
+            THROW;
+        END;
+    END CATCH;
+
+    IF @lock_timeout_changed = 1
+    BEGIN
+        SET LOCK_TIMEOUT -1;
+        SET @lock_timeout_changed = 0;
+    END;
+
     IF @debug = 1
     BEGIN
         SELECT
@@ -4844,6 +5050,11 @@ BEGIN
             ls.sql_handle,
             ls.stmtstart,
             ls.stmtend,
+            lead_text =
+                CASE
+                    WHEN ls.sql_handle IS NULL
+                    THEN ls.query_text_pre
+                END,
             bl.transaction_id,
             wait_time_ms =
                 MAX(bl.victim_wait_time_ms),
@@ -4853,72 +5064,46 @@ BEGIN
         JOIN lead_sql AS ls
           ON  ls.monitor_loop = bl.monitor_loop
           AND ls.lead_desc = bl.lead_desc
-        WHERE ls.sql_handle IS NOT NULL
+        /*
+        No WHERE on sql_handle: a sleeping lead (open transaction, no
+        running statement) has an empty execution stack and so no
+        handle. Those leads are the classic culprit, so they stay, and
+        are told apart by their inputbuf text (lead_text) so that
+        different sleeping leads in one database do not merge.
+        */
         GROUP BY
             bl.database_name,
             ls.sql_handle,
             ls.stmtstart,
             ls.stmtend,
+            CASE
+                WHEN ls.sql_handle IS NULL
+                THEN ls.query_text_pre
+            END,
             bl.transaction_id
     ),
         per_victim_named AS
     (
         /*
-        Resolve the lead blocker's identity the same way the detail
-        output does (see the #blocks query_text resolution above): when
-        the captured inputbuf is a stored procedure call of the form
-        "Proc [Database Id = N Object Id = M]", turn it into
-        schema.procedure via OBJECT_SCHEMA_NAME / OBJECT_NAME instead of
-        dropping the raw "Proc [Database Id = ...]" marker into the
-        rollup. Falls back to the raw inputbuf text for ad hoc
-        statements, or when the object can't be resolved (procedure
-        dropped, different database context, etc.).
+        The lead blocker's identity, the same way the detail output
+        shows it: when the captured inputbuf is a stored procedure call
+        of the form "Proc [Database Id = N Object Id = M]", the
+        schema.procedure name resolved above in #lead_object_names.
+        Falls back to the raw inputbuf text for ad hoc statements, or
+        when the object can't be resolved (procedure dropped, different
+        database context, name lookup timed out, etc.).
         */
         SELECT
             pv.*,
             lead_object_name =
-                CASE
-                    WHEN pv.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
-                    THEN
-                        ISNULL
-                        (
-                            OBJECT_SCHEMA_NAME
-                            (
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12,
-                                    LEN(pv.query_text_pre) - (CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12)
-                                ),
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14,
-                                    CHARINDEX(N'Object Id', pv.query_text_pre) - (CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14)
-                                )
-                            ) +
-                            N'.' +
-                            OBJECT_NAME
-                            (
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12,
-                                    LEN(pv.query_text_pre) - (CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12)
-                                ),
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14,
-                                    CHARINDEX(N'Object Id', pv.query_text_pre) - (CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14)
-                                )
-                            ),
-                            pv.query_text_pre
-                        )
-                    ELSE
-                        pv.query_text_pre
-                END
+                ISNULL
+                (
+                    lon.lead_object_name,
+                    pv.query_text_pre
+                )
         FROM per_victim AS pv
+        LEFT JOIN #lead_object_names AS lon
+          ON lon.query_text_pre = pv.query_text_pre
     )
     INSERT
         #block_findings
@@ -5058,7 +5243,8 @@ BEGIN
         pv.database_name,
         pv.sql_handle,
         pv.stmtstart,
-        pv.stmtend
+        pv.stmtend,
+        pv.lead_text
     HAVING
         SUM(CONVERT(bigint, pv.wait_time_ms)) * 10 >=
         (
