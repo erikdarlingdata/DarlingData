@@ -3914,14 +3914,20 @@ def misc_fix_tests(server, password, R):
                 "@work_start > @work_end" in combined, "no wrapped-window test in the SQL")
 
         # Only the hints switch, without expert mode: no resource stats set.
-        out, combined = run_qs(server, password,
-                               ", @only_queries_with_hints = 1, "
-                               "@procedure_name = 'qm_two_stmt'",
-                               database_name=QM_DB)
-        R.check(G, "@only_queries_with_hints alone returns no resource stats set",
-                completed(out) and "resource_stats" not in out
-                and "#dm_exec_query_stats is empty" not in out,
-                "resource stats output without expert mode")
+        # The switch exists on SQL Server 2022 and later only.
+        vout, _ = _sqlcmd(server, password,
+                          "SET NOCOUNT ON; SELECT 'MAJOR:' + "
+                          "CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
+        vm = re.search(r"MAJOR:(\d+)", vout)
+        if vm and int(vm.group(1)) >= 16:
+            out, combined = run_qs(server, password,
+                                   ", @only_queries_with_hints = 1, "
+                                   "@procedure_name = 'qm_two_stmt'",
+                                   database_name=QM_DB)
+            R.check(G, "@only_queries_with_hints alone returns no resource stats set",
+                    completed(out) and "resource_stats" not in out
+                    and "#dm_exec_query_stats is empty" not in out,
+                    "resource stats output without expert mode")
 
         # Wildcard @procedure_name: functions and triggers are found, and no
         # match is a message, not an error that prints the dynamic SQL.
