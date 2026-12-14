@@ -144,6 +144,9 @@ BEGIN TRY
             help = N'it will also help you add page compression to uncompressed indexes.'
           UNION ALL
         SELECT
+            help = N'the merge, compression and rebuild scripts it writes set fillfactor = 100 on purpose, whatever the index''s own fill factor was. the original_index_definition column shows the index''s own options.'
+          UNION ALL
+        SELECT
             help = N'always validate all changes against a non-production environment!'
           UNION ALL
         SELECT
@@ -648,6 +651,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         built_on sysname NULL,
         partition_function_name sysname NULL,
         partition_columns nvarchar(max),
+        /* The index's own fill factor and pad_index setting, as sys.indexes holds them */
+        fill_factor integer NULL,
+        is_padded bit NULL,
+        /* The WITH (...) options of the index as it was, built once per index and repeated on each partition row */
+        index_options nvarchar(max) NULL,
         /* Hash column for optimized matching */
         index_hash AS
             CONVERT
@@ -3535,6 +3543,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         x.reserved_lob_gb,
         x.reserved_row_overflow_gb,
         x.data_compression_desc,
+        x.fill_factor,
+        x.is_padded,
         built_on =
             ISNULL
             (
@@ -3556,9 +3566,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             p.partition_number,
             total_rows = ps.row_count,
             total_space_gb = SUM(a.total_pages) * 8 / 1024.0 / 1024.0, /* Convert directly to GB */
-            reserved_lob_gb = SUM(ps.lob_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
-            reserved_row_overflow_gb = SUM(ps.row_overflow_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
+            /* One dm_db_partition_stats row per partition, repeated for each allocation unit: MAX, not SUM */
+            reserved_lob_gb = MAX(ps.lob_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
+            reserved_row_overflow_gb = MAX(ps.row_overflow_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
             p.data_compression_desc,
+            fill_factor = CONVERT(integer, i.fill_factor),
+            i.is_padded,
             i.data_space_id
         FROM ' + QUOTENAME(@current_database_name) + N'.sys.indexes AS i
         JOIN ' + QUOTENAME(@current_database_name) + N'.sys.objects AS o
@@ -3607,6 +3620,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             p.partition_number,
             ps.row_count,
             p.data_compression_desc,
+            i.fill_factor,
+            i.is_padded,
             i.data_space_id
     ) AS x
     OUTER APPLY
@@ -3682,6 +3697,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         reserved_lob_gb,
         reserved_row_overflow_gb,
         data_compression_desc,
+        fill_factor,
+        is_padded,
         built_on,
         partition_function_name,
         partition_columns
@@ -3704,6 +3721,103 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             RAISERROR('No rows inserted into #partition_stats', 0, 0) WITH NOWAIT;
         END;
     END;
+
+    /*
+    Build the WITH (...) options of each index as it was, for the
+    original_index_definition column: its own fill factor and pad_index
+    setting, and its data compression. An index whose partitions differ in
+    compression gets one DATA_COMPRESSION ... ON PARTITIONS clause per
+    setting. The scripts this procedure generates set FILLFACTOR = 100 on
+    purpose and do not read this column.
+    */
+    UPDATE
+        ps
+    SET
+        ps.index_options =
+            STUFF
+            (
+                CASE
+                    WHEN ps.fill_factor NOT IN (0, 100)
+                    THEN N', FILLFACTOR = ' +
+                         CONVERT(nvarchar(10), ps.fill_factor)
+                    ELSE N''
+                END +
+                CASE
+                    WHEN ps.is_padded = 1
+                    THEN N', PAD_INDEX = ON'
+                    ELSE N''
+                END +
+                ISNULL
+                (
+                    (
+                        SELECT
+                            N', DATA_COMPRESSION = ' +
+                            dc.data_compression_desc +
+                            CASE
+                                WHEN dc.setting_count > 1
+                                THEN N' ON PARTITIONS (' +
+                                     STUFF
+                                     (
+                                       (
+                                         SELECT
+                                             N', ' +
+                                             CONVERT(nvarchar(10), pn.partition_number)
+                                         FROM #partition_stats AS pn
+                                         WHERE pn.database_id = ps.database_id
+                                         AND   pn.object_id = ps.object_id
+                                         AND   pn.index_id = ps.index_id
+                                         AND   pn.data_compression_desc = dc.data_compression_desc
+                                         ORDER BY
+                                             pn.partition_number
+                                         FOR
+                                             XML
+                                             PATH(''),
+                                             TYPE
+                                       ).value('text()[1]', 'nvarchar(max)'),
+                                       1,
+                                       2,
+                                       ''
+                                     ) +
+                                     N')'
+                                ELSE N''
+                            END
+                        FROM
+                        (
+                            SELECT
+                                pd.data_compression_desc,
+                                setting_count = COUNT_BIG(*) OVER ()
+                            FROM
+                            (
+                                SELECT DISTINCT
+                                    pc.data_compression_desc
+                                FROM #partition_stats AS pc
+                                WHERE pc.database_id = ps.database_id
+                                AND   pc.object_id = ps.object_id
+                                AND   pc.index_id = ps.index_id
+                            ) AS pd
+                        ) AS dc
+                        /* A plain uncompressed index has nothing to record */
+                        WHERE NOT
+                        (
+                            dc.setting_count = 1
+                        AND dc.data_compression_desc = N'NONE'
+                        )
+                        ORDER BY
+                            dc.data_compression_desc
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('text()[1]', 'nvarchar(max)'),
+                    N''
+                ),
+                1,
+                2,
+                N''
+            )
+    FROM #partition_stats AS ps
+    WHERE ps.database_id = @current_database_id
+    OPTION(RECOMPILE);
 
     IF @debug = 1
     BEGIN
@@ -3930,6 +4044,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 THEN N' WHERE ' + id1.filter_definition
                 ELSE N''
             END +
+            /* The index's own options: compression, fill factor, pad_index */
+            CASE
+                WHEN psfg.index_options > N''
+                THEN N' WITH (' +
+                     psfg.index_options +
+                     N')'
+                ELSE N''
+            END +
             /* Place the index back on its own filegroup or partition scheme */
             CASE
                 WHEN psfg.partition_function_name IS NOT NULL
@@ -3952,13 +4074,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.index_hash,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
         FROM #partition_stats AS ps
         GROUP BY
             ps.index_hash,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
     ) AS psfg
       ON psfg.index_hash = id1.index_hash
     WHERE id1.is_eligible_for_dedupe = 1
@@ -3975,7 +4099,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         id1.is_unique_constraint,
         psfg.built_on,
         psfg.partition_function_name,
-        psfg.partition_columns
+        psfg.partition_columns,
+        psfg.index_options
     OPTION(RECOMPILE);
 
     SET @rc = ROWCOUNT_BIG();
@@ -6858,11 +6983,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia.superseded_by,
         /* Original index definition for validation */
         ia.original_index_definition,
-        NULL,
-        NULL,
-        NULL,
-        NULL
+        ps_roll.total_space_gb,
+        ps_roll.total_rows,
+        index_reads =
+            (id.user_seeks + id.user_scans + id.user_lookups),
+        id.user_updates
     FROM #index_analysis AS ia
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps_all.index_hash,
+            total_space_gb = SUM(ps_all.total_space_gb),
+            total_rows = SUM(ps_all.total_rows)
+        FROM #partition_stats AS ps_all
+        GROUP BY
+            ps_all.index_hash
+    ) AS ps_roll
+      ON ia.index_hash = ps_roll.index_hash
+    LEFT JOIN #index_details AS id
+      ON  id.index_hash = ia.index_hash
+      AND id.is_included_column = 0 /* Get only one row per index */
+      AND id.key_ordinal > 0
     LEFT JOIN
     (
         /* Get the partition info for each index */
@@ -7188,7 +7330,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps.index_hash,
+            total_space_gb = SUM(ps.total_space_gb),
+            total_rows = SUM(ps.total_rows)
+        FROM #partition_stats AS ps
+        GROUP BY
+            ps.index_hash
+    ) AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -7371,6 +7523,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     ) +
                     N')' +
                     CASE
+                        WHEN psfg.index_options > N''
+                        THEN N' WITH (' +
+                             psfg.index_options +
+                             N')'
+                        ELSE N''
+                    END +
+                    CASE
                         WHEN psfg.partition_function_name IS NOT NULL
                         THEN N' ON ' +
                              QUOTENAME(psfg.built_on) +
@@ -7438,6 +7597,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ) +
                 N')' +
                 CASE
+                    WHEN psfg.index_options > N''
+                    THEN N' WITH (' +
+                         psfg.index_options +
+                         N')'
+                    ELSE N''
+                END +
+                CASE
                     WHEN psfg.partition_function_name IS NOT NULL
                     THEN N' ON ' +
                          QUOTENAME(psfg.built_on) +
@@ -7471,7 +7637,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.index_id,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
         FROM #partition_stats AS ps
         GROUP BY
             ps.database_id,
@@ -7479,7 +7646,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.index_id,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
     ) AS psfg
       ON  psfg.database_id = fo.database_id
       AND psfg.object_id = fo.object_id
@@ -7640,7 +7808,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.partition_columns
     ) AS ps
       ON ia.index_hash = ps.index_hash
-    LEFT JOIN #partition_stats AS ps_full
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps_roll.index_hash,
+            total_space_gb = SUM(ps_roll.total_space_gb),
+            total_rows = SUM(ps_roll.total_rows)
+        FROM #partition_stats AS ps_roll
+        GROUP BY
+            ps_roll.index_hash
+    ) AS ps_full
       ON ia.index_hash = ps_full.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -7722,7 +7900,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       ON  id2.index_hash = ia_uc.index_hash
       AND id2.is_included_column = 0 /* Get only one row per index */
       AND id2.key_ordinal > 0
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps_roll.index_hash,
+            total_space_gb = SUM(ps_roll.total_space_gb),
+            total_rows = SUM(ps_roll.total_rows)
+        FROM #partition_stats AS ps_roll
+        GROUP BY
+            ps_roll.index_hash
+    ) AS ps
       ON ia_uc.index_hash = ps.index_hash
     WHERE
         /* Only constraints that are marked for disabling */
@@ -7905,7 +8093,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #compression_eligibility AS ce
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps_roll.database_id,
+            ps_roll.object_id,
+            ps_roll.index_id,
+            total_space_gb = SUM(ps_roll.total_space_gb),
+            total_rows = SUM(ps_roll.total_rows)
+        FROM #partition_stats AS ps_roll
+        GROUP BY
+            ps_roll.database_id,
+            ps_roll.object_id,
+            ps_roll.index_id
+    ) AS ps
       ON  ce.database_id = ps.database_id
       AND ce.object_id = ps.object_id
       AND ce.index_id = ps.index_id
@@ -7973,7 +8175,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps.index_hash,
+            total_space_gb = SUM(ps.total_space_gb),
+            total_rows = SUM(ps.total_rows)
+        FROM #partition_stats AS ps
+        GROUP BY
+            ps.index_hash
+    ) AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -8057,7 +8269,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps.index_hash,
+            total_space_gb = SUM(ps.total_space_gb),
+            total_rows = SUM(ps.total_rows)
+        FROM #partition_stats AS ps
+        GROUP BY
+            ps.index_hash
+    ) AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
@@ -8175,7 +8397,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ELSE NULL
             END
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
+    LEFT JOIN
+    (
+        /* Roll the partition rows up to one size and row count per index */
+        SELECT
+            ps.index_hash,
+            total_space_gb = SUM(ps.total_space_gb),
+            total_rows = SUM(ps.total_rows)
+        FROM #partition_stats AS ps
+        GROUP BY
+            ps.index_hash
+    ) AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN
     (
