@@ -3866,7 +3866,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         WHERE NOT
                         (
                             dc.setting_count = 1
-                        AND dc.data_compression_desc = N'NONE'
+                            AND dc.data_compression_desc = N'NONE'
                         )
                         ORDER BY
                             dc.data_compression_desc
@@ -7226,7 +7226,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         id.user_updates
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps_roll
-      ON ia.index_hash = ps_roll.index_hash
+      ON ps_roll.index_hash = ia.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
       AND id.is_included_column = 0 /* Get only one row per index */
@@ -7557,7 +7557,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         id.user_updates
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps
-      ON ia.index_hash = ps.index_hash
+      ON ps.index_hash = ia.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
       AND id.is_included_column = 0 /* Get only one row per index */
@@ -8025,7 +8025,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     ) AS ps
       ON ia.index_hash = ps.index_hash
     LEFT JOIN #partition_rollup AS ps_full
-      ON ia.index_hash = ps_full.index_hash
+      ON ps_full.index_hash = ia.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
       AND id.is_included_column = 0 /* Get only one row per index */
@@ -8107,7 +8107,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       AND id2.is_included_column = 0 /* Get only one row per index */
       AND id2.key_ordinal > 0
     LEFT JOIN #partition_rollup AS ps
-      ON ia_uc.index_hash = ps.index_hash
+      ON ps.index_hash = ia_uc.index_hash
     WHERE
         /* Only constraints that are marked for disabling */
         ia_uc.action = N'DISABLE'
@@ -8290,9 +8290,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         id.user_updates
     FROM #compression_eligibility AS ce
     LEFT JOIN #partition_rollup AS ps
-      ON  ce.database_id = ps.database_id
-      AND ce.object_id = ps.object_id
-      AND ce.index_id = ps.index_id
+      ON  ps.database_id = ce.database_id
+      AND ps.object_id = ce.object_id
+      AND ps.index_id = ce.index_id
     LEFT JOIN #index_details AS id
       ON  id.database_id = ce.database_id
       AND id.object_id = ce.object_id
@@ -8358,7 +8358,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         id.user_updates
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps
-      ON ia.index_hash = ps.index_hash
+      ON ps.index_hash = ia.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
       AND id.is_included_column = 0 /* Get only one row per index */
@@ -8442,7 +8442,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         id.user_updates
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps
-      ON ia.index_hash = ps.index_hash
+      ON ps.index_hash = ia.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
       AND id.is_included_column = 0 /* Get only one row per index */
@@ -8560,7 +8560,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             END
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps
-      ON ia.index_hash = ps.index_hash
+      ON ps.index_hash = ia.index_hash
     LEFT JOIN
     (
         /* Get the partition info for each index */
