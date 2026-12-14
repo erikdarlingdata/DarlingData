@@ -817,6 +817,141 @@ def group_collector(server, password, R, caps):
                 left == 0, "residual objects = %s" % left)
 
 
+def group_collector_views(server, password, R, caps):
+    """The logged views a collector run creates. Three checks on each of the
+    two Queries views:
+
+      * which Queries view exists follows the keeper session (does it carry
+        query_post_execution_showplan?), not the collector call's @skip_plans.
+        Case A makes the session with @skip_plans = 1 and collects with the
+        default; case B makes it with plans and collects with @skip_plans = 1.
+      * statement text with < or & comes back (the view used TRY_CAST to xml,
+        which turned any such text into NULL).
+      * the output table name is bracketed inside the stored view definition.
+
+    The log table is filled by hand after the collector is cancelled, so
+    nothing depends on what the server happened to run."""
+    db = "sp_HumanEvents_test_views"
+    sname = "keeper_HumanEvents_query"
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END;"
+    )
+
+    def kv(out, key):
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("RESULT|" + key + "|"):
+                try:
+                    return int(line.split("|", 2)[2])
+                except ValueError:
+                    return None
+        return None
+
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; " + drop_db + " CREATE DATABASE [" + db + "];")
+    setup_err = find_sql_errors(out) + find_sql_errors(err)
+    R.check("CollectorViews", "setup: scratch database created", not setup_err, str(setup_err))
+    if setup_err:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        return
+
+    cases = [
+        # label, session made with, collector passes, view that must exist, view that must not
+        ("A (session @skip_plans = 1, collector default)", ", @skip_plans = 1", "",
+         "HumanEvents_Queries_np", "HumanEvents_Queries"),
+        ("B (session with plans, collector @skip_plans = 1)", "", ", @skip_plans = 1",
+         "HumanEvents_Queries", "HumanEvents_Queries_np"),
+    ]
+    try:
+        for label, session_args, collector_args, want_view, other_view in cases:
+            out, err = _sqlcmd(server, password,
+                               "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents "
+                               "@event_type = N'query', @keep_alive = 1" + session_args + ";")
+            R.check("CollectorViews", "%s: keeper session created" % label,
+                    not find_sql_errors(out + "\n" + err), str(find_sql_errors(out + "\n" + err)))
+
+            # -t 15: the collector loop never returns on its own; the views and
+            # the table are created in the first pass.
+            out, err = _sqlcmd(server, password,
+                               "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents "
+                               "@event_type = N'query'" + collector_args + ", "
+                               "@output_database_name = N'" + db + "', @output_schema_name = N'dbo';",
+                               query_timeout=15, subprocess_timeout=60)
+            R.check("CollectorViews", "%s: collector run: no severe SQL error" % label,
+                    not find_sql_errors(out + "\n" + err), str(find_sql_errors(out + "\n" + err)))
+
+            out, _ = _sqlcmd(server, password,
+                             "SET NOCOUNT ON;\n"
+                             "SELECT line = 'RESULT|view|' + v.name FROM sys.views AS v;\n",
+                             database=db)
+            views = parse_results(out)["views"]
+            R.check("CollectorViews", "%s: %s was created" % (label, want_view),
+                    want_view in views, "views=%s" % sorted(views))
+            R.check("CollectorViews", "%s: %s was not created" % (label, other_view),
+                    other_view not in views, "views=%s" % sorted(views))
+
+            if want_view not in views:
+                continue
+
+            fill = (
+                "SET NOCOUNT ON;\n"
+                "INSERT dbo." + sname + "\n"
+                "(event_time, event_type, database_name, object_name, sql_text, statement,\n"
+                " showplan_xml, cpu_ms, query_plan_hash_signed, query_hash_signed, plan_handle)\n"
+                "VALUES\n"
+                "(SYSDATETIME(), N'sql_statement_completed', N'test', N'test',\n"
+                " N'SELECT a FROM t WHERE x < 5 AND y = ''a&b''',\n"
+                " N'SELECT a FROM t WHERE x < 5 AND y = ''a&b''',\n"
+                " CONVERT(xml, N'<p />'), 1, 0x01, 0x01, 0x01);\n"
+                "SELECT line = 'RESULT|rows|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
+                "FROM dbo." + want_view + " AS v;\n"
+                "SELECT line = 'RESULT|nulltext|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
+                "FROM dbo." + want_view + " AS v\n"
+                "WHERE v.statement_text IS NULL OR v.sql_text IS NULL;\n"
+                "SELECT line = 'RESULT|bracketed|' + CONVERT(varchar(11), "
+                "CHARINDEX(N'[dbo].[" + sname + "]', OBJECT_DEFINITION(OBJECT_ID(N'dbo." + want_view + "'))));\n"
+                "SELECT line = 'RESULT|bare|' + CONVERT(varchar(11), "
+                "CHARINDEX(N'[dbo]." + sname + "', OBJECT_DEFINITION(OBJECT_ID(N'dbo." + want_view + "'))));\n"
+            )
+            out, err = _sqlcmd(server, password, fill, database=db)
+            R.check("CollectorViews", "%s: %s returns the logged row" % (label, want_view),
+                    kv(out, "rows") == 1, "rows=%s %s" % (kv(out, "rows"), find_sql_errors(out + "\n" + err)))
+            R.check("CollectorViews", "%s: %s keeps statement and sql text that contain < and &" % (label, want_view),
+                    kv(out, "nulltext") == 0, "rows with NULL text=%s" % kv(out, "nulltext"))
+            R.check("CollectorViews", "%s: %s reads the output table by its bracketed name" % (label, want_view),
+                    (kv(out, "bracketed") or 0) > 0 and kv(out, "bare") == 0,
+                    "bracketed at=%s, unbracketed at=%s" % (kv(out, "bracketed"), kv(out, "bare")))
+
+            out, err = _sqlcmd(server, password,
+                               "SET NOCOUNT ON;\n"
+                               "BEGIN TRY\n"
+                               "    EXECUTE dbo.sp_HumanEvents @event_type = N'query', @cleanup = 1, "
+                               "@output_database_name = N'" + db + "', @output_schema_name = N'dbo';\n"
+                               "    SELECT line = 'RESULT|proc_ok|1';\n"
+                               "END TRY\n"
+                               "BEGIN CATCH\n"
+                               "    SELECT line = 'RESULT|proc_error|' + "
+                               "LEFT(REPLACE(REPLACE(ERROR_MESSAGE(), CHAR(13), N' '), CHAR(10), N' '), 240);\n"
+                               "END CATCH;\n")
+            dc = parse_results(out)
+            R.check("CollectorViews", "%s: @cleanup = 1 raised no error" % label,
+                    dc["proc_ok"] and not dc["proc_error"], "proc_error=%s" % dc["proc_error"])
+    finally:
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; "
+                "IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'" + sname + "') "
+                "DROP EVENT SESSION " + sname + " ON SERVER; " + drop_db)
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT line = 'RESULT|after|' + CONVERT(varchar(11), "
+                         "(SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'" + db + "') + "
+                         "(SELECT COUNT_BIG(*) FROM sys.server_event_sessions WHERE name = N'" + sname + "'));")
+        left = parse_results(out)["after"]
+        R.check("CollectorViews", "cleanup: scratch database and keeper session dropped",
+                left == 0, "residual objects = %s" % left)
+
+
 def _sqlcmd_popen(server, password, sql, database="master"):
     """Start a batch without waiting for it (blocking-chain fixtures)."""
     cmd = _sqlcmd_prefix() + [
@@ -1140,6 +1275,7 @@ def main():
         group_orphan_cleanup(args.server, args.password, R, caps)
         group_collector(args.server, args.password, R, caps)
         group_collector_blocking(args.server, args.password, R, caps)
+        group_collector_views(args.server, args.password, R, caps)
         group_collector_collision(args.server, args.password, R, caps)
     finally:
         # ----- session hygiene: measure leaks, then sweep ----------------

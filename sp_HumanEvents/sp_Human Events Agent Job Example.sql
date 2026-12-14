@@ -35,6 +35,7 @@ DECLARE
     @jobId binary(16),
     @active_start_date int = (SELECT CONVERT(integer, CONVERT(varchar(35), GETDATE(), 112))),
     @schedule_uid nvarchar(36) = NEWID(),
+    @schedule_uid_agent_start nvarchar(36) = NEWID(),
     @owner sysname = SUSER_SNAME(0x01); /*sa can be renamed, so look it up by its fixed sid and not by name*/
 
 
@@ -95,14 +96,39 @@ EXEC @ReturnCode = msdb.dbo.sp_update_job
 IF (@@ERROR <> 0 OR @ReturnCode <> 0)
     GOTO QuitWithRollback;
 
-EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id = @jobId, @name = N'sp_HumanEvents: 10 second Check In',
+/*
+The step quits the job when it fails, and the collector loop runs until the
+session list changes or something goes wrong, so one weekly schedule would
+leave logging off for days after a restart or an error. Two schedules cover it:
+one starts the job when SQL Server Agent starts, the other tries every minute.
+Agent does not start a job that is still running, so the minute schedule only
+does anything after the job has stopped.
+*/
+EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id = @jobId, @name = N'sp_HumanEvents: Start When Agent Starts',
         @enabled = 1,
-        @freq_type = 8,
-        @freq_interval = 1,
-        @freq_subday_type = 1,
+        @freq_type = 64,
+        @freq_interval = 0,
+        @freq_subday_type = 0,
         @freq_subday_interval = 0,
         @freq_relative_interval = 0,
-        @freq_recurrence_factor = 1,
+        @freq_recurrence_factor = 0,
+        @active_start_date = @active_start_date,
+        @active_end_date = 99991231,
+        @active_start_time = 0,
+        @active_end_time = 235959,
+        @schedule_uid = @schedule_uid_agent_start;
+
+IF (@@ERROR <> 0 OR @ReturnCode <> 0)
+    GOTO QuitWithRollback;
+
+EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id = @jobId, @name = N'sp_HumanEvents: Check In Every Minute',
+        @enabled = 1,
+        @freq_type = 4,
+        @freq_interval = 1,
+        @freq_subday_type = 4,
+        @freq_subday_interval = 1,
+        @freq_relative_interval = 0,
+        @freq_recurrence_factor = 0,
         @active_start_date = @active_start_date,
         @active_end_date = 99991231,
         @active_start_time = 0,
