@@ -1,4 +1,1715 @@
--- Compile Date: 11/23/2026 21:09:32 UTC
+-- Compile Date: 12/14/2026 17:39:30 UTC
+SET ANSI_NULLS ON;
+SET ANSI_PADDING ON;
+SET ANSI_WARNINGS ON;
+SET ARITHABORT ON;
+SET CONCAT_NULL_YIELDS_NULL ON;
+SET QUOTED_IDENTIFIER ON;
+SET NUMERIC_ROUNDABORT OFF;
+SET IMPLICIT_TRANSACTIONS OFF;
+SET STATISTICS TIME, IO OFF;
+GO
+
+/*
+ ██████╗ ██████╗ ███╗   ███╗██████╗  █████╗ ██████╗ ███████╗
+██╔════╝██╔═══██╗████╗ ████║██╔══██╗██╔══██╗██╔══██╗██╔════╝
+██║     ██║   ██║██╔████╔██║██████╔╝███████║██████╔╝█████╗
+██║     ██║   ██║██║╚██╔╝██║██╔═══╝ ██╔══██║██╔══██╗██╔══╝
+╚██████╗╚██████╔╝██║ ╚═╝ ██║██║     ██║  ██║██║  ██║███████╗
+ ╚═════╝ ╚═════╝ ╚═╝     ╚═╝╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝
+
+ ██████╗ ██╗   ██╗███████╗██████╗ ██╗   ██╗
+██╔═══██╗██║   ██║██╔════╝██╔══██╗╚██╗ ██╔╝
+██║   ██║██║   ██║█████╗  ██████╔╝ ╚████╔╝
+██║▄▄ ██║██║   ██║██╔══╝  ██╔══██╗  ╚██╔╝
+╚██████╔╝╚██████╔╝███████╗██║  ██║   ██║
+ ╚══▀▀═╝  ╚═════╝ ╚══════╝╚═╝  ╚═╝   ╚═╝
+
+██╗   ██╗ █████╗ ██████╗ ██╗ █████╗ ███╗   ██╗████████╗███████╗
+██║   ██║██╔══██╗██╔══██╗██║██╔══██╗████╗  ██║╚══██╔══╝██╔════╝
+██║   ██║███████║██████╔╝██║███████║██╔██╗ ██║   ██║   ███████╗
+╚██╗ ██╔╝██╔══██║██╔══██╗██║██╔══██║██║╚██╗██║   ██║   ╚════██║
+ ╚████╔╝ ██║  ██║██║  ██║██║██║  ██║██║ ╚████║   ██║   ███████║
+  ╚═══╝  ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚══════╝
+
+Copyright 2027 Darling Data, LLC
+https://www.erikdarling.com/
+
+For usage and licensing details, run:
+EXECUTE sp_CompareQueryVariants
+    @help = 1;
+
+For working through errors:
+EXECUTE sp_CompareQueryVariants
+    @debug = 1;
+
+For support, head over to GitHub:
+https://code.erikdarling.com
+
+*/
+
+IF OBJECT_ID(N'dbo.sp_CompareQueryVariants', N'P') IS NULL
+BEGIN
+    EXECUTE (N'CREATE PROCEDURE dbo.sp_CompareQueryVariants AS RETURN 138;');
+END;
+GO
+
+ALTER PROCEDURE
+    dbo.sp_CompareQueryVariants
+(
+    @runs integer = 3, /*timed runs per variant, after the untimed one*/
+    @result_columns nvarchar(max) = NULL, /*only when the original can't be described, e.g. it uses temp tables: N'user_id integer NULL, display_name nvarchar(40) NULL'*/
+    @check_order bit = 0, /*1 also checks that a variant's rows come back in the same order as the original's*/
+    @help bit = 0, /*return available parameter details, etc.*/
+    @debug bit = 0, /*prints the generated table definition and comparison statement*/
+    @version varchar(30) = NULL OUTPUT, /*OUTPUT; for support*/
+    @version_date datetime = NULL OUTPUT /*OUTPUT; for support*/
+)
+WITH
+    RECOMPILE
+AS
+BEGIN
+/*
+No isolation level is set here on purpose. The variants run in this session,
+so a SET TRANSACTION ISOLATION LEVEL in this procedure would change what the
+variants do, and what they cost.
+*/
+SET STATISTICS XML OFF;
+SET NOCOUNT ON;
+/*
+ANSI_PADDING comes from the caller's session. OFF trims trailing spaces from
+the values the capture columns hold, and the XML methods below fail with it
+OFF, so it is set ON for the whole procedure (#970).
+*/
+SET ANSI_PADDING ON;
+/*
+XACT_ABORT stays OFF so that a variant that fails can be caught,
+and the loop can go on to the next variant.
+*/
+SET XACT_ABORT OFF;
+/*
+A caller with IMPLICIT_TRANSACTIONS ON would have every SELECT below open a
+transaction that holds the work tables, and the first variant that errors
+rolls them all back. The SET at the top of the file applies when the
+procedure is created, not when it runs, so it is set here too.
+*/
+SET IMPLICIT_TRANSACTIONS OFF;
+
+/*Version*/
+SELECT
+    @version = '1.0',
+    @version_date = '20270101';
+
+/*Help*/
+IF @help = 1
+BEGIN
+    /*Introduction*/
+    SELECT
+        introduction =
+           'hi, i''m sp_CompareQueryVariants!' UNION ALL
+    SELECT 'you got me from https://code.erikdarling.com' UNION ALL
+    SELECT 'i run a query and its rewrites, and tell you if the rewrites return the same results, and how fast each one is' UNION ALL
+    SELECT '' UNION ALL
+    SELECT 'how to use me:' UNION ALL
+    SELECT '1. create #variants: variant_id integer, variant_name nvarchar(100), variant_sql nvarchar(max)' UNION ALL
+    SELECT '2. put the original query in the row with the lowest variant_id, and each rewrite in its own row' UNION ALL
+    SELECT '3. run me from the database the queries belong to; every variant runs in the database you call me from' UNION ALL
+    SELECT '   call me as dbo.sp_CompareQueryVariants: a call as master.dbo.sp_CompareQueryVariants runs every variant in master' UNION ALL
+    SELECT '' UNION ALL
+    SELECT 'run me on a test copy of the database, never on production:' UNION ALL
+    SELECT 'i execute the text in #variants as you, with your permissions, and every variant runs @runs + 1 times' UNION ALL
+    SELECT 'i never clear the buffer pool or the plan cache, so the first untimed run warms the cache for the timed runs' UNION ALL
+    SELECT 'do not call me inside a transaction: a variant that errors rolls back the open transaction, and my work tables with it, so i refuse to run' UNION ALL
+    SELECT '' UNION ALL
+    SELECT 'how i compare results:' UNION ALL
+    SELECT 'every variant''s rows are compared to the original''s with EXCEPT in both directions, plus a count of each distinct row, so duplicates count' UNION ALL
+    SELECT 'strings are compared in a binary collation with their length in bytes, so case, accents and trailing spaces count' UNION ALL
+    SELECT 'xml columns are captured as xml and compared as their text in a binary collation, with the length of that text in bytes' UNION ALL
+    SELECT 'sql_variant values are compared with their base type, precision, scale and max length, so int 1 and smallmoney 1 are different' UNION ALL
+    SELECT 'binary and varbinary values are compared with their length too, because EXCEPT ignores trailing zero bytes' UNION ALL
+    SELECT 'datetimeoffset values are compared with their offset too, because EXCEPT compares them as a moment in UTC, so 10:00 +00:00 and 11:00 +01:00 are different' UNION ALL
+    SELECT 'column names do not count; columns are compared by position' UNION ALL
+    SELECT 'the order of the rows does not count either, unless you set @check_order = 1 (see how i check the order)' UNION ALL
+    SELECT 'string columns are captured in the collation they have in the original, so characters outside tempdb''s code page are not lost' UNION ALL
+    SELECT 'rowversion and timestamp columns are captured as binary(8), because a rowversion column can''t be inserted into' UNION ALL
+    SELECT 'a variant''s columns are converted to the types of the original''s columns when its rows are captured, so a narrower type can hide a difference' UNION ALL
+    SELECT '' UNION ALL
+    SELECT 'how i check the order, only with @check_order = 1:' UNION ALL
+    SELECT 'every row is numbered as it arrives, and after the rows match as a set, row 1 is compared to row 1, row 2 to row 2, and so on, on the same compared values' UNION ALL
+    SELECT 'order_matches says if the order is the same: yes, NO, or not checked; a variant whose rows match but not in order gets order differs in results_match' UNION ALL
+    SELECT 'what this can tell you: the variant returned the rows in the same sequence as the original did on this run' UNION ALL
+    SELECT 'what it cannot tell you: if the original''s ORDER BY has ties (two rows equal on every sort column), the order of those rows can change from run to run,' UNION ALL
+    SELECT 'and a correct rewrite can be reported as order differs; if the original has no ORDER BY, its order is not guaranteed either' UNION ALL
+    SELECT 'a variant with no ORDER BY can match by luck: i do not read the query text, only the order the rows came back in' UNION ALL
+    SELECT 'only use it when the original''s ORDER BY is unique, e.g. it ends in a key column' UNION ALL
+    SELECT 'rows are numbered by an identity column, and SQL Server documents that order only for INSERT ... SELECT ... ORDER BY, not for INSERT ... EXECUTE, which is how i read the results' UNION ALL
+    SELECT '' UNION ALL
+    SELECT 'how i check types:' UNION ALL
+    SELECT 'because that conversion can hide a difference (1.5 stored as 1), i also describe the result columns of every variant with sys.dm_exec_describe_first_result_set' UNION ALL
+    SELECT 'and compare them to the original''s by position, with the full type name: int vs bigint, decimal(10,2) vs decimal(10,4), datetime2(3) vs datetime2(7), float vs real' UNION ALL
+    SELECT 'text, ntext and image are mapped to varchar(max), nvarchar(max) and varbinary(max) first, the way the original''s columns are' UNION ALL
+    SELECT 'char and varchar columns are also compared by code page, so a variant in Polish_CI_AS against an original in Latin1_General_CI_AS is reported: characters the original''s code page lacks are lost on the way in' UNION ALL
+    SELECT 'types_match says if the types are the same: yes, NO, or not checked' UNION ALL
+    SELECT 'if the rows match after conversion but the types differ, results_match says types differ, never yes' UNION ALL
+    SELECT 'if a variant can''t be described (for example it creates and reads its own temp table), types_match says not checked, type_differences says why,' UNION ALL
+    SELECT 'and results_match keeps its answer from the values alone, so a match on a not checked variant could still hide a type difference' UNION ALL
+    SELECT '' UNION ALL
+    SELECT 'how i check myself:' UNION ALL
+    SELECT 'after the original runs, i compare its results to a copy with one row removed, a copy with one row added, and a copy with one value set to NULL' UNION ALL
+    SELECT 'the comparison has to report all three as different. control_caught says if it did' UNION ALL
+    SELECT 'if it did not, results_match says untrusted, and you should not believe any match' UNION ALL
+    SELECT 'if the original returns no rows, there is nothing to remove, and control_caught says could not run' UNION ALL
+    SELECT 'if every value in the original is NULL, there is no value to change, and control_caught says could not run' UNION ALL
+    SELECT 'with @check_order = 1 there is a fourth check: a copy of the original''s rows with the first row moved to the end must be reported as a different order' UNION ALL
+    SELECT 'if every row in the original is the same, there is no order to change, and control_caught says could not run' UNION ALL
+    SELECT '' UNION ALL
+    SELECT 'from your loving sql server consultant, erik darling: https://erikdarling.com';
+
+    /*Parameters*/
+    SELECT
+        parameter_name = ap.name,
+        data_type = t.name,
+        description =
+            CASE
+                ap.name
+                WHEN N'@runs' THEN 'timed runs per variant, after the untimed one'
+                WHEN N'@result_columns' THEN 'only when the original can''t be described, e.g. it uses temp tables'
+                WHEN N'@check_order' THEN 'also check that the rows come back in the same order as the original''s; needs a unique ORDER BY in the original'
+                WHEN N'@help' THEN 'how you got here'
+                WHEN N'@debug' THEN 'prints the generated table definition and comparison statement'
+                WHEN N'@version' THEN 'OUTPUT; for support'
+                WHEN N'@version_date' THEN 'OUTPUT; for support'
+                ELSE 'not documented'
+            END,
+        valid_inputs =
+            CASE
+                ap.name
+                WHEN N'@runs' THEN 'an integer between 1 and 20'
+                WHEN N'@result_columns' THEN 'a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL'' (every column has to allow NULL)'
+                WHEN N'@check_order' THEN '0 or 1; NULL is treated as 0'
+                WHEN N'@help' THEN '0 or 1'
+                WHEN N'@debug' THEN '0 or 1'
+                WHEN N'@version' THEN 'none; OUTPUT'
+                WHEN N'@version_date' THEN 'none; OUTPUT'
+                ELSE 'not documented'
+            END,
+        defaults =
+            CASE
+                ap.name
+                WHEN N'@runs' THEN '3'
+                WHEN N'@result_columns' THEN 'NULL; worked out from the original query if NULL'
+                WHEN N'@check_order' THEN '0'
+                WHEN N'@help' THEN '0'
+                WHEN N'@debug' THEN '0'
+                WHEN N'@version' THEN 'none; OUTPUT'
+                WHEN N'@version_date' THEN 'none; OUTPUT'
+                ELSE 'not documented'
+            END
+    FROM sys.all_parameters AS ap
+    JOIN sys.all_objects AS o
+      ON o.object_id = ap.object_id
+    JOIN sys.types AS t
+      ON  t.system_type_id = ap.system_type_id
+      AND t.user_type_id = ap.user_type_id
+    WHERE o.name = N'sp_CompareQueryVariants'
+    ORDER BY
+        ap.parameter_id
+    OPTION(RECOMPILE);
+
+    /*Result columns*/
+    SELECT
+        result_column = rc.result_column,
+        description = rc.description
+    FROM
+    (
+        VALUES
+            ('variant_id', 'the variant_id from #variants'),
+            ('variant_name', 'the variant_name from #variants'),
+            ('results_match', 'original for the original; yes if the results and their types are identical to the original''s; types differ if the values match but the types do not (see type_differences); order differs if the rows match but not in order (only with @check_order = 1; see order_matches); NO if the values differ; error if the variant failed; untrusted if the comparison check failed (see control_caught)'),
+            ('types_match', 'original for the original; yes if the variant''s result column types are the same as the original''s; NO if they differ; not checked if the variant could not be described (see type_differences), in which case results_match comes from the values alone'),
+            ('type_differences', 'the columns whose types differ, e.g. c2: int in the original, decimal(10,2) here; or why the types were not checked'),
+            ('order_matches', 'original for the original; with @check_order = 1: yes if the rows come back in the same order as the original''s, NO if they do not, not checked if the values differ or the variant failed; not checked for every variant when @check_order = 0'),
+            ('control_caught', 'yes if the comparison reported a removed row, an added row, and a changed value as different (and, with @check_order = 1, a changed order); NO if it did not, and no match can be trusted; could not run if the original returned no rows, only NULLs, or (with @check_order = 1) only identical rows'),
+            ('result_rows', 'rows the untimed run returned'),
+            ('missing_rows', 'distinct rows in the original that are not in the variant'),
+            ('extra_rows', 'distinct rows in the variant that are not in the original'),
+            ('counts_differ', 'distinct rows that appear a different number of times in the variant, which finds duplicates that EXCEPT cannot'),
+            ('cpu_ms_avg', 'average CPU time of the timed runs, in milliseconds (SQL Server reports CPU time in whole milliseconds)'),
+            ('cpu_ms_min', 'lowest CPU time of the timed runs'),
+            ('cpu_ms_median', 'median CPU time of the timed runs'),
+            ('cpu_ms_max', 'highest CPU time of the timed runs'),
+            ('duration_ms_avg', 'average elapsed time of the timed runs, in milliseconds, with fractions'),
+            ('duration_ms_min', 'lowest elapsed time of the timed runs'),
+            ('duration_ms_median', 'median elapsed time of the timed runs'),
+            ('duration_ms_max', 'highest elapsed time of the timed runs'),
+            ('duration_vs_original', 'average elapsed time divided by the original''s; under 1 is faster'),
+            ('error_message', 'the error, when results_match is error')
+    ) AS rc (result_column, description);
+
+    /*Example calls*/
+    SELECT
+        example_calls = N'EXAMPLE CALLS' UNION ALL
+    SELECT N'create #variants first, with the original in the row with the lowest variant_id and each rewrite in its own row' UNION ALL
+    SELECT N'to compare the rewrites to the original, with the default of 3 timed runs each' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants;' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'to set the number of timed runs per variant' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants @runs = 5;' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'to also check that the rows come back in the same order as the original''s (the original needs a unique ORDER BY)' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants @check_order = 1;' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'if the original uses a temp table, the columns of its results can''t be worked out, so list them' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants @result_columns = N''Id integer NULL, DisplayName nvarchar(40) NULL'';' UNION ALL
+    SELECT REPLICATE(N'-', 100);
+
+    /*
+    License to F5
+    */
+    SELECT
+        mit_license_yo =
+           'i am MIT licensed, so like, do whatever'
+    UNION ALL
+
+    SELECT
+        mit_license_yo =
+            'see printed messages for full license';
+
+    RAISERROR('
+MIT License
+
+Copyright 2027 Darling Data, LLC
+
+https://www.erikdarling.com/
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+', 0, 1) WITH NOWAIT;
+
+    RETURN;
+END;
+
+/*Variables*/
+DECLARE
+    @sql nvarchar(max) = N'',
+    @compare_select nvarchar(max) = N'',
+    @compare_names nvarchar(max) = N'',
+    @compare_sql nvarchar(max) = N'',
+    @column_list nvarchar(max) = N'',
+    @control_copy_sql nvarchar(max) = N'',
+    @control_change_sql nvarchar(max) = N'',
+    @control_changed bit = 0,
+    @control_changed_caught bit = NULL,
+    @control_order_caught bit = NULL,
+    @order_sql nvarchar(max) = N'',
+    @order_distinct_sql nvarchar(max) = N'',
+    @order_differs bigint = NULL,
+    @order_distinct bigint = NULL,
+    @order_matches varchar(11) = 'not checked',
+    @describe_error nvarchar(4000) = NULL,
+    @not_null_column sysname = NULL,
+    @type_error nvarchar(4000) = NULL,
+    @original_type_error nvarchar(4000) = NULL,
+    @types_match varchar(11) = NULL,
+    @type_differences nvarchar(max) = NULL,
+    @variant_id integer = 0,
+    @variant_name nvarchar(100) = N'',
+    @variant_sql nvarchar(max) = N'',
+    @original_id integer = NULL,
+    @original_sql nvarchar(max) = NULL,
+    @original_rows bigint = NULL,
+    @result_rows bigint = NULL,
+    @missing_rows bigint = NULL,
+    @extra_rows bigint = NULL,
+    @counts_differ bigint = NULL,
+    @control_caught varchar(15) = 'NO',
+    @control_removed_caught bit = 0,
+    @control_added_caught bit = 0,
+    @control_error nvarchar(4000) = NULL,
+    @run integer = 0,
+    @cpu_before bigint = 0,
+    @cpu_after bigint = 0,
+    @start_time datetime2(7) = SYSDATETIME(),
+    @end_time datetime2(7) = SYSDATETIME(),
+    @variant_cursor CURSOR;
+
+/*
+Check the inputs before doing anything
+*/
+/*
+A variant that errors rolls back the open transaction, which would also
+roll back this procedure's own work tables, so there is nothing safe to
+do but refuse (#970).
+*/
+IF @@TRANCOUNT > 0
+BEGIN
+    RAISERROR(N'Don''t call me inside a transaction. A variant that errors rolls the transaction back, and my work tables with it. Commit or roll back first.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF OBJECT_ID(N'tempdb..#variants') IS NULL
+BEGIN
+    RAISERROR(N'Create #variants first: variant_id integer, variant_name nvarchar(100), variant_sql nvarchar(max). The lowest variant_id is the original.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF
+(
+    SELECT
+        COUNT_BIG(*)
+    FROM tempdb.sys.columns AS c
+    WHERE c.object_id = OBJECT_ID(N'tempdb..#variants')
+    AND   c.name IN (N'variant_id', N'variant_name', N'variant_sql')
+) <> 3
+BEGIN
+    RAISERROR(N'#variants needs the columns variant_id integer, variant_name nvarchar(100), and variant_sql nvarchar(max).', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF @runs IS NULL
+OR @runs NOT BETWEEN 1 AND 20
+BEGIN
+    RAISERROR(N'@runs has to be between 1 and 20.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+NULL is the same as off.
+*/
+SET @check_order = ISNULL(@check_order, 0);
+
+/*
+Two rows with the lowest variant_id would both run as the
+original and double its results, so every variant_id has to be
+there, and different from the others (#970).
+*/
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #variants AS v
+    WHERE v.variant_id IS NULL
+)
+BEGIN
+    RAISERROR(N'Every row in #variants needs a variant_id, and at least one is NULL.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #variants AS v
+    GROUP BY
+        v.variant_id
+    HAVING
+        COUNT_BIG(*) > 1
+)
+BEGIN
+    RAISERROR(N'variant_id has to be different in every row of #variants. The lowest one is the original, and two rows with it would both run as the original.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+SELECT TOP (1)
+    @original_id = v.variant_id,
+    @original_sql = v.variant_sql
+FROM #variants AS v
+ORDER BY
+    v.variant_id;
+
+IF @original_sql IS NULL
+BEGIN
+    RAISERROR(N'#variants is empty, or the original has no SQL in it.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+Work out the shape of the results from the original.
+Columns get positional names (c1, c2, ...) because
+the comparison is positional anyway, and because
+the same alias on two columns is easy to do by accident.
+*/
+IF @result_columns IS NULL
+BEGIN
+    SELECT TOP (1)
+        @describe_error = d.error_message
+    FROM sys.dm_exec_describe_first_result_set(@original_sql, NULL, 0) AS d
+    WHERE d.error_message IS NOT NULL;
+
+    IF @describe_error IS NOT NULL
+    BEGIN
+        RAISERROR(N'Couldn''t work out the result shape of the original: %s Pass the columns in @result_columns instead.', 11, 1, @describe_error) WITH NOWAIT;
+        RETURN;
+    END;
+
+    SELECT
+        @result_columns =
+            STUFF
+            (
+                (
+                    SELECT
+                        N', ' +
+                        QUOTENAME(N'c' + CONVERT(nvarchar(10), d.column_ordinal)) +
+                        N' ' +
+                        CASE
+                            WHEN d.system_type_name = N'text'
+                            THEN N'varchar(max)'
+                            WHEN d.system_type_name = N'ntext'
+                            THEN N'nvarchar(max)'
+                            WHEN d.system_type_name = N'image'
+                            THEN N'varbinary(max)'
+                            WHEN d.system_type_name = N'timestamp'
+                            THEN N'binary(8)'
+                            ELSE d.system_type_name
+                        END +
+                        /*
+                        The capture column keeps the column's own collation. Without it
+                        the column takes tempdb's, and characters outside tempdb's code
+                        page turn into something else on the way in (#970).
+                        */
+                        ISNULL(N' COLLATE ' + d.collation_name, N'') +
+                        N' NULL'
+                    FROM sys.dm_exec_describe_first_result_set(@original_sql, NULL, 0) AS d
+                    WHERE d.is_hidden = 0
+                    ORDER BY
+                        d.column_ordinal
+                    FOR
+                        XML
+                        PATH(N''),
+                        TYPE
+                ).value('(./text())[1]', 'nvarchar(max)'),
+                1,
+                2,
+                N''
+            );
+END;
+
+IF @result_columns IS NULL
+BEGIN
+    RAISERROR(N'The original returns no columns. Pass the columns in @result_columns instead.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF @debug = 1
+BEGIN
+    RAISERROR(N'Result columns: %s', 0, 1, @result_columns) WITH NOWAIT;
+END;
+
+/*
+Three tables with that shape: one for the original's
+results, one that every other variant takes turns in,
+and (further down) the results table you read.
+Dynamic SQL can alter a temp table created out here,
+which is the whole trick. The names start with cqv_
+so they can't collide with temp tables in your queries.
+*/
+CREATE TABLE
+    #cqv_original_results
+(
+    harness_placeholder bit NULL
+);
+
+CREATE TABLE
+    #cqv_variant_results
+(
+    harness_placeholder bit NULL
+);
+
+SET @sql = N'
+ALTER TABLE #cqv_original_results ADD ' + @result_columns + N';
+ALTER TABLE #cqv_original_results DROP COLUMN harness_placeholder;
+ALTER TABLE #cqv_variant_results ADD ' + @result_columns + N';
+ALTER TABLE #cqv_variant_results DROP COLUMN harness_placeholder;';
+
+/*
+With @check_order on, each capture table also numbers its rows as they
+arrive. It is the last column, named cqv_arrival, and every read of the
+capture tables' columns below leaves it out, so it is never compared as
+data, inserted into, or checked for NULL. An INSERT ... EXECUTE with no
+column list skips an identity column, so the inserts need no change.
+*/
+IF @check_order = 1
+BEGIN
+    SET @sql +=
+        N'
+ALTER TABLE #cqv_original_results ADD cqv_arrival bigint IDENTITY(1, 1) NOT NULL;
+ALTER TABLE #cqv_variant_results ADD cqv_arrival bigint IDENTITY(1, 1) NOT NULL;';
+END;
+
+IF @debug = 1
+BEGIN
+    PRINT @sql;
+END;
+
+EXECUTE sys.sp_executesql
+    @sql;
+
+/*
+If the ALTER failed (a typo in a type, an empty list), the tables still hold
+only the placeholder bit column. Carrying on would capture a one-column result
+into that bit column, and every non-zero number would compare as 1.
+*/
+IF COL_LENGTH(N'tempdb..#cqv_original_results', N'harness_placeholder') IS NOT NULL
+OR COL_LENGTH(N'tempdb..#cqv_variant_results', N'harness_placeholder') IS NOT NULL
+BEGIN
+    RAISERROR(N'Couldn''t build the capture tables from the result columns. Check @result_columns: it has to be a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL''.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+The control sets a value to NULL, so a NOT NULL capture column would make
+it fail and every run would come back untrusted.
+*/
+SELECT TOP (1)
+    @not_null_column = c.name
+FROM tempdb.sys.columns AS c
+WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+AND   c.is_nullable = 0
+AND   c.name <> N'cqv_arrival'
+ORDER BY
+    c.column_id;
+
+IF @not_null_column IS NOT NULL
+BEGIN
+    RAISERROR(N'Column %s in @result_columns is NOT NULL. Every column has to allow NULL, because the check on the comparison sets a value to NULL.', 11, 1, @not_null_column) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+The types of the original's columns, in the format the
+describe function uses for a variant's, so the two compare
+exactly. They come from #cqv_original_results whether the
+original's columns were described or came from @result_columns,
+and the describe function can read a temp table that
+the procedure created (#970).
+*/
+CREATE TABLE
+    #cqv_original_types
+(
+    column_ordinal integer NOT NULL,
+    system_type_name nvarchar(256) NULL,
+    collation_name sysname NULL,
+    error_message nvarchar(4000) NULL
+);
+
+CREATE TABLE
+    #cqv_variant_types
+(
+    column_ordinal integer NOT NULL,
+    system_type_name nvarchar(256) NULL,
+    collation_name sysname NULL,
+    error_message nvarchar(4000) NULL
+);
+
+INSERT INTO
+    #cqv_original_types
+WITH
+    (TABLOCK)
+(
+    column_ordinal,
+    system_type_name,
+    collation_name,
+    error_message
+)
+SELECT
+    d.column_ordinal,
+    d.system_type_name,
+    d.collation_name,
+    d.error_message
+FROM sys.dm_exec_describe_first_result_set(N'SELECT * FROM #cqv_original_results', NULL, 0) AS d
+WHERE
+(
+    d.is_hidden = 0
+    AND ISNULL(d.name, N'') <> N'cqv_arrival'
+)
+OR    d.error_message IS NOT NULL;
+
+SELECT TOP (1)
+    @original_type_error =
+        N'the original''s result types could not be read: ' +
+        ot.error_message
+FROM #cqv_original_types AS ot
+WHERE ot.error_message IS NOT NULL
+ORDER BY
+    ot.column_ordinal;
+
+/*
+What the comparison looks at. Temp tables get tempdb's
+collation, which usually ignores case, so UPPER() on a
+column would still "match". String columns get compared
+as nvarchar with a binary collation, and with their length
+in bytes, because = ignores trailing spaces under every
+collation. sql_variant columns keep their own comparison,
+plus the same exact-string one. Every column gets a new
+name (h1, h1_bytes, ...), so nothing can collide.
+167 varchar, 175 char, 231 nvarchar and sysname, 239 nchar,
+98 sql_variant, 241 xml, which gets compared as its text in
+the same way (EXCEPT and GROUP BY can't take xml), 240 the CLR types
+(hierarchyid, geometry, geography), which get compared as bytes. EXCEPT ignores trailing
+zero bytes in binary and varbinary, so those get their length too
+(165 varbinary, 173 binary), and it compares datetimeoffset as a
+moment in UTC, so 43 gets its offset (#970).
+*/
+SELECT
+    @compare_select =
+        STUFF
+        (
+            (
+                SELECT
+                    N', h' + CONVERT(nvarchar(10), c.column_id) + N' = ' +
+                    CASE
+                        WHEN c.system_type_id IN (167, 175, 231, 239)
+                        THEN N'CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
+                        WHEN c.system_type_id = 241
+                        THEN N'CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N'))'
+                        WHEN c.system_type_id = 98
+                        THEN QUOTENAME(c.name) + N', ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_text = CASE WHEN SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'') IN (''varchar'', ''char'', ''nvarchar'', ''nchar'') THEN CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2 END, ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N'), ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_props = CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Precision'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Scale'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''MaxLength''))'
+                        WHEN c.system_type_id = 240
+                        THEN N'CONVERT(varbinary(max), ' + QUOTENAME(c.name) + N'), ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
+                        WHEN c.system_type_id IN (165, 173)
+                        THEN QUOTENAME(c.name) + N', ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
+                        WHEN c.system_type_id = 43
+                        THEN QUOTENAME(c.name) + N', ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_offset = DATEPART(TZOFFSET, ' + QUOTENAME(c.name) + N')'
+                        ELSE QUOTENAME(c.name)
+                    END
+                FROM tempdb.sys.columns AS c
+                WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+                AND   c.name <> N'cqv_arrival'
+                ORDER BY
+                    c.column_id
+                FOR
+                    XML
+                    PATH(N''),
+                    TYPE
+            ).value('(./text())[1]', 'nvarchar(max)'),
+            1,
+            2,
+            N''
+        ),
+    @compare_names =
+        STUFF
+        (
+            (
+                SELECT
+                    N', h' + CONVERT(nvarchar(10), c.column_id) +
+                    CASE
+                        WHEN c.system_type_id IN (167, 175, 231, 239, 241)
+                        THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes'
+                        WHEN c.system_type_id = 98
+                        THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_text, h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes, h' + CONVERT(nvarchar(10), c.column_id) + N'_props'
+                        WHEN c.system_type_id IN (165, 173, 240)
+                        THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes'
+                        WHEN c.system_type_id = 43
+                        THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_offset'
+                        ELSE N''
+                    END
+                FROM tempdb.sys.columns AS c
+                WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+                AND   c.name <> N'cqv_arrival'
+                ORDER BY
+                    c.column_id
+                FOR
+                    XML
+                    PATH(N''),
+                    TYPE
+            ).value('(./text())[1]', 'nvarchar(max)'),
+            1,
+            2,
+            N''
+        ),
+    @column_list =
+        STUFF
+        (
+            (
+                SELECT
+                    N', ' + QUOTENAME(c.name)
+                FROM tempdb.sys.columns AS c
+                WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+                AND   c.name <> N'cqv_arrival'
+                ORDER BY
+                    c.column_id
+                FOR
+                    XML
+                    PATH(N''),
+                    TYPE
+            ).value('(./text())[1]', 'nvarchar(max)'),
+            1,
+            2,
+            N''
+        );
+
+/*
+The statements the checks on the comparison use. Naming the columns
+instead of SELECT * keeps them right if the table ever has more in it.
+The change statement sets one value in one row to NULL, in the first
+column that has any value in it, and says if it found one to change.
+*/
+SELECT
+    @control_copy_sql = N'
+INSERT INTO
+    #cqv_variant_results
+WITH
+    (TABLOCK)
+(
+    ' + @column_list + N'
+)
+SELECT ' + @column_list + N'
+FROM #cqv_original_results AS o;',
+    @control_change_sql =
+        N'
+SET @control_changed = 0;' +
+        (
+            SELECT
+                N'
+IF @control_changed = 0
+BEGIN
+    UPDATE TOP (1)
+        cv
+    SET
+        cv.' + QUOTENAME(c.name) + N' = NULL
+    FROM #cqv_variant_results AS cv
+    WHERE cv.' + QUOTENAME(c.name) + N' IS NOT NULL;
+
+    IF ROWCOUNT_BIG() > 0
+    BEGIN
+        SET @control_changed = 1;
+    END;
+END;'
+            FROM tempdb.sys.columns AS c
+            WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+            AND   c.name <> N'cqv_arrival'
+            ORDER BY
+                c.column_id
+            FOR
+                XML
+                PATH(N''),
+                TYPE
+        ).value('(./text())[1]', 'nvarchar(max)');
+
+/*
+EXCEPT in both directions finds rows that are missing or extra.
+It can't see duplicates, because EXCEPT works on distinct rows.
+Grouping with a count first fixes that: a row that shows up
+twice in one and once in the other makes the counts differ.
+Both sides go through @compare_select first, so strings
+compare exactly: case, accents, and trailing spaces count.
+This one statement compares the original's results to whatever
+is in #cqv_variant_results. The variants and the checks on the
+comparison itself all go through it, so a check can't pass
+by using a different comparison than the one variants get.
+*/
+SET @compare_sql = N'
+SELECT
+    @missing_rows = COUNT_BIG(*)
+FROM
+(
+    SELECT
+        ' + @compare_names + N'
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
+
+    EXCEPT
+
+    SELECT
+        ' + @compare_names + N'
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_variant_results AS rv
+    ) AS v
+) AS x;
+
+SELECT
+    @extra_rows = COUNT_BIG(*)
+FROM
+(
+    SELECT
+        ' + @compare_names + N'
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_variant_results AS rv
+    ) AS v
+
+    EXCEPT
+
+    SELECT
+        ' + @compare_names + N'
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
+) AS x;
+
+SELECT
+    @counts_differ = COUNT_BIG(*)
+FROM
+(
+    SELECT
+        ' + @compare_names + N',
+        row_count = COUNT_BIG(*)
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
+    GROUP BY
+        ' + @compare_names + N'
+
+    EXCEPT
+
+    SELECT
+        ' + @compare_names + N',
+        row_count = COUNT_BIG(*)
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_variant_results AS rv
+    ) AS v
+    GROUP BY
+        ' + @compare_names + N'
+) AS x;';
+
+IF @debug = 1
+BEGIN
+    PRINT @compare_sql;
+END;
+
+/*
+The order check. It only runs for a variant whose rows already match the
+original's as a set, with the same row count, so position n in the
+variant is compared to position n in the original, on the same compared
+values as above. The positions are the two cqv_arrival columns, and an
+EXCEPT with the position in it finds every row that is not in the same
+place. The second statement counts the distinct rows in the original,
+which the check on the order needs: if every row is the same, no
+reordering can be seen.
+*/
+IF @check_order = 1
+BEGIN
+    SELECT
+        @order_sql = N'
+SELECT
+    @order_differs = COUNT_BIG(*)
+FROM
+(
+    SELECT
+        cqv_arrival, ' + @compare_names + N'
+    FROM
+    (
+        SELECT
+            cqv_arrival,
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
+
+    EXCEPT
+
+    SELECT
+        cqv_arrival, ' + @compare_names + N'
+    FROM
+    (
+        SELECT
+            cqv_arrival,
+            ' + @compare_select + N'
+        FROM #cqv_variant_results AS rv
+    ) AS v
+) AS x;',
+        @order_distinct_sql = N'
+SELECT
+    @order_distinct = COUNT_BIG(*)
+FROM
+(
+    SELECT DISTINCT
+        ' + @compare_names + N'
+    FROM
+    (
+        SELECT
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+    ) AS o
+) AS x;';
+
+    IF @debug = 1
+    BEGIN
+        PRINT @order_sql;
+        PRINT @order_distinct_sql;
+    END;
+END;
+
+CREATE TABLE
+    #cqv_results
+(
+    variant_id integer NOT NULL,
+    variant_name nvarchar(100) NOT NULL,
+    results_match varchar(15) NULL,
+    types_match varchar(11) NULL,
+    type_differences nvarchar(max) NULL,
+    result_rows bigint NULL,
+    missing_rows bigint NULL,
+    extra_rows bigint NULL,
+    counts_differ bigint NULL,
+    order_matches varchar(11) NULL,
+    error_message nvarchar(4000) NULL
+);
+
+CREATE TABLE
+    #cqv_timings
+(
+    variant_id integer NOT NULL,
+    run integer NOT NULL,
+    cpu_ms bigint NOT NULL,
+    duration_ms decimal(19, 3) NOT NULL
+);
+
+SET @variant_cursor =
+    CURSOR
+    LOCAL
+    FAST_FORWARD
+FOR
+SELECT
+    v.variant_id,
+    variant_name = ISNULL(v.variant_name, N''),
+    v.variant_sql
+FROM #variants AS v
+ORDER BY
+    v.variant_id;
+
+OPEN @variant_cursor;
+
+FETCH NEXT
+FROM @variant_cursor
+INTO
+    @variant_id,
+    @variant_name,
+    @variant_sql;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    RAISERROR(N'Running variant %i: %s', 0, 1, @variant_id, @variant_name) WITH NOWAIT;
+
+    SELECT
+        @result_rows = NULL,
+        @missing_rows = NULL,
+        @extra_rows = NULL,
+        @counts_differ = NULL,
+        @order_differs = NULL,
+        @order_matches = 'not checked',
+        @types_match = 'not checked',
+        @type_differences = NULL;
+
+    BEGIN TRY
+        /*
+        The untimed run: results go where the comparison can see them
+        */
+        TRUNCATE TABLE #cqv_variant_results;
+
+        IF @variant_id = @original_id
+        BEGIN
+            INSERT INTO
+                #cqv_original_results
+            WITH
+                (TABLOCK)
+            EXECUTE sys.sp_executesql
+                @variant_sql;
+
+            SELECT
+                @original_rows = COUNT_BIG(*)
+            FROM #cqv_original_results AS o;
+
+            SET @result_rows = @original_rows;
+
+            /*
+            The positive control (#970). A comparison that checks nothing
+            reports every variant as a match, so before any variant is
+            compared, the comparison has to find three differences it
+            was told to find: a copy of the original's results with
+            one row removed, a copy with one row added, and a copy with
+            one value changed. The added row is a duplicate, which
+            EXCEPT can't see, so that one only passes when the counts
+            work. Anything that goes
+            wrong while running the checks counts as not caught.
+            */
+            IF @original_rows = 0
+            BEGIN
+                SET @control_caught = 'could not run';
+            END;
+            ELSE
+            BEGIN
+                BEGIN TRY
+                    SET @sql = @control_copy_sql + N'
+DELETE TOP (1)
+    cv
+FROM #cqv_variant_results AS cv;';
+
+                    EXECUTE sys.sp_executesql
+                        @sql;
+
+                    EXECUTE sys.sp_executesql
+                        @compare_sql,
+                        N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
+                        @missing_rows OUTPUT,
+                        @extra_rows OUTPUT,
+                        @counts_differ OUTPUT;
+
+                    SELECT
+                        @control_removed_caught =
+                            CASE
+                                WHEN @missing_rows > 0
+                                OR   @extra_rows > 0
+                                OR   @counts_differ > 0
+                                THEN 1
+                                ELSE 0
+                            END;
+
+                    TRUNCATE TABLE #cqv_variant_results;
+
+                    SET @sql = @control_copy_sql + N'
+INSERT INTO
+    #cqv_variant_results
+WITH
+    (TABLOCK)
+(
+    ' + @column_list + N'
+)
+SELECT TOP (1) ' + @column_list + N'
+FROM #cqv_original_results AS o;';
+
+                    EXECUTE sys.sp_executesql
+                        @sql;
+
+                    EXECUTE sys.sp_executesql
+                        @compare_sql,
+                        N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
+                        @missing_rows OUTPUT,
+                        @extra_rows OUTPUT,
+                        @counts_differ OUTPUT;
+
+                    SELECT
+                        @control_added_caught =
+                            CASE
+                                WHEN @counts_differ > 0
+                                THEN 1
+                                ELSE 0
+                            END;
+
+                    TRUNCATE TABLE #cqv_variant_results;
+
+                    /*
+                    The third check changes a value and leaves the row count alone.
+                    A comparison that only counted rows would pass the first two.
+                    If every value in the original is NULL there is nothing to
+                    change, and this part could not run.
+                    */
+                    SET @sql = @control_copy_sql + @control_change_sql;
+
+                    EXECUTE sys.sp_executesql
+                        @sql,
+                        N'@control_changed bit OUTPUT',
+                        @control_changed OUTPUT;
+
+                    IF @control_changed = 1
+                    BEGIN
+                        EXECUTE sys.sp_executesql
+                            @compare_sql,
+                            N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
+                            @missing_rows OUTPUT,
+                            @extra_rows OUTPUT,
+                            @counts_differ OUTPUT;
+
+                        SELECT
+                            @control_changed_caught =
+                                CASE
+                                    WHEN @missing_rows > 0
+                                    OR   @extra_rows > 0
+                                    OR   @counts_differ > 0
+                                    THEN 1
+                                    ELSE 0
+                                END;
+                    END;
+
+                    /*
+                    The fourth check, only with @check_order = 1: the same rows
+                    with the first one moved to the end. A copy of the original
+                    in its own order would match, so this one has to be reported
+                    as a different order. When every row is the same, moving one
+                    changes nothing, and this check could not run. The
+                    INSERT ... SELECT ... ORDER BY is the one case where SQL
+                    Server documents the identity order.
+                    */
+                    IF @check_order = 1
+                    BEGIN
+                        TRUNCATE TABLE #cqv_variant_results;
+
+                        SET @sql = N'
+INSERT INTO
+    #cqv_variant_results
+WITH
+    (TABLOCK)
+(
+    ' + @column_list + N'
+)
+SELECT ' + @column_list + N'
+FROM #cqv_original_results AS o
+ORDER BY
+    CASE
+        WHEN o.cqv_arrival =
+        (
+            SELECT
+                MIN(o2.cqv_arrival)
+            FROM #cqv_original_results AS o2
+        )
+        THEN 1
+        ELSE 0
+    END,
+    o.cqv_arrival;';
+
+                        EXECUTE sys.sp_executesql
+                            @sql;
+
+                        EXECUTE sys.sp_executesql
+                            @order_sql,
+                            N'@order_differs bigint OUTPUT',
+                            @order_differs OUTPUT;
+
+                        EXECUTE sys.sp_executesql
+                            @order_distinct_sql,
+                            N'@order_distinct bigint OUTPUT',
+                            @order_distinct OUTPUT;
+
+                        SELECT
+                            @control_order_caught =
+                                CASE
+                                    WHEN @order_differs > 0
+                                    THEN 1
+                                    WHEN @order_distinct > 1
+                                    THEN 0
+                                    ELSE NULL
+                                END;
+
+                        TRUNCATE TABLE #cqv_variant_results;
+                    END;
+
+                    SET @control_caught =
+                        CASE
+                            WHEN @control_removed_caught = 1
+                            AND  @control_added_caught = 1
+                            AND  @control_changed_caught = 1
+                            AND  ISNULL(@control_order_caught, 1 - @check_order) = 1
+                            THEN 'yes'
+                            WHEN @control_removed_caught = 1
+                            AND  @control_added_caught = 1
+                            AND  ISNULL(@control_changed_caught, 1) = 1
+                            AND  ISNULL(@control_order_caught, 1) = 1
+                            THEN 'could not run'
+                            ELSE 'NO'
+                        END;
+                END TRY
+                BEGIN CATCH
+                    SELECT
+                        @control_caught = 'NO',
+                        @control_error = ERROR_MESSAGE();
+                END CATCH;
+
+                IF @control_caught = 'NO'
+                BEGIN
+                    SET @control_error = ISNULL(@control_error, N'the comparison did not report the difference');
+
+                    RAISERROR(N'The check on the comparison failed, so no match from this run can be trusted. %s', 10, 1, @control_error) WITH NOWAIT;
+                END;
+
+                SELECT
+                    @missing_rows = NULL,
+                    @extra_rows = NULL,
+                    @counts_differ = NULL,
+                    @order_differs = NULL;
+
+                TRUNCATE TABLE #cqv_variant_results;
+            END;
+
+            IF @original_rows = 0
+            BEGIN
+                RAISERROR(N'The original returned no rows, so the check on the comparison could not run.', 10, 1) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /*
+            The type check (#970). The insert below converts the variant's
+            columns to the original's types, which can hide a difference:
+            1.5 becomes 1 in an integer column. So the variant's own types
+            are described here, mapped the way the original's were, and
+            compared by position. A variant that can't be described is
+            reported as not checked, with the reason, and keeps its answer
+            from the values.
+            */
+            TRUNCATE TABLE #cqv_variant_types;
+
+            SET @type_error = @original_type_error;
+
+            INSERT INTO
+                #cqv_variant_types
+            WITH
+                (TABLOCK)
+            (
+                column_ordinal,
+                system_type_name,
+                collation_name,
+                error_message
+            )
+            SELECT
+                d.column_ordinal,
+                system_type_name =
+                    CASE
+                        WHEN d.system_type_name = N'text'
+                        THEN N'varchar(max)'
+                        WHEN d.system_type_name = N'ntext'
+                        THEN N'nvarchar(max)'
+                        WHEN d.system_type_name = N'image'
+                        THEN N'varbinary(max)'
+                        WHEN d.system_type_name = N'timestamp'
+                        THEN N'binary(8)'
+                        ELSE d.system_type_name
+                    END,
+                d.collation_name,
+                d.error_message
+            FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d
+            WHERE d.is_hidden = 0
+            OR    d.error_message IS NOT NULL;
+
+            SELECT TOP (1)
+                @type_error = vt.error_message
+            FROM #cqv_variant_types AS vt
+            WHERE vt.error_message IS NOT NULL
+            ORDER BY
+                vt.column_ordinal;
+
+            IF @type_error IS NOT NULL
+            BEGIN
+                SELECT
+                    @types_match = 'not checked',
+                    @type_differences = @type_error;
+            END;
+            ELSE
+            BEGIN
+                SELECT
+                    @type_differences =
+                        STUFF
+                        (
+                            (
+                                SELECT
+                                    N'; c' +
+                                    CONVERT(nvarchar(10), ISNULL(ot.column_ordinal, vt.column_ordinal)) +
+                                    N': ' +
+                                    CASE
+                                        WHEN ot.column_ordinal IS NULL
+                                        THEN N'not in the original, ' + vt.system_type_name + N' here'
+                                        WHEN vt.column_ordinal IS NULL
+                                        THEN ot.system_type_name + N' in the original, not here'
+                                        WHEN ot.system_type_name = vt.system_type_name
+                                        THEN ot.system_type_name + N' in both, but code page ' +
+                                             CONVERT(nvarchar(10), COLLATIONPROPERTY(ot.collation_name, N'CodePage')) +
+                                             N' in the original, ' +
+                                             CONVERT(nvarchar(10), COLLATIONPROPERTY(vt.collation_name, N'CodePage')) +
+                                             N' here'
+                                        ELSE ot.system_type_name + N' in the original, ' + vt.system_type_name + N' here'
+                                    END
+                                FROM #cqv_original_types AS ot
+                                FULL JOIN #cqv_variant_types AS vt
+                                  ON vt.column_ordinal = ot.column_ordinal
+                                WHERE ot.column_ordinal IS NULL
+                                OR    vt.column_ordinal IS NULL
+                                OR    ot.system_type_name <> vt.system_type_name
+                                /*
+                                The same char or varchar type in a different code page:
+                                the capture converts the variant's text to the original's
+                                code page, and characters it doesn't have turn into
+                                something else, which can make two different values match.
+                                Collation names are not compared: they differ for harmless
+                                reasons, and nchar and nvarchar are not code page bound.
+                                */
+                                OR
+                                (
+                                    ot.system_type_name = vt.system_type_name
+                                    AND
+                                    (
+                                        ot.system_type_name LIKE N'char(%'
+                                        OR  ot.system_type_name LIKE N'varchar(%'
+                                    )
+                                    AND COLLATIONPROPERTY(ot.collation_name, N'CodePage') <> COLLATIONPROPERTY(vt.collation_name, N'CodePage')
+                                )
+                                ORDER BY
+                                    ISNULL(ot.column_ordinal, vt.column_ordinal)
+                                FOR
+                                    XML
+                                    PATH(N''),
+                                    TYPE
+                            ).value('(./text())[1]', 'nvarchar(max)'),
+                            1,
+                            2,
+                            N''
+                        );
+
+                SET @types_match =
+                    CASE
+                        WHEN @type_differences IS NULL
+                        THEN 'yes'
+                        ELSE 'NO'
+                    END;
+            END;
+
+            INSERT INTO
+                #cqv_variant_results
+            WITH
+                (TABLOCK)
+            EXECUTE sys.sp_executesql
+                @variant_sql;
+
+            SELECT
+                @result_rows = COUNT_BIG(*)
+            FROM #cqv_variant_results AS vr;
+
+            EXECUTE sys.sp_executesql
+                @compare_sql,
+                N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
+                @missing_rows OUTPUT,
+                @extra_rows OUTPUT,
+                @counts_differ OUTPUT;
+
+            /*
+            Same rows as a set, same row count: now the order
+            */
+            IF  @check_order = 1
+            AND @missing_rows = 0
+            AND @extra_rows = 0
+            AND @counts_differ = 0
+            AND @result_rows = @original_rows
+            BEGIN
+                EXECUTE sys.sp_executesql
+                    @order_sql,
+                    N'@order_differs bigint OUTPUT',
+                    @order_differs OUTPUT;
+
+                SET @order_matches =
+                    CASE
+                        WHEN @order_differs = 0
+                        THEN 'yes'
+                        ELSE 'NO'
+                    END;
+            END;
+        END;
+
+        INSERT INTO
+            #cqv_results
+        WITH
+            (TABLOCK)
+        (
+            variant_id,
+            variant_name,
+            results_match,
+            types_match,
+            type_differences,
+            result_rows,
+            missing_rows,
+            extra_rows,
+            counts_differ,
+            order_matches
+        )
+        VALUES
+        (
+            @variant_id,
+            @variant_name,
+            CASE
+                WHEN @variant_id = @original_id
+                THEN 'original'
+                WHEN @control_caught = 'NO'
+                THEN 'untrusted'
+                WHEN @missing_rows = 0
+                AND  @extra_rows = 0
+                AND  @counts_differ = 0
+                AND  @result_rows = @original_rows
+                AND  @types_match = 'NO'
+                THEN 'types differ'
+                WHEN @missing_rows = 0
+                AND  @extra_rows = 0
+                AND  @counts_differ = 0
+                AND  @result_rows = @original_rows
+                AND  @order_matches = 'NO'
+                THEN 'order differs'
+                WHEN @missing_rows = 0
+                AND  @extra_rows = 0
+                AND  @counts_differ = 0
+                AND  @result_rows = @original_rows
+                THEN 'yes'
+                ELSE 'NO'
+            END,
+            CASE
+                WHEN @variant_id = @original_id
+                THEN 'original'
+                ELSE @types_match
+            END,
+            @type_differences,
+            @result_rows,
+            @missing_rows,
+            @extra_rows,
+            @counts_differ,
+            CASE
+                WHEN @variant_id = @original_id
+                THEN 'original'
+                ELSE @order_matches
+            END
+        );
+
+        /*
+        The timed runs. Everything lands in #cqv_variant_results,
+        the original included, so every variant pays the same
+        cost for the insert. CPU comes from this session's own
+        request, and the clock is read in the same batch.
+        */
+        SET @run = 1;
+
+        WHILE @run <= @runs
+        BEGIN
+            TRUNCATE TABLE #cqv_variant_results;
+
+            SELECT
+                @cpu_before = der.cpu_time
+            FROM sys.dm_exec_requests AS der
+            WHERE der.session_id = @@SPID;
+
+            SET @start_time = SYSDATETIME();
+
+            INSERT INTO
+                #cqv_variant_results
+            WITH
+                (TABLOCK)
+            EXECUTE sys.sp_executesql
+                @variant_sql;
+
+            SET @end_time = SYSDATETIME();
+
+            SELECT
+                @cpu_after = der.cpu_time
+            FROM sys.dm_exec_requests AS der
+            WHERE der.session_id = @@SPID;
+
+            INSERT INTO
+                #cqv_timings
+            WITH
+                (TABLOCK)
+            (
+                variant_id,
+                run,
+                cpu_ms,
+                duration_ms
+            )
+            VALUES
+            (
+                @variant_id,
+                @run,
+                @cpu_after - @cpu_before,
+                DATEDIFF_BIG(MICROSECOND, @start_time, @end_time) / 1000.0
+            );
+
+            SET @run += 1;
+        END;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+        BEGIN
+            ROLLBACK;
+        END;
+
+        /*
+        A variant that errors gets reported, and the rest still run.
+        An original that errors means there's nothing to compare to.
+        */
+        IF @variant_id = @original_id
+        BEGIN
+            THROW;
+        END;
+
+        DELETE
+            r
+        FROM #cqv_results AS r
+        WHERE r.variant_id = @variant_id;
+
+        DELETE
+            t
+        FROM #cqv_timings AS t
+        WHERE t.variant_id = @variant_id;
+
+        INSERT INTO
+            #cqv_results
+        WITH
+            (TABLOCK)
+        (
+            variant_id,
+            variant_name,
+            results_match,
+            types_match,
+            type_differences,
+            order_matches,
+            error_message
+        )
+        VALUES
+        (
+            @variant_id,
+            @variant_name,
+            'error',
+            'not checked',
+            N'the variant failed, see error_message',
+            'not checked',
+            ERROR_MESSAGE()
+        );
+    END CATCH;
+
+    FETCH NEXT
+    FROM @variant_cursor
+    INTO
+        @variant_id,
+        @variant_name,
+        @variant_sql;
+END;
+
+/*
+The table you actually read
+*/
+WITH
+    timing_summary
+(
+    variant_id,
+    cpu_ms_avg,
+    cpu_ms_min,
+    cpu_ms_max,
+    duration_ms_avg,
+    duration_ms_min,
+    duration_ms_max
+) AS
+(
+    SELECT
+        variant_id = t.variant_id,
+        cpu_ms_avg = CONVERT(decimal(19, 2), AVG(t.cpu_ms * 1.0)),
+        cpu_ms_min = MIN(t.cpu_ms),
+        cpu_ms_max = MAX(t.cpu_ms),
+        duration_ms_avg = CONVERT(decimal(19, 2), AVG(t.duration_ms)),
+        duration_ms_min = MIN(t.duration_ms),
+        duration_ms_max = MAX(t.duration_ms)
+    FROM #cqv_timings AS t
+    GROUP BY
+        t.variant_id
+),
+    timing_median
+(
+    variant_id,
+    cpu_ms_median,
+    duration_ms_median
+) AS
+(
+    SELECT DISTINCT
+        variant_id = t.variant_id,
+        cpu_ms_median =
+            CONVERT
+            (
+                decimal(19, 2),
+                PERCENTILE_CONT(0.5) WITHIN GROUP
+                (
+                    ORDER BY
+                        t.cpu_ms
+                ) OVER
+                (
+                    PARTITION BY
+                        t.variant_id
+                )
+            ),
+        duration_ms_median =
+            CONVERT
+            (
+                decimal(19, 2),
+                PERCENTILE_CONT(0.5) WITHIN GROUP
+                (
+                    ORDER BY
+                        t.duration_ms
+                ) OVER
+                (
+                    PARTITION BY
+                        t.variant_id
+                )
+            )
+    FROM #cqv_timings AS t
+)
+SELECT
+    r.variant_id,
+    r.variant_name,
+    r.results_match,
+    r.types_match,
+    r.type_differences,
+    control_caught = @control_caught,
+    r.result_rows,
+    r.missing_rows,
+    r.extra_rows,
+    r.counts_differ,
+    r.order_matches,
+    ts.cpu_ms_avg,
+    ts.cpu_ms_min,
+    tm.cpu_ms_median,
+    ts.cpu_ms_max,
+    ts.duration_ms_avg,
+    ts.duration_ms_min,
+    tm.duration_ms_median,
+    ts.duration_ms_max,
+    duration_vs_original =
+        CONVERT
+        (
+            decimal(9, 2),
+            ts.duration_ms_avg * 1.0 /
+            NULLIF(o.duration_ms_avg, 0)
+        ),
+    r.error_message
+FROM #cqv_results AS r
+LEFT JOIN timing_summary AS ts
+  ON ts.variant_id = r.variant_id
+LEFT JOIN timing_median AS tm
+  ON tm.variant_id = r.variant_id
+LEFT JOIN timing_summary AS o
+  ON o.variant_id = @original_id
+ORDER BY
+    r.variant_id
+OPTION(RECOMPILE);
+
+END; /*Final end*/
+GO
 SET ANSI_NULLS ON;
 SET ANSI_PADDING ON;
 SET ANSI_WARNINGS ON;
@@ -26,7 +1737,7 @@ GO
 ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝╚═╝  ╚═╝
 
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -81,8 +1792,8 @@ BEGIN
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
     SELECT
-        @version = '3.12',
-        @version_date = '20261201';
+        @version = '4.0',
+        @version_date = '20270101';
 
     IF @help = 1
     BEGIN
@@ -116,7 +1827,7 @@ BEGIN
                     WHEN N'@skip_waits' THEN N'skip the wait stats section'
                     WHEN N'@use_ring_buffer' THEN N'use ring_buffer target instead of file target for faster collection'
                     WHEN N'@pending_task_threshold' THEN N'minimum number of pending tasks to display'
-                    WHEN N'@log_to_table' THEN N'enable logging to permanent tables instead of returning results'
+                    WHEN N'@log_to_table' THEN N'enable logging to permanent tables instead of returning results; each logging table keeps the UTC time of every event in event_time_utc, and each run logs only events newer than the newest one stored there, so a daylight saving change cannot lose or repeat events'
                     WHEN N'@log_database_name' THEN N'database to store logging tables'
                     WHEN N'@log_schema_name' THEN N'schema to store logging tables'
                     WHEN N'@log_table_name_prefix' THEN N'prefix for all logging tables'
@@ -196,7 +1907,7 @@ BEGIN
         RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -299,8 +2010,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @create_sql nvarchar(max) = N'',
         @insert_sql nvarchar(max) = N'',
         @log_database_schema nvarchar(1024),
-        @max_event_time datetime2(7),
-        @fallback_date datetime2(7),
+        @max_event_time_utc datetime2(7),
+        @fallback_date_utc datetime2(7),
         @dsql nvarchar(max) = N'',
         @mdsql_template nvarchar(max) = N'',
         @mdsql_execute nvarchar(max) = N'',
@@ -453,38 +2164,74 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         site, and they cannot share a placeholder.
         */
         /*
-        @fallback_date covers the first logging run against empty
+        @fallback_date_utc covers the first logging run against empty
         tables. It used to be UTC now minus one day, which ignored
         @start_date and was compared with event_time columns stored in
         server local time, so a first run west of UTC logged only the
         last 19 hours or so. It is now the start of the requested
-        window, in server local time (set below).
+        window (set below).
+
+        The high-water mark is kept in UTC. Event times are shown in
+        server local time, converted with the offset in force when the
+        procedure runs, so a daylight saving change moved the stored
+        local maximum an hour away from the events it was compared
+        with: an hour of events was never logged after the clocks went
+        back, and an hour was logged twice after they went forward.
+        event_time_utc holds the raw UTC time, and the comparison uses it.
+
+        Rows logged before event_time_utc existed have no value in it.
+        For a table with no UTC value yet, the local maximum is
+        converted back with the current offset, which is exactly what
+        the old comparison did, so the first run after an upgrade
+        neither reloads nor skips history. From then on the rows carry
+        a UTC value.
         */
         @mdsql_template = N'
     IF OBJECT_ID(''{table_check_literal}'', ''U'') IS NOT NULL
     BEGIN
         SELECT
-            @max_event_time =
+            @max_event_time_utc = MAX(l.event_time_utc)
+        FROM {table_check} AS l;
+
+        IF @max_event_time_utc IS NULL
+        BEGIN
+            SELECT
+                @max_event_time_utc =
+                    DATEADD
+                    (
+                        MINUTE,
+                        0 - DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                        MAX(l.{date_column})
+                    )
+            FROM {table_check} AS l;
+        END;
+
+        SELECT
+            @max_event_time_utc =
                 ISNULL
                 (
-                    MAX({date_column}),
-                    @fallback_date
-                )
-        FROM {table_check};
+                    @max_event_time_utc,
+                    @fallback_date_utc
+                );
     END;
 ';
 
     SELECT
         @start_date_debug = @start_date,
         @end_date_debug = @end_date,
-        @fallback_date =
+        @fallback_date_utc =
             CONVERT
             (
                 datetime2(7),
                 SWITCHOFFSET
                 (
                     @start_date,
-                    DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
+                    '+00:00'
                 )
             );
 
@@ -785,6 +2532,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     wait_type nvarchar(60) NULL,
                     duration_ms nvarchar(30) NULL,
                     signal_duration_ms nvarchar(30) NULL,
@@ -823,6 +2571,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time_rounded datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     wait_type nvarchar(60) NULL,
                     waits nvarchar(30) NULL,
                     average_wait_time_ms nvarchar(30) NULL,
@@ -859,6 +2608,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time_rounded datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     wait_type nvarchar(60) NULL,
                     average_wait_time_ms nvarchar(30) NULL,
                     max_wait_time_ms nvarchar(30) NULL,
@@ -894,6 +2644,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     state nvarchar(256) NULL,
                     ioLatchTimeouts bigint NULL,
                     intervalLongIos bigint NULL,
@@ -932,6 +2683,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     state nvarchar(256) NULL,
                     maxWorkers bigint NULL,
                     workersCreated bigint NULL,
@@ -1006,6 +2758,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     lastNotification nvarchar(128) NULL,
                     outOfMemoryExceptions bigint NULL,
                     isAnyPoolOutOfMemory bit NULL,
@@ -1068,6 +2821,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     broker_id bigint NULL,
                     pool_metadata_id bigint NULL,
                     delta_time bigint NULL,
@@ -1112,6 +2866,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     node_id bigint NULL,
                     memory_node_id bigint NULL,
                     memory_utilization_pct bigint NULL,
@@ -1171,6 +2926,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     state nvarchar(256) NULL,
                     spinlockBackoffs bigint NULL,
                     sickSpinlockType nvarchar(256) NULL,
@@ -1243,6 +2999,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     sql_cpu_utilization integer NULL,
                     other_process_cpu integer NULL,
                     system_idle integer NULL,
@@ -1281,6 +3038,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     error_number integer NULL,
                     severity integer NULL,
                     state integer NULL,
@@ -1319,6 +3077,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_time datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     currentdbname nvarchar(128) NULL,
                     activity varchar(8) NULL,
                     spid integer NULL,
@@ -1386,6 +3145,7 @@ AND   ca.utc_timestamp < @end_date';
                     id bigint IDENTITY,
                     collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
                     event_date datetime2(7) NULL,
+                    event_time_utc datetime2(7) NULL,
                     is_victim integer NULL,
                     database_name sysname NULL,
                     current_database_name sysname NULL,
@@ -1421,6 +3181,49 @@ AND   ca.utc_timestamp < @end_date';
             @log_schema_name,
             @log_table_name_prefix,
             @debug;
+
+        /*
+        Tables created by older versions do not have event_time_utc,
+        the UTC event time the high-water mark is compared in. Add it
+        before the first use. Rows already in the table keep NULL.
+        */
+        SET @check_sql = N'';
+
+        SELECT
+            @check_sql +=
+                N'
+            ALTER TABLE ' + v.table_name + N'
+            ADD event_time_utc datetime2(7) NULL;'
+        FROM
+        (
+            VALUES
+                (@log_table_significant_waits),
+                (@log_table_waits_by_count),
+                (@log_table_waits_by_duration),
+                (@log_table_io_issues),
+                (@log_table_cpu_tasks),
+                (@log_table_memory_conditions),
+                (@log_table_memory_broker),
+                (@log_table_memory_node_oom),
+                (@log_table_system_health),
+                (@log_table_scheduler_issues),
+                (@log_table_severe_errors),
+                (@log_table_blocking),
+                (@log_table_deadlocks)
+        ) AS v (table_name)
+        WHERE OBJECT_ID(v.table_name, N'U') IS NOT NULL
+        AND   COL_LENGTH(v.table_name, N'event_time_utc') IS NULL;
+
+        IF @check_sql <> N''
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                PRINT @check_sql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @check_sql;
+        END;
 
         /* Handle log retention if specified */
         IF @log_to_table = 1 AND @log_retention_days > 0
@@ -1541,17 +3344,15 @@ AND   ca.utc_timestamp < @end_date';
         v.insert_list,
         should_collect =
             CASE
+                /* The skip flags apply whether the area was asked for by name or through 'all' */
+                WHEN v.area_name = 'locking'
+                AND  @skip_locks = 1
+                THEN 0
+                WHEN v.area_name = 'waits'
+                AND  @skip_waits = 1
+                THEN 0
                 WHEN @what_to_check = 'all'
-                THEN
-                    CASE
-                        WHEN v.area_name = 'locking'
-                        AND  @skip_locks = 1
-                        THEN 0
-                        WHEN v.area_name = 'waits'
-                        AND  @skip_waits = 1
-                        THEN 0
-                        ELSE 1
-                    END
+                THEN 1
                 WHEN @what_to_check = v.area_name
                 THEN 1
                 ELSE 0
@@ -1590,6 +3391,19 @@ AND   ca.utc_timestamp < @end_date';
         ('memory', 'memory_broker_ring_buffer_recorded', '#memory_broker', 'memory_broker'),
         ('memory', 'memory_node_oom_ring_buffer_recorded', '#memory_node_oom', 'memory_node_oom')
     ) AS v(area_name, object_name, temp_table, insert_list);
+
+    /* Asking for an area by name while its skip flag is on collects and returns nothing, so say so */
+    IF  @what_to_check = 'locking'
+    AND @skip_locks = 1
+    BEGIN
+        RAISERROR('locking skipped, @skip_locks set to 1, so there is nothing to return', 0, 0) WITH NOWAIT;
+    END;
+
+    IF  @what_to_check = 'waits'
+    AND @skip_waits = 1
+    BEGIN
+        RAISERROR('waits skipped, @skip_waits set to 1, so there is nothing to return', 0, 0) WITH NOWAIT;
+    END;
 
     IF @debug = 1
     BEGIN
@@ -1641,6 +3455,7 @@ AND   ca.utc_timestamp < @end_date';
         #blocking_xml
     (
         event_time datetime2 NOT NULL,
+        event_time_utc datetime2 NOT NULL,
         human_events_xml xml NOT NULL
     );
 
@@ -2300,6 +4115,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     w.x.value('@timestamp', 'datetime2')
                 ),
+            event_time_utc = w.x.value('@timestamp', 'datetime2'),
             wait_type = w.x.value('(data[@name="wait_type"]/text/text())[1]', 'nvarchar(60)'),
             duration_ms = CONVERT(bigint, w.x.value('(data[@name="duration"]/value/text())[1]', 'bigint')),
             signal_duration_ms = CONVERT(bigint, w.x.value('(data[@name="signal_duration"]/value/text())[1]', 'bigint')),
@@ -2317,7 +4133,26 @@ AND   ca.utc_timestamp < @end_date';
         CROSS APPLY wi.wait_info.nodes('//event') AS w(x)
         WHERE w.x.exist('(action[@name="session_id"]/value/text())[.= 0]') = 0
         AND   w.x.exist('(action[@name="sql_text"]/value/text())') = 1
-        AND   w.x.exist('(action[@name="sql_text"]/value/text()[contains(upper-case(.), "BACKUP")] )') = 0
+        /* Skip only statements that start with BACKUP, not any text that mentions it */
+        AND   LTRIM
+              (
+                  REPLACE
+                  (
+                      REPLACE
+                      (
+                          REPLACE
+                          (
+                              LEFT(w.x.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'), 200),
+                              NCHAR(9),
+                              N' '
+                          ),
+                          NCHAR(10),
+                          N' '
+                      ),
+                      NCHAR(13),
+                      N' '
+                  )
+              ) NOT LIKE N'BACKUP%' COLLATE Latin1_General_100_CI_AS
         AND   w.x.exist('(data[@name="duration"]/value/text())[.>= sql:variable("@wait_duration_ms")]') = 1
         /* Compare the wait type as a value, not one exist() per ignored wait */
         AND   NOT EXISTS
@@ -2400,6 +4235,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 wq.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'wq.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 wq.wait_type,
                 duration_ms =
                     REPLACE
@@ -2474,13 +4314,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE wq.event_time > @max_event_time';
+            WHERE wq.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -2498,6 +4338,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_significant_waits + N'
             (
                 event_time,
+                event_time_utc,
                 wait_type,
                 duration_ms,
                 signal_duration_ms,
@@ -2514,8 +4355,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -2685,6 +4526,22 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 t.event_time_rounded,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'
+                DATEADD
+                (
+                    MINUTE,
+                    0 - DATEDIFF
+                        (
+                            MINUTE,
+                            GETUTCDATE(),
+                            SYSDATETIME()
+                        ),
+                    t.event_time_rounded
+                ),'
+                        ELSE N''
+                    END + N'
                 t.wait_type,
                 waits =
                     REPLACE
@@ -2764,13 +4621,23 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE t.event_time_rounded > @max_event_time';
+            WHERE DATEADD
+                  (
+                      MINUTE,
+                      0 - DATEDIFF
+                          (
+                              MINUTE,
+                              GETUTCDATE(),
+                              SYSDATETIME()
+                          ),
+                      t.event_time_rounded
+                  ) > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -2789,6 +4656,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_waits_by_count + N'
             (
                 event_time_rounded,
+                event_time_utc,
                 wait_type,
                 waits,
                 average_wait_time_ms,
@@ -2803,8 +4671,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -2972,6 +4840,22 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 t.event_time_rounded,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'
+                DATEADD
+                (
+                    MINUTE,
+                    0 - DATEDIFF
+                        (
+                            MINUTE,
+                            GETUTCDATE(),
+                            SYSDATETIME()
+                        ),
+                    t.event_time_rounded
+                ),'
+                        ELSE N''
+                    END + N'
                 t.wait_type,
                 average_wait_time_ms =
                     REPLACE
@@ -3035,13 +4919,23 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE t.event_time_rounded > @max_event_time';
+            WHERE DATEADD
+                  (
+                      MINUTE,
+                      0 - DATEDIFF
+                          (
+                              MINUTE,
+                              GETUTCDATE(),
+                              SYSDATETIME()
+                          ),
+                      t.event_time_rounded
+                  ) > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3060,6 +4954,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_waits_by_duration + N'
             (
                 event_time_rounded,
+                event_time_utc,
                 wait_type,
                 average_wait_time_ms,
                 max_wait_time_ms
@@ -3073,8 +4968,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -3112,6 +5007,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
             ioLatchTimeouts = wi.sp_server_diagnostics_component_result.value('(/event/data/value/ioSubsystem/@ioLatchTimeouts)[1]', 'bigint'),
             intervalLongIos = wi.sp_server_diagnostics_component_result.value('(/event/data/value/ioSubsystem/@intervalLongIos)[1]', 'bigint'),
@@ -3144,6 +5040,7 @@ AND   ca.utc_timestamp < @end_date';
         SELECT
             finding = 'potential io issues',
             i.event_time,
+            event_time_utc = MIN(i.event_time_utc),
             i.state,
             i.ioLatchTimeouts,
             i.intervalLongIos,
@@ -3154,7 +5051,18 @@ AND   ca.utc_timestamp < @end_date';
                 ISNULL(i.longestPendingRequests_filePath, 'N/A')
         INTO #i
         FROM #io AS i
-        WHERE i.longestPendingRequests_duration_ms IS NOT NULL
+        /*
+        Keep a snapshot when a request was pending, the state is not CLEAN,
+        or the interval counters moved. A WARNING snapshot with no pending
+        request at that moment is still an io finding.
+        */
+        WHERE
+        (
+             i.longestPendingRequests_duration_ms IS NOT NULL
+          OR i.state <> N'CLEAN'
+          OR i.intervalLongIos > 0
+          OR i.ioLatchTimeouts > 0
+        )
         GROUP BY
             i.event_time,
             i.state,
@@ -3206,6 +5114,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 i.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'i.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 i.state,
                 i.ioLatchTimeouts,
                 i.intervalLongIos,
@@ -3258,13 +5171,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE i.event_time > @max_event_time';
+            WHERE i.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3282,6 +5195,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_io_issues + N'
             (
                 event_time,
+                event_time_utc,
                 state,
                 ioLatchTimeouts,
                 intervalLongIos,
@@ -3298,8 +5212,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -3337,6 +5251,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             name = wi.sp_server_diagnostics_component_result.value('(/event/@name)[1]', 'nvarchar(256)'),
             component = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="component"]/text/text())[1]', 'nvarchar(256)'),
             state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
@@ -3538,6 +5453,11 @@ AND   ca.utc_timestamp < @end_date';
                         END +
                   N'
                     sd.event_time,
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N'sd.event_time_utc,'
+                            ELSE N''
+                        END + N'
                     sd.state,
                     sd.maxWorkers,
                     sd.workersCreated,
@@ -3581,13 +5501,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE sd.event_time > @max_event_time';
+            WHERE sd.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3605,6 +5525,7 @@ AND   ca.utc_timestamp < @end_date';
                     ' + @log_table_cpu_tasks + N'
                 (
                     event_time,
+                    event_time_utc,
                     state,
                     maxWorkers,
                     workersCreated,
@@ -3627,8 +5548,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -3666,6 +5587,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     s.sp_server_diagnostics_component_result.value('(//@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = s.sp_server_diagnostics_component_result.value('(//@timestamp)[1]', 'datetime2'),
             lastNotification = r.c.value('@lastNotification', 'varchar(128)'),
             outOfMemoryExceptions = r.c.value('@outOfMemoryExceptions', 'bigint'),
             isAnyPoolOutOfMemory = r.c.value('@isAnyPoolOutOfMemory', 'bit'),
@@ -3839,6 +5761,11 @@ AND   ca.utc_timestamp < @end_date';
                         ELSE N'finding = ''memory conditions'','
                     END +
               N'm.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'm.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 m.lastNotification,
                 m.outOfMemoryExceptions,
                 m.isAnyPoolOutOfMemory,
@@ -3900,13 +5827,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE m.event_time > @max_event_time';
+            WHERE m.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3924,6 +5851,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_memory_conditions + N'
             (
                 event_time,
+                event_time_utc,
                 lastNotification,
                 outOfMemoryExceptions,
                 isAnyPoolOutOfMemory,
@@ -3965,8 +5893,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -4004,6 +5932,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     w.x.value('@timestamp', 'datetime2')
                 ),
+            event_time_utc = w.x.value('@timestamp', 'datetime2'),
             broker_id = w.x.value('(data[@name="id"]/value)[1]', 'bigint'),
             pool_metadata_id = w.x.value('(data[@name="pool_metadata_id"]/value)[1]', 'bigint'),
             delta_time = w.x.value('(data[@name="delta_time"]/value)[1]', 'bigint'),
@@ -4077,6 +6006,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + CASE
                         WHEN @log_to_table = 1
                         THEN N'mbi.event_time,
+                mbi.event_time_utc,
                 mbi.broker_id,
                 mbi.pool_metadata_id,
                 mbi.delta_time,
@@ -4211,13 +6141,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE mbi.event_time > @max_event_time';
+            WHERE mbi.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -4238,6 +6168,7 @@ AND   ca.utc_timestamp < @end_date';
                 + @log_table_memory_broker + N'
             (
                 event_time,
+                event_time_utc,
                 broker_id,
                 pool_metadata_id,
                 delta_time,
@@ -4260,8 +6191,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -4299,6 +6230,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     w.x.value('@timestamp', 'datetime2')
                 ),
+            event_time_utc = w.x.value('@timestamp', 'datetime2'),
             node_id = w.x.value('(data[@name="id"]/value)[1]', 'bigint'),
             memory_node_id = w.x.value('(data[@name="memory_node_id"]/value)[1]', 'bigint'),
             memory_utilization_pct = w.x.value('(data[@name="memory_utilization_pct"]/value)[1]', 'bigint'),
@@ -4384,6 +6316,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + CASE
                         WHEN @log_to_table = 1
                         THEN N'mnoi.event_time,
+                mnoi.event_time_utc,
                 mnoi.node_id,
                 mnoi.memory_node_id,
                 mnoi.memory_utilization_pct,
@@ -4621,13 +6554,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE mnoi.event_time > @max_event_time';
+            WHERE mnoi.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -4645,6 +6578,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_memory_node_oom + N'
             (
                 event_time,
+                event_time_utc,
                 node_id,
                 memory_node_id,
                 memory_utilization_pct,
@@ -4682,8 +6616,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -4721,6 +6655,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
             spinlockBackoffs = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@spinlockBackoffs)[1]', 'bigint'),
             sickSpinlockType = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@sickSpinlockType)[1]', 'nvarchar(256)'),
@@ -4801,6 +6736,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 h.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'h.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 h.state,
                 h.spinlockBackoffs,
                 h.sickSpinlockType,
@@ -4847,13 +6787,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql = @dsql + N'
-            WHERE h.event_time > @max_event_time';
+            WHERE h.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -4871,6 +6811,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_system_health + N'
             (
                 event_time,
+                event_time_utc,
                 state,
                 spinlockBackoffs,
                 sickSpinlockType,
@@ -4896,8 +6837,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -4952,6 +6893,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     sm.scheduler_monitor.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = sm.scheduler_monitor.value('(/event/@timestamp)[1]', 'datetime2'),
             sql_cpu_utilization = v.sql_cpu_utilization,
             other_process_cpu =
                 (100 - v.sql_cpu_utilization - v.system_idle),
@@ -5067,6 +7009,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 si.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'si.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 si.sql_cpu_utilization,
                 si.other_process_cpu,
                 si.system_idle,
@@ -5119,13 +7066,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql = @dsql + N'
-            WHERE si.event_time > @max_event_time';
+            WHERE si.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -5143,6 +7090,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_scheduler_issues + N'
             (
                 event_time,
+                event_time_utc,
                 sql_cpu_utilization,
                 other_process_cpu,
                 system_idle,
@@ -5159,8 +7107,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -5208,6 +7156,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     w.x.value('@timestamp', 'datetime2')
                 ),
+            event_time_utc = w.x.value('@timestamp', 'datetime2'),
             error_number = w.x.value('(data[@name="error_number"]/value)[1]', 'integer'),
             severity = w.x.value('(data[@name="severity"]/value)[1]', 'integer'),
             state = w.x.value('(data[@name="state"]/value)[1]', 'integer'),
@@ -5296,6 +7245,11 @@ AND   ca.utc_timestamp < @end_date';
                     END +
               N'
                 ei.event_time,
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'ei.event_time_utc,'
+                        ELSE N''
+                    END + N'
                 ei.error_number,
                 ei.severity,
                 ei.state,
@@ -5333,13 +7287,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql = @dsql + N'
-            WHERE ei.event_time > @max_event_time';
+            WHERE ei.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -5359,6 +7313,7 @@ AND   ca.utc_timestamp < @end_date';
                 ' + @log_table_severe_errors + N'
             (
                 event_time,
+                event_time_utc,
                 error_number,
                 severity,
                 state,
@@ -5375,8 +7330,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -5493,6 +7448,17 @@ AND   ca.utc_timestamp < @end_date';
             RETURN;
         END;
 
+        /*
+        The filters below compare names with a case-sensitive XQuery match.
+        DB_ID() is not case-sensitive on a case-insensitive server, so use
+        the catalog spelling of the name that passed validation.
+        */
+        IF @dbid IS NOT NULL
+        BEGIN
+            SELECT
+                @database_name = DB_NAME(@dbid);
+        END;
+
         IF @debug = 1
         BEGIN
             RAISERROR('Parsing locking stuff', 0, 0) WITH NOWAIT;
@@ -5504,6 +7470,7 @@ AND   ca.utc_timestamp < @end_date';
             (TABLOCK)
         (
             event_time,
+            event_time_utc,
             human_events_xml
         )
         SELECT
@@ -5519,6 +7486,7 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                     wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
                 ),
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             human_events_xml = wi.sp_server_diagnostics_component_result.query('/event/data/value/queryProcessing/blockingTasks/blocked-process-report')
         FROM #sp_server_diagnostics_component_result AS wi
         WHERE wi.component = 'QUERY_PROCESSING'
@@ -5549,6 +7517,7 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             bx.event_time,
+            bx.event_time_utc,
             currentdbname = pa.currentdbname,
             spid = pa.spid,
             ecid = pa.ecid,
@@ -5714,6 +7683,7 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             bx.event_time,
+            bx.event_time_utc,
             currentdbname = pa.currentdbname,
             spid = pa.spid,
             ecid = pa.ecid,
@@ -5879,6 +7849,7 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             kheb.event_time,
+            kheb.event_time_utc,
             kheb.currentdbname,
             kheb.activity,
             kheb.spid,
@@ -6073,6 +8044,11 @@ AND   ca.utc_timestamp < @end_date';
                         END +
                   N'
                     b.event_time,
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N'b.event_time_utc,'
+                            ELSE N''
+                        END + N'
                     b.currentdbname,
                     b.activity,
                     b.spid,
@@ -6139,13 +8115,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-                WHERE b.event_time > @max_event_time';
+                WHERE b.event_time_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -6170,6 +8146,7 @@ AND   ca.utc_timestamp < @end_date';
                     ' + @log_table_blocking + N'
                 (
                     event_time,
+                    event_time_utc,
                     currentdbname,
                     activity,
                     spid,
@@ -6215,8 +8192,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -6334,8 +8311,10 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             x.event_date,
+            x.event_date_utc,
             x.id,
             x.victim_id,
+            x.is_victim_process,
             /*
             The process element carries the name of the database it ran
             in (currentdbname), so use that. DB_NAME() of the id is a
@@ -6431,6 +8410,9 @@ AND   ca.utc_timestamp < @end_date';
                 d.victim_id,
                 d.deadlock_graph,
                 id = e.x.value('@id', 'sysname'),
+                /* A deadlock can name more than one victim, so test the whole victim-list */
+                is_victim_process = e.x.exist('.[@id = ../../victim-list/victimProcess/@id]'),
+                event_date_utc = d.event_date,
                 database_id = e.x.value('@currentdb', 'bigint'),
                 current_database_name = e.x.value('@currentdbname', 'sysname'),
                 priority = e.x.value('@priority', 'smallint'),
@@ -6514,9 +8496,14 @@ AND   ca.utc_timestamp < @end_date';
                         END +
                   N'
                     dp.event_date,
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N'dp.event_date_utc,'
+                            ELSE N''
+                        END + N'
                     is_victim =
                         CASE
-                            WHEN dp.id = dp.victim_id
+                            WHEN dp.is_victim_process = 1
                             THEN 1
                             ELSE 0
                         END,
@@ -6641,13 +8628,13 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @mdsql_execute,
-                  N'@max_event_time datetime2(7) OUTPUT,
-                    @fallback_date datetime2(7)',
-                    @max_event_time OUTPUT,
-                    @fallback_date;
+                  N'@max_event_time_utc datetime2(7) OUTPUT,
+                    @fallback_date_utc datetime2(7)',
+                    @max_event_time_utc OUTPUT,
+                    @fallback_date_utc;
 
                 SET @dsql += N'
-                WHERE dp.event_date > @max_event_time';
+                WHERE dp.event_date_utc > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -6666,6 +8653,7 @@ AND   ca.utc_timestamp < @end_date';
                     ' + @log_table_deadlocks + N'
                 (
                     event_date,
+                    event_time_utc,
                     is_victim,
                     database_name,
                     current_database_name,
@@ -6698,8 +8686,8 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time datetime2(7)',
-                    @max_event_time;
+                  N'@max_event_time_utc datetime2(7)',
+                    @max_event_time_utc;
             END;
 
             /* Execute the query for client results */
@@ -7055,7 +9043,7 @@ GO
 ███████╗ ╚████╔╝ ███████╗██║ ╚████║   ██║   ███████║
 ╚══════╝  ╚═══╝  ╚══════╝╚═╝  ╚═══╝   ╚═╝   ╚══════╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -7120,8 +9108,8 @@ SET XACT_ABORT ON;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 SELECT
-    @version = '7.12',
-    @version_date = '20261201';
+    @version = '8.0',
+    @version_date = '20270101';
 
 IF @help = 1
 BEGIN
@@ -7185,9 +9173,9 @@ BEGIN
                 WHEN N'@username' THEN N'(inclusive) filter to only a specific user'
                 WHEN N'@object_name' THEN N'(inclusive) to only filter to a specific object name'
                 WHEN N'@object_schema' THEN N'(inclusive) the schema of the object you want to filter to; only needed with blocking events'
-                WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected'
+                WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected. has no effect when @skip_plans = 1, and a warning says so'
                 WHEN N'@seconds_sample' THEN N'the duration in seconds to run the event session for'
-                WHEN N'@gimme_danger' THEN N'used to override default duration minimums for wait events, including zero-duration waits. only use if you''re okay with potentially adding a lot of observer overhead on your system, or for testing purposes.'
+                WHEN N'@gimme_danger' THEN N'keeps wait events with a duration of zero, which are dropped otherwise. it does not lower the @wait_duration_ms minimum, so also pass @wait_duration_ms = 0 to collect them. it can add a lot of observer overhead on your system, so only use it for testing or if you accept that overhead.'
                 WHEN N'@debug' THEN N'use to print out dynamic SQL'
                 WHEN N'@keep_alive' THEN N'creates a permanent session, either to watch live or log to a table from'
                 WHEN N'@custom_name' THEN N'if you want to custom name a permanent session'
@@ -7334,7 +9322,7 @@ BEGIN
     SELECT N'these will get created in the same database that your output tables get created in for simplicity' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
     SELECT N'HumanEvents_Queries: View to look at data pulled from logged queries' UNION ALL
-    SELECT N'HumanEvents_Queries_np: same as HumanEvents_Queries, minus plan-derived columns, created instead of it when @skip_plans = 1' UNION ALL
+    SELECT N'HumanEvents_Queries_np: same as HumanEvents_Queries, minus plan-derived columns, created instead of it when the keeper session was created with @skip_plans = 1' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
     SELECT N'HumanEvents_WaitsByQueryAndDatabase: waits generated grouped by query and database. this is best effort, as the query grouping relies on them being present in the plan cache' UNION ALL
     SELECT N'HumanEvents_WaitsByDatabase: waits generated grouped by database' UNION ALL
@@ -7363,7 +9351,7 @@ BEGIN
     RAISERROR(N'
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -7437,6 +9425,7 @@ CREATE TABLE
     is_view_created bit NOT NULL DEFAULT 0,
     last_checked datetime2(7) NOT NULL DEFAULT '19000101',
     last_updated datetime2(7) NOT NULL DEFAULT '19000101',
+    last_event_time datetime2(7) NOT NULL DEFAULT '19000101', /*UTC time of the newest event logged: the next pass reads events after it*/
     is_truncation_warned bit NOT NULL DEFAULT 0,
     output_database sysname NOT NULL,
     output_schema sysname NOT NULL,
@@ -7566,6 +9555,7 @@ DECLARE
     @view_sql nvarchar(max) = N'',
     @view_database sysname = N'',
     @date_filter datetime2(7),
+    @max_event_time datetime2(7),
     @Time time,
     @delete_tracker integer,
     @the_deleter_must_awaken nvarchar(max) = N'',
@@ -7647,7 +9637,7 @@ BEGIN
     )
     SELECT
         N'DROP EVENT SESSION ' +
-        ses.name +
+        QUOTENAME(ses.name) +
         N' ON SERVER;'
     FROM sys.server_event_sessions AS ses
     LEFT JOIN sys.dm_xe_sessions AS dxe
@@ -7687,7 +9677,7 @@ BEGIN
     )
     SELECT
         N'DROP EVENT SESSION ' +
-        ses.name +
+        QUOTENAME(ses.name) +
         N' ON DATABASE;'
     FROM sys.database_event_sessions AS ses
     LEFT JOIN sys.dm_xe_database_sessions AS dxe
@@ -7786,11 +9776,18 @@ BEGIN
             );
 END;
 
+/*
+The collector matches keeper session names with patterns that are
+case-sensitive on a case-sensitive server, and it names the logging table
+after the session. @event_type is lower-cased further down, after this
+name is built, so lower-case it here: keeper_HumanEvents_Query would match
+no pattern, and no table would ever be made for it.
+*/
 IF @keep_alive = 1
 BEGIN
     SET @session_name +=
             N'keeper_HumanEvents_'  +
-            @event_type +
+            LOWER(@event_type) +
             CASE
                 WHEN @custom_name <> N''
                 THEN N'_' + @custom_name
@@ -8142,7 +10139,7 @@ BEGIN
               SELECT
                   1/0
               FROM sys.dm_xe_map_values AS dxmv
-              WHERE dxmv.map_value COLLATE Latin1_General_BIN2 = uw.wait_type COLLATE Latin1_General_BIN2
+              WHERE UPPER(dxmv.map_value) COLLATE Latin1_General_BIN2 = UPPER(uw.wait_type) COLLATE Latin1_General_BIN2
               AND   dxmv.name = N'wait_types'
           );
 
@@ -8297,46 +10294,6 @@ END;
 
 
 /* CH-CH-CH-CHECK-IT-OUT */
-
-/* check for existing session with the same name */
-IF @debug = 1 BEGIN RAISERROR(N'Make sure the session doesn''t exist already', 0, 1) WITH NOWAIT; END;
-
-IF @azure = 0
-BEGIN
-    IF EXISTS
-    (
-        SELECT
-            1/0
-        FROM sys.server_event_sessions AS ses
-        LEFT JOIN sys.dm_xe_sessions AS dxs
-          ON dxs.name = ses.name
-        WHERE ses.name = @session_name
-    )
-    BEGIN
-        RAISERROR(N'A session with the name %s already exists. dropping.', 0, 1, @session_name) WITH NOWAIT;
-
-        EXECUTE sys.sp_executesql
-            @drop_sql;
-    END;
-END;
-ELSE
-BEGIN
-    IF EXISTS
-    (
-        SELECT
-            1/0
-        FROM sys.database_event_sessions AS ses
-        LEFT JOIN sys.dm_xe_database_sessions AS dxs
-          ON dxs.name = ses.name
-        WHERE ses.name = @session_name
-    )
-    BEGIN
-        IF @debug = 1 BEGIN RAISERROR(N'A session with the name %s already exists. dropping.', 0, 1, @session_name) WITH NOWAIT; END;
-
-        EXECUTE sys.sp_executesql
-            @drop_sql;
-    END;
-END;
 
 /* check that the output database exists */
 IF @debug = 1 BEGIN RAISERROR(N'Does the output database exist?', 0, 1) WITH NOWAIT; END;
@@ -8543,6 +10500,12 @@ END;
 
 IF @requested_memory_mb > 0
 BEGIN
+    IF  @skip_plans = 1
+    AND LOWER(@event_type) LIKE N'%quer%'
+    BEGIN
+        RAISERROR(N'Warning: @requested_memory_mb is ignored when @skip_plans = 1, because the memory grant is read from the actual execution plan event that @skip_plans = 1 turns off.', 10, 1) WITH NOWAIT;
+    END;
+
     SET @requested_memory_kb = @requested_memory_mb * 1024.;
     SET @requested_memory_mb_filter += N'     AND requested_memory_kb >= ' + @requested_memory_kb + @nc10;
 END;
@@ -8643,11 +10606,13 @@ BEGIN
                 )
         FROM sys.dm_xe_map_values AS dxmv
         WHERE dxmv.name = N'wait_types'
-        AND   dxmv.map_value IN
+        AND   EXISTS
               (
                   SELECT
-                      w.wait_type
+                      1/0
                   FROM #wait AS w
+                  WHERE UPPER(w.wait_type) COLLATE Latin1_General_BIN2 =
+                        UPPER(dxmv.map_value) COLLATE Latin1_General_BIN2
               )
     ),
          grps AS
@@ -8980,6 +10945,52 @@ BEGIN
                 @print_pos += @print_take + CASE WHEN @print_break > 0 THEN 1 ELSE 0 END;
         END;
     END;
+    /*
+    An existing session with the same name is dropped here, right before
+    this run creates its replacement, and not during the checks above.
+    A call that a later check rejects (a mistyped @output_schema_name with
+    @keep_alive = 1, for example) used to drop the running keeper session
+    and its collected events first, and then raise.
+    */
+    IF @debug = 1 BEGIN RAISERROR(N'Make sure the session doesn''t exist already', 0, 1) WITH NOWAIT; END;
+
+    IF @azure = 0
+    BEGIN
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM sys.server_event_sessions AS ses
+            LEFT JOIN sys.dm_xe_sessions AS dxs
+              ON dxs.name = ses.name
+            WHERE ses.name = @session_name
+        )
+        BEGIN
+            RAISERROR(N'A session with the name %s already exists. dropping.', 0, 1, @session_name) WITH NOWAIT;
+
+            EXECUTE sys.sp_executesql
+                @drop_sql;
+        END;
+    END;
+    ELSE
+    BEGIN
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM sys.database_event_sessions AS ses
+            LEFT JOIN sys.dm_xe_database_sessions AS dxs
+              ON dxs.name = ses.name
+            WHERE ses.name = @session_name
+        )
+        BEGIN
+            IF @debug = 1 BEGIN RAISERROR(N'A session with the name %s already exists. dropping.', 0, 1, @session_name) WITH NOWAIT; END;
+
+            EXECUTE sys.sp_executesql
+                @drop_sql;
+        END;
+    END;
+
     EXECUTE (@session_sql);
 
     /* This starts the event session */
@@ -9545,6 +11556,15 @@ BEGIN
     FROM query_results AS q
     WHERE q.n = 1
     ORDER BY
+         /*
+         event_time gets its own sort key because it is a datetime2 and the
+         CASE below is numeric. Converting it with DATEDIFF_BIG broke installs
+         on SQL Server 2012 and 2014, which do not have that function (#967).
+         */
+         CASE
+             WHEN @query_sort_order = N'event_time'
+             THEN q.event_time
+         END DESC,
          CASE @query_sort_order
               WHEN N'cpu' THEN q.total_cpu_ms
               WHEN N'reads' THEN q.total_logical_reads_mb + q.total_physical_reads_mb
@@ -9558,14 +11578,6 @@ BEGIN
               WHEN N'avg duration' THEN q.avg_duration_ms
               WHEN N'avg spills' THEN q.avg_spills_mb
               WHEN N'avg memory' THEN q.avg_granted_memory_mb
-              WHEN N'event_time'
-              THEN
-                  DATEDIFF_BIG
-                  (
-                      MILLISECOND,
-                      '20000101',
-                      q.event_time
-                  )
               ELSE q.total_cpu_ms
          END DESC
      OPTION(RECOMPILE);
@@ -11340,7 +13352,7 @@ BEGIN
         SELECT
             @the_sleeper_must_awaken +=
                 N'ALTER EVENT SESSION ' +
-                ses.name +
+                QUOTENAME(ses.name) +
                 N' ON SERVER STATE = START;' +
                 @nc10
         FROM sys.server_event_sessions AS ses
@@ -11369,7 +13381,7 @@ BEGIN
         SELECT
             @the_sleeper_must_awaken +=
                 N'ALTER EVENT SESSION ' +
-                ses.name +
+                QUOTENAME(ses.name) +
                 N' ON DATABASE STATE = START;' +
                 @nc10
         FROM sys.database_event_sessions AS ses
@@ -11383,7 +13395,7 @@ BEGIN
     BEGIN
         IF @debug = 1
         BEGIN
-           RAISERROR(@the_sleeper_must_awaken, 0, 1) WITH NOWAIT;
+           RAISERROR(N'%s', 0, 1, @the_sleeper_must_awaken) WITH NOWAIT;
            RAISERROR(N'Starting keeper_HumanEvents... inactive sessions', 0, 1) WITH NOWAIT;
         END;
 
@@ -11391,158 +13403,193 @@ BEGIN
             @the_sleeper_must_awaken;
     END;
 
-    IF
-    (
-        SELECT
-            COUNT_BIG(*)
-        FROM #human_events_worker AS hew
-    ) = 0
-    BEGIN
+    /*
+    Look for keeper sessions on every pass, not only while the worker table
+    is empty: a keeper session created after the collector started would
+    otherwise never be logged. Sessions already in the worker table are
+    skipped, so only new ones are added.
+    */
     /*Insert any sessions we find*/
     IF @azure = 0
-        BEGIN
-            INSERT
-                #human_events_worker WITH(TABLOCK)
-            (
-                event_type,
-                event_type_short,
-                is_table_created,
-                is_view_created,
-                last_checked,
-                last_updated,
-                output_database,
-                output_schema,
-                output_table
-            )
+    BEGIN
+        INSERT
+            #human_events_worker
+        WITH
+            (TABLOCK)
+        (
+            event_type,
+            event_type_short,
+            is_table_created,
+            is_view_created,
+            last_checked,
+            last_updated,
+            output_database,
+            output_schema,
+            output_table
+        )
+        SELECT
+            s.name,
+            N'',
+            0,
+            0,
+            '19000101',
+            '19000101',
+            @output_database_name,
+            @output_schema_name,
+            s.name
+        FROM sys.server_event_sessions AS s
+        JOIN sys.dm_xe_sessions AS r
+          ON r.name = s.name
+        WHERE s.name LIKE N'keeper[_]HumanEvents[_]%'
+        AND   NOT EXISTS
+        (
             SELECT
-                s.name,
-                N'',
-                0,
-                0,
-                '19000101',
-                '19000101',
-                @output_database_name,
-                @output_schema_name,
-                s.name
-            FROM sys.server_event_sessions AS s
-            JOIN sys.dm_xe_sessions AS r
-              ON r.name = s.name
-            WHERE s.name LIKE N'keeper[_]HumanEvents[_]%';
-        END;
-        ELSE
-        BEGIN
-            INSERT
-                #human_events_worker WITH(TABLOCK)
-            (
-                event_type,
-                event_type_short,
-                is_table_created,
-                is_view_created,
-                last_checked,
-                last_updated,
-                output_database,
-                output_schema,
-                output_table
-            )
+                1/0
+            FROM #human_events_worker AS hew
+            WHERE hew.output_table = s.name
+        );
+    END;
+    ELSE
+    BEGIN
+        INSERT
+            #human_events_worker
+        WITH
+            (TABLOCK)
+        (
+            event_type,
+            event_type_short,
+            is_table_created,
+            is_view_created,
+            last_checked,
+            last_updated,
+            output_database,
+            output_schema,
+            output_table
+        )
+        SELECT
+            s.name,
+            N'',
+            0,
+            0,
+            '19000101',
+            '19000101',
+            @output_database_name,
+            @output_schema_name,
+            s.name
+        FROM sys.database_event_sessions AS s
+        JOIN sys.dm_xe_database_sessions AS r
+          ON r.name = s.name
+        WHERE s.name LIKE N'keeper[_]HumanEvents[_]%'
+        AND   NOT EXISTS
+        (
             SELECT
-                s.name,
-                N'',
-                0,
-                0,
-                '19000101',
-                '19000101',
-                @output_database_name,
-                @output_schema_name,
-                s.name
-            FROM sys.database_event_sessions AS s
-            JOIN sys.dm_xe_database_sessions AS r
-              ON r.name = s.name
-            WHERE s.name LIKE N'keeper[_]HumanEvents[_]%';
-        END;
+                1/0
+            FROM #human_events_worker AS hew
+            WHERE hew.output_table = s.name
+        );
+    END;
 
-        /*If we're getting compiles, and the parameterization event is available*/
-        /*Add a row to the table so we account for it*/
-        IF @parameterization_events = 1
-           AND EXISTS
+    /*If we're getting compiles, and the parameterization event is available*/
+    /*Add a row to the table so we account for it*/
+    IF @parameterization_events = 1
+       AND EXISTS
+       (
+           SELECT
+               1/0
+           FROM #human_events_worker AS hew
+           WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
+           AND   hew.event_type NOT LIKE N'%[_]parameterization'
+           AND   NOT EXISTS
            (
                SELECT
                    1/0
-               FROM #human_events_worker AS hew
-               WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]compiles%'
+               FROM #human_events_worker AS hp
+               WHERE hp.output_table = hew.output_table + N'_parameterization'
            )
-        BEGIN
-            INSERT
-                #human_events_worker WITH(TABLOCK)
-            (
-                event_type,
-                event_type_short,
-                is_table_created,
-                is_view_created,
-                last_checked,
-                last_updated,
-                output_database,
-                output_schema,
-                output_table
-            )
-            SELECT
-                hew.event_type +
-                N'_parameterization',
-                N'',
-                1,
-                0,
-                hew.last_checked,
-                hew.last_updated,
-                hew.output_database,
-                hew.output_schema,
-                hew.output_table + N'_parameterization'
-            FROM #human_events_worker AS hew
-            WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]compiles%';
-        END;
-
-        /*Update this column for when we see if we need to create views.*/
-        UPDATE
-            hew
-        SET
-            hew.event_type_short =
-                CASE
-                    /*
-                    Every pattern here is anchored to the event-type
-                    segment of the session name —
-                    keeper_HumanEvents_<event_type>[_<custom_name>] —
-                    never floated over the whole string. A floating
-                    match lets @custom_name contaminate the routing: a
-                    waits session named with @custom_name = 'deadlock'
-                    contains 'lock', and a floating %lock% classified
-                    it as Blocking while the table-creation logic
-                    (correctly) built it a waits table, so the Blocking
-                    view was pointed at a waits table and the CREATE
-                    VIEW error killed the entire harvest.
-
-                    Anchored, the aliases still all land: block, blocks,
-                    blocking, lock, locks, and locking are covered by
-                    the two blocking prefixes, and the compiles branch
-                    needs no recompile exclusion because 'recomp...'
-                    cannot start with 'comp'.
-                    */
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]block%'
-                    OR   hew.event_type LIKE N'keeper[_]HumanEvents[_]lock%'
-                    THEN N'[_]Blocking'
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
-                    THEN N'[_]Compiles'
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]quer%'
-                    THEN N'[_]Queries'
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]recomp%'
-                    THEN N'[_]Recompiles'
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]wait%'
-                    THEN N'[_]Waits'
-                    ELSE N'?'
-                END
+       )
+    BEGIN
+        INSERT
+            #human_events_worker
+        WITH
+            (TABLOCK)
+        (
+            event_type,
+            event_type_short,
+            is_table_created,
+            is_view_created,
+            last_checked,
+            last_updated,
+            last_event_time,
+            output_database,
+            output_schema,
+            output_table
+        )
+        SELECT
+            hew.event_type +
+            N'_parameterization',
+            N'',
+            1,
+            0,
+            hew.last_checked,
+            hew.last_updated,
+            hew.last_event_time,
+            hew.output_database,
+            hew.output_schema,
+            hew.output_table + N'_parameterization'
         FROM #human_events_worker AS hew
-        WHERE hew.event_type_short = N'';
-
-        IF @debug = 1 BEGIN SELECT N'#human_events_worker' AS table_name, hew.* FROM #human_events_worker AS hew; END;
-
+        WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
+        AND   hew.event_type NOT LIKE N'%[_]parameterization'
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #human_events_worker AS hp
+            WHERE hp.output_table = hew.output_table + N'_parameterization'
+        );
     END;
+
+    /*Update this column for when we see if we need to create views.*/
+    UPDATE
+        hew
+    SET
+        hew.event_type_short =
+            CASE
+                /*
+                Every pattern here is anchored to the event-type
+                segment of the session name —
+                keeper_HumanEvents_<event_type>[_<custom_name>] —
+                never floated over the whole string. A floating
+                match lets @custom_name contaminate the routing: a
+                waits session named with @custom_name = 'deadlock'
+                contains 'lock', and a floating %lock% classified
+                it as Blocking while the table-creation logic
+                (correctly) built it a waits table, so the Blocking
+                view was pointed at a waits table and the CREATE
+                VIEW error killed the entire harvest.
+
+                Anchored, the aliases still all land: block, blocks,
+                blocking, lock, locks, and locking are covered by
+                the two blocking prefixes, and the compiles branch
+                needs no recompile exclusion because 'recomp...'
+                cannot start with 'comp'.
+                */
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]block%'
+                OR   hew.event_type LIKE N'keeper[_]HumanEvents[_]lock%'
+                THEN N'[_]Blocking'
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
+                THEN N'[_]Compiles'
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]quer%'
+                THEN N'[_]Queries'
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]recomp%'
+                THEN N'[_]Recompiles'
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]wait%'
+                THEN N'[_]Waits'
+                ELSE N'?'
+            END
+    FROM #human_events_worker AS hew
+    WHERE hew.event_type_short = N'';
+
+    IF @debug = 1 BEGIN SELECT N'#human_events_worker' AS table_name, hew.* FROM #human_events_worker AS hew; END;
 
     /*This section is where tables that need tables get created*/
     IF EXISTS
@@ -11725,6 +13772,23 @@ OR
 ) > DATEADD(HOUR, -1, SYSDATETIME())
 BEGIN
     IF @debug = 1 BEGIN RAISERROR(N'Found views to create, beginning!', 0, 1) WITH NOWAIT; END;
+
+    /*
+    A table with no view yet means a session was added after the views
+    were first built: clear the tracker so the view loop runs again for it.
+    */
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #human_events_worker AS hew
+        WHERE hew.is_table_created = 1
+        AND   hew.is_view_created = 0
+    )
+    BEGIN
+        SET @view_tracker = 0;
+    END;
+
     IF
     (
         SELECT
@@ -11733,6 +13797,60 @@ BEGIN
     ) = 0
     BEGIN
         IF @debug = 1 BEGIN RAISERROR(N'#view_check was empty, creating and populating', 0, 1) WITH NOWAIT; END;
+
+        /*
+        Which Queries view gets created follows the keeper session, not
+        this call's @skip_plans. A session made with @skip_plans = 1 has
+        no query_post_execution_showplan event, so HumanEvents_Queries,
+        which keeps only rows that have a plan, would show nothing for it
+        when a collector job runs with the default @skip_plans = 0.
+        */
+        DECLARE
+            @query_session_has_plans bit = 0;
+
+        IF @azure = 0
+        BEGIN
+            SELECT
+                @query_session_has_plans =
+                    CASE
+                        WHEN EXISTS
+                             (
+                                 SELECT
+                                     1/0
+                                 FROM #human_events_worker AS hew
+                                 JOIN sys.server_event_sessions AS ses
+                                   ON ses.name COLLATE DATABASE_DEFAULT = hew.event_type
+                                 JOIN sys.server_event_session_events AS see
+                                   ON see.event_session_id = ses.event_session_id
+                                 WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]quer%'
+                                 AND   see.name = N'query_post_execution_showplan'
+                             )
+                        THEN 1
+                        ELSE 0
+                    END;
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                @query_session_has_plans =
+                    CASE
+                        WHEN EXISTS
+                             (
+                                 SELECT
+                                     1/0
+                                 FROM #human_events_worker AS hew
+                                 JOIN sys.database_event_sessions AS ses
+                                   ON ses.name COLLATE DATABASE_DEFAULT = hew.event_type
+                                 JOIN sys.database_event_session_events AS see
+                                   ON see.event_session_id = ses.event_session_id
+                                 WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]quer%'
+                                 AND   see.name = N'query_post_execution_showplan'
+                             )
+                        THEN 1
+                        ELSE 0
+                    END;
+        END;
+
         /* These binary values are the view definitions. If I didn't do this, I would have been adding >50k lines of code in here. */
         INSERT #view_check (view_name, view_definition)
         SELECT N'HumanEvents_Blocking', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0042006C006F0063006B0069006E0067000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400370029000D000A0020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A0020002000200020006B006800650062002E00640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E0063006F006E00740065006E00740069006F00750073005F006F0062006A006500630074002C000D000A0020002000200020006B006800650062002E00610063007400690076006900740079002C000D000A0020002000200020006B006800650062002E0073007000690064002C000D000A0020002000200020006B006800650062002E00710075006500720079005F0074006500780074002C000D000A0020002000200020006B006800650062002E0077006100690074005F00740069006D0065002C000D000A0020002000200020006B006800650062002E007300740061007400750073002C000D000A0020002000200020006B006800650062002E00690073006F006C006100740069006F006E005F006C006500760065006C002C000D000A0020002000200020006B006800650062002E006C006100730074005F007400720061006E00730061006300740069006F006E005F0073007400610072007400650064002C000D000A0020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E006C006F0063006B005F006D006F00640065002C000D000A0020002000200020006B006800650062002E007000720069006F0072006900740079002C000D000A0020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F0063006F0075006E0074002C000D000A0020002000200020006B006800650062002E0063006C00690065006E0074005F006100700070002C000D000A0020002000200020006B006800650062002E0068006F00730074005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E006C006F00670069006E005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E0062006C006F0063006B00650064005F00700072006F0063006500730073005F007200650070006F00720074000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B006800650062000D000A004F0052004400450052002000420059000D000A0020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200043004100530045000D000A00200020002000200020002000200020005700480045004E0020006B006800650062002E006100630074006900760069007400790020003D002000270062006C006F0063006B0069006E00670027000D000A00200020002000200020002000200020005400480045004E00200031000D000A002000200020002000200020002000200045004C005300450020003900390039000D000A00200020002000200045004E0044003B00;
@@ -11749,11 +13867,11 @@ BEGIN
         SELECT N'HumanEvents_Parameterization', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0050006100720061006D00650074006500720069007A006100740069006F006E000D000A00410053000D000A0057004900540048000D000A0020002000200020006300700071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002000200020002000710075006500720079005F0068006100730068002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200070006C0061006E005F0063006F0075006E00740020003D00200043004F0055004E0054002800440049005300540049004E00430054002000710075006500720079005F0070006C0061006E005F00680061007300680029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F00740069006D0065005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F00740069006D0065005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F00740069006D0065005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F00550050002000420059000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002000200020002000710075006500720079005F0068006100730068000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A00200020002000200063002E00640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006B002E00730071006C005F0074006500780074002C000D000A0020002000200020006B002E00690073005F0070006100720061006D00650074006500720069007A00610062006C0065002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C00650073002C000D000A00200020002000200063002E0070006C0061006E005F0063006F0075006E0074002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A0020002000200020006B002E00710075006500720079005F0070006100720061006D005F0074007900700065002C000D000A0020002000200020006B002E00690073005F006300610063006800650064002C000D000A0020002000200020006B002E00690073005F007200650063006F006D00700069006C00650064002C000D000A0020002000200020006B002E0063006F006D00700069006C0065005F0063006F00640065002C000D000A0020002000200020006B002E006800610073005F006C00690074006500720061006C0073002C000D000A0020002000200020006B002E0070006100720061006D00650074006500720069007A00650064005F00760061006C007500650073005F0063006F0075006E0074000D000A00460052004F004D002000630070007100200041005300200063000D000A00430052004F005300530020004100500050004C0059000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020006B002E002A000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A0020002000200020005700480045005200450020006B002E00710075006500720079005F00680061007300680020003D00200063002E00710075006500720079005F0068006100730068000D000A0020002000200020004F00520044004500520020004200590020006B002E0069006400200044004500530043000D000A00290020004100530020006B000D000A004F00520044004500520020004200590020000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
         WHERE @parameterization_events = 1;
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_Queries', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0051007500650072006900650073000D000A00410053000D000A0057004900540048000D000A002000200020002000710075006500720079005F006100670067002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A0020002000200020002000200020002000690073005F0065007800650063007500740069006F006E0020003D00200031002C000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C002000300029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A00200020002000200057004800450052004500200071002E006500760065006E0074005F00740079007000650020003C003E0020004E002700710075006500720079005F0070006F00730074005F0065007800650063007500740069006F006E005F00730068006F00770070006C0061006E0027000D000A0020002000200020000D000A00200020002000200055004E0049004F004E00200041004C004C000D000A0020002000200020000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A0020002000200020002000200020002000690073005F0065007800650063007500740069006F006E0020003D00200030002C000D000A00200020002000200020002000200020002F002A0074006F00740061006C0073002A002F000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0077007200690074006500730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020002F002A00610076006500720061006700650073002A002F000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F007700720069007400650073005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D0020004E0055004C004C000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A00200020002000200057004800450052004500200071002E006500760065006E0074005F00740079007000650020003D0020004E002700710075006500720079005F0070006F00730074005F0065007800650063007500740069006F006E005F00730068006F00770070006C0061006E0027000D000A0029002C000D000A00200020002000200074006F00740061006C0073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A002000200020002000200020002000200065007800650063007500740069006F006E00730020003D0020000D000A00200020002000200020002000200020002000200020002000530055004D00280043004F004E005600450052005400280062006900670069006E0074002C00200071002E00690073005F0065007800650063007500740069006F006E00290029002C000D000A00200020002000200020002000200020002F002A0074006F00740061006C0073002A002F000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006300700075005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0077007200690074006500730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007700720069007400650073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0072006F00770073002C00200030002E00290029002C000D000A00200020002000200020002000200020002F002A00610076006500720061006700650073002A002F000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D002000410056004700280071002E006100760067005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D002000410056004700280071002E006100760067005F006C006F0067006900630061006C005F007200650061006400730029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D002000410056004700280071002E006100760067005F0070006800790073006900630061006C005F007200650061006400730029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D002000410056004700280071002E006100760067005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0077007200690074006500730020003D002000410056004700280071002E006100760067005F007700720069007400650073005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D002000410056004700280071002E006100760067005F007300700069006C006C0073005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000410056004700280071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000410056004700280071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D002000410056004700280071002E006100760067005F0072006F007700730029000D000A002000200020002000460052004F004D002000710075006500720079005F00610067006700200041005300200071000D000A002000200020002000470052004F00550050002000420059000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A0029002C000D000A002000200020002000710075006500720079005F0072006500730075006C00740073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A002000200020002000200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000200020002000200071002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020002000200020002000710032002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730071006C005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730068006F00770070006C0061006E005F0078006D006C002C000D000A002000200020002000200020002000200074002E0065007800650063007500740069006F006E0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E006100760067005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0072006F00770073002C000D000A002000200020002000200020002000200074002E006100760067005F0072006F00770073002C000D000A002000200020002000200020002000200071002E00730065007200690061006C005F0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E007200650071007500650073007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0065007300740069006D0061007400650064005F0072006F00770073002C000D000A002000200020002000200020002000200071002E0064006F0070002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A00200020002000200020002000200020006E0020003D00200052004F0057005F004E0055004D004200450052002800290020004F0056004500520020000D000A0020002000200020002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000200020002000200050004100520054004900540049004F004E002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A0020002000200020002000200020002000200020002000200020002000200020004F0052004400450052002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A0020002000200020002000200020002000200020002000200029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A0020002000200020004A004F0049004E00200074006F00740061006C007300200041005300200074000D000A00200020002000200020002000200020004F004E002000200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E004400200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E004400200071002E0070006C0061006E005F00680061006E0064006C00650020003D00200074002E0070006C0061006E005F00680061006E0064006C0065000D000A002000200020002000430052004F005300530020004100500050004C0059000D000A00200020002000200028000D000A0020002000200020002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D002000710032002E00730074006100740065006D0065006E0074000D000A0020002000200020002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D002000410053002000710032000D000A002000200020002000200020002000200057004800450052004500200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E00440020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E00440020002000200071002E0070006C0061006E005F00680061006E0064006C00650020003D002000710032002E0070006C0061006E005F00680061006E0064006C0065000D000A002000200020002000200020002000200041004E004400200020002000710032002E00730074006100740065006D0065006E00740020004900530020004E004F00540020004E0055004C004C000D000A00200020002000200020002000200020004F00520044004500520020004200590020000D000A00200020002000200020002000200020002000200020002000710032002E006500760065006E0074005F00740069006D006500200044004500530043000D000A00200020002000200029002000410053002000710032000D000A00200020002000200057004800450052004500200071002E00730068006F00770070006C0061006E005F0078006D006C002E0065007800690073007400280027002A002700290020003D00200031000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A00200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A00200020002000200071002E006F0062006A006500630074005F006E0061006D0065002C000D000A002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D0020000D000A00200020002000200020002000200020005400520059005F004300410053005400280071002E00730074006100740065006D0065006E0074005F007400650078007400200041005300200078006D006C0029002C000D000A002000200020002000730071006C005F00740065007800740020003D0020000D000A00200020002000200020002000200020005400520059005F004300410053005400280071002E00730071006C005F007400650078007400200041005300200078006D006C0029002C000D000A00200020002000200071002E00730068006F00770070006C0061006E005F0078006D006C002C000D000A00200020002000200071002E0065007800650063007500740069006F006E0073002C000D000A00200020002000200071002E0074006F00740061006C005F006300700075005F006D0073002C000D000A00200020002000200071002E006100760067005F006300700075005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F007700720069007400650073002C000D000A00200020002000200071002E006100760067005F007700720069007400650073002C000D000A00200020002000200071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0072006F00770073002C000D000A00200020002000200071002E006100760067005F0072006F00770073002C000D000A00200020002000200071002E00730065007200690061006C005F0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E007200650071007500650073007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0065007300740069006D0061007400650064005F0072006F00770073002C000D000A00200020002000200071002E0064006F0070002C000D000A00200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A00460052004F004D002000710075006500720079005F0072006500730075006C0074007300200041005300200071000D000A0057004800450052004500200071002E006E0020003D00200031003B00
-        WHERE @skip_plans = 0;
+        SELECT N'HumanEvents_Queries', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0051007500650072006900650073000D000A00410053000D000A0057004900540048000D000A002000200020002000710075006500720079005F006100670067002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A0020002000200020002000200020002000690073005F0065007800650063007500740069006F006E0020003D00200031002C000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C002000300029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A00200020002000200057004800450052004500200071002E006500760065006E0074005F00740079007000650020003C003E0020004E002700710075006500720079005F0070006F00730074005F0065007800650063007500740069006F006E005F00730068006F00770070006C0061006E0027000D000A0020002000200020000D000A00200020002000200055004E0049004F004E00200041004C004C000D000A0020002000200020000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A0020002000200020002000200020002000690073005F0065007800650063007500740069006F006E0020003D00200030002C000D000A00200020002000200020002000200020002F002A0074006F00740061006C0073002A002F000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0077007200690074006500730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020002F002A00610076006500720061006700650073002A002F000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F007700720069007400650073005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D0020004E0055004C004C000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A00200020002000200057004800450052004500200071002E006500760065006E0074005F00740079007000650020003D0020004E002700710075006500720079005F0070006F00730074005F0065007800650063007500740069006F006E005F00730068006F00770070006C0061006E0027000D000A0029002C000D000A00200020002000200074006F00740061006C0073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A002000200020002000200020002000200065007800650063007500740069006F006E00730020003D0020000D000A00200020002000200020002000200020002000200020002000530055004D00280043004F004E005600450052005400280062006900670069006E0074002C00200071002E00690073005F0065007800650063007500740069006F006E00290029002C000D000A00200020002000200020002000200020002F002A0074006F00740061006C0073002A002F000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006300700075005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0077007200690074006500730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007700720069007400650073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0072006F00770073002C00200030002E00290029002C000D000A00200020002000200020002000200020002F002A00610076006500720061006700650073002A002F000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D002000410056004700280071002E006100760067005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D002000410056004700280071002E006100760067005F006C006F0067006900630061006C005F007200650061006400730029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D002000410056004700280071002E006100760067005F0070006800790073006900630061006C005F007200650061006400730029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D002000410056004700280071002E006100760067005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0077007200690074006500730020003D002000410056004700280071002E006100760067005F007700720069007400650073005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D002000410056004700280071002E006100760067005F007300700069006C006C0073005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000410056004700280071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000410056004700280071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D002000410056004700280071002E006100760067005F0072006F007700730029000D000A002000200020002000460052004F004D002000710075006500720079005F00610067006700200041005300200071000D000A002000200020002000470052004F00550050002000420059000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A0029002C000D000A002000200020002000710075006500720079005F0072006500730075006C00740073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A002000200020002000200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000200020002000200071002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020002000200020002000710032002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730071006C005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730068006F00770070006C0061006E005F0078006D006C002C000D000A002000200020002000200020002000200074002E0065007800650063007500740069006F006E0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E006100760067005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0072006F00770073002C000D000A002000200020002000200020002000200074002E006100760067005F0072006F00770073002C000D000A002000200020002000200020002000200071002E00730065007200690061006C005F0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E007200650071007500650073007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0065007300740069006D0061007400650064005F0072006F00770073002C000D000A002000200020002000200020002000200071002E0064006F0070002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A00200020002000200020002000200020006E0020003D00200052004F0057005F004E0055004D004200450052002800290020004F0056004500520020000D000A0020002000200020002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000200020002000200050004100520054004900540049004F004E002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A0020002000200020002000200020002000200020002000200020002000200020004F0052004400450052002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A0020002000200020002000200020002000200020002000200029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A0020002000200020004A004F0049004E00200074006F00740061006C007300200041005300200074000D000A00200020002000200020002000200020004F004E002000200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E004400200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E004400200071002E0070006C0061006E005F00680061006E0064006C00650020003D00200074002E0070006C0061006E005F00680061006E0064006C0065000D000A002000200020002000430052004F005300530020004100500050004C0059000D000A00200020002000200028000D000A0020002000200020002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D002000710032002E00730074006100740065006D0065006E0074000D000A0020002000200020002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D002000410053002000710032000D000A002000200020002000200020002000200057004800450052004500200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E00440020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E00440020002000200071002E0070006C0061006E005F00680061006E0064006C00650020003D002000710032002E0070006C0061006E005F00680061006E0064006C0065000D000A002000200020002000200020002000200041004E004400200020002000710032002E00730074006100740065006D0065006E00740020004900530020004E004F00540020004E0055004C004C000D000A00200020002000200020002000200020004F00520044004500520020004200590020000D000A00200020002000200020002000200020002000200020002000710032002E006500760065006E0074005F00740069006D006500200044004500530043000D000A00200020002000200029002000410053002000710032000D000A00200020002000200057004800450052004500200071002E00730068006F00770070006C0061006E005F0078006D006C002E0065007800690073007400280027002A002700290020003D00200031000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A00200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A00200020002000200071002E006F0062006A006500630074005F006E0061006D0065002C000D000A002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D000D000A002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000200020002000200020002000200020005B00700072006F00630065007300730069006E0067002D0069006E0073007400720075006300740069006F006E002800730074006100740065006D0065006E0074005F00740065007800740029005D0020003D000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00730074006100740065006D0065006E0074005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003300310029002C004E0027003F00270029002C004E00430048004100520028003300300029002C004E0027003F00270029002C004E00430048004100520028003200390029002C004E0027003F00270029002C004E00430048004100520028003200380029002C004E0027003F00270029002C004E00430048004100520028003200370029002C004E0027003F00270029002C004E00430048004100520028003200360029002C004E0027003F00270029002C004E00430048004100520028003200350029002C004E0027003F00270029002C004E00430048004100520028003200340029002C004E0027003F00270029002C004E00430048004100520028003200330029002C004E0027003F00270029002C004E00430048004100520028003200320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003200310029002C004E0027003F00270029002C004E00430048004100520028003200300029002C004E0027003F00270029002C004E00430048004100520028003100390029002C004E0027003F00270029002C004E00430048004100520028003100380029002C004E0027003F00270029002C004E00430048004100520028003100370029002C004E0027003F00270029002C004E00430048004100520028003100360029002C004E0027003F00270029002C004E00430048004100520028003100350029002C004E0027003F00270029002C004E00430048004100520028003100340029002C004E0027003F00270029002C004E00430048004100520028003100320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003100310029002C004E0027003F00270029002C004E0043004800410052002800380029002C004E0027003F00270029002C004E0043004800410052002800370029002C004E0027003F00270029002C004E0043004800410052002800360029002C004E0027003F00270029002C004E0043004800410052002800350029002C004E0027003F00270029002C004E0043004800410052002800340029002C004E0027003F00270029002C004E0043004800410052002800330029002C004E0027003F00270029002C004E0043004800410052002800320029002C004E0027003F00270029002C004E0043004800410052002800310029002C004E0027003F00270029002C004E0043004800410052002800300029002C004E0027003F00270029000D000A0020002000200020002000200020002000200020002000200046004F005200200058004D004C000D000A002000200020002000200020002000200020002000200020002000200020002000500041005400480028004E002700270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200054005900500045000D000A002000200020002000200020002000200029002C000D000A002000200020002000730071006C005F00740065007800740020003D000D000A002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000200020002000200020002000200020005B00700072006F00630065007300730069006E0067002D0069006E0073007400720075006300740069006F006E002800730071006C005F00740065007800740029005D0020003D000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00730071006C005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003300310029002C004E0027003F00270029002C004E00430048004100520028003300300029002C004E0027003F00270029002C004E00430048004100520028003200390029002C004E0027003F00270029002C004E00430048004100520028003200380029002C004E0027003F00270029002C004E00430048004100520028003200370029002C004E0027003F00270029002C004E00430048004100520028003200360029002C004E0027003F00270029002C004E00430048004100520028003200350029002C004E0027003F00270029002C004E00430048004100520028003200340029002C004E0027003F00270029002C004E00430048004100520028003200330029002C004E0027003F00270029002C004E00430048004100520028003200320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003200310029002C004E0027003F00270029002C004E00430048004100520028003200300029002C004E0027003F00270029002C004E00430048004100520028003100390029002C004E0027003F00270029002C004E00430048004100520028003100380029002C004E0027003F00270029002C004E00430048004100520028003100370029002C004E0027003F00270029002C004E00430048004100520028003100360029002C004E0027003F00270029002C004E00430048004100520028003100350029002C004E0027003F00270029002C004E00430048004100520028003100340029002C004E0027003F00270029002C004E00430048004100520028003100320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003100310029002C004E0027003F00270029002C004E0043004800410052002800380029002C004E0027003F00270029002C004E0043004800410052002800370029002C004E0027003F00270029002C004E0043004800410052002800360029002C004E0027003F00270029002C004E0043004800410052002800350029002C004E0027003F00270029002C004E0043004800410052002800340029002C004E0027003F00270029002C004E0043004800410052002800330029002C004E0027003F00270029002C004E0043004800410052002800320029002C004E0027003F00270029002C004E0043004800410052002800310029002C004E0027003F00270029002C004E0043004800410052002800300029002C004E0027003F00270029000D000A0020002000200020002000200020002000200020002000200046004F005200200058004D004C000D000A002000200020002000200020002000200020002000200020002000200020002000500041005400480028004E002700270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200054005900500045000D000A002000200020002000200020002000200029002C000D000A00200020002000200071002E00730068006F00770070006C0061006E005F0078006D006C002C000D000A00200020002000200071002E0065007800650063007500740069006F006E0073002C000D000A00200020002000200071002E0074006F00740061006C005F006300700075005F006D0073002C000D000A00200020002000200071002E006100760067005F006300700075005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F007700720069007400650073002C000D000A00200020002000200071002E006100760067005F007700720069007400650073002C000D000A00200020002000200071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0072006F00770073002C000D000A00200020002000200071002E006100760067005F0072006F00770073002C000D000A00200020002000200071002E00730065007200690061006C005F0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E007200650071007500650073007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0065007300740069006D0061007400650064005F0072006F00770073002C000D000A00200020002000200071002E0064006F0070002C000D000A00200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A00460052004F004D002000710075006500720079005F0072006500730075006C0074007300200041005300200071000D000A0057004800450052004500200071002E006E0020003D00200031003B00
+        WHERE @query_session_has_plans = 1;
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_Queries_np', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0051007500650072006900650073005F006E0070000D000A00410053000D000A0057004900540048000D000A002000200020002000710075006500720079005F006100670067002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A0020002000200020002000200020002000690073005F0065007800650063007500740069006F006E0020003D00200031002C000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C002000300029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A00200020002000200057004800450052004500200071002E006500760065006E0074005F00740079007000650020003C003E0020004E002700710075006500720079005F0070006F00730074005F0065007800650063007500740069006F006E005F00730068006F00770070006C0061006E0027000D000A0029002C000D000A00200020002000200074006F00740061006C0073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200065007800650063007500740069006F006E00730020003D0020000D000A00200020002000200020002000200020002000200020002000530055004D00280043004F004E005600450052005400280062006900670069006E0074002C00200071002E00690073005F0065007800650063007500740069006F006E00290029002C000D000A00200020002000200020002000200020002F002A0074006F00740061006C0073002A002F000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006300700075005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0077007200690074006500730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007700720069007400650073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0072006F00770073002C00200030002E00290029002C000D000A00200020002000200020002000200020002F002A00610076006500720061006700650073002A002F000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006300700075005F006D0073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006400750072006100740069006F006E005F006D0073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0077007200690074006500730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F007700720069007400650073005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F007300700069006C006C0073005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F0072006F00770073002C0020003000290029000D000A002000200020002000460052004F004D002000710075006500720079005F00610067006700200041005300200071000D000A002000200020002000470052004F00550050002000420059000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A0029002C000D000A002000200020002000710075006500720079005F0072006500730075006C00740073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A002000200020002000200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000200020002000200071002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020002000200020002000710032002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730071006C005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730068006F00770070006C0061006E005F0078006D006C002C000D000A002000200020002000200020002000200074002E0065007800650063007500740069006F006E0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E006100760067005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0072006F00770073002C000D000A002000200020002000200020002000200074002E006100760067005F0072006F00770073002C000D000A002000200020002000200020002000200071002E00730065007200690061006C005F0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E007200650071007500650073007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0065007300740069006D0061007400650064005F0072006F00770073002C000D000A002000200020002000200020002000200071002E0064006F0070002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A00200020002000200020002000200020006E0020003D00200052004F0057005F004E0055004D004200450052002800290020004F0056004500520020000D000A0020002000200020002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000200020002000200050004100520054004900540049004F004E002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A0020002000200020002000200020002000200020002000200020002000200020004F0052004400450052002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E006500760065006E0074005F00740069006D006500200044004500530043000D000A0020002000200020002000200020002000200020002000200029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A0020002000200020004A004F0049004E00200074006F00740061006C007300200041005300200074000D000A002000200020002000200020004F004E002000200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A0020002000200020002000200041004E004400200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A0020002000200020004F00550054004500520020004100500050004C0059000D000A00200020002000200028000D000A0020002000200020002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D002000710032002E00730074006100740065006D0065006E0074000D000A0020002000200020002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D002000410053002000710032000D000A002000200020002000200020002000200057004800450052004500200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E00440020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E004400200020002000710032002E00730074006100740065006D0065006E00740020004900530020004E004F00540020004E0055004C004C000D000A00200020002000200020002000200020004F00520044004500520020004200590020000D000A00200020002000200020002000200020002000200020002000710032002E006500760065006E0074005F00740069006D006500200044004500530043000D000A00200020002000200029002000410053002000710032000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A00200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D0020000D000A00200020002000200020002000200020005400520059005F004300410053005400280071002E00730074006100740065006D0065006E0074005F007400650078007400200041005300200078006D006C0029002C000D000A002000200020002000730071006C005F00740065007800740020003D0020000D000A00200020002000200020002000200020005400520059005F004300410053005400280071002E00730071006C005F007400650078007400200041005300200078006D006C0029002C000D000A00200020002000200071002E0065007800650063007500740069006F006E0073002C000D000A00200020002000200071002E0074006F00740061006C005F006300700075005F006D0073002C000D000A00200020002000200071002E006100760067005F006300700075005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F007700720069007400650073002C000D000A00200020002000200071002E006100760067005F007700720069007400650073002C000D000A00200020002000200071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0072006F00770073002C000D000A00200020002000200071002E006100760067005F0072006F00770073002C000D000A00200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A00460052004F004D002000710075006500720079005F0072006500730075006C0074007300200041005300200071000D000A0057004800450052004500200071002E006E0020003D00200031003B00
-        WHERE @skip_plans = 1;
+        SELECT N'HumanEvents_Queries_np', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0051007500650072006900650073005F006E0070000D000A00410053000D000A0057004900540048000D000A002000200020002000710075006500720079005F006100670067002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A0020002000200020002000200020002000690073005F0065007800650063007500740069006F006E0020003D00200031002C000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C002000300029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A00200020002000200057004800450052004500200071002E006500760065006E0074005F00740079007000650020003C003E0020004E002700710075006500720079005F0070006F00730074005F0065007800650063007500740069006F006E005F00730068006F00770070006C0061006E0027000D000A0029002C000D000A00200020002000200074006F00740061006C0073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200065007800650063007500740069006F006E00730020003D0020000D000A00200020002000200020002000200020002000200020002000530055004D00280043004F004E005600450052005400280062006900670069006E0074002C00200071002E00690073005F0065007800650063007500740069006F006E00290029002C000D000A00200020002000200020002000200020002F002A0074006F00740061006C0073002A002F000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006300700075005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0077007200690074006500730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007700720069007400650073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0072006F00770073002C00200030002E00290029002C000D000A00200020002000200020002000200020002F002A00610076006500720061006700650073002A002F000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006300700075005F006D0073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006400750072006100740069006F006E005F006D0073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0077007200690074006500730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F007700720069007400650073005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F007300700069006C006C0073005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F0072006F00770073002C0020003000290029000D000A002000200020002000460052004F004D002000710075006500720079005F00610067006700200041005300200071000D000A002000200020002000470052004F00550050002000420059000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A0029002C000D000A002000200020002000710075006500720079005F0072006500730075006C00740073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A002000200020002000200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000200020002000200071002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020002000200020002000710032002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730071006C005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730068006F00770070006C0061006E005F0078006D006C002C000D000A002000200020002000200020002000200074002E0065007800650063007500740069006F006E0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E006100760067005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0072006F00770073002C000D000A002000200020002000200020002000200074002E006100760067005F0072006F00770073002C000D000A002000200020002000200020002000200071002E00730065007200690061006C005F0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E007200650071007500650073007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0065007300740069006D0061007400650064005F0072006F00770073002C000D000A002000200020002000200020002000200071002E0064006F0070002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A00200020002000200020002000200020006E0020003D00200052004F0057005F004E0055004D004200450052002800290020004F0056004500520020000D000A0020002000200020002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000200020002000200050004100520054004900540049004F004E002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A0020002000200020002000200020002000200020002000200020002000200020004F0052004400450052002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E006500760065006E0074005F00740069006D006500200044004500530043000D000A0020002000200020002000200020002000200020002000200029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A0020002000200020004A004F0049004E00200074006F00740061006C007300200041005300200074000D000A002000200020002000200020004F004E002000200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A0020002000200020002000200041004E004400200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A0020002000200020004F00550054004500520020004100500050004C0059000D000A00200020002000200028000D000A0020002000200020002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D002000710032002E00730074006100740065006D0065006E0074000D000A0020002000200020002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D002000410053002000710032000D000A002000200020002000200020002000200057004800450052004500200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E00440020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E004400200020002000710032002E00730074006100740065006D0065006E00740020004900530020004E004F00540020004E0055004C004C000D000A00200020002000200020002000200020004F00520044004500520020004200590020000D000A00200020002000200020002000200020002000200020002000710032002E006500760065006E0074005F00740069006D006500200044004500530043000D000A00200020002000200029002000410053002000710032000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A00200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D000D000A002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000200020002000200020002000200020005B00700072006F00630065007300730069006E0067002D0069006E0073007400720075006300740069006F006E002800730074006100740065006D0065006E0074005F00740065007800740029005D0020003D000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00730074006100740065006D0065006E0074005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003300310029002C004E0027003F00270029002C004E00430048004100520028003300300029002C004E0027003F00270029002C004E00430048004100520028003200390029002C004E0027003F00270029002C004E00430048004100520028003200380029002C004E0027003F00270029002C004E00430048004100520028003200370029002C004E0027003F00270029002C004E00430048004100520028003200360029002C004E0027003F00270029002C004E00430048004100520028003200350029002C004E0027003F00270029002C004E00430048004100520028003200340029002C004E0027003F00270029002C004E00430048004100520028003200330029002C004E0027003F00270029002C004E00430048004100520028003200320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003200310029002C004E0027003F00270029002C004E00430048004100520028003200300029002C004E0027003F00270029002C004E00430048004100520028003100390029002C004E0027003F00270029002C004E00430048004100520028003100380029002C004E0027003F00270029002C004E00430048004100520028003100370029002C004E0027003F00270029002C004E00430048004100520028003100360029002C004E0027003F00270029002C004E00430048004100520028003100350029002C004E0027003F00270029002C004E00430048004100520028003100340029002C004E0027003F00270029002C004E00430048004100520028003100320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003100310029002C004E0027003F00270029002C004E0043004800410052002800380029002C004E0027003F00270029002C004E0043004800410052002800370029002C004E0027003F00270029002C004E0043004800410052002800360029002C004E0027003F00270029002C004E0043004800410052002800350029002C004E0027003F00270029002C004E0043004800410052002800340029002C004E0027003F00270029002C004E0043004800410052002800330029002C004E0027003F00270029002C004E0043004800410052002800320029002C004E0027003F00270029002C004E0043004800410052002800310029002C004E0027003F00270029002C004E0043004800410052002800300029002C004E0027003F00270029000D000A0020002000200020002000200020002000200020002000200046004F005200200058004D004C000D000A002000200020002000200020002000200020002000200020002000200020002000500041005400480028004E002700270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200054005900500045000D000A002000200020002000200020002000200029002C000D000A002000200020002000730071006C005F00740065007800740020003D000D000A002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000200020002000200020002000200020005B00700072006F00630065007300730069006E0067002D0069006E0073007400720075006300740069006F006E002800730071006C005F00740065007800740029005D0020003D000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00730071006C005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003300310029002C004E0027003F00270029002C004E00430048004100520028003300300029002C004E0027003F00270029002C004E00430048004100520028003200390029002C004E0027003F00270029002C004E00430048004100520028003200380029002C004E0027003F00270029002C004E00430048004100520028003200370029002C004E0027003F00270029002C004E00430048004100520028003200360029002C004E0027003F00270029002C004E00430048004100520028003200350029002C004E0027003F00270029002C004E00430048004100520028003200340029002C004E0027003F00270029002C004E00430048004100520028003200330029002C004E0027003F00270029002C004E00430048004100520028003200320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003200310029002C004E0027003F00270029002C004E00430048004100520028003200300029002C004E0027003F00270029002C004E00430048004100520028003100390029002C004E0027003F00270029002C004E00430048004100520028003100380029002C004E0027003F00270029002C004E00430048004100520028003100370029002C004E0027003F00270029002C004E00430048004100520028003100360029002C004E0027003F00270029002C004E00430048004100520028003100350029002C004E0027003F00270029002C004E00430048004100520028003100340029002C004E0027003F00270029002C004E00430048004100520028003100320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003100310029002C004E0027003F00270029002C004E0043004800410052002800380029002C004E0027003F00270029002C004E0043004800410052002800370029002C004E0027003F00270029002C004E0043004800410052002800360029002C004E0027003F00270029002C004E0043004800410052002800350029002C004E0027003F00270029002C004E0043004800410052002800340029002C004E0027003F00270029002C004E0043004800410052002800330029002C004E0027003F00270029002C004E0043004800410052002800320029002C004E0027003F00270029002C004E0043004800410052002800310029002C004E0027003F00270029002C004E0043004800410052002800300029002C004E0027003F00270029000D000A0020002000200020002000200020002000200020002000200046004F005200200058004D004C000D000A002000200020002000200020002000200020002000200020002000200020002000500041005400480028004E002700270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200054005900500045000D000A002000200020002000200020002000200029002C000D000A00200020002000200071002E0065007800650063007500740069006F006E0073002C000D000A00200020002000200071002E0074006F00740061006C005F006300700075005F006D0073002C000D000A00200020002000200071002E006100760067005F006300700075005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F007700720069007400650073002C000D000A00200020002000200071002E006100760067005F007700720069007400650073002C000D000A00200020002000200071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0072006F00770073002C000D000A00200020002000200071002E006100760067005F0072006F00770073002C000D000A00200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A00460052004F004D002000710075006500720079005F0072006500730075006C0074007300200041005300200071000D000A0057004800450052004500200071002E006E0020003D00200031003B00
+        WHERE @query_session_has_plans = 0;
         INSERT #view_check (view_name, view_definition)
         SELECT N'HumanEvents_RecompilesByDatabaseAndObject', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F005200650063006F006D00700069006C0065007300420079004400610074006100620061007300650041006E0064004F0062006A006500630074000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006D0069006E005F006500760065006E0074005F00740069006D00650020003D0020004D0049004E0028006500760065006E0074005F00740069006D00650029002C000D000A0020002000200020006D00610078005F006500760065006E0074005F00740069006D00650020003D0020004D004100580028006500760065006E0074005F00740069006D00650029002C000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D00650020003D0020000D000A002000200020002000200020002000200043004100530045000D000A002000200020002000200020002000200020002000200020005700480045004E0020006F0062006A006500630074005F006E0061006D00650020003D0020004E00270027000D000A002000200020002000200020002000200020002000200020005400480045004E0020004E0027004E002F00410027000D000A0020002000200020002000200020002000200020002000200045004C005300450020006F0062006A006500630074005F006E0061006D0065000D000A002000200020002000200020002000200045004E0044002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A00470052004F00550050002000420059000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D0065000D000A004F005200440045005200200042005900200074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
         WHERE @compile_events = 1;
@@ -11782,40 +13900,44 @@ BEGIN
         SET
             output_database = @output_database_name,
             output_schema = @output_schema_name;
-
-        IF @debug = 1 BEGIN RAISERROR(N'Updating #view_check with table names', 0, 1) WITH NOWAIT; END;
-        UPDATE
-            vc
-        SET
-            vc.output_table = hew.output_table
-        FROM #view_check AS vc
-        JOIN #human_events_worker AS hew
-          ON  vc.view_name LIKE N'%' + hew.event_type_short + N'%'
-          AND hew.is_table_created = 1
-          AND hew.is_view_created = 0;
-
-        /*
-        The compiles pattern matches two rows: the base compiles row and
-        the _parameterization row derived from it, whose output_table is
-        the base name plus that suffix. Without the closing predicate the
-        join picks either one non-deterministically, and the row it picks
-        decides whether the view points at the right table. Only the base
-        row is a valid source here.
-        */
-        UPDATE
-            vc
-        SET
-            vc.output_table = hew.output_table + N'_parameterization'
-        FROM #view_check AS vc
-        JOIN #human_events_worker AS hew
-          ON  vc.view_name = N'HumanEvents_Parameterization'
-          AND hew.output_table LIKE N'keeper[_]HumanEvents[_]compiles%'
-          AND hew.output_table NOT LIKE N'%[_]parameterization'
-          AND hew.is_table_created = 1
-          AND hew.is_view_created = 0;
-
-        IF @debug = 1 BEGIN SELECT N'#view_check' AS table_name, * FROM #view_check AS vc; END;
     END;
+
+    /*
+    Point the views at their tables on every pass that has a worker row
+    without a view, so a session added later gets its views too.
+    */
+    IF @debug = 1 BEGIN RAISERROR(N'Updating #view_check with table names', 0, 1) WITH NOWAIT; END;
+    UPDATE
+        vc
+    SET
+        vc.output_table = hew.output_table
+    FROM #view_check AS vc
+    JOIN #human_events_worker AS hew
+      ON  vc.view_name LIKE N'%' + hew.event_type_short + N'%'
+      AND hew.is_table_created = 1
+      AND hew.is_view_created = 0;
+
+    /*
+    The compiles pattern matches two rows: the base compiles row and
+    the _parameterization row derived from it, whose output_table is
+    the base name plus that suffix. Without the closing predicate the
+    join picks either one non-deterministically, and the row it picks
+    decides whether the view points at the right table. Only the base
+    row is a valid source here.
+    */
+    UPDATE
+        vc
+    SET
+        vc.output_table = hew.output_table + N'_parameterization'
+    FROM #view_check AS vc
+    JOIN #human_events_worker AS hew
+      ON  vc.view_name = N'HumanEvents_Parameterization'
+      AND hew.output_table LIKE N'keeper[_]HumanEvents[_]comp%'
+      AND hew.output_table NOT LIKE N'%[_]parameterization'
+      AND hew.is_table_created = 1
+      AND hew.is_view_created = 0;
+
+    IF @debug = 1 BEGIN SELECT N'#view_check' AS table_name, * FROM #view_check AS vc; END;
 
     IF
     (
@@ -11835,10 +13957,22 @@ BEGIN
             SELECT
                 1/0
             FROM #human_events_worker AS hew
-            WHERE vc.view_name LIKE N'%' + hew.event_type_short + N'%'
+            WHERE
+            (
+                   vc.view_name LIKE N'%' + hew.event_type_short + N'%'
+                /* the parameterization view name holds no session type, so match it to the compiles session */
+                OR
+                (
+                    vc.view_name = N'HumanEvents_Parameterization'
+                    AND hew.event_type_short = N'[_]Compiles'
+                )
+            )
             AND   hew.is_table_created = 1
             AND   hew.is_view_created = 0
         );
+
+        /* The loop below leaves @spe prefixed with the database after its last pass: start from the plain form */
+        SET @spe = N'.sys.sp_executesql ';
 
         WHILE @min_id <= @max_id
         BEGIN
@@ -11864,7 +13998,7 @@ BEGIN
                                 N'[replace_me]',
                                 QUOTENAME(vc.output_schema)  +
                                 N'.'  +
-                                vc.output_table
+                                QUOTENAME(vc.output_table)
                             ),
                             /* view bodies are stored unbracketed as
                                "dbo.<view_name>" — match that form, not
@@ -11991,18 +14125,14 @@ END;
                     QUOTENAME(hew.output_schema) +
                     N'.' +
                     QUOTENAME(REPLACE(hew.output_table, N'_parameterization', N'') + N'_parameterization'),
+                /*
+                The newest event time the last pass read, already UTC like the
+                event timestamps. It is not the time the last pass finished:
+                an event fired between reading the target and finishing the
+                pass would fall below that time and never be logged.
+                */
                 @date_filter =
-                    DATEADD
-                    (
-                        MINUTE,
-                        DATEDIFF
-                        (
-                            MINUTE,
-                            SYSDATETIME(),
-                            GETUTCDATE()
-                        ),
-                        hew.last_checked
-                    )
+                    hew.last_event_time
             FROM #human_events_worker AS hew
             WHERE hew.id = @min_id
             AND   hew.is_table_created = 1;
@@ -12831,6 +14961,17 @@ ORDER BY
                 WHERE e.x.exist('@timestamp[. > sql:variable("@date_filter")]') = 1;
             END;
 
+            /*
+            The newest event this pass read, in UTC. It becomes the mark for
+            the next pass. NULL when there was nothing new: the mark stays.
+            */
+            SET @max_event_time =
+            (
+                SELECT
+                    MAX(xet.human_events_xml.value('(/event/@timestamp)[1]', 'datetime2(7)'))
+                FROM #human_events_xml_internal AS xet
+            );
+
             IF @debug = 1
             BEGIN
                 /* SUBSTRING third arg is length, not end-position.
@@ -12870,7 +15011,9 @@ ORDER BY
                         WHEN ROWCOUNT_BIG() > 0
                         THEN SYSDATETIME()
                         ELSE hew.last_updated
-                    END
+                    END,
+                hew.last_event_time =
+                    ISNULL(@max_event_time, hew.last_event_time)
             FROM #human_events_worker AS hew
             WHERE hew.id = @min_id;
 
@@ -12883,7 +15026,19 @@ ORDER BY
             /*Clear the table out between runs*/
             TRUNCATE TABLE #human_events_xml_internal;
             TRUNCATE TABLE #x;
+            END;
+            ELSE
+            BEGIN
+                IF @debug = 1 BEGIN RAISERROR(N'No table found for %s, skipping it this pass', 0, 1, @event_type_check) WITH NOWAIT; END;
+            END;
 
+            /*
+            Move on to the next session whether or not its table exists. A
+            table dropped while the collector runs, or a session whose name
+            matched no table pattern, would otherwise leave @min_id where
+            it is and the loop would spin without a wait. The 5 second wait
+            below then covers the pass.
+            */
             IF @debug = 1
             BEGIN
                 RAISERROR(N'@min_id: %i', 0, 1, @min_id) WITH NOWAIT;
@@ -12904,7 +15059,6 @@ ORDER BY
             IF @debug = 1 BEGIN RAISERROR(N'new @min_id: %i', 0, 1, @min_id) WITH NOWAIT; END;
 
             IF @min_id IS NULL BREAK;
-            END;
         END;
     END;
 
@@ -12954,7 +15108,7 @@ BEGIN
                   N'U'
               ) IS NOT NULL;
 
-        IF @debug = 1 BEGIN RAISERROR(@the_deleter_must_awaken, 0, 1) WITH NOWAIT; END;
+        IF @debug = 1 BEGIN RAISERROR(N'%s', 0, 1, @the_deleter_must_awaken) WITH NOWAIT; END;
 
         /* execute the delete */
         EXECUTE sys.sp_executesql
@@ -12999,7 +15153,7 @@ BEGIN
         SELECT
             @cleanup_sessions +=
                 N'DROP EVENT SESSION ' +
-                ses.name +
+                QUOTENAME(ses.name) +
                 N' ON SERVER;' +
                 @nc10
         FROM sys.server_event_sessions AS ses
@@ -13013,7 +15167,7 @@ BEGIN
         SELECT
             @cleanup_sessions +=
                 N'DROP EVENT SESSION ' +
-                ses.name +
+                QUOTENAME(ses.name) +
                 N' ON DATABASE;' +
                 @nc10
         FROM sys.database_event_sessions AS ses
@@ -13026,7 +15180,7 @@ BEGIN
     EXECUTE sys.sp_executesql
         @cleanup_sessions;
 
-    IF @debug = 1 BEGIN RAISERROR(@cleanup_sessions, 0, 1) WITH NOWAIT; END;
+    IF @debug = 1 BEGIN RAISERROR(N'%s', 0, 1, @cleanup_sessions) WITH NOWAIT; END;
 
 
     /*Clean up tables*/
@@ -13076,8 +15230,8 @@ BEGIN
 
     IF @debug = 1
     BEGIN
-        RAISERROR(@executer, 0, 1) WITH NOWAIT;
-        RAISERROR(@drop_holder, 0, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @executer) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @drop_holder) WITH NOWAIT;
     END;
 
     EXECUTE @executer @drop_holder;
@@ -13117,8 +15271,8 @@ BEGIN
 
     IF @debug = 1
     BEGIN
-        RAISERROR(@executer, 0, 1) WITH NOWAIT;
-        RAISERROR(@drop_holder, 0, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @executer) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @drop_holder) WITH NOWAIT;
     END;
 
     EXECUTE @executer @drop_holder;
@@ -13273,7 +15427,7 @@ GO
  ╚████╔╝ ██║███████╗╚███╔███╔╝███████╗██║  ██║
   ╚═══╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚══════╝╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -13329,8 +15483,8 @@ SET XACT_ABORT OFF;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 SELECT
-    @version = '5.12',
-    @version_date = '20261201';
+    @version = '6.0',
+    @version_date = '20270101';
 
 IF @help = 1
 BEGIN
@@ -13357,7 +15511,7 @@ BEGIN
                  WHEN N'@start_date' THEN 'filter by date'
                  WHEN N'@end_date' THEN 'filter by date'
                  WHEN N'@database_name' THEN 'filter by database name'
-                 WHEN N'@object_name' THEN 'filter by table name'
+                 WHEN N'@object_name' THEN 'filter by table name (ignored for the system_health session)'
                  WHEN N'@target_database' THEN 'database containing the table with blocked process report data'
                  WHEN N'@target_schema' THEN 'schema of the table containing blocked process report data'
                  WHEN N'@target_table' THEN 'table containing blocked process report data'
@@ -13490,7 +15644,7 @@ ON SERVER
     RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -13717,13 +15871,17 @@ SELECT
     the raw bracketed name.
 
     The @fallback_date parameter covers the first (empty-table) logging
-    run, and two things about it were wrong before: it hardcoded one
-    day back, silently discarding older events inside the caller's
-    requested window, and it was UTC-shifted while MAX(event_time) —
-    the value it stands in for — is stored in server-local time, which
-    pushed the watermark into the future for west-of-UTC servers and
-    dropped that run's events entirely. The substitution site passes
-    the caller's local-domain start date instead.
+    run: it is the start of the requested window, in UTC like the
+    watermark it stands in for.
+
+    The watermark is the newest event_time_utc already logged. It used
+    to be MAX(event_time), a local time worked out with the UTC offset
+    in force on the day the run happened, so around a daylight saving
+    change the watermark was an hour off: an hour of events was skipped
+    in the autumn and logged twice in the spring. Rows logged before
+    event_time_utc existed have it NULL; for those the old local time
+    is converted back with today's offset, the same as before, and
+    every row logged from now on carries the exact UTC time.
     */
     @mdsql = N'
 IF OBJECT_ID(''{table_check_literal}'', ''U'') IS NOT NULL
@@ -13732,7 +15890,24 @@ BEGIN
         @max_event_time =
             ISNULL
             (
-                MAX({date_column}),
+                MAX
+                (
+                    ISNULL
+                    (
+                        event_time_utc,
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                SYSDATETIME(),
+                                GETUTCDATE()
+                            ),
+                            event_time
+                        )
+                    )
+                ),
                 @fallback_date
             )
     FROM {table_check};
@@ -13818,6 +15993,17 @@ BEGIN
     SELECT
         @target_type = 'event_file';
 END
+
+/*
+The system_health path reads its own, thinner report and does not apply
+@object_name. Say so, rather than return an unfiltered result for a
+filter the caller asked for.
+*/
+IF  @is_system_health = 1
+AND @object_name IS NOT NULL
+BEGIN
+    RAISERROR('@object_name is ignored for the system_health session, so the results are not filtered by it.', 0, 1) WITH NOWAIT;
+END;
 
 SELECT
     @azure_msg =
@@ -14167,6 +16353,7 @@ BEGIN
                 login_name nvarchar(256) NULL,
                 transaction_id bigint NULL,
                 blocked_process_report_xml xml NULL,
+                event_time_utc datetime2(7) NULL,
                 PRIMARY KEY CLUSTERED (collection_time, id)
             );
             /*
@@ -14176,6 +16363,39 @@ BEGIN
             the whole batch fails to compile.
             */
             IF @debug = 1 BEGIN RAISERROR(''Created table %s for blocked process report logging.'', 0, 1, ''' + REPLACE(@log_table_blocking, N'''', N'''''') + N''') WITH NOWAIT; END;
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /*
+    Log tables created before event_time_utc existed get the column
+    added. Their old rows keep it NULL, and the watermark read below
+    falls back to the old local event_time for those.
+    */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+              ON t.object_id = c.object_id
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON s.schema_id = t.schema_id
+            WHERE t.name = @table_name + N''_BlockedProcessReport''
+            AND   s.name = @schema_name
+            AND   c.name = N''event_time_utc''
+        )
+        BEGIN
+            ALTER TABLE ' + @log_table_blocking + N' ADD event_time_utc datetime2(7) NULL;
+            IF @debug = 1 BEGIN RAISERROR(''Added event_time_utc column to %s for blocked process report logging.'', 0, 1, ''' + REPLACE(@log_table_blocking, N'''', N'''''') + N''') WITH NOWAIT; END;
         END';
 
     EXECUTE sys.sp_executesql
@@ -14317,6 +16537,13 @@ drops older events under pressure), so a blocking report built from
 the file target has a better chance of covering the full window the
 caller asked for. Don't "fix" the ORDER BY to ring_buffer unless you
 want faster but less complete reads.
+
+Only those two target types can be read. A session that also has an
+event_counter, histogram, or pair_matching target used to have that one
+sorted ahead of ring_buffer and picked, which no read branch below
+handles, so the run read nothing and said nothing. Those targets are
+left out of the pick, so a session with ring_buffer and a counter
+reads the ring_buffer.
 */
 IF  @target_type IS NULL
 AND @is_system_health = 0
@@ -14330,6 +16557,7 @@ BEGIN
         JOIN sys.dm_xe_session_targets AS t
           ON s.address = t.event_session_address
         WHERE s.name = @session_name
+        AND   t.target_name IN (N'event_file', N'ring_buffer')
         ORDER BY
             t.target_name
         OPTION(RECOMPILE);
@@ -14344,6 +16572,7 @@ BEGIN
         JOIN sys.dm_xe_database_session_targets AS t
           ON s.address = t.event_session_address
         WHERE s.name = @session_name
+        AND   t.target_name IN (N'event_file', N'ring_buffer')
         ORDER BY
             t.target_name
         OPTION(RECOMPILE);
@@ -15482,6 +17711,13 @@ SELECT
             c.value('@timestamp', 'datetime2')
         ),
     /*
+    The XML timestamp is already UTC. Logging keeps it as event_time_utc
+    and compares its watermark on that, because event_time above is
+    shifted with today's UTC offset, which is wrong for any event on
+    the other side of a daylight saving change.
+    */
+    event_time_utc = c.value('@timestamp', 'datetime2'),
+    /*
     The name the event recorded comes first: reports can be days old,
     and by then the database may be dropped (DB_NAME returned NULL) or
     its id reused by another database (DB_NAME returned the wrong
@@ -15537,9 +17773,10 @@ INTO #blocked
 bd and bg are two independent APPLYs off the same event, not a chain, which looks
 like it could cross-join unrelated blocked/blocking pairs. Confirmed against live
 captures (separate unrelated pairs, and a genuine A-blocks-B-blocks-C chain) that a
-single blocked-process-report event always has exactly one blocked-process element,
-so this never cross products. Only blocking-process repeats, for one victim with
-multiple simultaneous blockers, which is a safe 1xN fan-out, not a cross product.
+single blocked-process-report event always has exactly one blocked-process element
+and exactly one blocking-process element, so this never cross products and each event
+gives one row. A victim with several simultaneous blockers does not put several
+blocking-process elements in one report.
 */
 FROM #blocking_xml AS bx
 OUTER APPLY bx.human_events_xml.nodes('/event') AS oa(c)
@@ -15732,6 +17969,13 @@ SELECT
             c.value('@timestamp', 'datetime2')
         ),
     /*
+    The XML timestamp is already UTC. Logging keeps it as event_time_utc
+    and compares its watermark on that, because event_time above is
+    shifted with today's UTC offset, which is wrong for any event on
+    the other side of a daylight saving change.
+    */
+    event_time_utc = c.value('@timestamp', 'datetime2'),
+    /*
     The name the event recorded comes first: reports can be days old,
     and by then the database may be dropped (DB_NAME returned NULL) or
     its id reused by another database (DB_NAME returned the wrong
@@ -15787,9 +18031,10 @@ INTO #blocking
 bd and bg are two independent APPLYs off the same event, not a chain, which looks
 like it could cross-join unrelated blocked/blocking pairs. Confirmed against live
 captures (separate unrelated pairs, and a genuine A-blocks-B-blocks-C chain) that a
-single blocked-process-report event always has exactly one blocked-process element,
-so this never cross products. Only blocking-process repeats, for one victim with
-multiple simultaneous blockers, which is a safe 1xN fan-out, not a cross product.
+single blocked-process-report event always has exactly one blocked-process element
+and exactly one blocking-process element, so this never cross products and each event
+gives one row. A victim with several simultaneous blockers does not put several
+blocking-process elements in one report.
 */
 FROM #blocking_xml AS bx
 OUTER APPLY bx.human_events_xml.nodes('/event') AS oa(c)
@@ -16067,6 +18312,7 @@ END;
 
 SELECT
     kheb.event_time,
+    kheb.event_time_utc,
     kheb.database_name,
     kheb.object_id,
     contentious_object = CONVERT(nvarchar(4000), NULL),
@@ -16204,70 +18450,116 @@ BEGIN
     RAISERROR('Updating #blocks query_text column', 0, 1) WITH NOWAIT;
 END;
 
-UPDATE
-    kheb
-SET
-    kheb.query_text = qt.query_text
-FROM #blocks AS kheb
-CROSS APPLY
-(
-    SELECT
-        query_text =
-        CASE
-            WHEN kheb.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
-            THEN
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            OBJECT_SCHEMA_NAME
-                            (
-                                    SUBSTRING
-                                    (
-                                        kheb.query_text_pre,
-                                        CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
-                                        LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
-                                    )
-                                    ,
-                                    SUBSTRING
-                                    (
-                                        kheb.query_text_pre,
-                                        CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
-                                        CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
-                                    )
-                            ) +
-                            N'.' +
-                            OBJECT_NAME
-                            (
-                                 SUBSTRING
-                                 (
-                                     kheb.query_text_pre,
-                                     CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
-                                     LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
-                                 )
-                                 ,
-                                 SUBSTRING
-                                 (
-                                     kheb.query_text_pre,
-                                     CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
-                                     CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
-                                 )
-                            )
-                    FOR XML
-                        PATH(N''),
-                        TYPE
-                )
-            ELSE
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            kheb.query_text_pre
-                    FOR XML
-                        PATH(N''),
-                        TYPE
-                )
-        END
-) AS qt
-OPTION(RECOMPILE);
+/*
+Name resolution can wait behind a schema modification lock on the object, for
+as long as the DDL transaction holding it stays open, and the blocking being
+diagnosed is often that same DDL. Cap the wait at one second. Unless the
+caller already set a lock timeout, which then stays in force. A timeout fails
+the whole set based UPDATE, so the fallback labels each row with the raw
+inputbuf text, which has the database and object ids but not the name.
+*/
+DECLARE
+    @lock_timeout_changed bit = 0;
+
+IF @@LOCK_TIMEOUT = -1
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+    SET @lock_timeout_changed = 1;
+END;
+
+BEGIN TRY
+    UPDATE
+        kheb
+    SET
+        kheb.query_text = qt.query_text
+    FROM #blocks AS kheb
+    CROSS APPLY
+    (
+        SELECT
+            query_text =
+            CASE
+                WHEN kheb.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+                THEN
+                    (
+                        SELECT
+                            [processing-instruction(query)] =
+                                OBJECT_SCHEMA_NAME
+                                (
+                                        SUBSTRING
+                                        (
+                                            kheb.query_text_pre,
+                                            CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                            LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                        )
+                                        ,
+                                        SUBSTRING
+                                        (
+                                            kheb.query_text_pre,
+                                            CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                            CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                        )
+                                ) +
+                                N'.' +
+                                OBJECT_NAME
+                                (
+                                     SUBSTRING
+                                     (
+                                         kheb.query_text_pre,
+                                         CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                         LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                     )
+                                     ,
+                                     SUBSTRING
+                                     (
+                                         kheb.query_text_pre,
+                                         CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                         CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                     )
+                                )
+                        FOR XML
+                            PATH(N''),
+                            TYPE
+                    )
+                ELSE
+                    (
+                        SELECT
+                            [processing-instruction(query)] =
+                                kheb.query_text_pre
+                        FOR XML
+                            PATH(N''),
+                            TYPE
+                    )
+            END
+    ) AS qt
+    OPTION(RECOMPILE);
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() <> 1222
+    BEGIN
+        THROW;
+    END;
+
+    UPDATE
+        kheb
+    SET
+        kheb.query_text =
+            (
+                SELECT
+                    [processing-instruction(query)] =
+                        kheb.query_text_pre
+                FOR XML
+                    PATH(N''),
+                    TYPE
+            )
+    FROM #blocks AS kheb
+    OPTION(RECOMPILE);
+END CATCH;
+
+IF @lock_timeout_changed = 1
+BEGIN
+    SET LOCK_TIMEOUT -1;
+    SET @lock_timeout_changed = 0;
+END;
 
 IF @debug = 1
 BEGIN
@@ -16521,41 +18813,109 @@ END;
 /* Format (plain schema.object so the @object_name filter still matches) + label. Order:
    wait_resource-decoded object, then the event object_id (the previous behavior) as a fallback,
    then the 'Unresolved' sentinel the findings/output logic keys on. */
-UPDATE
-    b
-SET
-    b.contentious_object =
-        COALESCE
-        (
-            CASE
-                WHEN b.resource_object_id > 0
-                AND  OBJECT_NAME(b.resource_object_id, b.resource_database_id) IS NOT NULL
-                THEN CONCAT
-                     (
-                         OBJECT_SCHEMA_NAME(b.resource_object_id, b.resource_database_id),
-                         N'.',
-                         OBJECT_NAME(b.resource_object_id, b.resource_database_id)
-                     )
-            END,
-            CASE
-                WHEN b.object_id > 0
-                AND  OBJECT_NAME(b.object_id, b.database_id) IS NOT NULL
-                THEN CONCAT
-                     (
-                         OBJECT_SCHEMA_NAME(b.object_id, b.database_id),
-                         N'.',
-                         OBJECT_NAME(b.object_id, b.database_id)
-                     )
-            END,
+/*
+The name lookups below wait behind a schema modification lock the same way
+the query_text ones do, so the same one second cap applies. The fallback
+labels the row with the object id instead of its name, and keeps the
+database and lock type the usual label carries.
+*/
+IF @@LOCK_TIMEOUT = -1
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+    SET @lock_timeout_changed = 1;
+END;
+
+BEGIN TRY
+    UPDATE
+        b
+    SET
+        b.contentious_object =
+            COALESCE
+            (
+                CASE
+                    WHEN b.resource_object_id > 0
+                    AND  OBJECT_NAME(b.resource_object_id, b.resource_database_id) IS NOT NULL
+                    THEN CONCAT
+                         (
+                             OBJECT_SCHEMA_NAME(b.resource_object_id, b.resource_database_id),
+                             N'.',
+                             OBJECT_NAME(b.resource_object_id, b.resource_database_id)
+                         )
+                END,
+                CASE
+                    WHEN b.object_id > 0
+                    AND  OBJECT_NAME(b.object_id, b.database_id) IS NOT NULL
+                    THEN CONCAT
+                         (
+                             OBJECT_SCHEMA_NAME(b.object_id, b.database_id),
+                             N'.',
+                             OBJECT_NAME(b.object_id, b.database_id)
+                         )
+                END,
+                N'Unresolved: ' +
+                CASE
+                    WHEN b.lock_type IS NULL
+                    THEN N''
+                    ELSE LOWER(b.lock_type) + N' lock, '
+                END +
+                N'database: ' + ISNULL(b.database_name, N'unknown')
+            )
+    FROM #blocks AS b
+    OPTION(RECOMPILE);
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() <> 1222
+    BEGIN
+        THROW;
+    END;
+
+    UPDATE
+        b
+    SET
+        b.contentious_object =
             N'Unresolved: ' +
             CASE
                 WHEN b.lock_type IS NULL
                 THEN N''
                 ELSE LOWER(b.lock_type) + N' lock, '
             END +
+            CASE
+                WHEN b.resource_object_id > 0
+                THEN N'object id: ' + CONVERT(nvarchar(20), b.resource_object_id) + N' (name lookup timed out), '
+                WHEN b.object_id > 0
+                THEN N'object id: ' + CONVERT(nvarchar(20), b.object_id) + N' (name lookup timed out), '
+                ELSE N''
+            END +
             N'database: ' + ISNULL(b.database_name, N'unknown')
-        )
-FROM #blocks AS b
+    FROM #blocks AS b
+    OPTION(RECOMPILE);
+END CATCH;
+
+IF @lock_timeout_changed = 1
+BEGIN
+    SET LOCK_TIMEOUT -1;
+    SET @lock_timeout_changed = 0;
+END;
+
+/*
+A blocker in the middle of a chain waits on the object its own blocker
+holds, so decoding its own wait_resource names the wrong object: its
+victims were counted under the table it was waiting on, not the one it
+holds. A blocking row always takes the object from its paired blocked row
+(same report, same blocker and victim), whether or not it resolved on its
+own.
+*/
+UPDATE
+    blocking_row
+SET
+    blocking_row.contentious_object = blocked_row.contentious_object
+FROM #blocks AS blocking_row
+JOIN #blocks AS blocked_row
+  ON  blocked_row.monitor_loop = blocking_row.monitor_loop
+  AND blocked_row.blocking_desc = blocking_row.blocking_desc
+  AND blocked_row.blocked_desc = blocking_row.blocked_desc
+  AND blocked_row.activity = 'blocked'
+WHERE blocking_row.activity = 'blocking'
 OPTION(RECOMPILE);
 
 /*
@@ -16614,7 +18974,7 @@ SELECT
     b.login_name,
     b.transaction_id,
     blocked_process_report_xml =
-        b.blocked_process_report
+        b.blocked_process_report{event_time_utc_column}
 FROM
 (
     SELECT
@@ -16638,13 +18998,14 @@ AND  (b.contentious_object = @object_name
 /* Add the WHERE clause only for table logging */
 IF @log_to_table = 1
 BEGIN
+    /*
+    The fallback is the window start in UTC, the same domain as the
+    watermark. @start_date has already been shifted to UTC, and when
+    the caller relied on the defaults it is the proc's own seven days
+    back.
+    */
     DECLARE
-        @start_date_fallback datetime2(7) =
-            ISNULL
-            (
-                @start_date_original,
-                DATEADD(DAY, -7, SYSDATETIME())
-            );
+        @start_date_fallback datetime2(7) = @start_date;
 
     /*
     Substituting into a separate variable keeps @mdsql a pristine
@@ -16659,28 +19020,16 @@ BEGIN
         (
             REPLACE
             (
-                REPLACE
-                (
-                    @mdsql,
-                    '{table_check_literal}',
-                    REPLACE(@log_table_blocking, N'''', N'''''')
-                ),
-                '{table_check}',
-                @log_table_blocking
+                @mdsql,
+                '{table_check_literal}',
+                REPLACE(@log_table_blocking, N'''', N'''''')
             ),
-            '{date_column}',
-            'event_time'
+            '{table_check}',
+            @log_table_blocking
         );
 
     IF @debug = 1 BEGIN PRINT @mdsql_execute; END;
 
-    /*
-    The fallback rides in as the caller's LOCAL-domain window start —
-    @start_date_original is the raw parameter before the UTC shift,
-    matching the local-time event_time column the watermark compares
-    against; when the caller relied on the defaults, seven days back
-    mirrors the proc's own default window.
-    */
     EXECUTE sys.sp_executesql
         @mdsql_execute,
       N'@max_event_time datetime2(7) OUTPUT,
@@ -16689,7 +19038,7 @@ BEGIN
         @fallback_date = @start_date_fallback;
 
     SET @dsql += N'
-AND   b.event_time > @max_event_time';
+AND   b.event_time_utc > @max_event_time';
 END;
 
 /* Add the ORDER BY clause */
@@ -16742,9 +19091,16 @@ INSERT INTO
     host_name,
     login_name,
     transaction_id,
-    blocked_process_report_xml
+    blocked_process_report_xml,
+    event_time_utc
 )' +
-    @dsql;
+    REPLACE
+    (
+        @dsql,
+        N'{event_time_utc_column}',
+        N',
+    b.event_time_utc'
+    );
 
     IF @debug = 1 BEGIN PRINT @insert_sql; END;
 
@@ -16759,6 +19115,8 @@ END;
 /* Execute the query for client results */
 IF @log_to_table = 0
 BEGIN
+    /*Only the log table carries event_time_utc*/
+    SET @dsql = REPLACE(@dsql, N'{event_time_utc_column}', N'');
 
     IF @debug = 1 BEGIN PRINT @dsql; END;
 
@@ -17929,6 +20287,100 @@ BEGIN
     )
     OPTION(RECOMPILE);
 
+    /*
+    Resolve the lead blockers' stored procedure names here, once per
+    distinct inputbuf, instead of inline in the finding query. The lookup
+    waits behind a schema modification lock the way the other name
+    lookups do, so it gets the same one second cap. A timeout leaves the
+    name NULL and the finding shows the raw inputbuf text, which carries
+    the database and object ids.
+    */
+    CREATE TABLE
+        #lead_object_names
+    (
+        query_text_pre nvarchar(max) NOT NULL,
+        lead_object_name nvarchar(1000) NULL
+    );
+
+    INSERT
+        #lead_object_names
+    WITH
+        (TABLOCK)
+    (
+        query_text_pre
+    )
+    SELECT DISTINCT
+        b.query_text_pre
+    FROM #blocking AS b
+    WHERE b.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #session_leads AS sl
+        WHERE sl.monitor_loop = b.monitor_loop
+        AND   sl.lead_desc = b.blocking_desc
+    )
+    OPTION(RECOMPILE);
+
+    IF @@LOCK_TIMEOUT = -1
+    BEGIN
+        SET LOCK_TIMEOUT 1000;
+        SET @lock_timeout_changed = 1;
+    END;
+
+    BEGIN TRY
+        UPDATE
+            lon
+        SET
+            lon.lead_object_name =
+                OBJECT_SCHEMA_NAME
+                (
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12,
+                        LEN(lon.query_text_pre) - (CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12)
+                    ),
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14,
+                        CHARINDEX(N'Object Id', lon.query_text_pre) - (CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14)
+                    )
+                ) +
+                N'.' +
+                OBJECT_NAME
+                (
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12,
+                        LEN(lon.query_text_pre) - (CHARINDEX(N'Object Id = ', lon.query_text_pre) + 12)
+                    ),
+                    SUBSTRING
+                    (
+                        lon.query_text_pre,
+                        CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14,
+                        CHARINDEX(N'Object Id', lon.query_text_pre) - (CHARINDEX(N'Database Id = ', lon.query_text_pre) + 14)
+                    )
+                )
+        FROM #lead_object_names AS lon
+        OPTION(RECOMPILE);
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() <> 1222
+        BEGIN
+            THROW;
+        END;
+    END CATCH;
+
+    IF @lock_timeout_changed = 1
+    BEGIN
+        SET LOCK_TIMEOUT -1;
+        SET @lock_timeout_changed = 0;
+    END;
+
     IF @debug = 1
     BEGIN
         SELECT
@@ -17968,7 +20420,17 @@ BEGIN
         JOIN #session_leads AS sl
           ON  sl.monitor_loop = b.monitor_loop
           AND sl.session_desc = b.blocking_desc
+        /*
+        Genuine lock contention only, the same filter as checks 1 and 2:
+        a non-lock report (memory grant, exchange) is not lock wait time
+        and is counted in check_id 10 instead.
+        */
         WHERE
+        (
+            b.resource_owner_type = N'LOCK'
+         OR b.resource_owner_type IS NULL
+        )
+        AND
         (
             b.database_name = @database_name
          OR @database_name IS NULL
@@ -18079,6 +20541,11 @@ BEGIN
             ls.sql_handle,
             ls.stmtstart,
             ls.stmtend,
+            lead_text =
+                CASE
+                    WHEN ls.sql_handle IS NULL
+                    THEN ls.query_text_pre
+                END,
             bl.transaction_id,
             wait_time_ms =
                 MAX(bl.victim_wait_time_ms),
@@ -18088,72 +20555,46 @@ BEGIN
         JOIN lead_sql AS ls
           ON  ls.monitor_loop = bl.monitor_loop
           AND ls.lead_desc = bl.lead_desc
-        WHERE ls.sql_handle IS NOT NULL
+        /*
+        No WHERE on sql_handle: a sleeping lead (open transaction, no
+        running statement) has an empty execution stack and so no
+        handle. Those leads are the classic culprit, so they stay, and
+        are told apart by their inputbuf text (lead_text) so that
+        different sleeping leads in one database do not merge.
+        */
         GROUP BY
             bl.database_name,
             ls.sql_handle,
             ls.stmtstart,
             ls.stmtend,
+            CASE
+                WHEN ls.sql_handle IS NULL
+                THEN ls.query_text_pre
+            END,
             bl.transaction_id
     ),
         per_victim_named AS
     (
         /*
-        Resolve the lead blocker's identity the same way the detail
-        output does (see the #blocks query_text resolution above): when
-        the captured inputbuf is a stored procedure call of the form
-        "Proc [Database Id = N Object Id = M]", turn it into
-        schema.procedure via OBJECT_SCHEMA_NAME / OBJECT_NAME instead of
-        dropping the raw "Proc [Database Id = ...]" marker into the
-        rollup. Falls back to the raw inputbuf text for ad hoc
-        statements, or when the object can't be resolved (procedure
-        dropped, different database context, etc.).
+        The lead blocker's identity, the same way the detail output
+        shows it: when the captured inputbuf is a stored procedure call
+        of the form "Proc [Database Id = N Object Id = M]", the
+        schema.procedure name resolved above in #lead_object_names.
+        Falls back to the raw inputbuf text for ad hoc statements, or
+        when the object can't be resolved (procedure dropped, different
+        database context, name lookup timed out, etc.).
         */
         SELECT
             pv.*,
             lead_object_name =
-                CASE
-                    WHEN pv.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
-                    THEN
-                        ISNULL
-                        (
-                            OBJECT_SCHEMA_NAME
-                            (
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12,
-                                    LEN(pv.query_text_pre) - (CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12)
-                                ),
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14,
-                                    CHARINDEX(N'Object Id', pv.query_text_pre) - (CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14)
-                                )
-                            ) +
-                            N'.' +
-                            OBJECT_NAME
-                            (
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12,
-                                    LEN(pv.query_text_pre) - (CHARINDEX(N'Object Id = ', pv.query_text_pre) + 12)
-                                ),
-                                SUBSTRING
-                                (
-                                    pv.query_text_pre,
-                                    CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14,
-                                    CHARINDEX(N'Object Id', pv.query_text_pre) - (CHARINDEX(N'Database Id = ', pv.query_text_pre) + 14)
-                                )
-                            ),
-                            pv.query_text_pre
-                        )
-                    ELSE
-                        pv.query_text_pre
-                END
+                ISNULL
+                (
+                    lon.lead_object_name,
+                    pv.query_text_pre
+                )
         FROM per_victim AS pv
+        LEFT JOIN #lead_object_names AS lon
+          ON lon.query_text_pre = pv.query_text_pre
     )
     INSERT
         #block_findings
@@ -18293,7 +20734,8 @@ BEGIN
         pv.database_name,
         pv.sql_handle,
         pv.stmtstart,
-        pv.stmtend
+        pv.stmtend,
+        pv.lead_text
     HAVING
         SUM(CONVERT(bigint, pv.wait_time_ms)) * 10 >=
         (
@@ -18374,7 +20816,10 @@ BEGIN
             wait_time_ms =
                 MAX(b.wait_time_ms)
         FROM #blocks AS b
-        WHERE (b.database_name = @database_name
+        /* Genuine lock waits only, same as checks 1 and 2 */
+        WHERE (b.resource_owner_type = N'LOCK'
+               OR b.resource_owner_type IS NULL)
+        AND   (b.database_name = @database_name
                OR @database_name IS NULL)
         AND   (b.contentious_object = @object_name
                OR @object_name IS NULL)
@@ -18470,7 +20915,10 @@ BEGIN
             wait_time_ms =
                 MAX(b.wait_time_ms)
         FROM #blocks AS b
-        WHERE (b.database_name = @database_name
+        /* Genuine lock waits only, same as check_id 1000 above */
+        WHERE (b.resource_owner_type = N'LOCK'
+               OR b.resource_owner_type IS NULL)
+        AND   (b.database_name = @database_name
                OR @database_name IS NULL)
         AND   (b.contentious_object = @object_name
                OR @object_name IS NULL)
@@ -18620,7 +21068,7 @@ GO
  ╚═════╝╚══════╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝
 
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -18651,7 +21099,7 @@ ALTER PROCEDURE
     @table_name sysname = NULL, /*use when focusing on a single table or view*/
     @min_reads bigint = 0, /*only dedupe indexes with a minimum number of reads; an index clears by meeting this or @min_writes*/
     @min_writes bigint = 0, /*only dedupe indexes with a minimum number of writes; an index clears by meeting this or @min_reads*/
-    @min_size_gb decimal(10,2) = 0, /*only look at indexes with a minimum size*/
+    @min_size_gb decimal(10,2) = 0, /*only look at tables with a minimum size*/
     @min_rows bigint = 0, /*only look at indexes with a minimum number of rows*/
     @dedupe_only bit = 'false', /*only perform deduplication, don't mark unused indexes for removal*/
     @get_all_databases bit = 'false', /*looks for all accessible user databases and returns combined results*/
@@ -18669,8 +21117,8 @@ BEGIN
 SET NOCOUNT ON;
 BEGIN TRY
     SELECT
-        @version = '2.12',
-        @version_date = '20261201';
+        @version = '3.0',
+        @version_date = '20270101';
 
     IF
     /* Check SQL Server 2012+ for FORMAT and CONCAT functions */
@@ -18738,6 +21186,9 @@ BEGIN TRY
             help = N'it will also help you add page compression to uncompressed indexes.'
           UNION ALL
         SELECT
+            help = N'the merge, compression and rebuild scripts it writes set fillfactor = 100 on purpose, whatever the index''s own fill factor was. the original_index_definition column shows the index''s own options.'
+          UNION ALL
+        SELECT
             help = N'always validate all changes against a non-production environment!'
           UNION ALL
         SELECT
@@ -18762,7 +21213,7 @@ BEGIN TRY
                     WHEN N'@table_name' THEN 'the table or view name to filter indexes by, requires @schema_name if not dbo'
                     WHEN N'@min_reads' THEN 'minimum reads for an index to be deduped; applied per table AND per index, and an index clears by meeting this or @min_writes. Does not affect unused-index detection or compression'
                     WHEN N'@min_writes' THEN 'minimum writes for an index to be deduped; applied per table AND per index, and an index clears by meeting this or @min_reads. Does not affect unused-index detection or compression'
-                    WHEN N'@min_size_gb' THEN 'minimum size in GB for an index to be analyzed'
+                    WHEN N'@min_size_gb' THEN 'minimum size in GB for a table to be analyzed; the size is the whole table, all of its indexes together'
                     WHEN N'@min_rows' THEN 'minimum number of rows for a table to be analyzed'
                     WHEN N'@dedupe_only' THEN 'only perform index deduplication, do not mark unused indexes for removal'
                     WHEN N'@get_all_databases' THEN 'set to 1 to analyze all accessible user databases. Not supported on Azure SQL Database: it raises an error, so pass @database_name instead'
@@ -18839,7 +21290,7 @@ BEGIN TRY
         RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -18973,6 +21424,30 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                              2
                          )
                      ) >= 13
+                THEN 1
+                ELSE 0
+            END,
+        /* sys.columns.graph_type (SQL 2017+, Azure SQL DB, and Managed Instance) */
+        @supports_graph_tables bit =
+            CASE
+                /* Azure SQL DB or Managed Instance */
+                WHEN CONVERT(integer, SERVERPROPERTY('EngineEdition')) IN (5, 8)
+                THEN 1
+                /* SQL Server 2017+ */
+                WHEN CONVERT
+                     (
+                         integer,
+                         SUBSTRING
+                         (
+                             CONVERT
+                             (
+                                 varchar(20),
+                                 SERVERPROPERTY('ProductVersion')
+                             ),
+                             1,
+                             2
+                         )
+                     ) >= 14
                 THEN 1
                 ELSE 0
             END,
@@ -19242,6 +21717,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         built_on sysname NULL,
         partition_function_name sysname NULL,
         partition_columns nvarchar(max),
+        /* The index's own fill factor and pad_index setting, as sys.indexes holds them */
+        fill_factor integer NULL,
+        is_padded bit NULL,
+        /* The WITH (...) options of the index as it was, built once per index and repeated on each partition row */
+        index_options nvarchar(max) NULL,
         /* Hash column for optimized matching */
         index_hash AS
             CONVERT
@@ -19257,6 +21737,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ) PERSISTED
         PRIMARY KEY CLUSTERED
             (database_id, schema_id, object_id, index_id, partition_id)
+    );
+
+    /*
+    One size and row count per index: #partition_stats rolled up across its
+    partitions, built once per database and joined wherever a result needs it.
+    */
+    CREATE TABLE
+        #partition_rollup
+    (
+        database_id integer NOT NULL,
+        object_id integer NOT NULL,
+        index_id integer NOT NULL,
+        index_hash varbinary(32) NOT NULL,
+        total_rows bigint NULL,
+        total_space_gb decimal(38, 4) NULL, /* Using 4 decimal places for GB to maintain precision */
+        PRIMARY KEY CLUSTERED
+            (database_id, object_id, index_id)
     );
 
     CREATE TABLE
@@ -19325,12 +21822,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         is_eligible_for_dedupe bit NOT NULL,
         /* Hash columns for optimized matching */
         index_hash AS
-            HASHBYTES
+            CONVERT
             (
-                'SHA2_256',
-                CONVERT(varbinary(8), CONVERT(integer, database_id)) +
-                CONVERT(varbinary(8), CONVERT(integer, object_id)) +
-                CONVERT(varbinary(8), CONVERT(integer, index_id))
+                varbinary(32),
+                HASHBYTES
+                (
+                    'SHA2_256',
+                    CONVERT(varbinary(8), CONVERT(integer, database_id)) +
+                    CONVERT(varbinary(8), CONVERT(integer, object_id)) +
+                    CONVERT(varbinary(8), CONVERT(integer, index_id))
+                )
             ) PERSISTED,
         column_position_hash AS
             CONVERT
@@ -19394,10 +21895,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         /*
         Whether this index cleared @min_reads / @min_writes on its own. Defaults
         to 1 and only drops to 0 when a caller sets a floor and this index misses
-        it. The dedupe rules ignore anything marked 0; Rule 1 and compression
-        analysis deliberately do not look at it, since an index can be too cold to
-        be worth deduping while still being worth reporting as unused or worth
-        compressing.
+        it. Also drops to 0 for a graph-column index and a full-text KEY INDEX,
+        which the dedupe rules must not rewrite or disable. The dedupe rules
+        ignore anything marked 0; Rule 1 and compression analysis deliberately
+        do not look at it, since an index can be too cold to be worth deduping
+        while still being worth reporting as unused or worth compressing.
         */
         meets_usage_floor bit NOT NULL DEFAULT 1,
         /* Priority score from 0-1 to determine which index to keep (higher is better) */
@@ -19546,6 +22048,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         #foreign_key_kept
     (
         index_hash varbinary(32) NOT NULL PRIMARY KEY CLUSTERED
+    );
+
+    /*
+    What Rule 7.5 overwrote when it promoted an index to MAKE UNIQUE: the rule,
+    action and target the index held just before. A row whose action was DISABLE
+    and whose target was a winner means a loser has been taken away from that
+    winner, so the winner is unwound with the winners the foreign key guard
+    leaves behind. Every row Rule 7.5 promotes is written here and the reader
+    filters on the previous action, because an OUTPUT clause cannot.
+
+    Accumulates across databases like #foreign_key_kept does. The reader matches
+    on database_id and object_id, so a row cannot match an index in another
+    database.
+    */
+    CREATE TABLE
+        #promoted_losers
+    (
+        database_id integer NOT NULL,
+        object_id integer NOT NULL,
+        previous_action nvarchar(100) NULL,
+        previous_rule nvarchar(256) NULL,
+        previous_target sysname NULL
     );
 
     /*
@@ -19775,6 +22299,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     */
     CREATE TABLE
         #ag_primary_readable_databases
+    (
+        database_name sysname NOT NULL PRIMARY KEY CLUSTERED
+    );
+
+    /*
+    Databases analyzed here that are availability group databases on a replica
+    that is not the primary. This replica's index usage stats only describe
+    reads on this replica, so the unused index rule is skipped for them.
+    */
+    CREATE TABLE
+        #ag_non_primary_databases
     (
         database_name sysname NOT NULL PRIMARY KEY CLUSTERED
     );
@@ -20284,6 +22819,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 )
         FROM sys.databases AS d
         WHERE d.database_id > 4 /* Skip system databases */
+        AND   d.name <> N'rdsadmin'
         AND   d.state = 0
         AND   d.is_in_standby = 0
         AND   d.is_read_only = 0
@@ -20326,6 +22862,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         LEFT JOIN #ag_secondary_databases AS ag
           ON ag.database_name = d.name
         WHERE d.database_id > 4
+        AND   d.name <> N'rdsadmin'
         AND   d.state = 0
         AND   d.is_in_standby = 0
         AND   d.is_read_only = 0
@@ -20544,6 +23081,53 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END;
 
     /*
+    On an availability group replica that is not the primary, the usage stats
+    only describe reads on this replica, not the primary where the writes and
+    most reads happen. Find the databases here that are not on their primary,
+    so the unused index rule can be skipped for them and the DATABASE row can
+    say why. Same dynamic SQL and TRY/CATCH reasoning as the lookups above: a
+    failure learns nothing and skips nothing.
+    */
+    IF @is_hadr_enabled = 1
+    BEGIN
+        BEGIN TRY
+            SELECT
+                @sql = N'
+            SELECT
+                d.name
+            FROM sys.databases AS d
+            WHERE d.replica_id IS NOT NULL
+            AND   sys.fn_hadr_is_primary_replica(d.name) = 0
+            AND   EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #databases AS db
+                      WHERE db.database_name = d.name
+                  )
+            OPTION(RECOMPILE);';
+
+            INSERT INTO
+                #ag_non_primary_databases
+            WITH
+                (TABLOCK)
+            (
+                database_name
+            )
+            EXECUTE sys.sp_executesql
+                @sql;
+        END TRY
+        BEGIN CATCH
+            IF @debug = 1
+            BEGIN
+                SET @error_msg = ERROR_MESSAGE();
+
+                RAISERROR('Availability group non-primary lookup failed: %s', 0, 0, @error_msg) WITH NOWAIT;
+            END;
+        END CATCH;
+    END;
+
+    /*
     The reason names the moment that set the window. A restore under a new
     name also creates the database a moment after the restore is logged, so
     a create_date within 60 seconds of the winning time is credited to the
@@ -20605,6 +23189,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     @dedupe_only is already 1 here when the server itself was started 7 days
     ago or less, or when the caller asked for it: those cases skip the rule for
     every database and are not repeated per database.
+
+    Two more reasons skip the rule for a database. With AUTO_CLOSE on, the
+    usage stats are emptied every time the database closes, which the window
+    above cannot see. On an availability group replica that is not the primary,
+    the usage stats only describe reads on that replica. An OFFLINE then ONLINE
+    cycle also empties the stats, and nothing in sys.databases records it, so it
+    cannot be detected (see the README).
     */
     UPDATE
         db
@@ -20612,7 +23203,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         db.skip_unused_rule =
             CASE
                 WHEN @dedupe_only = 0
-                AND  db.usage_window_days <= 7
+                AND  (
+                         db.usage_window_days <= 7
+                      OR sd.is_auto_close_on = 1
+                      OR EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #ag_non_primary_databases AS np
+                             WHERE np.database_name = db.database_name
+                         )
+                     )
                 THEN 1
                 ELSE 0
             END,
@@ -20627,6 +23228,24 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ELSE N''
             END +
             CASE
+                WHEN @dedupe_only = 0
+                AND  sd.is_auto_close_on = 1
+                THEN N'. Unused Index rule skipped for this database: AUTO_CLOSE is on, which empties the usage data each time the database closes'
+                ELSE N''
+            END +
+            CASE
+                WHEN @dedupe_only = 0
+                AND  EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #ag_non_primary_databases AS np
+                         WHERE np.database_name = db.database_name
+                     )
+                THEN N'. Unused Index rule skipped for this database: this replica is not the primary, and its usage data only covers reads on this replica'
+                ELSE N''
+            END +
+            CASE
                 WHEN EXISTS
                      (
                          SELECT
@@ -20638,6 +23257,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ELSE N''
             END
     FROM #databases AS db
+    LEFT JOIN sys.databases AS sd
+      ON sd.name = db.database_name
     OPTION(RECOMPILE);
 
     /* Show database list in debug mode */
@@ -20795,6 +23416,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         TRUNCATE TABLE
             #partition_stats;
         TRUNCATE TABLE
+            #partition_rollup;
+        TRUNCATE TABLE
             #index_details;
         TRUNCATE TABLE
             #compression_eligibility;
@@ -20911,7 +23534,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 1/0
             FROM ' + QUOTENAME(@current_database_name) + N'.sys.tables AS t
             WHERE t.object_id = i.object_id
-            AND   t.temporal_type > 0
+            AND   t.temporal_type = 1 /* history tables only; the current table of a system-versioned pair is analyzed */
         )';
     END;
 
@@ -22028,6 +24651,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         x.reserved_lob_gb,
         x.reserved_row_overflow_gb,
         x.data_compression_desc,
+        x.fill_factor,
+        x.is_padded,
         built_on =
             ISNULL
             (
@@ -22049,9 +24674,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             p.partition_number,
             total_rows = ps.row_count,
             total_space_gb = SUM(a.total_pages) * 8 / 1024.0 / 1024.0, /* Convert directly to GB */
-            reserved_lob_gb = SUM(ps.lob_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
-            reserved_row_overflow_gb = SUM(ps.row_overflow_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
+            /* One dm_db_partition_stats row per partition, repeated for each allocation unit: MAX, not SUM */
+            reserved_lob_gb = MAX(ps.lob_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
+            reserved_row_overflow_gb = MAX(ps.row_overflow_reserved_page_count) * 8. / 1024. / 1024.0, /* Convert directly to GB */
             p.data_compression_desc,
+            fill_factor = CONVERT(integer, i.fill_factor),
+            i.is_padded,
             i.data_space_id
         FROM ' + QUOTENAME(@current_database_name) + N'.sys.indexes AS i
         JOIN ' + QUOTENAME(@current_database_name) + N'.sys.objects AS o
@@ -22100,6 +24728,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             p.partition_number,
             ps.row_count,
             p.data_compression_desc,
+            i.fill_factor,
+            i.is_padded,
             i.data_space_id
     ) AS x
     OUTER APPLY
@@ -22175,6 +24805,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         reserved_lob_gb,
         reserved_row_overflow_gb,
         data_compression_desc,
+        fill_factor,
+        is_padded,
         built_on,
         partition_function_name,
         partition_columns
@@ -22198,12 +24830,143 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END;
     END;
 
+    /*
+    Build the WITH (...) options of each index as it was, for the
+    original_index_definition column: its own fill factor and pad_index
+    setting, and its data compression. An index whose partitions differ in
+    compression gets one DATA_COMPRESSION ... ON PARTITIONS clause per
+    setting. The scripts this procedure generates set FILLFACTOR = 100 on
+    purpose and do not read this column.
+    */
+    UPDATE
+        ps
+    SET
+        ps.index_options =
+            STUFF
+            (
+                CASE
+                    WHEN ps.fill_factor NOT IN (0, 100)
+                    THEN N', FILLFACTOR = ' +
+                         CONVERT(nvarchar(10), ps.fill_factor)
+                    ELSE N''
+                END +
+                CASE
+                    WHEN ps.is_padded = 1
+                    THEN N', PAD_INDEX = ON'
+                    ELSE N''
+                END +
+                ISNULL
+                (
+                    (
+                        SELECT
+                            N', DATA_COMPRESSION = ' +
+                            dc.data_compression_desc +
+                            CASE
+                                WHEN dc.setting_count > 1
+                                THEN N' ON PARTITIONS (' +
+                                     STUFF
+                                     (
+                                       (
+                                         SELECT
+                                             N', ' +
+                                             CONVERT(nvarchar(10), pn.partition_number)
+                                         FROM #partition_stats AS pn
+                                         WHERE pn.database_id = ps.database_id
+                                         AND   pn.object_id = ps.object_id
+                                         AND   pn.index_id = ps.index_id
+                                         AND   pn.data_compression_desc = dc.data_compression_desc
+                                         ORDER BY
+                                             pn.partition_number
+                                         FOR
+                                             XML
+                                             PATH(''),
+                                             TYPE
+                                       ).value('text()[1]', 'nvarchar(max)'),
+                                       1,
+                                       2,
+                                       ''
+                                     ) +
+                                     N')'
+                                ELSE N''
+                            END
+                        FROM
+                        (
+                            SELECT
+                                pd.data_compression_desc,
+                                setting_count = COUNT_BIG(*) OVER ()
+                            FROM
+                            (
+                                SELECT DISTINCT
+                                    pc.data_compression_desc
+                                FROM #partition_stats AS pc
+                                WHERE pc.database_id = ps.database_id
+                                AND   pc.object_id = ps.object_id
+                                AND   pc.index_id = ps.index_id
+                            ) AS pd
+                        ) AS dc
+                        /* A plain uncompressed index has nothing to record */
+                        WHERE NOT
+                        (
+                            dc.setting_count = 1
+                            AND dc.data_compression_desc = N'NONE'
+                        )
+                        ORDER BY
+                            dc.data_compression_desc
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('text()[1]', 'nvarchar(max)'),
+                    N''
+                ),
+                1,
+                2,
+                N''
+            )
+    FROM #partition_stats AS ps
+    WHERE ps.database_id = @current_database_id
+    OPTION(RECOMPILE);
+
+    /* Roll the partition rows up to one size and row count per index, once */
+    INSERT INTO
+        #partition_rollup
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        object_id,
+        index_id,
+        index_hash,
+        total_rows,
+        total_space_gb
+    )
+    SELECT
+        ps.database_id,
+        ps.object_id,
+        ps.index_id,
+        ps.index_hash,
+        total_rows = SUM(ps.total_rows),
+        total_space_gb = SUM(ps.total_space_gb)
+    FROM #partition_stats AS ps
+    GROUP BY
+        ps.database_id,
+        ps.object_id,
+        ps.index_id,
+        ps.index_hash
+    OPTION(RECOMPILE);
+
     IF @debug = 1
     BEGIN
         SELECT
             table_name = '#partition_stats',
             *
         FROM #partition_stats AS ps
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name = '#partition_rollup',
+            pr.*
+        FROM #partition_rollup AS pr
         OPTION(RECOMPILE);
 
         RAISERROR('Performing #index_analysis insert', 0, 0) WITH NOWAIT;
@@ -22423,6 +25186,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 THEN N' WHERE ' + id1.filter_definition
                 ELSE N''
             END +
+            /* The index's own options: compression, fill factor, pad_index */
+            CASE
+                WHEN psfg.index_options > N''
+                THEN N' WITH (' +
+                     psfg.index_options +
+                     N')'
+                ELSE N''
+            END +
             /* Place the index back on its own filegroup or partition scheme */
             CASE
                 WHEN psfg.partition_function_name IS NOT NULL
@@ -22445,13 +25216,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.index_hash,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
         FROM #partition_stats AS ps
         GROUP BY
             ps.index_hash,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
     ) AS psfg
       ON psfg.index_hash = id1.index_hash
     WHERE id1.is_eligible_for_dedupe = 1
@@ -22468,7 +25241,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         id1.is_unique_constraint,
         psfg.built_on,
         psfg.partition_function_name,
-        psfg.partition_columns
+        psfg.partition_columns,
+        psfg.index_options
     OPTION(RECOMPILE);
 
     SET @rc = ROWCOUNT_BIG();
@@ -22750,6 +25524,72 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END;
     END;
 
+    /*
+    Keep two kinds of index out of the dedupe and merge rules, with the same
+    flag the floors above use, and for the same reasons: Rule 1 has already
+    run, and compression analysis does not look at it.
+
+      - An index on a graph pseudo-column ($node_id, $from_id, $to_id and so
+        on). Those columns reach #index_details under internal names, so a
+        MERGE script written from them fails with Msg 13908 while the paired
+        DISABLE of the narrower index still runs, and the index that carried
+        the INCLUDE is gone with no replacement. sys.columns.graph_type only
+        exists on SQL Server 2017 and later, so the test is added to the
+        statement only where it exists.
+      - The KEY INDEX of a full-text index. A duplicate unique index can pair
+        with it, and nothing stops ALTER INDEX ... DISABLE on it the way
+        DROP is refused (Msg 7613), which would break the full-text index.
+    */
+    SELECT
+        @sql = N'
+    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+    UPDATE
+        ia
+    SET
+        ia.meets_usage_floor = 0
+    FROM #index_analysis AS ia
+    WHERE ia.database_id = @current_database_id
+    AND
+    (
+        EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@current_database_name) + N'.sys.fulltext_indexes AS fi
+            WHERE fi.object_id = ia.object_id
+            AND   fi.unique_index_id = ia.index_id
+        )' +
+        CASE
+            WHEN @supports_graph_tables = 1
+            THEN N'
+        OR EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@current_database_name) + N'.sys.index_columns AS ic
+            JOIN ' + QUOTENAME(@current_database_name) + N'.sys.columns AS c
+              ON  c.object_id = ic.object_id
+              AND c.column_id = ic.column_id
+            WHERE ic.object_id = ia.object_id
+            AND   ic.index_id = ia.index_id
+            AND   c.graph_type IS NOT NULL
+        )'
+            ELSE N''
+        END + N'
+    )
+    OPTION(RECOMPILE);';
+
+    IF @debug = 1
+    BEGIN
+        PRINT SUBSTRING(@sql, 1, 4000);
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@current_database_id integer',
+        @current_database_id;
+
     /* Rule 2: Exact duplicates - matching key columns and includes */
     UPDATE
         ia1
@@ -22852,8 +25692,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             FROM #index_analysis AS ia2_inner
             WHERE ia2_inner.scope_hash = ia1.scope_hash
             AND   ia2_inner.index_name <> ia1.index_name
-            AND   ia2_inner.key_columns LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'
-            AND   ISNULL(ia2_inner.filter_definition, N'') = ISNULL(ia1.filter_definition, N'')
+            AND   ia2_inner.key_columns COLLATE Latin1_General_BIN2 LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'
+            AND   ISNULL(ia2_inner.filter_definition, N'') COLLATE Latin1_General_BIN2 = ISNULL(ia1.filter_definition, N'')
             AND   NOT (ia1.is_unique = 1 AND ia2_inner.is_unique = 0)
             AND   ia2_inner.consolidation_rule IS NULL
             /* Same usage floor as the outer join below: an index that missed
@@ -22897,8 +25737,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     JOIN #index_analysis AS ia2
       ON  ia1.scope_hash = ia2.scope_hash  /* Same database and object */
       AND ia1.index_name <> ia2.index_name
-      AND ia2.key_columns LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'  /* ia2 has wider key that starts with ia1's key */
-      AND ISNULL(ia1.filter_definition, '') = ISNULL(ia2.filter_definition, '')  /* Matching filters */
+      AND ia2.key_columns COLLATE Latin1_General_BIN2 LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'  /* ia2 has wider key that starts with ia1's key */
+      AND ISNULL(ia1.filter_definition, '') COLLATE Latin1_General_BIN2 = ISNULL(ia2.filter_definition, '')  /* Matching filters */
       /* Never disable a unique narrower index via supersession.
          A unique index on (A) enforces "A is unique" — a wider index on
          (A, B) only enforces "(A, B) is unique", which is a weaker guarantee.
@@ -23243,7 +26083,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_details AS idk
                         WHERE idk.index_hash = superset.index_hash
                         AND   idk.is_included_column = 0
-                        AND   idk.column_name = idc.column_name
+                        AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
                     )
                     GROUP BY
                         idc.column_name
@@ -23417,7 +26257,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                replacement that cannot actually back the same FK references.
             */
             SELECT
-                id2_inner.column_name
+                id2_inner.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id2_inner
             WHERE id2_inner.index_hash = id2.index_hash
             AND   id2_inner.is_included_column = 0
@@ -23425,7 +26265,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             EXCEPT
 
             SELECT
-                id1_inner.column_name
+                id1_inner.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id1_inner
             WHERE id1_inner.index_hash = ia1.index_hash
             AND   id1_inner.is_included_column = 0
@@ -23433,7 +26273,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND NOT EXISTS
         (
             SELECT
-                id1_inner.column_name
+                id1_inner.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id1_inner
             WHERE id1_inner.index_hash = ia1.index_hash
             AND   id1_inner.is_included_column = 0
@@ -23441,7 +26281,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             EXCEPT
 
             SELECT
-                id2_inner.column_name
+                id2_inner.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id2_inner
             WHERE id2_inner.index_hash = id2.index_hash
             AND   id2_inner.is_included_column = 0
@@ -23474,7 +26314,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     JOIN #index_analysis AS ia_nc /* Join to find nonclustered index */
       ON  ia_nc.scope_hash = ia_uc.scope_hash  /* Same database and object */
       AND ia_nc.index_name <> ia_uc.index_name /* Different index */
-      AND ia_uc.key_columns = ia_nc.key_columns  /* Verify key columns EXACT match */
+      AND ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia_nc.key_columns  /* Verify key columns EXACT match */
       /* A filtered index only enforces uniqueness inside its predicate;
          it can never replace a full-table unique constraint. */
       AND ia_nc.filter_definition IS NULL
@@ -23531,6 +26371,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia_nc.action = N'MAKE UNIQUE', /* Mark nonclustered index to be made unique */
         /* CRITICAL: Set target_index_name to NULL to ensure it gets a MERGE script */
         ia_nc.target_index_name = NULL
+    OUTPUT
+        deleted.database_id,
+        deleted.object_id,
+        deleted.action,
+        deleted.consolidation_rule,
+        deleted.target_index_name
+    INTO #promoted_losers
+        (
+            database_id,
+            object_id,
+            previous_action,
+            previous_rule,
+            previous_target
+        )
     FROM #index_analysis AS ia_nc /* Nonclustered index */
     JOIN #index_details AS id_nc /* Join to get nonclustered index details */
       ON  id_nc.index_hash = ia_nc.index_hash
@@ -23569,7 +26423,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
            leave a MAKE UNIQUE with no constraint to replace. */
         AND   ia_uc.meets_usage_floor = 1
         /* Check that both indexes have EXACTLY the same key columns */
-        AND   ia_uc.key_columns = ia_nc.key_columns
+        AND   ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia_nc.key_columns
     )
     AND   ia_nc.database_id = @current_database_id
     OPTION(RECOMPILE);
@@ -23591,7 +26445,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             1/0
         FROM #index_analysis AS ia_uc
         WHERE ia_uc.scope_hash = ia.scope_hash
-        AND   ia_uc.key_columns = ia.key_columns
+        AND   ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia.key_columns
         AND   ia_uc.action = N'DISABLE'
         AND   ia_uc.target_index_name = ia.index_name
     )
@@ -23645,8 +26499,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     JOIN #index_analysis AS ia_keeper
       ON  ia_keeper.scope_hash = ia_loser.scope_hash
       AND ia_keeper.index_name <> ia_loser.index_name
-      AND ia_keeper.key_columns = ia_loser.key_columns
-      AND ISNULL(ia_keeper.filter_definition, N'') = ISNULL(ia_loser.filter_definition, N'')
+      AND ia_keeper.key_columns COLLATE Latin1_General_BIN2 = ia_loser.key_columns
+      AND ISNULL(ia_keeper.filter_definition, N'') COLLATE Latin1_General_BIN2 = ISNULL(ia_loser.filter_definition, N'')
     WHERE ia_loser.action = N'KEEP'
     AND   ia_loser.consolidation_rule = N'Unique Constraint Replacement'
     AND   ia_keeper.action = N'KEEP'
@@ -23693,8 +26547,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM #index_analysis AS ia_better
         WHERE ia_better.scope_hash = ia_keeper.scope_hash
         AND   ia_better.index_name <> ia_keeper.index_name
-        AND   ia_better.key_columns = ia_keeper.key_columns
-        AND   ISNULL(ia_better.filter_definition, N'') = ISNULL(ia_keeper.filter_definition, N'')
+        AND   ia_better.key_columns COLLATE Latin1_General_BIN2 = ia_keeper.key_columns
+        AND   ISNULL(ia_better.filter_definition, N'') COLLATE Latin1_General_BIN2 = ISNULL(ia_keeper.filter_definition, N'')
         AND   ia_better.action = N'KEEP'
         AND   ia_better.consolidation_rule = N'Unique Constraint Replacement'
         AND EXISTS
@@ -23745,7 +26599,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     SET
         ia_dup.consolidation_rule = N'Key Duplicate',
         ia_dup.action = N'DISABLE',
-        ia_dup.target_index_name = ia_winner.index_name
+        ia_dup.target_index_name = ia_winner.index_name,
+        /* A loser claims to supersede nothing. Rule 5 wrote a "Supersedes" note on both sides of the pair, and Rule 7.5 reset this row without clearing it */
+        ia_dup.superseded_by = NULL
     FROM #index_analysis AS ia_dup
     JOIN #index_analysis AS ia_winner
       ON  ia_winner.scope_hash = ia_dup.scope_hash
@@ -23868,7 +26724,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_details AS idk
                         WHERE idk.index_hash = ia_winner.index_hash
                         AND   idk.is_included_column = 0
-                        AND   idk.column_name = idc.column_name
+                        AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
                     )
                     GROUP BY
                         idc.column_name
@@ -23883,56 +26739,84 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 2,
                 ''
             ),
+        /*
+        Rebuild the winner's note from the rows that point at it, the way the
+        unwind after the foreign key guard does, rather than appending to the
+        note an earlier rule left. Appending produced two defects: the
+        duplicates were listed without the word "Supersedes", and a duplicate
+        an earlier rule had already named (Rule 5 writes a note on both sides
+        of a key duplicate pair) was named twice.
+        */
         ia_winner.superseded_by =
-            CASE
-                WHEN ia_winner.superseded_by IS NULL
-                THEN N'Supersedes ' +
-                     STUFF
-                     (
-                         (
-                             SELECT
-                                 N', ' + ia_loser.index_name
-                             FROM #index_analysis AS ia_loser
-                             WHERE ia_loser.scope_hash = ia_winner.scope_hash
-                             AND   ia_loser.key_filter_hash = ia_winner.key_filter_hash
-                             AND   ia_loser.action = N'DISABLE'
-                             AND   ia_loser.consolidation_rule = N'Key Duplicate'
-                             AND   ia_loser.target_index_name = ia_winner.index_name
-                             /* TYPE plus .value() so an index named [a&b] isn't reported as [a&amp;b] */
-                             FOR
-                                 XML
-                                 PATH(''),
-                                 TYPE
-                         ).value('text()[1]', 'nvarchar(max)'),
-                         1,
-                         2,
-                         ''
-                     )
-                ELSE ia_winner.superseded_by +
-                     N', ' +
-                     STUFF
-                     (
-                         (
-                             SELECT
-                                 N', ' + ia_loser.index_name
-                             FROM #index_analysis AS ia_loser
-                             WHERE ia_loser.scope_hash = ia_winner.scope_hash
-                             AND   ia_loser.key_filter_hash = ia_winner.key_filter_hash
-                             AND   ia_loser.action = N'DISABLE'
-                             AND   ia_loser.consolidation_rule = N'Key Duplicate'
-                             AND   ia_loser.target_index_name = ia_winner.index_name
-                             /* TYPE plus .value() so an index named [a&b] isn't reported as [a&amp;b] */
-                             FOR
-                                 XML
-                                 PATH(''),
-                                 TYPE
-                         ).value('text()[1]', 'nvarchar(max)'),
-                         1,
-                         2,
-                         ''
-                     )
-            END
+            NULLIF
+            (
+                ISNULL(sp.constraint_part, N'') +
+                CASE
+                    WHEN sp.constraint_part IS NOT NULL
+                    AND  sp.loser_part IS NOT NULL
+                    THEN N', '
+                    ELSE N''
+                END +
+                ISNULL(N'Supersedes ' + sp.loser_part, N''),
+                N''
+            )
     FROM #index_analysis AS ia_winner
+    CROSS APPLY
+    (
+        SELECT
+            loser_part =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' +
+                            ia_loser.index_name
+                        FROM #index_analysis AS ia_loser
+                        WHERE ia_loser.scope_hash = ia_winner.scope_hash
+                        AND   ia_loser.action = N'DISABLE'
+                        AND   ia_loser.target_index_name = ia_winner.index_name
+                        AND   ia_loser.consolidation_rule IN
+                              (
+                                  N'Key Subset',
+                                  N'Key Duplicate'
+                              )
+                        ORDER BY
+                            ia_loser.index_name
+                        /* TYPE plus .value() so an index named [a&b] isn't reported as [a&amp;b] */
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('text()[1]', 'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                ),
+            constraint_part =
+                N'Will replace constraint ' +
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' +
+                            ia_uc.index_name
+                        FROM #index_analysis AS ia_uc
+                        WHERE ia_uc.scope_hash = ia_winner.scope_hash
+                        AND   ia_uc.action = N'DISABLE'
+                        AND   ia_uc.consolidation_rule = N'Unique Constraint Replacement'
+                        AND   ia_uc.target_index_name = ia_winner.index_name
+                        ORDER BY
+                            ia_uc.index_name
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('text()[1]', 'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+    ) AS sp
     WHERE ia_winner.action = N'MAKE UNIQUE'
     AND   ia_winner.consolidation_rule = N'Unique Constraint Replacement'
     AND EXISTS
@@ -24003,7 +26887,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         (
             /* Every key column of the first index is a key column of the second */
             SELECT
-                id1.column_name
+                id1.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id1
             WHERE id1.index_hash = ia1.index_hash
             AND   id1.is_included_column = 0
@@ -24012,7 +26896,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             EXCEPT
 
             SELECT
-                id2.column_name
+                id2.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id2
             WHERE id2.index_hash = ia2.index_hash
             AND   id2.is_included_column = 0
@@ -24022,7 +26906,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         (
             /* And every key column of the second index is a key column of the first */
             SELECT
-                id2.column_name
+                id2.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id2
             WHERE id2.index_hash = ia2.index_hash
             AND   id2.is_included_column = 0
@@ -24031,7 +26915,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             EXCEPT
 
             SELECT
-                id1.column_name
+                id1.column_name COLLATE Latin1_General_BIN2
             FROM #index_details AS id1
             WHERE id1.index_hash = ia1.index_hash
             AND   id1.is_included_column = 0
@@ -24046,7 +26930,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             FROM #index_details AS id1
             JOIN #index_details AS id2
               ON  id2.scope_hash = id1.scope_hash
-              AND id2.column_name = id1.column_name
+              AND id2.column_name COLLATE Latin1_General_BIN2 = id1.column_name
               AND id2.key_ordinal <> id1.key_ordinal
               AND id1.key_ordinal > 1  /* After the first column */
               AND id2.key_ordinal > 1  /* After the first column */
@@ -24888,6 +27772,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     the same losers. A MERGE INCLUDES winner left with no loser goes back to KEEP.
     A MAKE UNIQUE winner is not reverted: it still replaces its constraint.
 
+    The same unwind covers the winner of an index Rule 7.5 promoted to MAKE
+    UNIQUE. That index was a Key Subset or Key Duplicate loser until Rule 7.5
+    rewrote its action and cleared its target, so the winner's include list and
+    "Supersedes <index>" text still count it as a loser, and the winner would be
+    rebuilt to take the includes of an index that is staying. The row Rule 7.5
+    left in #promoted_losers names the winner, since the loser's own target is
+    gone.
+
     Both strings come from #index_details and #index_analysis rows rather than
     from editing the old text, so a name that contains another index's name, or a
     comma, cannot be cut in the wrong place.
@@ -24933,7 +27825,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_details AS idk
                         WHERE idk.index_hash = ia.index_hash
                         AND   idk.is_included_column = 0
-                        AND   idk.column_name = idc.column_name
+                        AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
                     )
                     GROUP BY
                         idc.column_name
@@ -25026,20 +27918,38 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     ) AS sp
     WHERE ia.action IN (N'MERGE INCLUDES', N'MAKE UNIQUE')
     AND   ia.database_id = @current_database_id
-    AND   EXISTS
+    AND
     (
-        SELECT
-            1/0
-        FROM #index_analysis AS ia_kept
-        JOIN #foreign_key_kept AS fkk
-          ON fkk.index_hash = ia_kept.index_hash
-        WHERE ia_kept.scope_hash = ia.scope_hash
-        AND   ia_kept.target_index_name = ia.index_name
-        AND   ia_kept.consolidation_rule IN
-              (
-                  N'Key Subset',
-                  N'Key Duplicate'
-              )
+        EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_analysis AS ia_kept
+            JOIN #foreign_key_kept AS fkk
+              ON fkk.index_hash = ia_kept.index_hash
+            WHERE ia_kept.scope_hash = ia.scope_hash
+            AND   ia_kept.target_index_name = ia.index_name
+            AND   ia_kept.consolidation_rule IN
+                  (
+                      N'Key Subset',
+                      N'Key Duplicate'
+                  )
+        )
+        OR EXISTS
+        (
+            SELECT
+                1/0
+            FROM #promoted_losers AS pl
+            WHERE pl.database_id = ia.database_id
+            AND   pl.object_id = ia.object_id
+            AND   pl.previous_target = ia.index_name
+            AND   pl.previous_action = N'DISABLE'
+            AND   pl.previous_rule IN
+                  (
+                      N'Key Subset',
+                      N'Key Duplicate'
+                  )
+        )
     )
     OPTION(RECOMPILE);
 
@@ -25351,11 +28261,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia.superseded_by,
         /* Original index definition for validation */
         ia.original_index_definition,
-        NULL,
-        NULL,
-        NULL,
-        NULL
+        ps_roll.total_space_gb,
+        ps_roll.total_rows,
+        index_reads =
+            (id.user_seeks + id.user_scans + id.user_lookups),
+        id.user_updates
     FROM #index_analysis AS ia
+    LEFT JOIN #partition_rollup AS ps_roll
+      ON ps_roll.index_hash = ia.index_hash
+    LEFT JOIN #index_details AS id
+      ON  id.index_hash = ia.index_hash
+      AND id.is_included_column = 0 /* Get only one row per index */
+      AND id.key_ordinal > 0
     LEFT JOIN
     (
         /* Get the partition info for each index */
@@ -25681,8 +28598,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
-      ON ia.index_hash = ps.index_hash
+    LEFT JOIN #partition_rollup AS ps
+      ON ps.index_hash = ia.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
       AND id.is_included_column = 0 /* Get only one row per index */
@@ -25864,6 +28781,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     ) +
                     N')' +
                     CASE
+                        WHEN psfg.index_options > N''
+                        THEN N' WITH (' +
+                             psfg.index_options +
+                             N')'
+                        ELSE N''
+                    END +
+                    CASE
                         WHEN psfg.partition_function_name IS NOT NULL
                         THEN N' ON ' +
                              QUOTENAME(psfg.built_on) +
@@ -25931,6 +28855,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ) +
                 N')' +
                 CASE
+                    WHEN psfg.index_options > N''
+                    THEN N' WITH (' +
+                         psfg.index_options +
+                         N')'
+                    ELSE N''
+                END +
+                CASE
                     WHEN psfg.partition_function_name IS NOT NULL
                     THEN N' ON ' +
                          QUOTENAME(psfg.built_on) +
@@ -25964,7 +28895,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.index_id,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
         FROM #partition_stats AS ps
         GROUP BY
             ps.database_id,
@@ -25972,7 +28904,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.index_id,
             ps.built_on,
             ps.partition_function_name,
-            ps.partition_columns
+            ps.partition_columns,
+            ps.index_options
     ) AS psfg
       ON  psfg.database_id = fo.database_id
       AND psfg.object_id = fo.object_id
@@ -26133,8 +29066,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ps.partition_columns
     ) AS ps
       ON ia.index_hash = ps.index_hash
-    LEFT JOIN #partition_stats AS ps_full
-      ON ia.index_hash = ps_full.index_hash
+    LEFT JOIN #partition_rollup AS ps_full
+      ON ps_full.index_hash = ia.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
       AND id.is_included_column = 0 /* Get only one row per index */
@@ -26215,8 +29148,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       ON  id2.index_hash = ia_uc.index_hash
       AND id2.is_included_column = 0 /* Get only one row per index */
       AND id2.key_ordinal > 0
-    LEFT JOIN #partition_stats AS ps
-      ON ia_uc.index_hash = ps.index_hash
+    LEFT JOIN #partition_rollup AS ps
+      ON ps.index_hash = ia_uc.index_hash
     WHERE
         /* Only constraints that are marked for disabling */
         ia_uc.action = N'DISABLE'
@@ -26398,10 +29331,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #compression_eligibility AS ce
-    LEFT JOIN #partition_stats AS ps
-      ON  ce.database_id = ps.database_id
-      AND ce.object_id = ps.object_id
-      AND ce.index_id = ps.index_id
+    LEFT JOIN #partition_rollup AS ps
+      ON  ps.database_id = ce.database_id
+      AND ps.object_id = ce.object_id
+      AND ps.index_id = ce.index_id
     LEFT JOIN #index_details AS id
       ON  id.database_id = ce.database_id
       AND id.object_id = ce.object_id
@@ -26466,8 +29399,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
-      ON ia.index_hash = ps.index_hash
+    LEFT JOIN #partition_rollup AS ps
+      ON ps.index_hash = ia.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
       AND id.is_included_column = 0 /* Get only one row per index */
@@ -26550,8 +29483,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
-      ON ia.index_hash = ps.index_hash
+    LEFT JOIN #partition_rollup AS ps
+      ON ps.index_hash = ia.index_hash
     LEFT JOIN #index_details AS id
       ON  id.index_hash = ia.index_hash
       AND id.is_included_column = 0 /* Get only one row per index */
@@ -26668,8 +29601,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ELSE NULL
             END
     FROM #index_analysis AS ia
-    LEFT JOIN #partition_stats AS ps
-      ON ia.index_hash = ps.index_hash
+    LEFT JOIN #partition_rollup AS ps
+      ON ps.index_hash = ia.index_hash
     LEFT JOIN
     (
         /* Get the partition info for each index */
@@ -27133,16 +30066,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             leaf_update_count = ISNULL(os.leaf_update_count, 0),
             leaf_delete_count = ISNULL(os.leaf_delete_count, 0)
         FROM #index_analysis AS ia
-        LEFT JOIN
-        (
-            /* Roll partition rows up to one size per index */
-            SELECT
-                ps.index_hash,
-                total_space_gb = SUM(ps.total_space_gb)
-            FROM #partition_stats AS ps
-            GROUP BY
-                ps.index_hash
-        ) AS pps
+        LEFT JOIN #partition_rollup AS pps
           ON pps.index_hash = ia.index_hash
         LEFT JOIN #compression_eligibility AS ce
           ON ce.index_hash = ia.index_hash
@@ -28483,7 +31407,7 @@ GO
 ██║  ██║╚██████╔╝██║ ╚████║   ██║   ███████╗██║  ██║
 ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═══╝   ╚═╝   ╚══════╝╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -28532,8 +31456,8 @@ SET DATEFORMAT MDY;
 
 BEGIN
     SELECT
-        @version = '3.12',
-        @version_date = '20261201';
+        @version = '4.0',
+        @version_date = '20270101';
 
     IF @help = 1
     BEGIN
@@ -28612,7 +31536,7 @@ BEGIN
         RAISERROR('
     MIT License
 
-    Copyright 2026 Darling Data, LLC
+    Copyright 2027 Darling Data, LLC
 
     https://www.erikdarling.com/
 
@@ -29013,8 +31937,13 @@ BEGIN
         Comparing it exactly prunes archives that really do reach into
         the window. Since enum <= true_end < enum + 60s, one minute is
         exactly enough.
+
+        The search below starts at midnight @days_back days ago, so compare
+        against that date, not against now minus the days: an archive that
+        rolled between midnight and the current time of day still holds
+        entries inside the search window.
         */
-        WHERE DATEADD(MINUTE, 1, e.log_date) < DATEADD(DAY, @days_back, SYSDATETIME())
+        WHERE DATEADD(MINUTE, 1, e.log_date) < CONVERT(date, DATEADD(DAY, @days_back, SYSDATETIME()))
         AND   e.archive > 0
         OPTION(RECOMPILE);
     END;
@@ -29528,7 +32457,7 @@ GO
 ╚██████╗██║  ██║███████╗╚██████╗██║  ██╗
  ╚═════╝╚═╝  ╚═╝╚══════╝ ╚═════╝╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -29587,8 +32516,8 @@ BEGIN
         Set version information
         */
     SELECT
-        @version = N'2.12',
-        @version_date = N'20261201';
+        @version = N'3.0',
+        @version_date = N'20270101';
 
     /*
     Help section, for help.
@@ -29695,7 +32624,7 @@ BEGIN
         RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -31293,12 +34222,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                           t.EventClass = 116
                       AND
                       (
-                             t.TextData LIKE N'%FREEPROCCACHE%'
-                          OR t.TextData LIKE N'%FREESYSTEMCACHE%'
-                          OR t.TextData LIKE N'%DROPCLEANBUFFERS%'
-                          OR t.TextData LIKE N'%SHRINKDATABASE%'
-                          OR t.TextData LIKE N'%SHRINKFILE%'
-                          OR t.TextData LIKE N'%WRITEPAGE%'
+                             t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
+                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
                       )
                     )
                     /* Server memory change events */
@@ -31485,15 +34414,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         A quoted argument names a resource pool and flushes
                         that pool's whole cache, so it stays with the rest.
                         */
-                        WHEN te.text_data LIKE N'%FREEPROCCACHE%(%0x%'
-                        OR   te.text_data LIKE N'%FREEPROCCACHE%(%@%'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%(%0x%'
+                        OR   te.text_data COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%(%@%'
                         THEN N'DBCC FREEPROCCACHE (plan handle)'
-                        WHEN te.text_data LIKE N'%FREEPROCCACHE%' THEN N'DBCC FREEPROCCACHE'
-                        WHEN te.text_data LIKE N'%FREESYSTEMCACHE%' THEN N'DBCC FREESYSTEMCACHE'
-                        WHEN te.text_data LIKE N'%DROPCLEANBUFFERS%' THEN N'DBCC DROPCLEANBUFFERS'
-                        WHEN te.text_data LIKE N'%SHRINKDATABASE%' THEN N'DBCC SHRINKDATABASE'
-                        WHEN te.text_data LIKE N'%SHRINKFILE%' THEN N'DBCC SHRINKFILE'
-                        WHEN te.text_data LIKE N'%WRITEPAGE%' THEN N'DBCC WRITEPAGE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%' THEN N'DBCC FREEPROCCACHE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%' THEN N'DBCC FREESYSTEMCACHE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%' THEN N'DBCC DROPCLEANBUFFERS'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%' THEN N'DBCC SHRINKDATABASE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%' THEN N'DBCC SHRINKFILE'
+                        WHEN te.text_data COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%' THEN N'DBCC WRITEPAGE'
                         ELSE LEFT(te.text_data, 40) /* Take first 40 chars for other commands just in case*/
                     END
             ) AS dbcc_cmd
@@ -31560,6 +34489,42 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             AND   te.duration_ms > @slow_autogrow_ms /* Only slow auto-grows */
             HAVING
                 COUNT_BIG(*) > 0;
+        END;
+        /*
+        The default trace is off: sys.traces has no default row, so there is
+        no path to read. Say so, rather than letting the trace-based checks
+        go missing without a word. The permissions case above already wrote
+        a 5000 row, so it is left alone here.
+        */
+        ELSE IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #results AS r
+            WHERE r.check_id = 5000
+        )
+        BEGIN
+            INSERT INTO
+                #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                details,
+                url
+            )
+            VALUES
+            (
+                5004,
+                50, /* Informational: skipped check, not a problem */
+                N'Default Trace',
+                N'Default Trace Disabled',
+                N'The default trace is disabled on this server, so the auto-grow, ' +
+                N'auto-shrink, and DBCC findings (5001 through 5003) were not checked. ' +
+                N'Enable it with sp_configure ''default trace enabled'', 1 to include them.',
+                N'https://erikdarling.com/sp_perfcheck/'
+            );
         END;
     END;
 
@@ -33106,7 +36071,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     CASE
                         WHEN tf.type_desc = N'ROWS'
-                        THEN tf.size_mb / 1024
+                        THEN tf.size_mb
                         ELSE NULL
                     END
                 ),
@@ -33115,7 +36080,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     CASE
                         WHEN tf.type_desc = N'ROWS'
-                        THEN tf.size_mb / 1024
+                        THEN tf.size_mb
                         ELSE NULL
                     END
                 ),
@@ -33265,9 +36230,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 CONVERT(nvarchar(10), CONVERT(integer, @size_difference_pct)) +
                 N'%. Smallest: ' +
                 CONVERT(nvarchar(10), CONVERT(integer, @min_data_file_size)) +
-                N' GB, Largest: ' +
+                N' MB, Largest: ' +
                 CONVERT(nvarchar(10), CONVERT(integer, @max_data_file_size)) +
-                N' GB. For best performance, TempDB data files should be the same size.',
+                N' MB. For best performance, TempDB data files should be the same size.',
                 N'https://erikdarling.com/sp_perfcheck/#TempDB'
             );
         END;
@@ -33348,7 +36313,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N'Server has spent ' +
                 CONVERT(nvarchar(20), CONVERT(decimal(10,2), @pagelatch_wait_hours)) +
                 N' hours (' +
-                CONVERT(nvarchar(10), CONVERT(decimal(5,2), @pagelatch_ratio_to_uptime)) +
+                CONVERT(nvarchar(10), CONVERT(decimal(38, 2), @pagelatch_ratio_to_uptime)) +
                 N'% of uptime) waiting on page latches. TempDB has ' +
                 CONVERT(nvarchar(10), @tempdb_data_file_count) +
                 N' data files. Consider adding files up to ' +
@@ -33922,6 +36887,91 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             AND   d.state = 0; /* Only online databases */
         END;
 
+        /*
+        Databases that are not ONLINE (offline, restoring, recovery pending,
+        and so on) are left out of the list above, so none of their checks
+        run. Say so, with the state, instead of dropping them silently.
+
+        A RESTORING database that is a log shipping secondary, a mirroring
+        partner, or an availability group member is restoring on purpose,
+        so it gets no row. A RESTORING database that is none of those
+        (someone forgot WITH RECOVERY) still does. The whole exclusion is
+        built as dynamic SQL and left out on Azure SQL DB. The msdb read is
+        also left out on Managed Instance, which does not do log shipping,
+        and when the caller cannot read that table: only sysadmin can by
+        default, and a denied read would fail the whole run.
+        */
+        IF @filter_database_id IS NULL
+        BEGIN
+            SET @sql = N'
+            INSERT INTO
+                #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                database_name,
+                details
+            )
+            SELECT
+                check_id = 9994,
+                priority = 50, /* Informational: database skipped */
+                category = N''Errors'',
+                finding = N''Database Not Checked'',
+                database_name = d.name,
+                details =
+                    N''The database is '' +
+                    d.state_desc +
+                    N'', not ONLINE, so none of its checks ran.''
+            FROM sys.databases AS d
+            WHERE d.database_id > 4 /* Skip system databases */
+            AND   d.state <> 0 /* Not online */' +
+                CASE
+                    WHEN @azure_sql_db = 0
+                    THEN N'
+            AND   NOT
+            (
+                d.state = 1 /* RESTORING */
+                AND
+                (
+                    d.replica_id IS NOT NULL
+                    OR EXISTS
+                       (
+                           SELECT
+                               1/0
+                           FROM sys.database_mirroring AS dm
+                           WHERE dm.database_id = d.database_id
+                           AND   dm.mirroring_guid IS NOT NULL
+                       )' +
+                CASE
+                    WHEN  @azure_sql_db = 0
+                    AND   @azure_managed_instance = 0
+                    AND   HAS_PERMS_BY_NAME(N'msdb.dbo.log_shipping_secondary_databases', N'OBJECT', N'SELECT') = 1
+                    THEN N'
+                    OR EXISTS
+                       (
+                           SELECT
+                               1/0
+                           FROM msdb.dbo.log_shipping_secondary_databases AS lss
+                           WHERE lss.secondary_database = d.name
+                       )'
+                    ELSE N''
+                END + N'
+                )
+            )'
+                    ELSE N''
+                END + N';';
+
+            IF @debug = 1
+            BEGIN
+                PRINT @sql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @sql;
+        END;
+
         /* Check each database for accessibility using three-part naming */
         DECLARE
             @db_cursor CURSOR;
@@ -34037,13 +37087,35 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     #database_list.can_access = 0
                 WHERE #database_list.database_id = @current_database_id;
 
+                /* Say so in the results: a database that cannot be opened gets none of the checks */
+                INSERT INTO
+                    #results
+                (
+                    check_id,
+                    priority,
+                    category,
+                    finding,
+                    database_name,
+                    details
+                )
+                VALUES
+                (
+                    9994,
+                    50, /* Informational: database skipped */
+                    N'Errors',
+                    N'Database Not Checked',
+                    @current_database_name,
+                    N'The database could not be opened, so none of its checks ran: ' +
+                    ERROR_MESSAGE()
+                );
+
                 IF @debug = 1
                 BEGIN
                     SET @message =
                         N'Cannot access database: ' +
                         @current_database_name;
 
-                    RAISERROR(@message, 0, 1) WITH NOWAIT;
+                    RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
                 END;
             END CATCH;
 
@@ -34092,7 +37164,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         IF @debug = 1
         BEGIN
             SET @message = N'Processing database: ' + @current_database_name;
-            RAISERROR(@message, 0, 1) WITH NOWAIT;
+            RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
         END;
 
         /*
@@ -34620,6 +37692,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 AND   dsc.is_value_default = 0;
         END TRY
         BEGIN CATCH
+            /* Keep the failure in the results so the skipped check is not read as clean */
+            INSERT INTO
+                #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                database_name,
+                details
+            )
+            VALUES
+            (
+                9993,
+                50, /* Informational: collection error */
+                N'Errors',
+                N'Database Check Failed',
+                @current_database_name,
+                N'The database configuration check could not run: ' +
+                ERROR_MESSAGE()
+            );
+
             IF @debug = 1
             BEGIN
                 SET @message =
@@ -34628,7 +37722,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N': ' +
                     ERROR_MESSAGE();
 
-                RAISERROR(@message, 0, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
             END;
         END CATCH;
 
@@ -34941,6 +38035,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 @current_database_name;
         END TRY
         BEGIN CATCH
+            /* Keep the failure in the results so the skipped check is not read as clean */
+            INSERT INTO
+                #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                database_name,
+                details
+            )
+            VALUES
+            (
+                9993,
+                50, /* Informational: collection error */
+                N'Errors',
+                N'Database Check Failed',
+                @current_database_name,
+                N'The database file growth settings check could not run: ' +
+                ERROR_MESSAGE()
+            );
+
             IF @debug = 1
             BEGIN
                 SET @message =
@@ -34949,7 +38065,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N': ' +
                     ERROR_MESSAGE();
 
-                RAISERROR(@message, 0, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
             END;
         END CATCH;
 
@@ -35050,7 +38166,7 @@ GO
 ██████╔╝███████╗   ██║   ███████╗╚██████╗   ██║   ╚██████╔╝██║  ██║
 ╚═════╝ ╚══════╝   ╚═╝   ╚══════╝ ╚═════╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -35103,8 +38219,8 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET LANGUAGE us_english;
 
 SELECT
-    @version = '6.12',
-    @version_date = '20261201';
+    @version = '7.0',
+    @version_date = '20270101';
 
 
 IF @help = 1
@@ -35168,7 +38284,7 @@ BEGIN
                 WHEN N'@log_database_name' THEN N'any valid database name'
                 WHEN N'@log_schema_name' THEN N'any valid schema name'
                 WHEN N'@log_table_name_prefix' THEN N'any valid identifier, 112 characters or fewer'
-                WHEN N'@log_retention_days' THEN N'a positive integer, or 0 to keep logs indefinitely'
+                WHEN N'@log_retention_days' THEN N'a positive integer, or 0 to keep logs indefinitely; a negative number counts as its positive value'
                 WHEN N'@help' THEN N'0 or 1'
                 WHEN N'@troubleshoot_blocking' THEN N'0 or 1'
                 WHEN N'@debug' THEN N'0 or 1'
@@ -35221,7 +38337,7 @@ BEGIN
     RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -35262,6 +38378,13 @@ END;
         @skip_perfmon = ISNULL(@skip_perfmon, 0),
         @sample_seconds = ISNULL(@sample_seconds, 0),
         @log_to_table = ISNULL(@log_to_table, 0),
+        /* A negative retention is read as its absolute value, so the cleanup still runs */
+        @log_retention_days =
+            CASE
+                WHEN @log_retention_days < 0
+                THEN ABS(@log_retention_days)
+                ELSE @log_retention_days
+            END,
         @troubleshoot_blocking = ISNULL(@troubleshoot_blocking, 0),
         @help = ISNULL(@help, 0),
         @debug = ISNULL(@debug, 0);
@@ -35703,6 +38826,56 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @log_table_name_prefix,
             @debug;
 
+        /*
+        Upgrade path: _Waits tables created before the server_hours_uptime and
+        server_hours_cpu_time columns (they were hours_uptime and hours_cpu_time)
+        need the new columns added, or the insert below fails
+        */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Waits''
+                AND   s.name = @schema_name
+                AND   c.name = N''server_hours_uptime''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_waits + N' ADD server_hours_uptime integer NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added server_hours_uptime column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_waits, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Waits''
+                AND   s.name = @schema_name
+                AND   c.name = N''server_hours_cpu_time''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_waits + N' ADD server_hours_cpu_time decimal(38,2) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added server_hours_cpu_time column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_waits, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
         SET @create_sql = N'
             IF NOT EXISTS
             (
@@ -35742,6 +38915,108 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 );
                 IF @debug = 1 BEGIN RAISERROR(''Created table %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /*
+        Upgrade path: _FileMetrics tables created before these columns existed
+        need them added, or the insert below fails.
+        The statement is longer than 4000 characters, so the concatenation
+        starts from nvarchar(max) to keep it from being truncated
+        */
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''server_hours_uptime''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD server_hours_uptime integer NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added server_hours_uptime column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''avg_read_kb''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD avg_read_kb decimal(38,2) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added avg_read_kb column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''avg_write_kb''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD avg_write_kb decimal(38,2) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added avg_write_kb column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''num_of_bytes_read''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD num_of_bytes_read bigint NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added num_of_bytes_read column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_FileMetrics''
+                AND   s.name = @schema_name
+                AND   c.name = N''num_of_bytes_written''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_file_metrics + N' ADD num_of_bytes_written bigint NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added num_of_bytes_written column to %s for file metrics logging.'', 0, 1, ''' + REPLACE(@log_table_file_metrics, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;';
 
         EXECUTE sys.sp_executesql
             @create_sql,
@@ -35865,8 +39140,6 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     total_active_parallel_thread_count integer NULL,
                     avg_runnable_tasks_count float NULL,
                     high_runnable_percent varchar(100) NULL,
-                    cpu_details_output xml NULL,
-                    cpu_utilization_over_threshold xml NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
                 IF @debug = 1 BEGIN RAISERROR(''Created table %s for CPU logging.'', 0, 1, ''' + REPLACE(@log_table_cpu, N'''', N'''''') + N''') WITH NOWAIT; END;
@@ -36574,20 +39847,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             decimal(38,2),
                             (w2.hours_wait_time - w.hours_wait_time) / 1000.
                         ),
+                    /*
+                    NULL when no wait started during the sample: the wait
+                    time of a wait that started earlier and ended inside the
+                    window has no count delta to average over.
+                    */
                     avg_ms_per_wait =
                         CONVERT
                         (
                             decimal(38,1),
-                            ISNULL
-                            (
-                                (w2.hours_wait_time - w.hours_wait_time) /
-                                    NULLIF
-                                    (
-                                        1. * (w2.waiting_tasks_count_n - w.waiting_tasks_count_n),
-                                        0.
-                                    ),
-                                0.
-                            )
+                            (w2.hours_wait_time - w.hours_wait_time) /
+                                NULLIF
+                                (
+                                    1. * (w2.waiting_tasks_count_n - w.waiting_tasks_count_n),
+                                    0.
+                                )
                         ),
                     /*
                     max_wait_time_ms is a cumulative high-water mark, not
@@ -36648,7 +39922,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 JOIN @waits AS w2
                   ON  w.wait_type = w2.wait_type
                   AND w.sample_time < w2.sample_time
-                  AND (w2.waiting_tasks_count_n - w.waiting_tasks_count_n) > 0
+                  /*
+                  The count goes up when a wait starts and the wait time
+                  goes up when it ends, so a long wait that ends inside the
+                  sample moves only the time. Keep a wait type when either moved.
+                  */
+                  AND
+                  (
+                       (w2.waiting_tasks_count_n - w.waiting_tasks_count_n) > 0
+                    OR (w2.wait_time_ms - w.wait_time_ms) > 0
+                  )
                 ORDER BY
                     wait_time_seconds DESC
                 OPTION(MAXDOP 1, RECOMPILE);
@@ -36734,6 +40017,19 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 CASE
                     WHEN f.physical_name LIKE N''http%''
                     THEN f.physical_name
+                    /* Linux paths: use the first directory, not the first two characters */
+                    WHEN f.physical_name LIKE N''/%''
+                    THEN
+                        CASE
+                            WHEN CHARINDEX(N''/'', f.physical_name, 2) > 0
+                            THEN
+                                LEFT
+                                (
+                                    f.physical_name,
+                                    CHARINDEX(N''/'', f.physical_name, 2) - 1
+                                )
+                            ELSE f.physical_name
+                        END
                     ELSE
                         UPPER
                         (
@@ -36775,11 +40071,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 SPACE(1) +
                 ISNULL
                 (
-                    QUOTENAME
-                    (
-                        f.physical_name COLLATE DATABASE_DEFAULT,
-                        N''()''
-                    ),
+                    N''('' +
+                    f.physical_name COLLATE DATABASE_DEFAULT +
+                    N'')'',
                     N''''
                 ),
             file_size_gb =
@@ -36924,12 +40218,23 @@ OPTION(MAXDOP 1, RECOMPILE);',
           ON  vfs.file_id = f.file_id
           AND vfs.database_id = f.database_id'
         END +
-        N'
+        /*
+        In sample mode every file is kept in both samples: a file whose
+        first I/O happens inside the sample has no row in the first one
+        and would drop out of the join. The final select filters on the
+        change in I/O.
+        */
+        CASE
+            WHEN @sample_seconds > 0
+            THEN N''
+            ELSE N'
         WHERE
         (
              vfs.num_of_reads  > 0
           OR vfs.num_of_writes > 0
-        )
+        )'
+        END +
+        N'
         OPTION(MAXDOP 1, RECOMPILE);'
         );
 
@@ -38464,13 +41769,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
         FROM sys.dm_exec_query_resource_semaphores AS deqrs
         CROSS APPLY
         (
-            SELECT TOP (1)
+            SELECT
                 total_reduced_memory_grant_count =
-                    wg.total_reduced_memgrant_count
+                    SUM(wg.total_reduced_memgrant_count)
             FROM sys.dm_resource_governor_workload_groups AS wg
             WHERE wg.pool_id = deqrs.pool_id
-            ORDER BY
-                wg.total_reduced_memgrant_count DESC
         ) AS wg
         WHERE deqrs.max_target_memory_kb IS NOT NULL
         ORDER BY
@@ -39765,9 +43068,15 @@ OPTION(MAXDOP 1, RECOMPILE);',
         /*
         Find lead blockers: sessions that are blocking others
         but not blocked themselves (includes idle sessions with open transactions).
-        A parallel query whose main thread (blocked = 0) waits on its workers,
-        while a worker waits on another session, is blocked, so it is checked
-        against the edge list rather than its own sysprocesses rows.
+        A session is blocked when the edge list has it as a blocked session.
+        Its own sysprocesses blocked value is not tested: it is 0 for a plain
+        head, but negative for a head waiting on an orphaned distributed
+        transaction, deferred recovery or an unknown latch owner, and equal to
+        its own session id on some latch waits, and none of those have an edge.
+        Likewise a parallel query whose main thread (blocked = 0) waits on its
+        workers, while a worker waits on another session, is blocked, and only
+        the edge list shows it. The head's own blocked value is kept as its
+        blocking_session_id so the output shows why it waits.
         */
         INSERT
             @lead_blockers
@@ -39786,8 +43095,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     CONVERT(nvarchar(20), sp.spid) + N' lead blocker'
                 )
         FROM sys.sysprocesses AS sp
-        WHERE sp.blocked = 0
-        AND   EXISTS
+        WHERE EXISTS
               (
                   SELECT
                       1/0
@@ -40257,7 +43565,7 @@ GO
 ██████╔╝╚██████╔╝██║███████╗██████╔╝███████╗██║  ██║
 ╚═════╝  ╚═════╝ ╚═╝╚══════╝╚═════╝ ╚══════╝╚═╝  ╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -40318,8 +43626,8 @@ BEGIN TRY
 
 /*Version*/
 SELECT
-    @version = '1.12',
-    @version_date = '20261201';
+    @version = '2.0',
+    @version_date = '20270101';
 
 /*Help*/
 IF @help = 1
@@ -40452,7 +43760,7 @@ BEGIN
     RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -40476,7 +43784,7 @@ END;
 DECLARE
     @sql nvarchar(MAX) = N'',
     @database_id integer,
-    @database_name_quoted sysname =
+    @database_name_quoted nvarchar(258) =
         QUOTENAME(@database_name),
     @collation sysname,
     @text_search_column nvarchar(200),
@@ -41169,11 +44477,12 @@ BEGIN
             @sql += N'
 SELECT
     p.object_id
-FROM ' + @database_name_quoted + N'.sys.procedures AS p
+FROM ' + @database_name_quoted + N'.sys.objects AS p
 JOIN ' + @database_name_quoted + N'.sys.schemas AS s
   ON s.schema_id = p.schema_id
 WHERE s.name = @procedure_schema
 AND   p.name LIKE @procedure_name
+AND   p.type IN (N''P'', N''FN'', N''TF'', N''IF'', N''TR'', N''PC'', N''FS'', N''FT'')
 OPTION(RECOMPILE);' + @nc10;
 
         IF @debug = 1
@@ -41198,7 +44507,7 @@ OPTION(RECOMPILE);' + @nc10;
 
         IF ROWCOUNT_BIG() = 0
         BEGIN
-            RAISERROR('No procedures matching %s were found in schema %s', 11, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
+            RAISERROR('No procedures matching %s were found in schema %s', 10, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
             RETURN;
         END;
 
@@ -41559,9 +44868,9 @@ CREATE TABLE
     context_settings_id bigint NOT NULL,
     INDEX context_settings_id CLUSTERED (context_settings_id),
     set_options varbinary(8) NULL,
-    language_id smallint NOT NULL,
-    date_format smallint NOT NULL,
-    date_first tinyint NOT NULL,
+    language_id smallint NULL,
+    date_format smallint NULL,
+    date_first tinyint NULL,
     status varbinary(2) NULL,
     required_cursor_options integer NOT NULL,
     acceptable_cursor_options integer NOT NULL,
@@ -41679,7 +44988,7 @@ CREATE TABLE
     all_plan_ids varchar(max),
     plan_group_id bigint NULL,
     engine_version nvarchar(32) NULL,
-    compatibility_level smallint NOT NULL,
+    compatibility_level smallint NULL,
     query_plan_hash binary(8) NOT NULL,
     query_plan nvarchar(max) NULL,
     is_online_index_plan bit NOT NULL,
@@ -41860,17 +45169,97 @@ BEGIN
         @synthetic_context_settings_id bigint = -1,
         @synthetic_database_id integer = ISNULL(@database_id, -1),
         @synthetic_now datetimeoffset(7) = SYSDATETIMEOFFSET(),
-        @synthetic_query_text nvarchar(max);
+        @synthetic_query_text nvarchar(max),
+        @synthetic_statement_count integer,
+        @synthetic_header_text nvarchar(100),
+        @synthetic_context_settings nvarchar(256);
 
-    /*Extract the first StmtSimple statement text from the plan XML*/
+    /*
+    Extract the statement text from the plan XML. A cached plan of a
+    procedure starts with statements that have no query plan: the
+    CREATE PROCEDURE header, SET NOCOUNT ON, and so on. The repro needs the
+    first statement that has a plan, the one the parameters belong to. Only
+    a document with no statement that has a plan falls back to the first
+    statement.
+    */
     SELECT
         @synthetic_query_text =
+            ISNULL
+            (
+                @query_plan_xml.value
+                (
+                    N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                      (//StmtSimple[QueryPlan]/@StatementText)[1]',
+                    N'nvarchar(max)'
+                ),
+                @query_plan_xml.value
+                (
+                    N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                      (//StmtSimple/@StatementText)[1]',
+                    N'nvarchar(max)'
+                )
+            ),
+        @synthetic_statement_count =
             @query_plan_xml.value
             (
                 N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
-                  (//StmtSimple/@StatementText)[1]',
-                N'nvarchar(max)'
+                  count(//StmtSimple[QueryPlan])',
+                N'integer'
             );
+
+    /*
+    The SET options the plan was compiled under, in the same order and
+    spelling the Query Store path writes them. Language, DATEFORMAT and
+    DATEFIRST are not in a plan, so they are left out of the repro, and so
+    is any option the plan does not carry.
+    */
+    SELECT
+        @synthetic_context_settings =
+            SUBSTRING
+            (
+                N', ANSI_PADDING ' +
+                CASE o.n.value(N'@ANSI_PADDING', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', CONCAT_NULL_YIELDS_NULL ' +
+                CASE o.n.value(N'@CONCAT_NULL_YIELDS_NULL', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', ANSI_WARNINGS ' +
+                CASE o.n.value(N'@ANSI_WARNINGS', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', ANSI_NULLS ' +
+                CASE o.n.value(N'@ANSI_NULLS', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', QUOTED_IDENTIFIER ' +
+                CASE o.n.value(N'@QUOTED_IDENTIFIER', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', ARITHABORT ' +
+                CASE o.n.value(N'@ARITHABORT', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END +
+                N', NUMERIC_ROUNDABORT ' +
+                CASE o.n.value(N'@NUMERIC_ROUNDABORT', N'varchar(5)')
+                     WHEN 'true' THEN N'ON'
+                     WHEN 'false' THEN N'OFF'
+                END,
+                2,
+                256
+            )
+    FROM @query_plan_xml.nodes
+    (
+        N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+          (//StmtSimple[QueryPlan])[1]/StatementSetOptions'
+    ) AS o (n);
 
     /*
     No StmtSimple node means this isn't a ShowPlanXML document we can build a
@@ -41884,6 +45273,82 @@ BEGIN
 Pass a valid ShowPlanXML document (the output of an actual/estimated execution plan for a single statement)',
                    10, 1) WITH NOWAIT;
         RETURN;
+    END;
+
+    /*More than one statement has a plan: the repro is the first one only*/
+    IF @synthetic_statement_count > 1
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'multiple statements in plan',
+            N'The plan holds ' +
+            RTRIM(@synthetic_statement_count) +
+            N' statements that have a query plan. The repro is the first one, with its parameters. Pass the plan of a single statement for another.'
+        );
+    END;
+
+    /*
+    A header that is still attached to a statement that has a plan (a
+    procedure with no statement before its first query) is not removed:
+    where the header ends cannot be told safely, because of WITH EXECUTE AS
+    and parameter defaults. Say so, as running the repro would try to create
+    the object, not run the query.
+    */
+    SELECT
+        @synthetic_header_text =
+            LTRIM
+            (
+                REPLACE
+                (
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            LEFT(@synthetic_query_text, 100),
+                            NCHAR(13),
+                            N' '
+                        ),
+                        NCHAR(10),
+                        N' '
+                    ),
+                    NCHAR(9),
+                    N' '
+                )
+            );
+
+    IF @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE PROC%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE FUNC%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE TRIG%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'ALTER PROC%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'ALTER FUNC%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'ALTER TRIG%'
+    OR @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE OR ALTER %'
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'object header in statement text',
+            N'The statement text starts with the CREATE or ALTER header of a procedure, function, or trigger, so this repro would define the object, not run the query. Remove the header, up to the AS that starts the body, before running it.'
+        );
     END;
 
     INSERT
@@ -41924,7 +45389,7 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         CONVERT(varchar(max), @synthetic_plan_id),
         NULL,
         NULL,
-        160,
+        NULL,
         0x0000000000000000,
         CONVERT(nvarchar(max), @query_plan_xml),
         0,
@@ -42014,9 +45479,9 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         @synthetic_database_id,
         @synthetic_context_settings_id,
         NULL,
-        0,
-        0,
-        7,
+        NULL,
+        NULL,
+        NULL,
         NULL,
         0,
         0,
@@ -42119,7 +45584,7 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         0,
         0,
         0,
-        NULL
+        @synthetic_context_settings
     );
 END;
 
@@ -45648,16 +49113,20 @@ SELECT
             text of the value, such as POINT (1 1), /1/2/ or Jan  5 2026 10:00AM.
             Pasted into the value list of sp_executesql that is a syntax
             error, or for sql_variant a number where a string was, so the
-            value goes in as an N'...' string with its quotes doubled.
+            value goes in as an N'...' string. A CLR value is written bare, so
+            its quotes are doubled here. A sql_variant string is written with
+            its quotes already doubled, so it is only wrapped; doubling it again
+            would bind a different value.
             The engine parses the string into the type. This comes first so a
             value with parentheses is not taken apart below. A NULL stays NULL.
             */
             WHEN ps.param_compiled_value COLLATE Latin1_General_100_BIN2 <> N'NULL'
-            AND
-            (
-                 ps.param_data_type LIKE N'%.%'
-              OR ps.param_data_type = N'sql_variant'
-            )
+            AND  ps.param_data_type = N'sql_variant'
+            THEN N'N''' +
+                 ps.param_compiled_value +
+                 N''''
+            WHEN ps.param_compiled_value COLLATE Latin1_General_100_BIN2 <> N'NULL'
+            AND  ps.param_data_type LIKE N'%.%'
             THEN N'N''' +
                  REPLACE(ps.param_compiled_value, N'''', N'''''') +
                  N''''
@@ -46779,46 +50248,6 @@ OR    qtn.query_sql_text_normalized LIKE N'%MERGE INTO @%'
 OPTION(RECOMPILE);
 
 /*
-Check for parameter count mismatch
-Only warn if query text starts with parameters but none found in plan
-*/
-SELECT
-    @current_table = N'checking for parameter count mismatch';
-
-INSERT
-    #reproduction_warnings
-WITH
-    (TABLOCK)
-(
-    plan_id,
-    warning_type,
-    warning_message
-)
-SELECT
-    qsp.plan_id,
-    warning_type = N'parameter count mismatch',
-    warning_message =
-        N'Query text has parameter declarations but no parameters found in plan XML. ' +
-        N'This typically indicates local variables that do not have sniffed values cached in the plan. ' +
-        N'Review the stored procedure or batch text to determine how these variables are assigned values.'
-FROM #query_store_plan AS qsp
-JOIN #query_store_query AS qsq
-  ON qsp.query_id = qsq.query_id
-JOIN #query_store_query_text AS qsqt
-  ON qsq.query_text_id = qsqt.query_text_id
-CROSS APPLY
-(
-    SELECT
-        plan_param_count =
-            COUNT_BIG(*)
-    FROM #query_parameters AS qp
-    WHERE qp.plan_id = qsp.plan_id
-) AS ppc
-WHERE qsqt.query_sql_text LIKE N'(@%'
-AND   ppc.plan_param_count = 0
-OPTION(RECOMPILE);
-
-/*
 Note the plans whose declarations come from the plan, not the query text
 (see has_plan_parameters in the repro builder below)
 */
@@ -47018,14 +50447,19 @@ SELECT
                 ISNULL
                 (
                     N'SET DATEFORMAT ' +
-                    CASE qcs.date_format
-                         WHEN 1 THEN N'mdy'
-                         WHEN 2 THEN N'dmy'
-                         WHEN 3 THEN N'ymd'
-                         WHEN 4 THEN N'ydm'
-                         WHEN 5 THEN N'myd'
-                         WHEN 6 THEN N'dym'
-                         ELSE N'mdy'
+                    CASE
+                        WHEN qcs.date_format IS NULL
+                        THEN NULL
+                        ELSE
+                            CASE qcs.date_format
+                                 WHEN 1 THEN N'mdy'
+                                 WHEN 2 THEN N'dmy'
+                                 WHEN 3 THEN N'ymd'
+                                 WHEN 4 THEN N'ydm'
+                                 WHEN 5 THEN N'myd'
+                                 WHEN 6 THEN N'dym'
+                                 ELSE N'mdy'
+                            END
                     END +
                     N';' +
                     NCHAR(10),
@@ -47745,7 +51179,7 @@ GO
 
 sp_QuickieCache: The plan cache companion to sp_QuickieStore.
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -47804,8 +51238,8 @@ BEGIN
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
     SELECT
-        @version = '1.12',
-        @version_date = '20261201';
+        @version = '2.0',
+        @version_date = '20270101';
 
     /*
     ╔══════════════════════════════════════════════════╗
@@ -47956,7 +51390,7 @@ BEGIN
         RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -48164,6 +51598,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             WHERE pa.attribute = N'dbid'
         ) AS pa
         WHERE cp.cacheobjtype = N'Compiled Plan'
+        AND   cp.objtype IN (N'Adhoc', N'Prepared')
         AND   cp.usecounts = 1
         AND   (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4))
         AND   ISNULL(CONVERT(integer, pa.value), 0) < 32761
@@ -48235,20 +51670,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             sus.last_execution_time,
             plan_age =
                 CASE
-                    WHEN DATEDIFF(DAY, sus.creation_time, GETDATE()) > 0
-                    THEN CONVERT(varchar(10), DATEDIFF(DAY, sus.creation_time, GETDATE())) + 'd '
+                    WHEN ages.plan_age_minutes >= 1440
+                    THEN CONVERT(varchar(10), ages.plan_age_minutes / 1440) + 'd '
                     ELSE N''
                 END +
-                CONVERT(varchar(10), DATEDIFF(HOUR, sus.creation_time, GETDATE()) % 24) + 'h ' +
-                CONVERT(varchar(10), DATEDIFF(MINUTE, sus.creation_time, GETDATE()) % 60) + 'm',
+                CONVERT(varchar(10), (ages.plan_age_minutes / 60) % 24) + 'h ' +
+                CONVERT(varchar(10), ages.plan_age_minutes % 60) + 'm',
             time_since_last_execution =
                 CASE
-                    WHEN DATEDIFF(DAY, sus.last_execution_time, GETDATE()) > 0
-                    THEN CONVERT(varchar(10), DATEDIFF(DAY, sus.last_execution_time, GETDATE())) + 'd '
+                    WHEN ages.idle_minutes >= 1440
+                    THEN CONVERT(varchar(10), ages.idle_minutes / 1440) + 'd '
                     ELSE N''
                 END +
-                CONVERT(varchar(10), DATEDIFF(HOUR, sus.last_execution_time, GETDATE()) % 24) + 'h ' +
-                CONVERT(varchar(10), DATEDIFF(MINUTE, sus.last_execution_time, GETDATE()) % 60) + 'm',
+                CONVERT(varchar(10), (ages.idle_minutes / 60) % 24) + 'h ' +
+                CONVERT(varchar(10), ages.idle_minutes % 60) + 'm',
             cached_plan_size_kb =
                 sup.size_in_bytes / 1024,
             clear_plan_command =
@@ -48304,6 +51739,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         JOIN #single_use_statements AS sus
           ON sus.plan_handle = sup.plan_handle
         CROSS APPLY sys.dm_exec_sql_text(sus.sql_handle) AS st
+        /*
+        One elapsed-minutes figure per age, taken from a seconds
+        DATEDIFF, then split into days, hours and minutes. DATEDIFF
+        counts boundaries crossed, so taking the day, hour and minute
+        parts as three separate DATEDIFFs added a day or an hour to any
+        age that crossed midnight or the top of an hour.
+        */
+        CROSS APPLY
+        (
+            SELECT
+                plan_age_minutes =
+                    DATEDIFF(SECOND, sus.creation_time, GETDATE()) / 60,
+                idle_minutes =
+                    DATEDIFF(SECOND, sus.last_execution_time, GETDATE()) / 60
+        ) AS ages
         OUTER APPLY sys.dm_exec_text_query_plan
         (
             sup.plan_handle,
@@ -48404,8 +51854,26 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     FORMAT(MIN(qs.min_rows), N'N0'),
                 max_rows =
                     FORMAT(MAX(qs.max_rows), N'N0'),
+                /*
+                size_in_bytes is an integer, so SUM() over it overflows
+                past 2 GB for one group. It is also a per-plan value on a
+                statement-grained row: a plan holding the same query_hash
+                in two statements would be added twice, so only the first
+                statement row of each (query_hash, plan) pair counts it.
+                */
                 total_cached_size_mb =
-                    FORMAT(SUM(cp.size_in_bytes) / 1048576.0, N'N2'),
+                    FORMAT
+                    (
+                        SUM
+                        (
+                            CASE
+                                WHEN qs.plan_row = 1
+                                THEN CONVERT(bigint, cp.size_in_bytes)
+                                ELSE 0
+                            END
+                        ) / 1048576.0,
+                        N'N2'
+                    ),
                 oldest_plan =
                     MIN(qs.creation_time),
                 newest_plan =
@@ -48434,7 +51902,49 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     COUNT_BIG(DISTINCT qs.plan_handle),
                 sort_cpu =
                     SUM(qs.total_worker_time)
-            FROM sys.dm_exec_query_stats AS qs
+            FROM
+            (
+                SELECT
+                    qs0.query_hash,
+                    qs0.plan_handle,
+                    qs0.sql_handle,
+                    qs0.statement_start_offset,
+                    qs0.statement_end_offset,
+                    qs0.execution_count,
+                    qs0.total_worker_time,
+                    qs0.total_elapsed_time,
+                    qs0.total_logical_reads,
+                    qs0.total_logical_writes,
+                    qs0.total_physical_reads,
+                    qs0.total_rows,
+                    qs0.min_rows,
+                    qs0.max_rows,
+                    qs0.creation_time,
+                    /*
+                    Numbers the statement rows of one plan inside one
+                    query hash, after the date filters, so the size of
+                    the plan is counted on exactly one surviving row.
+                    */
+                    plan_row =
+                        ROW_NUMBER() OVER
+                        (
+                            PARTITION BY
+                                qs0.query_hash,
+                                qs0.plan_handle
+                            ORDER BY
+                                qs0.statement_start_offset,
+                                qs0.statement_end_offset
+                        )
+                FROM sys.dm_exec_query_stats AS qs0
+                WHERE qs0.query_hash <> 0x0000000000000000
+                /*
+                Honor @start_date / @end_date the same as the single-use-plans /
+                statement / procedure / function / trigger paths - this mode
+                was missed when those were fixed to stop silently ignoring them.
+                */
+                AND   (@start_date IS NULL OR qs0.creation_time >= @start_date)
+                AND   (@end_date   IS NULL OR qs0.creation_time <  @end_date)
+            ) AS qs
             JOIN sys.dm_exec_cached_plans AS cp
               ON cp.plan_handle = qs.plan_handle
             CROSS APPLY
@@ -48445,17 +51955,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 WHERE pa.attribute = N'dbid'
             ) AS pa
             CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st
-            WHERE qs.query_hash <> 0x0000000000000000
-            AND   (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4))
+            WHERE (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4))
             AND   ISNULL(CONVERT(integer, pa.value), 0) < 32761
             AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
-            /*
-            Honor @start_date / @end_date the same as the single-use-plans /
-            statement / procedure / function / trigger paths - this mode
-            was missed when those were fixed to stop silently ignoring them.
-            */
-            AND   (@start_date IS NULL OR qs.creation_time >= @start_date)
-            AND   (@end_date   IS NULL OR qs.creation_time <  @end_date)
             GROUP BY
                 qs.query_hash,
                 pa.value
@@ -48517,6 +52019,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     (
         database_id integer NULL,
         query_hash binary(8) NULL,
+        query_plan_hash binary(8) NULL,
         plan_handle varbinary(64) NULL,
         sql_handle varbinary(64) NULL,
         statement_start_offset integer NULL,
@@ -48556,6 +52059,7 @@ WITH
 (
     database_id,
     query_hash,
+    query_plan_hash,
     plan_handle,
     sql_handle,
     statement_start_offset,
@@ -48589,6 +52093,7 @@ SELECT
     database_id =
         CONVERT(integer, pa.value),
     qs.query_hash,
+    qs.query_plan_hash,
     qs.plan_handle,
     qs.sql_handle,
     qs.statement_start_offset,
@@ -48780,6 +52285,12 @@ OPTION(RECOMPILE, MAXDOP 1);';
     @oldest_plan_date still wants the true minimum, so the derived table
     carries both ends.
     */
+    /*
+    Each window is "compiled at or after now minus N hours". The buckets
+    used to compare DATEDIFF(HOUR, ...) <= N, which counts clock-hour
+    boundaries crossed, so a plan compiled 24 hours 59 minutes ago could
+    land in the 24 hour bucket (and one 1 h 59 m ago in the 1 hour one).
+    */
     SELECT
         @total_plans = COUNT_BIG(*),
         @plans_24h =
@@ -48788,7 +52299,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 SUM
                 (
                     CASE
-                        WHEN DATEDIFF(HOUR, p.newest_compile, GETDATE()) <= 24
+                        WHEN p.newest_compile >= DATEADD(HOUR, -24, GETDATE())
                         THEN 1
                         ELSE 0
                     END
@@ -48801,7 +52312,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 SUM
                 (
                     CASE
-                        WHEN DATEDIFF(HOUR, p.newest_compile, GETDATE()) <= 4
+                        WHEN p.newest_compile >= DATEADD(HOUR, -4, GETDATE())
                         THEN 1
                         ELSE 0
                     END
@@ -48814,7 +52325,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 SUM
                 (
                     CASE
-                        WHEN DATEDIFF(HOUR, p.newest_compile, GETDATE()) <= 1
+                        WHEN p.newest_compile >= DATEADD(HOUR, -1, GETDATE())
                         THEN 1
                         ELSE 0
                     END
@@ -48865,6 +52376,30 @@ OPTION(RECOMPILE, MAXDOP 1);';
             CONVERT(nvarchar(10), @pct_1h) + N'% in the last 1 hour. ' +
             N'This may indicate memory pressure, frequent recompiles, or plan cache flushes. ' +
             N'Oldest cached plan: ' + CONVERT(nvarchar(30), @oldest_plan_date, 120) + N'.'
+        );
+    END;
+    /*
+    An empty cache (every plan filtered out, or none with execution
+    stats) has no oldest plan date, and the healthy row's details came
+    back NULL because a NULL date nulls the whole concatenation.
+    */
+    ELSE IF @total_plans = 0
+    BEGIN
+        INSERT
+            #plan_cache_health
+        (
+            finding_group,
+            finding,
+            priority,
+            details
+        )
+        VALUES
+        (
+            N'Plan Cache Stability',
+            N'No cached plans with execution stats to measure',
+            254,
+            N'Of ' + FORMAT(@total_cached_plans, N'N0') +
+            N' cached compiled plans, none have execution stats, so there is no plan age to report.'
         );
     END;
     ELSE
@@ -49240,6 +52775,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         object_name nvarchar(517) NULL,
         query_hash binary(8) NULL,
         plan_count integer NOT NULL DEFAULT 0,
+        plan_shape_count integer NULL,
         total_executions bigint NOT NULL DEFAULT 0,
         total_cpu_ms decimal(38, 2) NOT NULL DEFAULT 0,
         total_duration_ms decimal(38, 2) NOT NULL DEFAULT 0,
@@ -49326,6 +52862,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name,
         query_hash,
         plan_count,
+        plan_shape_count,
         total_executions,
         total_cpu_ms,
         total_duration_ms,
@@ -49361,6 +52898,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name = DB_NAME(totals.database_id),
         query_hash = totals.query_hash,
         plan_count = totals.plan_count,
+        plan_shape_count = totals.plan_shape_count,
         total_executions = totals.total_executions,
         total_cpu_ms = totals.total_cpu_ms,
         total_duration_ms = totals.total_duration_ms,
@@ -49396,6 +52934,15 @@ OPTION(RECOMPILE, MAXDOP 1);';
             s.database_id,
             s.query_hash,
             plan_count = COUNT_BIG(DISTINCT s.plan_handle),
+            /*
+            A plan hash of all zeroes is a statement with no real plan, not a
+            plan shape. Count it out by subtracting it, not with a CASE that
+            hands back NULL: that would raise the "null value is eliminated
+            by an aggregate" warning whenever a zero hash is present.
+            */
+            plan_shape_count =
+                COUNT_BIG(DISTINCT s.query_plan_hash) -
+                MAX(CASE WHEN s.query_plan_hash = 0x0000000000000000 THEN 1 ELSE 0 END),
             total_executions = SUM(s.execution_count),
             total_cpu_ms = SUM(s.total_worker_time) / 1000.0,
             total_duration_ms = SUM(s.total_elapsed_time) / 1000.0,
@@ -50078,6 +53625,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         object_name nvarchar(517) NULL,
         query_hash binary(8) NULL,
         plan_count integer NOT NULL,
+        plan_shape_count integer NULL,
         total_executions bigint NOT NULL,
         total_cpu_ms decimal(38, 2) NOT NULL,
         total_duration_ms decimal(38, 2) NOT NULL,
@@ -50238,6 +53786,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         object_name,
         query_hash,
         plan_count,
+        plan_shape_count,
         total_executions,
         total_cpu_ms,
         total_duration_ms,
@@ -50289,6 +53838,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         object_name = r.object_name,
         query_hash = r.query_hash,
         plan_count = r.plan_count,
+        plan_shape_count = r.plan_shape_count,
         total_executions = r.total_executions,
         total_cpu_ms = r.total_cpu_ms,
         total_duration_ms = r.total_duration_ms,
@@ -50520,7 +54070,12 @@ OPTION(RECOMPILE, MAXDOP 1);';
     SET
         s.diagnostics =
             /*
-            Wait-bound: duration >> cpu indicates blocking, locks, I/O waits
+            Wait-bound: duration >> cpu indicates blocking, locks, I/O waits.
+            The ratio has no upper bound (a procedure that waits for minutes
+            on microseconds of CPU), so the text is as wide as the largest
+            decimal(38, 1) value, 40 characters with the sign and the point.
+            A ratio that did not fit the old nvarchar(10) raised error 8115,
+            the whole UPDATE rolled back, and every row lost its diagnostics.
             */
             CASE
                 WHEN s.total_cpu_ms > 0
@@ -50528,20 +54083,29 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 THEN N'Wait-bound (duration ' +
                      CONVERT
                      (
-                         nvarchar(10),
-                         CONVERT(decimal(10, 1), s.total_duration_ms / s.total_cpu_ms)
+                         nvarchar(40),
+                         CONVERT(decimal(38, 1), s.total_duration_ms / s.total_cpu_ms)
                      ) +
                      N'x CPU); '
                 ELSE N''
             END +
             /*
-            Plan instability: multiple cached plans for the same query
+            Plan instability: the same query compiled into more than one
+            plan shape. Statements count distinct non-zero query_plan_hash values:
+            plan handles also multiply for one shape (different SET options,
+            or a plan that was evicted and compiled again), which is not
+            instability. Procedures, functions, and triggers have no plan
+            hash in their stats DMVs, so they keep counting plan handles.
             */
             CASE
-                WHEN s.plan_count > 1
+                WHEN ISNULL(s.plan_shape_count, s.plan_count) > 1
                 THEN N'Plan instability (' +
-                     CONVERT(nvarchar(10), s.plan_count) +
-                     N' plans); '
+                     CONVERT(nvarchar(10), ISNULL(s.plan_shape_count, s.plan_count)) +
+                     CASE
+                         WHEN s.plan_shape_count IS NOT NULL
+                         THEN N' plan shapes); '
+                         ELSE N' plans); '
+                     END
                 ELSE N''
             END +
             /*
@@ -50564,12 +54128,16 @@ OPTION(RECOMPILE, MAXDOP 1);';
             Parameter sniffing: execution_count > 3 and either
             CPU or reads have > 30% variance between min and avg.
             Uses the same heuristic as sp_BlitzCache.
+
+            The CPU branch needs an average of at least 1 ms: the figures
+            print as whole milliseconds, and sub-millisecond queries came
+            out as "CPU 0-0 ms, avg 0 ms", variance with nothing to show.
             */
             CASE
                 WHEN s.total_executions > 3
                 AND  s.min_cpu_ms IS NOT NULL
                 AND  s.max_cpu_ms IS NOT NULL
-                AND  s.total_cpu_ms / s.total_executions > 0
+                AND  s.total_cpu_ms / s.total_executions >= 1.0
                 AND
                 (
                     s.min_cpu_ms < (s.total_cpu_ms / s.total_executions) * 0.70
@@ -50957,7 +54525,7 @@ GO
 ███████║   ██║   ╚██████╔╝██║  ██║███████╗██╗
 ╚══════╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝╚══════╝╚═╝
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -51061,8 +54629,8 @@ BEGIN TRY
 These are for your outputs.
 */
 SELECT
-    @version = '6.12',
-    @version_date = '20261201';
+    @version = '7.0',
+    @version_date = '20270101';
 
 /*
 Helpful section! For help.
@@ -51397,7 +54965,7 @@ BEGIN
     SELECT 'high_signals: which dimensions scored above the 80th percentile (e.g. "cpu, duration, physical reads")' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'total_executions: how many times this query_hash executed in the time window' UNION ALL
-    SELECT 'cpu_share, duration_share, physical_reads_share, writes_share, memory_share, executions_share:' UNION ALL
+    SELECT 'cpu_share, duration_share, physical_reads_share, writes_share, memory_share, executions_share, tempdb_share, rows_share:' UNION ALL
     SELECT '    what percentage of the server''s total for that metric this single query_hash consumed.' UNION ALL
     SELECT '    This is the 80/20 answer: "this one query is X% of all CPU on the server."' UNION ALL
     SELECT 'total_cpu_ms, total_duration_ms, total_physical_reads_mb, total_writes_mb, total_memory_mb,' UNION ALL
@@ -51423,11 +54991,12 @@ BEGIN
     SELECT 'WORKLOAD CONCENTRATION SUMMARY (separate result set, returned before the query details):' UNION ALL
     SELECT 'total_query_hashes: how many distinct query_hashes had executions in the time window' UNION ALL
     SELECT 'surfaced_query_hashes: how many made it into the detail result set after top-N and scoring filters' UNION ALL
-    SELECT 'top_n_cpu_pct, top_n_duration_pct, top_n_reads_pct, top_n_writes_pct, top_n_memory_pct, top_n_executions_pct:' UNION ALL
+    SELECT 'top_n_cpu_pct, top_n_duration_pct, top_n_reads_pct, top_n_writes_pct, top_n_memory_pct, top_n_executions_pct,' UNION ALL
+    SELECT 'top_n_tempdb_pct, top_n_rows_pct:' UNION ALL
     SELECT '    what percentage of the server''s total for each metric the surfaced queries account for.' UNION ALL
     SELECT '    If top_n_cpu_pct = 88.2, the surfaced queries are 88.2% of all CPU in the time window.' UNION ALL
     SELECT 'workload_profile: Concentrated (>= 50%), Moderate (25-49%), or Flat (< 25%).' UNION ALL
-    SELECT '    Based on the highest concentration across all six metrics.' UNION ALL
+    SELECT '    Based on the highest concentration across all eight metrics.' UNION ALL
     SELECT '    Concentrated: a few queries dominate. Tuning them individually will have the most impact.' UNION ALL
     SELECT '    Moderate: some outliers, but a long tail of smaller queries also matters.' UNION ALL
     SELECT '    Flat: no dominant queries. Individual query tuning has limited value.' UNION ALL
@@ -51572,7 +55141,7 @@ BEGIN
     RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
@@ -53698,7 +57267,7 @@ DECLARE
     @engine integer,
     @product_version integer,
     @database_id integer,
-    @database_name_quoted sysname,
+    @database_name_quoted nvarchar(258),
     @procedure_name_quoted nvarchar(1024),
     @procedure_filter nvarchar(500),
     @collation sysname,
@@ -53750,6 +57319,11 @@ DECLARE
     @requires_secondary_processing bit,
     @split_sql nvarchar(max),
     @error_msg nvarchar(2000),
+    @error_number integer, /*the error the CATCH block caught, raised again after the debug output*/
+    @error_severity integer,
+    @error_state integer,
+    @error_line integer,
+    @error_message nvarchar(2048),
     @conflict_list nvarchar(max) = N'',
     @database_cursor CURSOR,
     @filter_cursor CURSOR,
@@ -54797,6 +58371,17 @@ BEGIN
         CROSS APPLY x.nodes(N'//i') AS t(c)
         WHERE LTRIM(RTRIM(c.value(N'(./text())[1]', N'sysname'))) <> N''
         OPTION(RECOMPILE);
+
+        /* A blank list (only separators or spaces) means no filter, not a filter that matches nothing */
+        IF NOT EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #include_databases AS id
+           )
+        BEGIN
+            SET @include_databases = NULL;
+        END;
     END;
 
     /* Parse @exclude_databases if specified using XML for compatibility */
@@ -54917,8 +58502,8 @@ BEGIN
     */
     AND   ISNULL
           (
-              HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
-              ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+              HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+              ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE STATE'), 0)
           ) = 1
     AND   (
             @include_databases IS NULL
@@ -54962,8 +58547,8 @@ BEGIN
                     THEN 'No database access'
                     WHEN ISNULL
                          (
-                             HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
-                             ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+                             HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+                             ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE STATE'), 0)
                          ) = 0
                     THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
@@ -55026,8 +58611,8 @@ BEGIN
     */
     AND   ISNULL
           (
-              HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
-              ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+              HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+              ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE STATE'), 0)
           ) = 1
     AND   (
             @include_databases IS NULL
@@ -55064,8 +58649,8 @@ BEGIN
                     WHEN ISNULL(HAS_DBACCESS(d.name), 0) = 0 THEN 'No database access'
                     WHEN ISNULL
                          (
-                             HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
-                             ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+                             HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+                             ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.name), N'DATABASE', N'VIEW DATABASE STATE'), 0)
                          ) = 0
                     THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
@@ -55082,6 +58667,121 @@ BEGIN
               )
         OPTION(RECOMPILE);
     END;
+END;
+
+/*
+Convert @start_date and @end_date to UTC once, before the database loop.
+Inside the loop the second database would see the defaults the first pass
+filled in and shift them by the server's UTC offset.
+
+A date with a non-zero offset already says which instant it means,
+so it only gets switched to UTC. A date without an offset arrives
+here as +00:00 and is read as server local time.
+*/
+SELECT
+    @utc_minutes_difference =
+        DATEDIFF
+        (
+            MINUTE,
+            SYSDATETIME(),
+            SYSUTCDATETIME()
+        ),
+    @start_date =
+        CASE
+            WHEN @start_date IS NULL
+            THEN
+                DATEADD
+                (
+                    DAY,
+                    -7,
+                    DATEDIFF
+                    (
+                        DAY,
+                        '19000101',
+                        SYSUTCDATETIME()
+                    )
+                )
+            WHEN @start_date IS NOT NULL
+            AND  DATEPART(TZOFFSET, @start_date_original) <> 0
+            THEN
+                SWITCHOFFSET
+                (
+                    @start_date_original,
+                    '+00:00'
+                )
+            WHEN @start_date IS NOT NULL
+            THEN
+                DATEADD
+                (
+                    MINUTE,
+                    @utc_minutes_difference,
+                    @start_date_original
+                )
+        END,
+    @end_date =
+        CASE
+            WHEN @end_date IS NULL
+            THEN
+                DATEADD
+                (
+                    DAY,
+                    1,
+                    DATEADD
+                    (
+                        MINUTE,
+                        0,
+                        DATEDIFF
+                        (
+                            DAY,
+                            '19000101',
+                            SYSUTCDATETIME()
+                        )
+                    )
+                )
+            WHEN @end_date IS NOT NULL
+            AND  DATEPART(TZOFFSET, @end_date_original) <> 0
+            THEN
+                SWITCHOFFSET
+                (
+                    @end_date_original,
+                    '+00:00'
+                )
+            WHEN @end_date IS NOT NULL
+            THEN
+                DATEADD
+                (
+                    MINUTE,
+                    @utc_minutes_difference,
+                    @end_date_original
+                )
+        END;
+
+/*
+I need to tweak this so the WHERE clause on the last execution column
+works correctly as >= @start_date and < @end_date, otherwise there are no results
+*/
+IF @start_date >= @end_date
+BEGIN
+    SELECT
+        @end_date =
+            DATEADD
+            (
+                DAY,
+                7,
+                @start_date
+            ),
+        /*
+        Same seven days as @end_date above: these originals feed the
+        logging tables and debug output, so a different span here would
+        record a window the queries did not actually use
+        */
+        @end_date_original =
+            DATEADD
+            (
+                DAY,
+                7,
+                @start_date_original
+            );
 END;
 
 SET
@@ -55195,8 +58895,10 @@ TRUNCATE TABLE
 TRUNCATE TABLE
     #ignore_sql_handles;
 
-TRUNCATE TABLE
-    #query_hash_totals;
+/*
+#query_hash_totals is not cleared here: the final output joins it after the
+database loop, and each pass inserts only its own database_id.
+*/
 
 TRUNCATE TABLE
     #all_plan_ids;
@@ -55461,13 +59163,6 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
     @rc = 0,
     @em = @expert_mode,
     @fo = @format_output,
-    @utc_minutes_difference =
-        DATEDIFF
-        (
-            MINUTE,
-            SYSDATETIME(),
-            SYSUTCDATETIME()
-        ),
     /*
     There is no direct way to get the user's timezone in a
     format compatible with sys.time_zone_info.
@@ -55558,115 +59253,10 @@ SELECT
     @include_maintenance =
         ISNULL(@include_maintenance, 0),
     @plan_parsing =
-        ISNULL(@plan_parsing, 0),
-    /*
-        doing start and end date last because they're more complicated
-        if start or end date is null,
-
-        a date with a non-zero offset already says which instant it means,
-        so it only gets switched to UTC. a date without an offset arrives
-        here as +00:00 and is read as server local time.
-    */
-    @start_date =
-        CASE
-            WHEN @start_date IS NULL
-            THEN
-                DATEADD
-                (
-                    DAY,
-                    -7,
-                    DATEDIFF
-                    (
-                        DAY,
-                        '19000101',
-                        SYSUTCDATETIME()
-                    )
-                )
-            WHEN @start_date IS NOT NULL
-            AND  DATEPART(TZOFFSET, @start_date_original) <> 0
-            THEN
-                SWITCHOFFSET
-                (
-                    @start_date_original,
-                    '+00:00'
-                )
-            WHEN @start_date IS NOT NULL
-            THEN
-                DATEADD
-                (
-                    MINUTE,
-                    @utc_minutes_difference,
-                    @start_date_original
-                )
-        END,
-    @end_date =
-        CASE
-            WHEN @end_date IS NULL
-            THEN
-                DATEADD
-                (
-                    DAY,
-                    1,
-                    DATEADD
-                    (
-                        MINUTE,
-                        0,
-                        DATEDIFF
-                        (
-                            DAY,
-                            '19000101',
-                            SYSUTCDATETIME()
-                        )
-                    )
-                )
-            WHEN @end_date IS NOT NULL
-            AND  DATEPART(TZOFFSET, @end_date_original) <> 0
-            THEN
-                SWITCHOFFSET
-                (
-                    @end_date_original,
-                    '+00:00'
-                )
-            WHEN @end_date IS NOT NULL
-            THEN
-                DATEADD
-                (
-                    MINUTE,
-                    @utc_minutes_difference,
-                    @end_date_original
-                )
-        END;
+        ISNULL(@plan_parsing, 0);
 
 /*
-I need to tweak this so the WHERE clause on the last execution column
-works correctly as >= @start_date and < @end_date, otherwise there are no results
-*/
-IF @start_date >= @end_date
-BEGIN
-    SELECT
-        @end_date =
-            DATEADD
-            (
-                DAY,
-                7,
-                @start_date
-            ),
-        /*
-        Same seven days as @end_date above: these originals feed the
-        logging tables and debug output, so a different span here would
-        record a window the queries did not actually use
-        */
-        @end_date_original =
-            DATEADD
-            (
-                DAY,
-                7,
-                @start_date_original
-            );
-END;
-
-/*
-As above, but for @regression_baseline_start_date and @regression_baseline_end_date.
+Same conversion for @regression_baseline_start_date and @regression_baseline_end_date.
 */
 IF @regression_mode = 1
 BEGIN
@@ -55933,28 +59523,74 @@ SELECT
     desired_state_desc,
     actual_state_desc,
     readonly_reason =
-        CASE dqso.readonly_reason
-             WHEN 0
-             THEN ''None''
-             WHEN 2
-             THEN ''Database in single user mode''
-             WHEN 4
-             THEN ''Database is in emergency mode''
-             WHEN 8
-             THEN ''Database is AG secondary''
-             WHEN 65536
-             THEN ''Reached max size: '' +
-                  FORMAT(dqso.current_storage_size_mb, ''N0'') +
-                  '' of '' +
-                  FORMAT(dqso.max_storage_size_mb, ''N0'') +
-                  ''.''
-             WHEN 131072
-             THEN ''The number of different statements in Query Store has reached the internal memory limit''
-             WHEN 262144
-             THEN ''Size of in-memory items waiting to be persisted on disk has reached the internal memory limit''
-             WHEN 524288
-             THEN ''Database has reached disk size limit''
-             ELSE ''WOAH''
+        CASE
+            WHEN dqso.readonly_reason = 0
+            THEN ''None''
+            ELSE ISNULL
+                 (
+                     NULLIF
+                     (
+                         STUFF
+                         (
+                             CASE
+                                 WHEN (dqso.readonly_reason & 1) = 1
+                                 THEN ''; Database is read-only''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 2) = 2
+                                 THEN ''; Database in single user mode''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 4) = 4
+                                 THEN ''; Database is in emergency mode''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 8) = 8
+                                 THEN ''; Database is AG secondary''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 65536) = 65536
+                                 THEN ''; Reached max size: '' +
+                                      FORMAT(dqso.current_storage_size_mb, ''N0'') +
+                                      '' of '' +
+                                      FORMAT(dqso.max_storage_size_mb, ''N0'') +
+                                      ''.''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 131072) = 131072
+                                 THEN ''; The number of different statements in Query Store has reached the internal memory limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 262144) = 262144
+                                 THEN ''; Size of in-memory items waiting to be persisted on disk has reached the internal memory limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 524288) = 524288
+                                 THEN ''; Database has reached disk size limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & ~983055) <> 0
+                                 THEN ''; Unknown reason: '' +
+                                      CONVERT(varchar(11), dqso.readonly_reason & ~983055)
+                                 ELSE ''''
+                             END,
+                             1,
+                             2,
+                             ''''
+                         ),
+                         ''''
+                     ),
+                     ''Unknown reason: '' +
+                     CONVERT(varchar(11), dqso.readonly_reason)
+                 )
         END,
     current_storage_size_mb,
     flush_interval_seconds,
@@ -55964,7 +59600,7 @@ SELECT
     max_plans_per_query,
     query_capture_mode_desc,
     size_based_cleanup_mode_desc
-FROM ' + @database_name_quoted + N'.sys.database_query_store_options AS dqso
+FROM ' + CONVERT(nvarchar(max), @database_name_quoted) + N'.sys.database_query_store_options AS dqso
 WHERE dqso.desired_state <> 4
 AND   dqso.readonly_reason <> 8
 AND   dqso.desired_state <> dqso.actual_state
@@ -56057,11 +59693,12 @@ BEGIN
         SELECT @sql += N'
 SELECT
     p.object_id
-FROM ' + @database_name_quoted + N'.sys.procedures AS p
+FROM ' + @database_name_quoted + N'.sys.objects AS p
 JOIN ' + @database_name_quoted + N'.sys.schemas AS s
   ON p.schema_id = s.schema_id
 WHERE s.name = @procedure_schema
 AND   p.name LIKE @procedure_name
+AND   p.type IN (N''P'', N''FN'', N''TF'', N''IF'', N''TR'', N''PC'', N''FS'', N''FT'')
 OPTION(RECOMPILE);' + @nc10;
 
         IF @debug = 1
@@ -56092,7 +59729,7 @@ OPTION(RECOMPILE);' + @nc10;
         IF  ROWCOUNT_BIG() = 0
         AND @get_all_databases = 0
         BEGIN
-            RAISERROR('No object_ids were found for %s in schema %s', 11, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
+            RAISERROR('No object_ids were found for %s in schema %s', 10, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
             RETURN;
         END;
 
@@ -56486,7 +60123,7 @@ BEGIN
 
    DELETE
    FROM @ColumnDefinitions
-   WHERE metric_type IN (N'wait_time', N'top waits');
+   WHERE metric_type IN (N'wait_time', N'top_waits');
 
    UPDATE
        @ColumnDefinitions
@@ -57762,16 +61399,40 @@ SELECT
                      DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
                  ) % 7 IN (5, 6)
                 THEN N''Weekend''
-            WHEN CONVERT
-                 (
-                     time,
-                     DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                 ) >= @work_start
-             AND CONVERT
-                 (
-                     time,
-                     DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                 ) < @work_end
+            WHEN
+            (
+                @work_start <= @work_end
+            AND
+                CONVERT
+                (
+                    time,
+                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                ) >= @work_start
+            AND
+                CONVERT
+                (
+                    time,
+                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                ) < @work_end
+            )
+            OR
+            (
+                @work_start > @work_end
+            AND
+                (
+                    CONVERT
+                    (
+                        time,
+                        DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                    ) >= @work_start
+                 OR
+                    CONVERT
+                    (
+                        time,
+                        DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                    ) < @work_end
+                )
+            )
                 THEN N''Business''
             ELSE N''Off-hours''
         END,
@@ -57796,16 +61457,40 @@ GROUP BY
                  DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
              ) % 7 IN (5, 6)
             THEN N''Weekend''
-        WHEN CONVERT
-             (
-                 time,
-                 DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-             ) >= @work_start
-         AND CONVERT
-             (
-                 time,
-                 DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-             ) < @work_end
+        WHEN
+        (
+            @work_start <= @work_end
+        AND
+            CONVERT
+            (
+                time,
+                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+            ) >= @work_start
+        AND
+            CONVERT
+            (
+                time,
+                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+            ) < @work_end
+        )
+        OR
+        (
+            @work_start > @work_end
+        AND
+            (
+                CONVERT
+                (
+                    time,
+                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                ) >= @work_start
+             OR
+                CONVERT
+                (
+                    time,
+                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                ) < @work_end
+            )
+        )
             THEN N''Business''
         ELSE N''Off-hours''
     END
@@ -59107,12 +62792,14 @@ LEFT JOIN #hi_plans AS qp
     END + N'ORDER BY
     o.impact_score DESC,
     ' +
-    CASE LOWER(@sort_order)
+    CASE REPLACE(LOWER(@sort_order), N'total ', N'')
         WHEN 'duration'       THEN N'o.duration_share'
         WHEN 'physical reads' THEN N'o.physical_reads_share'
         WHEN 'writes'         THEN N'o.writes_share'
         WHEN 'memory'         THEN N'o.memory_share'
         WHEN 'executions'     THEN N'o.executions_share'
+        WHEN 'tempdb'         THEN N'o.tempdb_share'
+        WHEN 'rows'           THEN N'o.rows_share'
         ELSE N'o.cpu_share'
     END + N' DESC,
     o.query_hash
@@ -65222,9 +68909,9 @@ SELECT
         CASE
             qsp.is_forced_plan
             WHEN 1
-            THEN ''EXECUTE ' + @database_name_quoted + '.sys.sp_query_store_unforce_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '';''
+            THEN ''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + '.sys.sp_query_store_unforce_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '';''
             WHEN 0
-            THEN ''EXECUTE ' + @database_name_quoted + '.sys.sp_query_store_force_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '', @disable_optimized_plan_forcing = ? ;''
+            THEN ''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + '.sys.sp_query_store_force_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '', @disable_optimized_plan_forcing = ? ;''
         END,
     qsp.is_natively_compiled,
     qsp.force_failure_count,
@@ -65968,7 +69655,7 @@ FROM
             LAST_VALUE(deqs.last_grant_kb) OVER
             (
                 PARTITION BY
-                    deqs.sql_handle
+                    deqs.statement_sql_handle
                 ORDER BY
                     deqs.last_execution_time ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -65977,7 +69664,7 @@ FROM
             LAST_VALUE(deqs.last_used_grant_kb) OVER
             (
                 PARTITION BY
-                    deqs.sql_handle
+                    deqs.statement_sql_handle
                 ORDER BY
                     deqs.last_execution_time ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -65986,7 +69673,7 @@ FROM
             LAST_VALUE(deqs.last_ideal_grant_kb) OVER
             (
                 PARTITION BY
-                    deqs.sql_handle
+                    deqs.statement_sql_handle
                 ORDER BY
                     deqs.last_execution_time ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -65995,7 +69682,7 @@ FROM
            LAST_VALUE(deqs.last_reserved_threads) OVER
            (
                PARTITION BY
-                   deqs.sql_handle
+                   deqs.statement_sql_handle
                ORDER BY
                    deqs.last_execution_time ASC
                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -66004,7 +69691,7 @@ FROM
            LAST_VALUE(deqs.last_used_threads) OVER
            (
                PARTITION BY
-                   deqs.sql_handle
+                   deqs.statement_sql_handle
                ORDER BY
                    deqs.last_execution_time ASC
                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -66131,28 +69818,74 @@ SELECT
     dqso.desired_state_desc,
     dqso.actual_state_desc,
     readonly_reason =
-        CASE dqso.readonly_reason
-             WHEN 0
-             THEN ''None''
-             WHEN 2
-             THEN ''Database in single user mode''
-             WHEN 4
-             THEN ''Database is in emergency mode''
-             WHEN 8
-             THEN ''Database is AG secondary''
-             WHEN 65536
-             THEN ''Reached max size: '' +
-                  FORMAT(dqso.current_storage_size_mb, ''N0'') +
-                  '' of '' +
-                  FORMAT(dqso.max_storage_size_mb, ''N0'') +
-                  ''.''
-             WHEN 131072
-             THEN ''The number of different statements in Query Store has reached the internal memory limit''
-             WHEN 262144
-             THEN ''Size of in-memory items waiting to be persisted on disk has reached the internal memory limit''
-             WHEN 524288
-             THEN ''Database has reached disk size limit''
-             ELSE ''WOAH''
+        CASE
+            WHEN dqso.readonly_reason = 0
+            THEN ''None''
+            ELSE ISNULL
+                 (
+                     NULLIF
+                     (
+                         STUFF
+                         (
+                             CASE
+                                 WHEN (dqso.readonly_reason & 1) = 1
+                                 THEN ''; Database is read-only''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 2) = 2
+                                 THEN ''; Database in single user mode''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 4) = 4
+                                 THEN ''; Database is in emergency mode''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 8) = 8
+                                 THEN ''; Database is AG secondary''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 65536) = 65536
+                                 THEN ''; Reached max size: '' +
+                                      FORMAT(dqso.current_storage_size_mb, ''N0'') +
+                                      '' of '' +
+                                      FORMAT(dqso.max_storage_size_mb, ''N0'') +
+                                      ''.''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 131072) = 131072
+                                 THEN ''; The number of different statements in Query Store has reached the internal memory limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 262144) = 262144
+                                 THEN ''; Size of in-memory items waiting to be persisted on disk has reached the internal memory limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 524288) = 524288
+                                 THEN ''; Database has reached disk size limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & ~983055) <> 0
+                                 THEN ''; Unknown reason: '' +
+                                      CONVERT(varchar(11), dqso.readonly_reason & ~983055)
+                                 ELSE ''''
+                             END,
+                             1,
+                             2,
+                             ''''
+                         ),
+                         ''''
+                     ),
+                     ''Unknown reason: '' +
+                     CONVERT(varchar(11), dqso.readonly_reason)
+                 )
         END,
     dqso.current_storage_size_mb,
     dqso.flush_interval_seconds,
@@ -66194,7 +69927,7 @@ SELECT
     dqso.wait_stats_capture_mode_desc'
     END
     + N'
-FROM ' + @database_name_quoted + N'.sys.database_query_store_options AS dqso
+FROM ' + CONVERT(nvarchar(max), @database_name_quoted) + N'.sys.database_query_store_options AS dqso
 OPTION(RECOMPILE);' + @nc10;
 
 IF @debug = 1
@@ -68189,7 +71922,8 @@ BEGIN
         AND @ags_present = 1
         )
         BEGIN
-            IF @expert_mode = 1
+            IF  @expert_mode = 1
+            AND @log_to_table = 0
             BEGIN
                 IF EXISTS
                 (
@@ -68230,7 +71964,8 @@ BEGIN
             END;
         END; /*@ags_present*/
 
-        IF @expert_mode = 1
+        IF  @expert_mode = 1
+        AND @log_to_table = 0
         BEGIN
             IF EXISTS
                (
@@ -68563,246 +72298,250 @@ BEGIN
         END;
     END; /*compilation stats*/
 
-    IF @rc > 0
+    IF @expert_mode = 1
+    OR @log_to_table = 1
     BEGIN
-        SELECT
-            @current_table = 'selecting resource stats',
-            @sql = @isolation_level;
+        IF @rc > 0
+        BEGIN
+            SELECT
+                @current_table = 'selecting resource stats',
+                @sql = @isolation_level;
 
-        SELECT
-            @sql +=
-        CONVERT
-        (
-            nvarchar(max),
-            N'
-        SELECT
-            source =
-                ''resource_stats'',
-            database_name =
-                DB_NAME(qsq.database_id),
-            qsq.query_id,
-            qsq.object_name,
-            total_grant_mb = '
-            +
+            SELECT
+                @sql +=
             CONVERT
             (
                 nvarchar(max),
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_grant_mb, ''N0'')'
-                ELSE N'qsqt.total_grant_mb'
-            END
-            + N',
-            last_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_grant_mb, ''N0'')'
-                ELSE N'qsqt.last_grant_mb'
-            END
-            + N',
-            min_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_grant_mb, ''N0'')'
-                ELSE N'qsqt.min_grant_mb'
-            END
-            + N',
-            max_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_grant_mb, ''N0'')'
-                ELSE N'qsqt.max_grant_mb'
-            END
-            + N',
-            total_used_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_used_grant_mb, ''N0'')'
-                ELSE N'qsqt.total_used_grant_mb'
-            END
-            + N',
-            last_used_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_used_grant_mb, ''N0'')'
-                ELSE N'qsqt.last_used_grant_mb'
-            END
-            + N',
-            min_used_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_used_grant_mb, ''N0'')'
-                ELSE N'qsqt.min_used_grant_mb'
-            END
-            + N',
-            max_used_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_used_grant_mb, ''N0'')'
-                ELSE N'qsqt.max_used_grant_mb'
-            END
-            + N',
-            total_ideal_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_ideal_grant_mb, ''N0'')'
-                ELSE N'qsqt.total_ideal_grant_mb'
-            END
-            + N',
-            last_ideal_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_ideal_grant_mb, ''N0'')'
-                ELSE N'qsqt.last_ideal_grant_mb'
-            END
-            + N',
-            min_ideal_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_ideal_grant_mb, ''N0'')'
-                ELSE N'qsqt.min_ideal_grant_mb'
-            END
-            + N',
-            max_ideal_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_ideal_grant_mb, ''N0'')'
-                ELSE N'qsqt.max_ideal_grant_mb'
-            END
-            + N',
-            total_reserved_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_reserved_threads, ''N0'')'
-                ELSE N'qsqt.total_reserved_threads'
-            END
-            + N',
-            last_reserved_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_reserved_threads, ''N0'')'
-                ELSE N'qsqt.last_reserved_threads'
-            END
-            + N',
-            min_reserved_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_reserved_threads, ''N0'')'
-                ELSE N'qsqt.min_reserved_threads'
-            END
-            + N',
-            max_reserved_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_reserved_threads, ''N0'')'
-                ELSE N'qsqt.max_reserved_threads'
-            END
-            + N',
-            total_used_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_used_threads, ''N0'')'
-                ELSE N'qsqt.total_used_threads'
-            END
-            + N',
-            last_used_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_used_threads, ''N0'')'
-                ELSE N'qsqt.last_used_threads'
-            END
-            + N',
-            min_used_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_used_threads, ''N0'')'
-                ELSE N'qsqt.min_used_threads'
-            END
-            + N',
-            max_used_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_used_threads, ''N0'')'
-                ELSE N'qsqt.max_used_threads'
-            END
-            ) + N'
-        FROM #query_store_query AS qsq
-        JOIN #query_store_query_text AS qsqt
-          ON  qsq.query_text_id = qsqt.query_text_id
-          AND qsq.database_id = qsqt.database_id
-        WHERE
-        (
-            qsqt.total_grant_mb IS NOT NULL
-        OR qsqt.total_reserved_threads IS NOT NULL
-        )
-        ORDER BY
-            qsq.query_id
-        OPTION(RECOMPILE);' + @nc10
-        );
-
-        IF @debug = 1
-        BEGIN
-            PRINT LEN(@sql);
-            PRINT @sql;
-        END;
-
-        IF @log_to_table = 1
-        BEGIN
-            SET @insert_sql =
-                @isolation_level +
-                N'INSERT INTO ' + @log_table_resource_stats +
-                N' (source, database_name, query_id, object_name,' +
-                N' total_grant_mb, last_grant_mb, min_grant_mb, max_grant_mb,' +
-                N' total_used_grant_mb, last_used_grant_mb, min_used_grant_mb, max_used_grant_mb,' +
-                N' total_ideal_grant_mb, last_ideal_grant_mb, min_ideal_grant_mb, max_ideal_grant_mb,' +
-                N' total_reserved_threads, last_reserved_threads, min_reserved_threads, max_reserved_threads,' +
-                N' total_used_threads, last_used_threads, min_used_threads, max_used_threads) ' +
-                STUFF(@sql, 1, LEN(@isolation_level), N'');
+                N'
+            SELECT
+                source =
+                    ''resource_stats'',
+                database_name =
+                    DB_NAME(qsq.database_id),
+                qsq.query_id,
+                qsq.object_name,
+                total_grant_mb = '
+                +
+                CONVERT
+                (
+                    nvarchar(max),
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_grant_mb, ''N0'')'
+                        ELSE N'qsqt.total_grant_mb'
+                    END
+                    + N',
+                last_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_grant_mb, ''N0'')'
+                        ELSE N'qsqt.last_grant_mb'
+                    END
+                    + N',
+                min_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_grant_mb, ''N0'')'
+                        ELSE N'qsqt.min_grant_mb'
+                    END
+                    + N',
+                max_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_grant_mb, ''N0'')'
+                        ELSE N'qsqt.max_grant_mb'
+                    END
+                    + N',
+                total_used_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_used_grant_mb, ''N0'')'
+                        ELSE N'qsqt.total_used_grant_mb'
+                    END
+                    + N',
+                last_used_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_used_grant_mb, ''N0'')'
+                        ELSE N'qsqt.last_used_grant_mb'
+                    END
+                    + N',
+                min_used_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_used_grant_mb, ''N0'')'
+                        ELSE N'qsqt.min_used_grant_mb'
+                    END
+                    + N',
+                max_used_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_used_grant_mb, ''N0'')'
+                        ELSE N'qsqt.max_used_grant_mb'
+                    END
+                    + N',
+                total_ideal_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_ideal_grant_mb, ''N0'')'
+                        ELSE N'qsqt.total_ideal_grant_mb'
+                    END
+                    + N',
+                last_ideal_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_ideal_grant_mb, ''N0'')'
+                        ELSE N'qsqt.last_ideal_grant_mb'
+                    END
+                    + N',
+                min_ideal_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_ideal_grant_mb, ''N0'')'
+                        ELSE N'qsqt.min_ideal_grant_mb'
+                    END
+                    + N',
+                max_ideal_grant_mb = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_ideal_grant_mb, ''N0'')'
+                        ELSE N'qsqt.max_ideal_grant_mb'
+                    END
+                    + N',
+                total_reserved_threads = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_reserved_threads, ''N0'')'
+                        ELSE N'qsqt.total_reserved_threads'
+                    END
+                    + N',
+                last_reserved_threads = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_reserved_threads, ''N0'')'
+                        ELSE N'qsqt.last_reserved_threads'
+                    END
+                    + N',
+                min_reserved_threads = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_reserved_threads, ''N0'')'
+                        ELSE N'qsqt.min_reserved_threads'
+                    END
+                    + N',
+                max_reserved_threads = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_reserved_threads, ''N0'')'
+                        ELSE N'qsqt.max_reserved_threads'
+                    END
+                    + N',
+                total_used_threads = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_used_threads, ''N0'')'
+                        ELSE N'qsqt.total_used_threads'
+                    END
+                    + N',
+                last_used_threads = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_used_threads, ''N0'')'
+                        ELSE N'qsqt.last_used_threads'
+                    END
+                    + N',
+                min_used_threads = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_used_threads, ''N0'')'
+                        ELSE N'qsqt.min_used_threads'
+                    END
+                    + N',
+                max_used_threads = '
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_used_threads, ''N0'')'
+                        ELSE N'qsqt.max_used_threads'
+                    END
+                ) + N'
+            FROM #query_store_query AS qsq
+            JOIN #query_store_query_text AS qsqt
+              ON  qsq.query_text_id = qsqt.query_text_id
+              AND qsq.database_id = qsqt.database_id
+            WHERE
+            (
+                qsqt.total_grant_mb IS NOT NULL
+            OR qsqt.total_reserved_threads IS NOT NULL
+            )
+            ORDER BY
+                qsq.query_id
+            OPTION(RECOMPILE);' + @nc10
+            );
 
             IF @debug = 1
             BEGIN
-                PRINT @insert_sql;
+                PRINT LEN(@sql);
+                PRINT @sql;
             END;
 
-            EXECUTE sys.sp_executesql
-                @insert_sql;
-        END;
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql =
+                    @isolation_level +
+                    N'INSERT INTO ' + @log_table_resource_stats +
+                    N' (source, database_name, query_id, object_name,' +
+                    N' total_grant_mb, last_grant_mb, min_grant_mb, max_grant_mb,' +
+                    N' total_used_grant_mb, last_used_grant_mb, min_used_grant_mb, max_used_grant_mb,' +
+                    N' total_ideal_grant_mb, last_ideal_grant_mb, min_ideal_grant_mb, max_ideal_grant_mb,' +
+                    N' total_reserved_threads, last_reserved_threads, min_reserved_threads, max_reserved_threads,' +
+                    N' total_used_threads, last_used_threads, min_used_threads, max_used_threads) ' +
+                    STUFF(@sql, 1, LEN(@isolation_level), N'');
 
-        IF @log_to_table = 0
-        BEGIN
-            EXECUTE sys.sp_executesql
-                @sql;
-        END;
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
 
-    END; /*End resource stats query*/
-    ELSE
-    BEGIN
-        IF @log_to_table = 0
+                EXECUTE sys.sp_executesql
+                    @insert_sql;
+            END;
+
+            IF @log_to_table = 0
+            BEGIN
+                EXECUTE sys.sp_executesql
+                    @sql;
+            END;
+
+        END; /*End resource stats query*/
+        ELSE
         BEGIN
-            SELECT
-                result =
-                    '#dm_exec_query_stats is empty';
+            IF @log_to_table = 0
+            BEGIN
+                SELECT
+                    result =
+                        '#dm_exec_query_stats is empty';
+            END;
         END;
-    END;
+    END; /*End resource stats*/
 
     IF @new = 1
     BEGIN
@@ -69455,9 +73194,11 @@ BEGIN
         @pp_node_ids_shown integer = 3, /*node ids listed before "and N more"*/
         @pp_findings_shown integer = 3, /*findings and object names joined into one row before "and N more"*/
         @pp_window_minutes integer,
+        @pp_window_end datetimeoffset(7),
         @pp_workdays bigint = 0,
         @pp_engine_edition integer = CONVERT(integer, SERVERPROPERTY('EngineEdition')),
         @pp_server_maxdop integer,
+        @pp_schedulers integer,
         @pp_rg_maxdop_1 bit = 0,
         @pp_has_anti_join bit = 0,
         @pp_has_lasj bit = 0,
@@ -69515,8 +73256,22 @@ BEGIN
         ) AS wd;
     END;
 
+    /*
+    The default @end_date is tomorrow at midnight, but no runtime stats exist past now,
+    so the window ends at the earlier of @end_date and now. Otherwise the default window
+    counts a day that has not happened yet and executions per day come out low.
+    @start_date and @end_date are UTC here. No LEAST before SQL Server 2022.
+    */
     SELECT
         @current_table = 'plan parsing: converting plans to xml',
+        @pp_window_end =
+            CASE
+                WHEN @end_date > SYSUTCDATETIME()
+                THEN SYSUTCDATETIME()
+                ELSE @end_date
+            END;
+
+    SELECT
         @pp_window_minutes =
             CASE
                 WHEN @workdays = 1
@@ -69524,9 +73279,9 @@ BEGIN
                 THEN @pp_min_window_minutes
                 WHEN @workdays = 1
                 THEN @pp_workdays * 1440
-                WHEN DATEDIFF(MINUTE, @start_date, @end_date) < @pp_min_window_minutes
+                WHEN DATEDIFF(MINUTE, @start_date, @pp_window_end) < @pp_min_window_minutes
                 THEN @pp_min_window_minutes
-                ELSE DATEDIFF(MINUTE, @start_date, @end_date)
+                ELSE DATEDIFF(MINUTE, @start_date, @pp_window_end)
             END;
 
     IF @troubleshoot_performance = 1
@@ -72074,6 +75829,18 @@ BEGIN
     FROM sys.configurations AS c
     WHERE c.name = N'max degree of parallelism';
 
+    /*
+    Rule 17 needs the schedulers the server can use: a batch mode plan cannot run above that,
+    whatever MAXDOP says, so on a 2 core server DOP 2 is not the Standard Edition cap.
+    */
+    IF @pp_engine_edition = 2
+    BEGIN
+        SELECT
+            @pp_schedulers = COUNT_BIG(*)
+        FROM sys.dm_os_schedulers AS dos
+        WHERE dos.status = N'VISIBLE ONLINE';
+    END;
+
     IF @pp_engine_edition <> 5
     BEGIN
         BEGIN TRY
@@ -72476,8 +76243,9 @@ BEGIN
     functions do not force a serial plan, so they do not send the plan to rule 3.
     A cursor has a QueryPlan for each phase. Its fetch and refresh steps always say
     NonParallelizableIntrinsicFunction (the cursor's own machinery), so only the populate step is read.
-    MaxDOPSetToOne only counts when neither the server nor the database MAXDOP is 1 (and no Resource Governor
-    workload group has max_dop 1): then the MAXDOP 1 came from the query, a Query Store hint or a plan guide,
+    MaxDOPSetToOne only counts when the effective MAXDOP is not 1 (a database scoped MAXDOP above 0 wins,
+    otherwise the server setting; the same rule 17 uses) and no Resource Governor workload group has max_dop 1:
+    then the MAXDOP 1 came from the query, a Query Store hint or a plan guide,
     unless a setting was 1 when the plan compiled. The plan does not say, so the finding says so.
     */
     INSERT
@@ -72503,7 +76271,7 @@ BEGIN
             N') and averages ' + FORMAT(pf.avg_cpu_ms, 'N0') + N' ms of CPU. ' +
             CASE ps.non_parallel_reason
                 WHEN N'MaxDOPSetToOne'
-                THEN N'The server and database MAXDOP are not 1 now, so unless MAXDOP was 1 when the plan compiled, MAXDOP 1 was asked for in the query, a Query Store hint or a plan guide.'
+                THEN N'The effective MAXDOP (the database setting when it is set, otherwise the server setting) is not 1 now, so unless MAXDOP was 1 when the plan compiled, MAXDOP 1 was asked for in the query, a Query Store hint or a plan guide.'
                 WHEN N'NonParallelizableIntrinsicFunction'
                 THEN N'The query uses an intrinsic function that cannot run in parallel.'
                 WHEN N'CouldNotGenerateValidParallelPlan'
@@ -72516,6 +76284,16 @@ BEGIN
       AND pf.plan_id = ps.plan_id
     LEFT JOIN #plan_database_maxdop AS dm
       ON dm.database_id = ps.database_id
+    CROSS APPLY
+    (
+        SELECT
+            effective_maxdop =
+                CASE
+                    WHEN ISNULL(dm.maxdop, 0) > 0
+                    THEN dm.maxdop
+                    ELSE ISNULL(@pp_server_maxdop, 0)
+                END
+    ) AS em
     WHERE ps.non_parallel_reason IS NOT NULL
     AND   (ps.operation_type IS NULL OR ps.operation_type = N'PopulateQuery')
     AND   ps.non_parallel_reason NOT IN
@@ -72541,8 +76319,7 @@ BEGIN
          ps.non_parallel_reason <> N'MaxDOPSetToOne'
       OR
         (
-            ISNULL(@pp_server_maxdop, 0) <> 1
-        AND ISNULL(dm.maxdop, 0) <> 1
+            em.effective_maxdop <> 1
         AND @pp_rg_maxdop_1 = 0
         )
     )
@@ -73776,7 +77553,9 @@ BEGIN
     /*
     Rule 17: Standard Edition batch mode DOP 2
     Standard Edition caps batch mode at DOP 2. The plan used batch mode, Query Store saw DOP 2,
-    and the effective MAXDOP (server, database scoped) is 0 or higher than 2: then the cap is what did it.
+    and the effective MAXDOP (server, database scoped) is 0 or higher than 2, and the server has more than
+    2 visible online schedulers to give it (MAXDOP 0 or above the scheduler count means all schedulers):
+    then the cap is what did it.
     No Query Store hint and no plan guide asked for MAXDOP 2. The MAXDOP settings were read above.
     A MAXDOP 2 written in the query text cannot be told apart, so the finding says "likely".
     */
@@ -73807,7 +77586,8 @@ BEGIN
                     THEN N'0 (all cores)'
                     ELSE CONVERT(nvarchar(20), em.effective_maxdop)
                 END +
-                N', so the cap is the likely cause. Row mode plans can use more; whether that is better depends on the query.'
+                N' and the server has ' + CONVERT(nvarchar(20), @pp_schedulers) +
+                N' visible online schedulers, so the cap is the likely cause. Row mode plans can use more; whether that is better depends on the query.'
         FROM #plan_facts AS pf
         LEFT JOIN #plan_database_maxdop AS dm
           ON dm.database_id = pf.database_id
@@ -73821,6 +77601,17 @@ BEGIN
                         ELSE ISNULL(@pp_server_maxdop, 0)
                     END
         ) AS em
+        CROSS APPLY
+        (
+            SELECT
+                usable_dop =
+                    CASE
+                        WHEN em.effective_maxdop = 0
+                        OR   em.effective_maxdop > @pp_schedulers
+                        THEN @pp_schedulers
+                        ELSE em.effective_maxdop
+                    END
+        ) AS ud
         WHERE pf.max_dop = 2
         AND   pf.qs_hint_maxdop_2 = 0
         AND   NOT EXISTS
@@ -73832,8 +77623,7 @@ BEGIN
                   AND   ps.plan_id = pf.plan_id
                   AND   ps.plan_guide_name IS NOT NULL
               )
-        AND   em.effective_maxdop <> 1
-        AND   em.effective_maxdop <> 2
+        AND   ud.usable_dop > 2
         AND   EXISTS
               (
                   SELECT
@@ -74472,6 +78262,17 @@ END TRY
 /*Error handling!*/
 BEGIN CATCH
     /*
+    Keep the error: the debug section below runs more queries, and with @debug = 1
+    the error is raised again once the dumps are done
+    */
+    SELECT
+        @error_number = ERROR_NUMBER(),
+        @error_severity = ERROR_SEVERITY(),
+        @error_state = ERROR_STATE(),
+        @error_line = ERROR_LINE(),
+        @error_message = ERROR_MESSAGE();
+
+    /*
     Where the error happened and the message
     */
     IF @current_table IS NOT NULL
@@ -74753,6 +78554,16 @@ BEGIN
     FROM @FilterParameters AS fp
     ORDER BY
         fp.parameter_name;
+
+    /*
+    An error before the temp tables were created has nothing to dump.
+    Without this, the dumps fail with an invalid object name and hide the real error.
+    */
+    IF  @error_number IS NOT NULL
+    AND OBJECT_ID(N'tempdb..#requested_but_skipped_databases') IS NULL
+    BEGIN
+        GOTO RAISE_SAVED_ERROR;
+    END;
 
     IF EXISTS
        (
@@ -75468,7 +79279,7 @@ BEGIN
     BEGIN
         SELECT
             result =
-                '#database_query_store_options is empty';
+                '#query_store_trouble is empty';
     END;
 
     IF  @find_high_impact = 0
@@ -76246,7 +80057,16 @@ BEGIN
                     '#hi_query_stats is empty';
         END;
 
-        IF EXISTS
+        /*
+        #hi_scored is created partway through the high impact steps, so an error before that has no table to dump
+        */
+        IF OBJECT_ID(N'tempdb..#hi_scored') IS NULL
+        BEGIN
+            SELECT
+                result =
+                    '#hi_scored was not created yet';
+        END;
+        ELSE IF EXISTS
            (
               SELECT
                   1/0
@@ -76866,6 +80686,33 @@ BEGIN
                 result =
                     '#ps_plans is empty';
         END;
+    END;
+
+    /*
+    The CATCH block saved the error so the dumps could run first. Raise it now so the caller sees it.
+    THROW treats % in the message as a format code, so this is RAISERROR with the message passed as an argument.
+    An error that RAISERROR made (number 50000) keeps its message. A system error cannot be raised under
+    its own number, so the original number, severity and line go into the message text.
+    */
+    RAISE_SAVED_ERROR:
+    IF @error_number = 50000
+    BEGIN
+        RAISERROR('%s', @error_severity, @error_state, @error_message);
+    END;
+
+    IF @error_number <> 50000
+    BEGIN
+        RAISERROR
+        (
+            N'Msg %i, Level %i, State %i, Line %i: %s',
+            @error_severity,
+            @error_state,
+            @error_number,
+            @error_severity,
+            @error_state,
+            @error_line,
+            @error_message
+        );
     END;
 
     RETURN; /*Stop doing anything, I guess*/
