@@ -135,6 +135,8 @@ EXECUTE dbo.sp_HumanEvents
 
 When logging blocking to a table, each blocking episode gets one row per process: the same spid, ecid, transaction, locked object and side (blocked or blocking). The row holds the first report of the episode, and later reports raise its wait_time to the longest wait seen.
 
+Each logged row also has an event_time_utc column. The next logging run starts after the newest event_time_utc already in the table. This keeps the start point right when the clocks change for daylight saving time. A log table made by an older version gets the column on the next run. Rows logged before that have NULL in it.
+
 ## Resources
 * [YouTube playlist](https://www.youtube.com/playlist?list=PLt4QZ-7lfQifgpvqsa21WLt-u2tZlyoC_)
 * [Blog post](https://www.erikdarling.com/sp_humanevents/)
@@ -208,7 +210,7 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @start_date           | datetime2 | filter by date                                     | a reasonable date                                                                                | NULL; will shortcut to last 7 days |
 | @end_date             | datetime2 | filter by date                                     | a reasonable date                                                                                | NULL                               |
 | @database_name        | sysname   | filter by database name                            | a database name. A name not on this server gives a warning and matches only reports recorded under that name                                                            | NULL                               |
-| @object_name          | sysname   | filter by table name                               | a schema-prefixed table name                                                                     | NULL                               |
+| @object_name          | sysname   | filter by table name (ignored for system_health)   | a schema-prefixed table name                                                                     | NULL                               |
 | @target_database      | sysname   | database containing the table with BPR data        | a valid database name                                                                            | NULL                               |
 | @target_schema        | sysname   | schema of the table containing blocked process report data                                | a schema in the target database                                                                              | NULL                               |
 | @target_table         | sysname   | table containing blocked process report data                                         | a table in the target schema                                                                               | NULL                               |

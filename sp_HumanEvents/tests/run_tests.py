@@ -1330,6 +1330,184 @@ def group_blockviewer_analysis(server, password, R, caps):
                 "residual objects = %s" % (mm.group(1) if mm else "?"))
 
 
+def group_blockviewer_logging(server, password, R, caps):
+    """sp_HumanEventsBlockViewer logging and small findings, read from fixture
+    XML in a table.
+
+    The logging watermark is the newest event time in UTC, so a run after the
+    clocks change does not skip or repeat an hour. A log table made before the
+    UTC column existed gets the column and keeps working. Lock wait totals and
+    Top Lead Blocker leave out reports for waits that are not lock waits. With no
+    @target_type, a session that has an event_counter target next to its
+    ring_buffer is read from the ring_buffer. A system_health run says that
+    @object_name is ignored."""
+    db = "sp_HumanEvents_test_bvl"
+    group = "BlockViewerLogging"
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END;"
+    )
+    sname = "bv_logging_h6"
+    drop_session = (
+        "IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'" + sname + "') "
+        "BEGIN BEGIN TRY ALTER EVENT SESSION [" + sname + "] ON SERVER STATE = STOP; END TRY "
+        "BEGIN CATCH END CATCH; DROP EVENT SESSION [" + sname + "] ON SERVER; END;"
+    )
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; " + drop_db + " CREATE DATABASE [" + db + "];")
+    setup_err = find_sql_errors(out) + find_sql_errors(err)
+    R.check(group, "setup: scratch database created", not setup_err, str(setup_err))
+    if setup_err:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        return
+
+    def run_viewer(table, extra=""):
+        sql = ("SET NOCOUNT ON; EXECUTE master.dbo.sp_HumanEventsBlockViewer "
+               "@target_type = N'table', @target_database = N'" + db + "', "
+               "@target_schema = N'dbo', @target_table = N'" + table + "', "
+               "@target_column = N'x'" + extra + ";")
+        o, e = _sqlcmd(server, password, sql, subprocess_timeout=90)
+        return o + "\n" + e
+
+    log_args = (", @log_to_table = 1, @log_database_name = N'" + db + "', "
+                "@log_schema_name = N'dbo'")
+    log_table = "dbo.HumanEventsBlockViewer_BlockedProcessReport"
+
+    def scalar(sql):
+        o, _ = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; SELECT line = 'RESULT|v|' + CONVERT(varchar(40), (" + sql + "));",
+                       database=db)
+        mm = re.search(r"RESULT\|v\|(\S+)", o)
+        return mm.group(1) if mm else "?"
+
+    try:
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL);", database=db)
+
+        # --- the log watermark is in UTC
+        _sqlcmd(server, password, _bv_load_sql("bv_l1", _bv_fixture_h1()), database=db)
+        o = run_viewer("bv_l1", log_args)
+        R.check(group, "logging: no severe SQL error", not find_sql_errors(o), str(find_sql_errors(o)))
+        n1 = scalar("SELECT COUNT_BIG(*) FROM " + log_table)
+        R.check(group, "logging: the first run logged rows", n1 not in ("?", "0"), "rows=%s" % n1)
+        nulls = scalar("SELECT COUNT_BIG(*) FROM " + log_table + " WHERE event_time_utc IS NULL")
+        R.check(group, "logging: every new row carries event_time_utc", nulls == "0", "NULL rows=%s" % nulls)
+        o = run_viewer("bv_l1", log_args)
+        n2 = scalar("SELECT COUNT_BIG(*) FROM " + log_table)
+        R.check(group, "logging: a second run over the same reports adds no rows", n2 == n1,
+                "before=%s after=%s" % (n1, n2))
+        # Replay a daylight saving change: the stored local times are an hour
+        # off the UTC ones (autumn, then spring). The watermark must not move.
+        _sqlcmd(server, password, "SET NOCOUNT ON; UPDATE " + log_table +
+                " SET event_time = DATEADD(HOUR, -1, event_time);", database=db)
+        o = run_viewer("bv_l1", log_args)
+        n3 = scalar("SELECT COUNT_BIG(*) FROM " + log_table)
+        R.check(group, "logging: local times an hour early (autumn change): no events logged twice", n3 == n1,
+                "before=%s after=%s" % (n1, n3))
+        _sqlcmd(server, password, "SET NOCOUNT ON; UPDATE " + log_table +
+                " SET event_time = DATEADD(HOUR, 2, event_time);", database=db)
+        o = run_viewer("bv_l1", log_args)
+        n4 = scalar("SELECT COUNT_BIG(*) FROM " + log_table)
+        R.check(group, "logging: local times an hour late (spring change): events not skipped or repeated",
+                n4 == n1, "before=%s after=%s" % (n1, n4))
+
+        # --- a log table made before event_time_utc existed
+        _sqlcmd(server, password, "SET NOCOUNT ON; DROP TABLE " + log_table + ";", database=db)
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; CREATE TABLE " + log_table + " (id bigint IDENTITY, "
+                "collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(), "
+                "blocked_process_report varchar(22) NOT NULL, event_time datetime2(7) NULL, "
+                "database_name sysname NULL, currentdbname sysname NULL, "
+                "contentious_object nvarchar(4000) NULL, activity varchar(8) NULL, "
+                "blocking_tree varchar(8000) NULL, spid integer NULL, ecid integer NULL, "
+                "query_text xml NULL, wait_time_ms bigint NULL, status nvarchar(10) NULL, "
+                "isolation_level nvarchar(50) NULL, lock_mode nvarchar(10) NULL, "
+                "resource_owner_type nvarchar(256) NULL, transaction_count integer NULL, "
+                "transaction_name nvarchar(1024) NULL, last_transaction_started datetime2(7) NULL, "
+                "last_transaction_completed datetime2(7) NULL, client_option_1 varchar(261) NULL, "
+                "client_option_2 varchar(307) NULL, wait_resource nvarchar(1024) NULL, "
+                "priority integer NULL, log_used bigint NULL, client_app nvarchar(256) NULL, "
+                "host_name nvarchar(256) NULL, login_name nvarchar(256) NULL, "
+                "transaction_id bigint NULL, blocked_process_report_xml xml NULL, "
+                "PRIMARY KEY CLUSTERED (collection_time, id));", database=db)
+        # The old shape holds the newest local event time, as an older run wrote it.
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; INSERT " + log_table + " (blocked_process_report, event_time) "
+                "VALUES ('blocked_process_report', "
+                "DATEADD(MINUTE, DATEDIFF(MINUTE, GETUTCDATE(), SYSDATETIME()), DATEADD(MINUTE, -1, GETUTCDATE())));",
+                database=db)
+        o = run_viewer("bv_l1", log_args)
+        R.check(group, "old log table: no severe SQL error", not find_sql_errors(o), str(find_sql_errors(o)))
+        has_col = scalar("SELECT COUNT_BIG(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'" +
+                         log_table + "') AND name = N'event_time_utc'")
+        R.check(group, "old log table: event_time_utc is added", has_col == "1", "columns=%s" % has_col)
+        old_rows = scalar("SELECT COUNT_BIG(*) FROM " + log_table)
+        R.check(group, "old log table: a row newer than every report keeps those reports from being logged again",
+                old_rows == "1", "rows=%s" % old_rows)
+
+        # --- lock wait totals and Top Lead Blocker leave out non-lock reports
+        ev = [
+            _bv_event(30, 20000, 21, 7001, 60, "{t1}", "select 60;", 55, "sleeping", "", "",
+                      "update dbo.t1 set id = id; /* real lock lead */"),
+            _bv_event(20, 600000, 22, 7002, 78, "{t2}", "select 78;", 77, "sleeping", "", "",
+                      "select 1; /* memory grant lead */").replace("<text>LOCK</text>", "<text>GENERIC</text>"),
+        ]
+        _sqlcmd(server, password, _bv_load_sql("bv_l4", ev), database=db)
+        o = run_viewer("bv_l4")
+        R.check(group, "non-lock report: no severe SQL error", not find_sql_errors(o), str(find_sql_errors(o)))
+        fl = [l for l in o.splitlines() if l.startswith("findings")]
+        tops = [l for l in fl if "Top Lead Blocker" in l]
+        R.check(group, "non-lock report: Top Lead Blocker lists the lock lead only",
+                len(tops) == 1 and "real lock lead" in tops[0], "rows=%s" % [l[:160] for l in tops])
+        tot = [l for l in fl if "Total database block wait time" in l]
+        R.check(group, "non-lock report: database lock wait time is the 20 seconds of the lock report",
+                len(tot) == 1 and "0 00:00:20:000" in tot[0], "rows=%s" % [l[:200] for l in tot])
+        obj = [l for l in fl if "Total database and object block wait time" in l]
+        R.check(group, "non-lock report: object lock wait time lists dbo.t1 only",
+                len(obj) == 1 and "dbo.t1" in obj[0], "rows=%s" % [l[:200] for l in obj])
+
+        # --- an auto-detected target skips target types that cannot be read
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_session)
+        out, err = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; CREATE EVENT SESSION [" + sname + "] ON SERVER "
+                           "ADD EVENT sqlserver.blocked_process_report "
+                           "ADD TARGET package0.event_counter, ADD TARGET package0.ring_buffer "
+                           "WITH (MAX_MEMORY = 1024 KB, STARTUP_STATE = OFF); "
+                           "ALTER EVENT SESSION [" + sname + "] ON SERVER STATE = START;")
+        sess_err = find_sql_errors(out) + find_sql_errors(err)
+        R.check(group, "target pick: test session with event_counter and ring_buffer created",
+                not sess_err, str(sess_err))
+        if not sess_err:
+            o, e = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; EXECUTE master.dbo.sp_HumanEventsBlockViewer "
+                           "@session_name = N'" + sname + "', @debug = 1;", subprocess_timeout=90)
+            o = o + "\n" + e
+            R.check(group, "target pick: no @target_type picks the ring_buffer, not the event_counter",
+                    "target type: ring_buffer" in o and "target type: event_counter" not in o,
+                    "output has ring_buffer=%s event_counter=%s" %
+                    ("target type: ring_buffer" in o, "target type: event_counter" in o))
+
+        # --- system_health says that @object_name is ignored
+        o, e = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; EXECUTE master.dbo.sp_HumanEventsBlockViewer "
+                       "@session_name = N'system_health', @object_name = N'dbo.t1';", subprocess_timeout=90)
+        R.check(group, "system_health: @object_name gets an 'ignored' message",
+                "@object_name is ignored for the system_health session" in (o + e),
+                "message not in output")
+    finally:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_session + drop_db)
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT line = 'RESULT|left|' + CONVERT(varchar(11), "
+                         "(SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'" + db + "') + "
+                         "(SELECT COUNT_BIG(*) FROM sys.server_event_sessions WHERE name = N'" + sname + "'));")
+        mm = re.search(r"RESULT\|left\|(\d+)", out)
+        R.check(group, "cleanup: scratch database and test session dropped",
+                mm is not None and mm.group(1) == "0",
+                "residual objects = %s" % (mm.group(1) if mm else "?"))
+
+
 # ---------------------------------------------------------------- main
 def group_collector_fixes(server, password, R, caps):
     """Collector cases from the December 2026 review.
@@ -1636,6 +1814,7 @@ def main():
         group_collector_views(args.server, args.password, R, caps)
         group_collector_collision(args.server, args.password, R, caps)
         group_blockviewer_analysis(args.server, args.password, R, caps)
+        group_blockviewer_logging(args.server, args.password, R, caps)
     finally:
         # ----- session hygiene: measure leaks, then sweep ----------------
         after_tests = list_he_sessions(args.server, args.password)
