@@ -4394,7 +4394,9 @@ BEGIN
     IF @azure = 0
     BEGIN
         INSERT
-            #human_events_worker WITH(TABLOCK)
+            #human_events_worker
+        WITH
+            (TABLOCK)
         (
             event_type,
             event_type_short,
@@ -4431,7 +4433,9 @@ BEGIN
     ELSE
     BEGIN
         INSERT
-            #human_events_worker WITH(TABLOCK)
+            #human_events_worker
+        WITH
+            (TABLOCK)
         (
             event_type,
             event_type_short,
@@ -4486,7 +4490,9 @@ BEGIN
        )
     BEGIN
         INSERT
-            #human_events_worker WITH(TABLOCK)
+            #human_events_worker
+        WITH
+            (TABLOCK)
         (
             event_type,
             event_type_short,
@@ -4881,40 +4887,38 @@ BEGIN
     Point the views at their tables on every pass that has a worker row
     without a view, so a session added later gets its views too.
     */
-    BEGIN
-        IF @debug = 1 BEGIN RAISERROR(N'Updating #view_check with table names', 0, 1) WITH NOWAIT; END;
-        UPDATE
-            vc
-        SET
-            vc.output_table = hew.output_table
-        FROM #view_check AS vc
-        JOIN #human_events_worker AS hew
-          ON  vc.view_name LIKE N'%' + hew.event_type_short + N'%'
-          AND hew.is_table_created = 1
-          AND hew.is_view_created = 0;
+    IF @debug = 1 BEGIN RAISERROR(N'Updating #view_check with table names', 0, 1) WITH NOWAIT; END;
+    UPDATE
+        vc
+    SET
+        vc.output_table = hew.output_table
+    FROM #view_check AS vc
+    JOIN #human_events_worker AS hew
+      ON  vc.view_name LIKE N'%' + hew.event_type_short + N'%'
+      AND hew.is_table_created = 1
+      AND hew.is_view_created = 0;
 
-        /*
-        The compiles pattern matches two rows: the base compiles row and
-        the _parameterization row derived from it, whose output_table is
-        the base name plus that suffix. Without the closing predicate the
-        join picks either one non-deterministically, and the row it picks
-        decides whether the view points at the right table. Only the base
-        row is a valid source here.
-        */
-        UPDATE
-            vc
-        SET
-            vc.output_table = hew.output_table + N'_parameterization'
-        FROM #view_check AS vc
-        JOIN #human_events_worker AS hew
-          ON  vc.view_name = N'HumanEvents_Parameterization'
-          AND hew.output_table LIKE N'keeper[_]HumanEvents[_]comp%'
-          AND hew.output_table NOT LIKE N'%[_]parameterization'
-          AND hew.is_table_created = 1
-          AND hew.is_view_created = 0;
+    /*
+    The compiles pattern matches two rows: the base compiles row and
+    the _parameterization row derived from it, whose output_table is
+    the base name plus that suffix. Without the closing predicate the
+    join picks either one non-deterministically, and the row it picks
+    decides whether the view points at the right table. Only the base
+    row is a valid source here.
+    */
+    UPDATE
+        vc
+    SET
+        vc.output_table = hew.output_table + N'_parameterization'
+    FROM #view_check AS vc
+    JOIN #human_events_worker AS hew
+      ON  vc.view_name = N'HumanEvents_Parameterization'
+      AND hew.output_table LIKE N'keeper[_]HumanEvents[_]comp%'
+      AND hew.output_table NOT LIKE N'%[_]parameterization'
+      AND hew.is_table_created = 1
+      AND hew.is_view_created = 0;
 
-        IF @debug = 1 BEGIN SELECT N'#view_check' AS table_name, * FROM #view_check AS vc; END;
-    END;
+    IF @debug = 1 BEGIN SELECT N'#view_check' AS table_name, * FROM #view_check AS vc; END;
 
     IF
     (
@@ -4938,9 +4942,11 @@ BEGIN
             (
                    vc.view_name LIKE N'%' + hew.event_type_short + N'%'
                 /* the parameterization view name holds no session type, so match it to the compiles session */
-                OR (   vc.view_name = N'HumanEvents_Parameterization'
-                   AND hew.event_type_short = N'[_]Compiles'
-                   )
+                OR
+                (
+                    vc.view_name = N'HumanEvents_Parameterization'
+                    AND hew.event_type_short = N'[_]Compiles'
+                )
             )
             AND   hew.is_table_created = 1
             AND   hew.is_view_created = 0
