@@ -120,7 +120,8 @@ def xesc(s):
              .replace("\r", "&#13;").replace("\n", "&#10;").replace("\t", "&#9;"))
 
 
-def make_plan(stmt_text, params=None, body_extra="", statements_extra="", body_pre=""):
+def make_plan(stmt_text, params=None, body_extra="", statements_extra="", body_pre="",
+              stmt_pre="", set_options=""):
     """Build a minimal well-formed ShowPlanXML the procedure can parse.
 
     stmt_text: StatementText. For a parameterized repro it must begin with the
@@ -132,6 +133,10 @@ def make_plan(stmt_text, params=None, body_extra="", statements_extra="", body_p
         the text still declares parameters).
     body_pre: raw XML injected BEFORE the query's ParameterList (e.g. a decoy
         ParameterList, to probe the first-ParameterList-wins extraction).
+    stmt_pre: raw XML for statements placed BEFORE the query's statement, such as
+        the CREATE PROCEDURE header statement of a cached procedure plan, which
+        has no QueryPlan.
+    set_options: raw StatementSetOptions element placed before the QueryPlan.
     """
     plist = ""
     if params is not None:
@@ -144,7 +149,9 @@ def make_plan(stmt_text, params=None, body_extra="", statements_extra="", body_p
     return (
         '<ShowPlanXML xmlns="{ns}">'
         '<BatchSequence><Batch><Statements>'
+        '{sp}'
         '<StmtSimple StatementText="{st}">'
+        '{so}'
         '<QueryPlan>'
         '<RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan">'
         '{bp}{pl}{be}'
@@ -153,7 +160,8 @@ def make_plan(stmt_text, params=None, body_extra="", statements_extra="", body_p
         '</StmtSimple>{se}'
         '</Statements></Batch></BatchSequence>'
         '</ShowPlanXML>'
-    ).format(ns=NS, st=xesc(stmt_text), pl=plist, be=body_extra, se=statements_extra, bp=body_pre)
+    ).format(ns=NS, st=xesc(stmt_text), pl=plist, be=body_extra, se=statements_extra, bp=body_pre,
+               sp=stmt_pre, so=set_options)
 
 
 # An internal-operator ParameterList (nested ColumnReference, no
@@ -682,6 +690,75 @@ def build_cases():
          "values_present": [VARIANT_WARNING]}, echo=True,
         note="the values bind and read back; a NULL sql_variant stays NULL")
 
+    # A sql_variant string is written in the plan with its quotes already
+    # doubled (it''s), with no outer quotes, so the repro only wraps it. Doubling
+    # it again bound the text it''s, not it's. A CLR value is written bare, so
+    # its quotes are doubled once.
+    add("variant:echo_apostrophe",
+        make_plan("(@v1 sql_variant, @v2 sql_variant, @v3 sql_variant)"
+                  "SELECT col_a = 0, col_s = CONVERT(nvarchar(50), @v1) + N'|' + CONVERT(nvarchar(50), @v2), "
+                  "col_b = 0",
+                  params=[("@v1", "sql_variant", "it''s"),
+                          ("@v2", "sql_variant", "''quoted''"),
+                          ("@v3", "sql_variant", "NULL")]),
+        {"echo_expect": {"a": "0", "s": "it's|'quoted'", "b": "0"},
+         "values_present": ["N'it''s'", "N'''quoted'''"]}, echo=True,
+        note="a sql_variant value with apostrophes binds with one level of quotes, as the plan wrote it")
+
+    # ---------- Cached procedure plans and plan SET options ------------------
+    # A cached plan of a procedure starts with statements that have no
+    # QueryPlan (the CREATE PROCEDURE header, SET NOCOUNT ON). The repro is
+    # the first statement that has a plan.
+    PROC_HEADER_STMT = (
+        '<StmtSimple StatementText="%s" StatementId="1" StatementType="SET ON/OFF"/>'
+        % xesc("CREATE PROCEDURE dbo.qrb_hdr_proc (@p int)\r\nAS\r\nBEGIN\r\n    SET NOCOUNT ON;\r\n    "))
+    add("header:skips_statements_without_plan",
+        make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
+                  params=[("@p", "int", "(5)")], stmt_pre=PROC_HEADER_STMT),
+        {"must_exec": True,
+         "stmt_contains": "SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac",
+         "values_absent": ["CREATE PROCEDURE", "would define the object"],
+         "expect_params": [("@p", "int")]},
+        note="the repro was the CREATE PROCEDURE header (the first statement), not the query")
+
+    add("header:attached_header_warns",
+        make_plan("CREATE PROCEDURE dbo.qrb_hdr_proc @p int\r\nAS\r\n"
+                  "SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
+                  params=[("@p", "int", "(5)")]),
+        {"values_present": ["would define the object, not run the query"]},
+        note="a header still attached to the statement that has the plan is warned about, "
+             "as running the repro would create the procedure")
+
+    add("header:multiple_statements_warn",
+        make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
+                  params=[("@p", "int", "(5)")], stmt_pre=PROC_HEADER_STMT,
+                  statements_extra=('<StmtSimple StatementText="SELECT 2"><QueryPlan>'
+                                    '<RelOp NodeId="0" PhysicalOp="Constant Scan" LogicalOp="Constant Scan"/>'
+                                    '</QueryPlan></StmtSimple>')),
+        {"must_exec": True,
+         "values_present": ["The plan holds 2 statements that have a query plan"]},
+        note="the repro is the first statement with a plan; the other is counted in a warning")
+
+    SET_OPTS = ('<StatementSetOptions QUOTED_IDENTIFIER="true" ARITHABORT="false" '
+                'CONCAT_NULL_YIELDS_NULL="true" ANSI_NULLS="false" ANSI_PADDING="true" '
+                'ANSI_WARNINGS="true" NUMERIC_ROUNDABORT="false"/>')
+    add("setopts:written_from_plan",
+        make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id > 0",
+                  set_options=SET_OPTS),
+        {"must_exec": True,
+         "values_present": ["SET ARITHABORT OFF;", "SET ANSI_NULLS OFF;", "SET QUOTED_IDENTIFIER ON;",
+                            "SET ANSI_PADDING ON;", "SET NUMERIC_ROUNDABORT OFF;"],
+         "values_absent": ["SET LANGUAGE", "SET DATEFORMAT", "SET DATEFIRST"]},
+        note="the SET options come from the plan; language, DATEFORMAT and DATEFIRST are not in a "
+             "plan, so none are invented")
+
+    add("setopts:none_in_plan_none_invented",
+        make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id > 0"),
+        {"must_exec": True,
+         "values_absent": ["SET LANGUAGE", "SET DATEFORMAT", "SET DATEFIRST", "SET ARITHABORT",
+                           "SET ANSI_NULLS"]},
+        note="a plan with no StatementSetOptions gets no SET lines at all")
+
     # ---------- Negative: no repro should be built -------------------------
     add("negative:no_stmtsimple",
         '<ShowPlanXML xmlns="%s"><BatchSequence><Batch><Statements>'
@@ -745,6 +822,8 @@ def check_case(case, gen, ex):
                 ck(got[k] == exp[k], "echo %s == %r" % (k, exp[k]), "got %r" % got[k])
         for v in (checks.get("values_present") or []):
             ck(v in repro, "value present: %s" % v, "not found in repro")
+        for v in (checks.get("values_absent") or []):
+            ck(v not in repro, "value absent: %s" % v, "found in repro")
         return out
 
     # ----- normal cases ----------------------------------------------------
@@ -766,6 +845,9 @@ def check_case(case, gen, ex):
 
     for v in (checks.get("values_present") or []):
         ck(v in repro, "value present: %s" % v, "not found in repro")
+
+    for v in (checks.get("values_absent") or []):
+        ck(v not in repro, "value absent: %s" % v, "found in repro")
 
     # parameter declaration count + types
     if checks.get("expect_params") is not None:
@@ -869,6 +951,54 @@ def _run_inline(server, password, sql, tag):
 # every database, so a text search has to match in any case even there.
 PN_DB = "qrb_pn_db"
 PN_OTHER = "qrb_pn_other"
+# A database name of 127 characters: QUOTENAME of it is 129, which a sysname
+# variable cut to 128 (the closing bracket). The file names are explicit
+# because the default ones, built from the database name, are too long.
+PN_LONG = "qrb_pn_long_" + "x" * (127 - len("qrb_pn_long_"))
+
+PROCNAME_LONG_SETUP = """\
+DECLARE
+    @data_path nvarchar(400) =
+        CONVERT(nvarchar(400), SERVERPROPERTY('InstanceDefaultDataPath')),
+    @long_sql nvarchar(max);
+
+IF DB_ID(N'{long}') IS NOT NULL
+BEGIN
+    SET @long_sql = N'ALTER DATABASE [{long}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{long}];';
+    EXECUTE (@long_sql);
+END;
+
+SET @long_sql =
+    N'CREATE DATABASE [{long}] ON (NAME = qrb_pn_long_d, FILENAME = ''' + @data_path + N'qrb_pn_long.mdf'') ' +
+    N'LOG ON (NAME = qrb_pn_long_l, FILENAME = ''' + @data_path + N'qrb_pn_long.ldf'');';
+EXECUTE (@long_sql);
+GO
+ALTER DATABASE [{long}] SET QUERY_STORE = ON;
+ALTER DATABASE [{long}] SET QUERY_STORE (OPERATION_MODE = READ_WRITE);
+GO
+DECLARE
+    @qs_long_tries integer = 0;
+
+WHILE @qs_long_tries < 30
+BEGIN
+    IF EXISTS (SELECT 1/0 FROM [{long}].sys.database_query_store_options AS dqso WHERE dqso.actual_state_desc = N'READ_WRITE')
+    BEGIN
+        BREAK;
+    END;
+
+    WAITFOR DELAY '00:00:01';
+    SET @qs_long_tries += 1;
+END;
+GO
+""".format(long=PN_LONG)
+
+PROCNAME_LONG_TEARDOWN = """\
+IF DB_ID(N'{long}') IS NOT NULL
+BEGIN
+    ALTER DATABASE [{long}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [{long}];
+END;
+""".format(long=PN_LONG)
 
 PROCNAME_SETUP = """\
 SET NOCOUNT ON;
@@ -936,6 +1066,25 @@ BEGIN
 END;
 GO
 /*
+A trigger, so a wildcard @procedure_name has a module that is not a procedure
+to find. Its statement reads the same table as the procedure's.
+*/
+CREATE TABLE dbo.qrb_pn_trg_table
+(
+    id integer NOT NULL
+);
+GO
+CREATE TRIGGER dbo.qrb_pn_trg
+ON dbo.qrb_pn_trg_table
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @trg_count bigint;
+    SELECT @trg_count = COUNT_BIG(*) FROM dbo.qrb_pn_table AS q WHERE q.val > 5;
+END;
+GO
+/*
 Execute, flush, and verify capture in a retry loop rather than once:
 even after the state wait above, a cold Query Store can miss the first
 compiles, and a single-shot check turns that latency into a hard
@@ -950,6 +1099,7 @@ BEGIN
     EXECUTE dbo.qrb_pn_proc @val = 5, @name = N'a';
     EXECUTE dbo.qrb_pn_proc @val = 5, @name = N'a';
     EXECUTE dbo.qrb_pn_proc @val = 5, @name = N'a';
+    INSERT dbo.qrb_pn_trg_table (id) VALUES (1);
     EXECUTE sys.sp_query_store_flush_db;
 
     SELECT @qs_rows = COUNT_BIG(*)
@@ -1064,6 +1214,33 @@ PROCNAME_CASES = [
         "note": "one-part behavior must be untouched",
     },
     {
+        "name": "procname:wildcard_no_match_informational",
+        "db": PN_DB,
+        "args": "@procedure_name = 'qrb_pn_nomatch%'",
+        "expect_repro": False,
+        "expect_text": ["No procedures matching qrb_pn_nomatch% were found in schema dbo"],
+        "expect_no_text": ["PROC_ERROR", "current dynamic sql"],
+        "note": "a wildcard with no match is a message, as the exact name path is, not an error that "
+                "prints the dynamic SQL",
+    },
+    {
+        "name": "procname:wildcard_finds_trigger",
+        "db": PN_DB,
+        "args": "@procedure_name = 'qrb_pn_trg%'",
+        "expect_repro": True,
+        "note": "the wildcard search covers triggers (and functions), not only procedures",
+    },
+    {
+        "name": "procname:long_database_name",
+        "db": PN_DB,
+        "args": "@database_name = '%s',\n        @procedure_name = 'dbo.qrb_pn_nope'" % PN_LONG,
+        "expect_repro": False,
+        "expect_text": ["The stored procedure qrb_pn_nope " + PN_MISS + " " + PN_LONG],
+        "expect_no_text": ["PROC_ERROR", "current dynamic sql"],
+        "note": "a 127 character database name is bracketed in full: it lost its closing bracket "
+                "(Msg 103) in a sysname variable",
+    },
+    {
         "name": "textsearch:other_case_matches",
         "db": PN_DB,
         "args": ("@database_name = 'qrb_pn_db',\n"
@@ -1101,10 +1278,10 @@ def run_procname_cases(server, password, only=None, verbose=False):
     def bail(message):
         """Setup can fail after creating one of the two databases, so tear down
         on the way out rather than leaving a scratch database behind."""
-        _run_inline(server, password, PROCNAME_TEARDOWN, "procname_teardown")
+        _run_inline(server, password, PROCNAME_TEARDOWN + PROCNAME_LONG_TEARDOWN, "procname_teardown")
         return [], message
 
-    setup_out = _run_inline(server, password, PROCNAME_SETUP, "procname_setup")
+    setup_out = _run_inline(server, password, PROCNAME_SETUP + PROCNAME_LONG_SETUP, "procname_setup")
     setup_err = find_sql_errors(setup_out)
     if setup_err:
         return bail("could not build the procedure-name fixture: " + "; ".join(setup_err))
@@ -1148,6 +1325,10 @@ def run_procname_cases(server, password, only=None, verbose=False):
                 ck(t in out, "message present: %s" % t,
                    "not found; output tail=%r" % out[-400:])
 
+            for t in (case.get("expect_no_text") or []):
+                ck(t not in out, "message absent: %s" % t,
+                   "found; output tail=%r" % out[-400:])
+
             case_failed = any(not ok for (ok, _l, _d) in checks)
             for (ok, label, detail) in checks:
                 results.append((case["name"], ok, label, detail))
@@ -1162,7 +1343,7 @@ def run_procname_cases(server, password, only=None, verbose=False):
                     for (ok, label, _d) in checks:
                         print("        - %s" % label)
     finally:
-        _run_inline(server, password, PROCNAME_TEARDOWN, "procname_teardown")
+        _run_inline(server, password, PROCNAME_TEARDOWN + PROCNAME_LONG_TEARDOWN, "procname_teardown")
 
     return results, None
 
