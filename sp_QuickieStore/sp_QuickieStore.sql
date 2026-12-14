@@ -465,7 +465,7 @@ BEGIN
     SELECT 'high_signals: which dimensions scored above the 80th percentile (e.g. "cpu, duration, physical reads")' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'total_executions: how many times this query_hash executed in the time window' UNION ALL
-    SELECT 'cpu_share, duration_share, physical_reads_share, writes_share, memory_share, executions_share:' UNION ALL
+    SELECT 'cpu_share, duration_share, physical_reads_share, writes_share, memory_share, executions_share, tempdb_share, rows_share:' UNION ALL
     SELECT '    what percentage of the server''s total for that metric this single query_hash consumed.' UNION ALL
     SELECT '    This is the 80/20 answer: "this one query is X% of all CPU on the server."' UNION ALL
     SELECT 'total_cpu_ms, total_duration_ms, total_physical_reads_mb, total_writes_mb, total_memory_mb,' UNION ALL
@@ -491,11 +491,12 @@ BEGIN
     SELECT 'WORKLOAD CONCENTRATION SUMMARY (separate result set, returned before the query details):' UNION ALL
     SELECT 'total_query_hashes: how many distinct query_hashes had executions in the time window' UNION ALL
     SELECT 'surfaced_query_hashes: how many made it into the detail result set after top-N and scoring filters' UNION ALL
-    SELECT 'top_n_cpu_pct, top_n_duration_pct, top_n_reads_pct, top_n_writes_pct, top_n_memory_pct, top_n_executions_pct:' UNION ALL
+    SELECT 'top_n_cpu_pct, top_n_duration_pct, top_n_reads_pct, top_n_writes_pct, top_n_memory_pct, top_n_executions_pct,' UNION ALL
+    SELECT 'top_n_tempdb_pct, top_n_rows_pct:' UNION ALL
     SELECT '    what percentage of the server''s total for each metric the surfaced queries account for.' UNION ALL
     SELECT '    If top_n_cpu_pct = 88.2, the surfaced queries are 88.2% of all CPU in the time window.' UNION ALL
     SELECT 'workload_profile: Concentrated (>= 50%), Moderate (25-49%), or Flat (< 25%).' UNION ALL
-    SELECT '    Based on the highest concentration across all six metrics.' UNION ALL
+    SELECT '    Based on the highest concentration across all eight metrics.' UNION ALL
     SELECT '    Concentrated: a few queries dominate. Tuning them individually will have the most impact.' UNION ALL
     SELECT '    Moderate: some outliers, but a long tail of smaller queries also matters.' UNION ALL
     SELECT '    Flat: no dominant queries. Individual query tuning has limited value.' UNION ALL
@@ -2766,7 +2767,7 @@ DECLARE
     @engine integer,
     @product_version integer,
     @database_id integer,
-    @database_name_quoted sysname,
+    @database_name_quoted nvarchar(258),
     @procedure_name_quoted nvarchar(1024),
     @procedure_filter nvarchar(500),
     @collation sysname,
@@ -5017,28 +5018,68 @@ SELECT
     desired_state_desc,
     actual_state_desc,
     readonly_reason =
-        CASE dqso.readonly_reason
-             WHEN 0
-             THEN ''None''
-             WHEN 2
-             THEN ''Database in single user mode''
-             WHEN 4
-             THEN ''Database is in emergency mode''
-             WHEN 8
-             THEN ''Database is AG secondary''
-             WHEN 65536
-             THEN ''Reached max size: '' +
-                  FORMAT(dqso.current_storage_size_mb, ''N0'') +
-                  '' of '' +
-                  FORMAT(dqso.max_storage_size_mb, ''N0'') +
-                  ''.''
-             WHEN 131072
-             THEN ''The number of different statements in Query Store has reached the internal memory limit''
-             WHEN 262144
-             THEN ''Size of in-memory items waiting to be persisted on disk has reached the internal memory limit''
-             WHEN 524288
-             THEN ''Database has reached disk size limit''
-             ELSE ''WOAH''
+        CASE
+            WHEN dqso.readonly_reason = 0
+            THEN ''None''
+            ELSE ISNULL
+                 (
+                     NULLIF
+                     (
+                         STUFF
+                         (
+                             CASE
+                                 WHEN (dqso.readonly_reason & 1) = 1
+                                 THEN ''; Database is read-only''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 2) = 2
+                                 THEN ''; Database in single user mode''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 4) = 4
+                                 THEN ''; Database is in emergency mode''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 8) = 8
+                                 THEN ''; Database is AG secondary''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 65536) = 65536
+                                 THEN ''; Reached max size: '' +
+                                      FORMAT(dqso.current_storage_size_mb, ''N0'') +
+                                      '' of '' +
+                                      FORMAT(dqso.max_storage_size_mb, ''N0'') +
+                                      ''.''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 131072) = 131072
+                                 THEN ''; The number of different statements in Query Store has reached the internal memory limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 262144) = 262144
+                                 THEN ''; Size of in-memory items waiting to be persisted on disk has reached the internal memory limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 524288) = 524288
+                                 THEN ''; Database has reached disk size limit''
+                                 ELSE ''''
+                             END,
+                             1,
+                             2,
+                             ''''
+                         ),
+                         ''''
+                     ),
+                     ''Unknown reason: '' +
+                     CONVERT(varchar(11), dqso.readonly_reason)
+                 )
         END,
     current_storage_size_mb,
     flush_interval_seconds,
@@ -5141,11 +5182,12 @@ BEGIN
         SELECT @sql += N'
 SELECT
     p.object_id
-FROM ' + @database_name_quoted + N'.sys.procedures AS p
+FROM ' + @database_name_quoted + N'.sys.objects AS p
 JOIN ' + @database_name_quoted + N'.sys.schemas AS s
   ON p.schema_id = s.schema_id
 WHERE s.name = @procedure_schema
 AND   p.name LIKE @procedure_name
+AND   p.type IN (N''P'', N''FN'', N''TF'', N''IF'', N''TR'', N''PC'', N''FS'', N''FT'')
 OPTION(RECOMPILE);' + @nc10;
 
         IF @debug = 1
@@ -5176,7 +5218,7 @@ OPTION(RECOMPILE);' + @nc10;
         IF  ROWCOUNT_BIG() = 0
         AND @get_all_databases = 0
         BEGIN
-            RAISERROR('No object_ids were found for %s in schema %s', 11, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
+            RAISERROR('No object_ids were found for %s in schema %s', 10, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
             RETURN;
         END;
 
@@ -5570,7 +5612,7 @@ BEGIN
 
    DELETE
    FROM @ColumnDefinitions
-   WHERE metric_type IN (N'wait_time', N'top waits');
+   WHERE metric_type IN (N'wait_time', N'top_waits');
 
    UPDATE
        @ColumnDefinitions
@@ -6846,16 +6888,40 @@ SELECT
                      DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
                  ) % 7 IN (5, 6)
                 THEN N''Weekend''
-            WHEN CONVERT
-                 (
-                     time,
-                     DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                 ) >= @work_start
-             AND CONVERT
-                 (
-                     time,
-                     DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                 ) < @work_end
+            WHEN
+            (
+                @work_start <= @work_end
+            AND
+                CONVERT
+                (
+                    time,
+                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                ) >= @work_start
+            AND
+                CONVERT
+                (
+                    time,
+                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                ) < @work_end
+            )
+            OR
+            (
+                @work_start > @work_end
+            AND
+                (
+                    CONVERT
+                    (
+                        time,
+                        DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                    ) >= @work_start
+                 OR
+                    CONVERT
+                    (
+                        time,
+                        DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                    ) < @work_end
+                )
+            )
                 THEN N''Business''
             ELSE N''Off-hours''
         END,
@@ -6880,16 +6946,40 @@ GROUP BY
                  DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
              ) % 7 IN (5, 6)
             THEN N''Weekend''
-        WHEN CONVERT
-             (
-                 time,
-                 DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-             ) >= @work_start
-         AND CONVERT
-             (
-                 time,
-                 DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-             ) < @work_end
+        WHEN
+        (
+            @work_start <= @work_end
+        AND
+            CONVERT
+            (
+                time,
+                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+            ) >= @work_start
+        AND
+            CONVERT
+            (
+                time,
+                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+            ) < @work_end
+        )
+        OR
+        (
+            @work_start > @work_end
+        AND
+            (
+                CONVERT
+                (
+                    time,
+                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                ) >= @work_start
+             OR
+                CONVERT
+                (
+                    time,
+                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                ) < @work_end
+            )
+        )
             THEN N''Business''
         ELSE N''Off-hours''
     END
@@ -8191,12 +8281,14 @@ LEFT JOIN #hi_plans AS qp
     END + N'ORDER BY
     o.impact_score DESC,
     ' +
-    CASE LOWER(@sort_order)
+    CASE REPLACE(LOWER(@sort_order), N'total ', N'')
         WHEN 'duration'       THEN N'o.duration_share'
         WHEN 'physical reads' THEN N'o.physical_reads_share'
         WHEN 'writes'         THEN N'o.writes_share'
         WHEN 'memory'         THEN N'o.memory_share'
         WHEN 'executions'     THEN N'o.executions_share'
+        WHEN 'tempdb'         THEN N'o.tempdb_share'
+        WHEN 'rows'           THEN N'o.rows_share'
         ELSE N'o.cpu_share'
     END + N' DESC,
     o.query_hash
@@ -15052,7 +15144,7 @@ FROM
             LAST_VALUE(deqs.last_grant_kb) OVER
             (
                 PARTITION BY
-                    deqs.sql_handle
+                    deqs.statement_sql_handle
                 ORDER BY
                     deqs.last_execution_time ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -15061,7 +15153,7 @@ FROM
             LAST_VALUE(deqs.last_used_grant_kb) OVER
             (
                 PARTITION BY
-                    deqs.sql_handle
+                    deqs.statement_sql_handle
                 ORDER BY
                     deqs.last_execution_time ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -15070,7 +15162,7 @@ FROM
             LAST_VALUE(deqs.last_ideal_grant_kb) OVER
             (
                 PARTITION BY
-                    deqs.sql_handle
+                    deqs.statement_sql_handle
                 ORDER BY
                     deqs.last_execution_time ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -15079,7 +15171,7 @@ FROM
            LAST_VALUE(deqs.last_reserved_threads) OVER
            (
                PARTITION BY
-                   deqs.sql_handle
+                   deqs.statement_sql_handle
                ORDER BY
                    deqs.last_execution_time ASC
                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -15088,7 +15180,7 @@ FROM
            LAST_VALUE(deqs.last_used_threads) OVER
            (
                PARTITION BY
-                   deqs.sql_handle
+                   deqs.statement_sql_handle
                ORDER BY
                    deqs.last_execution_time ASC
                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
@@ -15215,28 +15307,68 @@ SELECT
     dqso.desired_state_desc,
     dqso.actual_state_desc,
     readonly_reason =
-        CASE dqso.readonly_reason
-             WHEN 0
-             THEN ''None''
-             WHEN 2
-             THEN ''Database in single user mode''
-             WHEN 4
-             THEN ''Database is in emergency mode''
-             WHEN 8
-             THEN ''Database is AG secondary''
-             WHEN 65536
-             THEN ''Reached max size: '' +
-                  FORMAT(dqso.current_storage_size_mb, ''N0'') +
-                  '' of '' +
-                  FORMAT(dqso.max_storage_size_mb, ''N0'') +
-                  ''.''
-             WHEN 131072
-             THEN ''The number of different statements in Query Store has reached the internal memory limit''
-             WHEN 262144
-             THEN ''Size of in-memory items waiting to be persisted on disk has reached the internal memory limit''
-             WHEN 524288
-             THEN ''Database has reached disk size limit''
-             ELSE ''WOAH''
+        CASE
+            WHEN dqso.readonly_reason = 0
+            THEN ''None''
+            ELSE ISNULL
+                 (
+                     NULLIF
+                     (
+                         STUFF
+                         (
+                             CASE
+                                 WHEN (dqso.readonly_reason & 1) = 1
+                                 THEN ''; Database is read-only''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 2) = 2
+                                 THEN ''; Database in single user mode''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 4) = 4
+                                 THEN ''; Database is in emergency mode''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 8) = 8
+                                 THEN ''; Database is AG secondary''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 65536) = 65536
+                                 THEN ''; Reached max size: '' +
+                                      FORMAT(dqso.current_storage_size_mb, ''N0'') +
+                                      '' of '' +
+                                      FORMAT(dqso.max_storage_size_mb, ''N0'') +
+                                      ''.''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 131072) = 131072
+                                 THEN ''; The number of different statements in Query Store has reached the internal memory limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 262144) = 262144
+                                 THEN ''; Size of in-memory items waiting to be persisted on disk has reached the internal memory limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & 524288) = 524288
+                                 THEN ''; Database has reached disk size limit''
+                                 ELSE ''''
+                             END,
+                             1,
+                             2,
+                             ''''
+                         ),
+                         ''''
+                     ),
+                     ''Unknown reason: '' +
+                     CONVERT(varchar(11), dqso.readonly_reason)
+                 )
         END,
     dqso.current_storage_size_mb,
     dqso.flush_interval_seconds,
@@ -17273,7 +17405,8 @@ BEGIN
         AND @ags_present = 1
         )
         BEGIN
-            IF @expert_mode = 1
+            IF  @expert_mode = 1
+            AND @log_to_table = 0
             BEGIN
                 IF EXISTS
                 (
@@ -17314,7 +17447,8 @@ BEGIN
             END;
         END; /*@ags_present*/
 
-        IF @expert_mode = 1
+        IF  @expert_mode = 1
+        AND @log_to_table = 0
         BEGIN
             IF EXISTS
                (
@@ -17647,246 +17781,250 @@ BEGIN
         END;
     END; /*compilation stats*/
 
-    IF @rc > 0
+    IF @expert_mode = 1
+    OR @log_to_table = 1
     BEGIN
-        SELECT
-            @current_table = 'selecting resource stats',
-            @sql = @isolation_level;
+        IF @rc > 0
+        BEGIN
+            SELECT
+                @current_table = 'selecting resource stats',
+                @sql = @isolation_level;
 
-        SELECT
-            @sql +=
-        CONVERT
-        (
-            nvarchar(max),
-            N'
-        SELECT
-            source =
-                ''resource_stats'',
-            database_name =
-                DB_NAME(qsq.database_id),
-            qsq.query_id,
-            qsq.object_name,
-            total_grant_mb = '
-            +
+            SELECT
+                @sql +=
             CONVERT
             (
                 nvarchar(max),
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_grant_mb, ''N0'')'
-                ELSE N'qsqt.total_grant_mb'
-            END
-            + N',
-            last_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_grant_mb, ''N0'')'
-                ELSE N'qsqt.last_grant_mb'
-            END
-            + N',
-            min_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_grant_mb, ''N0'')'
-                ELSE N'qsqt.min_grant_mb'
-            END
-            + N',
-            max_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_grant_mb, ''N0'')'
-                ELSE N'qsqt.max_grant_mb'
-            END
-            + N',
-            total_used_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_used_grant_mb, ''N0'')'
-                ELSE N'qsqt.total_used_grant_mb'
-            END
-            + N',
-            last_used_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_used_grant_mb, ''N0'')'
-                ELSE N'qsqt.last_used_grant_mb'
-            END
-            + N',
-            min_used_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_used_grant_mb, ''N0'')'
-                ELSE N'qsqt.min_used_grant_mb'
-            END
-            + N',
-            max_used_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_used_grant_mb, ''N0'')'
-                ELSE N'qsqt.max_used_grant_mb'
-            END
-            + N',
-            total_ideal_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_ideal_grant_mb, ''N0'')'
-                ELSE N'qsqt.total_ideal_grant_mb'
-            END
-            + N',
-            last_ideal_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_ideal_grant_mb, ''N0'')'
-                ELSE N'qsqt.last_ideal_grant_mb'
-            END
-            + N',
-            min_ideal_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_ideal_grant_mb, ''N0'')'
-                ELSE N'qsqt.min_ideal_grant_mb'
-            END
-            + N',
-            max_ideal_grant_mb = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_ideal_grant_mb, ''N0'')'
-                ELSE N'qsqt.max_ideal_grant_mb'
-            END
-            + N',
-            total_reserved_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_reserved_threads, ''N0'')'
-                ELSE N'qsqt.total_reserved_threads'
-            END
-            + N',
-            last_reserved_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_reserved_threads, ''N0'')'
-                ELSE N'qsqt.last_reserved_threads'
-            END
-            + N',
-            min_reserved_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_reserved_threads, ''N0'')'
-                ELSE N'qsqt.min_reserved_threads'
-            END
-            + N',
-            max_reserved_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_reserved_threads, ''N0'')'
-                ELSE N'qsqt.max_reserved_threads'
-            END
-            + N',
-            total_used_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.total_used_threads, ''N0'')'
-                ELSE N'qsqt.total_used_threads'
-            END
-            + N',
-            last_used_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.last_used_threads, ''N0'')'
-                ELSE N'qsqt.last_used_threads'
-            END
-            + N',
-            min_used_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.min_used_threads, ''N0'')'
-                ELSE N'qsqt.min_used_threads'
-            END
-            + N',
-            max_used_threads = '
-            +
-            CASE
-                WHEN @format_output = 1
-                THEN N'FORMAT(qsqt.max_used_threads, ''N0'')'
-                ELSE N'qsqt.max_used_threads'
-            END
-            ) + N'
-        FROM #query_store_query AS qsq
-        JOIN #query_store_query_text AS qsqt
-          ON  qsq.query_text_id = qsqt.query_text_id
-          AND qsq.database_id = qsqt.database_id
-        WHERE
-        (
-            qsqt.total_grant_mb IS NOT NULL
-        OR qsqt.total_reserved_threads IS NOT NULL
-        )
-        ORDER BY
-            qsq.query_id
-        OPTION(RECOMPILE);' + @nc10
-        );
-
-        IF @debug = 1
-        BEGIN
-            PRINT LEN(@sql);
-            PRINT @sql;
-        END;
-
-        IF @log_to_table = 1
-        BEGIN
-            SET @insert_sql =
-                @isolation_level +
-                N'INSERT INTO ' + @log_table_resource_stats +
-                N' (source, database_name, query_id, object_name,' +
-                N' total_grant_mb, last_grant_mb, min_grant_mb, max_grant_mb,' +
-                N' total_used_grant_mb, last_used_grant_mb, min_used_grant_mb, max_used_grant_mb,' +
-                N' total_ideal_grant_mb, last_ideal_grant_mb, min_ideal_grant_mb, max_ideal_grant_mb,' +
-                N' total_reserved_threads, last_reserved_threads, min_reserved_threads, max_reserved_threads,' +
-                N' total_used_threads, last_used_threads, min_used_threads, max_used_threads) ' +
-                STUFF(@sql, 1, LEN(@isolation_level), N'');
+                N'
+            SELECT
+                source =
+                    ''resource_stats'',
+                database_name =
+                    DB_NAME(qsq.database_id),
+                qsq.query_id,
+                qsq.object_name,
+                total_grant_mb = '
+                +
+                CONVERT
+                (
+                    nvarchar(max),
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.total_grant_mb, ''N0'')'
+                    ELSE N'qsqt.total_grant_mb'
+                END
+                + N',
+                last_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.last_grant_mb, ''N0'')'
+                    ELSE N'qsqt.last_grant_mb'
+                END
+                + N',
+                min_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.min_grant_mb, ''N0'')'
+                    ELSE N'qsqt.min_grant_mb'
+                END
+                + N',
+                max_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.max_grant_mb, ''N0'')'
+                    ELSE N'qsqt.max_grant_mb'
+                END
+                + N',
+                total_used_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.total_used_grant_mb, ''N0'')'
+                    ELSE N'qsqt.total_used_grant_mb'
+                END
+                + N',
+                last_used_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.last_used_grant_mb, ''N0'')'
+                    ELSE N'qsqt.last_used_grant_mb'
+                END
+                + N',
+                min_used_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.min_used_grant_mb, ''N0'')'
+                    ELSE N'qsqt.min_used_grant_mb'
+                END
+                + N',
+                max_used_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.max_used_grant_mb, ''N0'')'
+                    ELSE N'qsqt.max_used_grant_mb'
+                END
+                + N',
+                total_ideal_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.total_ideal_grant_mb, ''N0'')'
+                    ELSE N'qsqt.total_ideal_grant_mb'
+                END
+                + N',
+                last_ideal_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.last_ideal_grant_mb, ''N0'')'
+                    ELSE N'qsqt.last_ideal_grant_mb'
+                END
+                + N',
+                min_ideal_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.min_ideal_grant_mb, ''N0'')'
+                    ELSE N'qsqt.min_ideal_grant_mb'
+                END
+                + N',
+                max_ideal_grant_mb = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.max_ideal_grant_mb, ''N0'')'
+                    ELSE N'qsqt.max_ideal_grant_mb'
+                END
+                + N',
+                total_reserved_threads = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.total_reserved_threads, ''N0'')'
+                    ELSE N'qsqt.total_reserved_threads'
+                END
+                + N',
+                last_reserved_threads = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.last_reserved_threads, ''N0'')'
+                    ELSE N'qsqt.last_reserved_threads'
+                END
+                + N',
+                min_reserved_threads = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.min_reserved_threads, ''N0'')'
+                    ELSE N'qsqt.min_reserved_threads'
+                END
+                + N',
+                max_reserved_threads = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.max_reserved_threads, ''N0'')'
+                    ELSE N'qsqt.max_reserved_threads'
+                END
+                + N',
+                total_used_threads = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.total_used_threads, ''N0'')'
+                    ELSE N'qsqt.total_used_threads'
+                END
+                + N',
+                last_used_threads = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.last_used_threads, ''N0'')'
+                    ELSE N'qsqt.last_used_threads'
+                END
+                + N',
+                min_used_threads = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.min_used_threads, ''N0'')'
+                    ELSE N'qsqt.min_used_threads'
+                END
+                + N',
+                max_used_threads = '
+                +
+                CASE
+                    WHEN @format_output = 1
+                    THEN N'FORMAT(qsqt.max_used_threads, ''N0'')'
+                    ELSE N'qsqt.max_used_threads'
+                END
+                ) + N'
+            FROM #query_store_query AS qsq
+            JOIN #query_store_query_text AS qsqt
+              ON  qsq.query_text_id = qsqt.query_text_id
+              AND qsq.database_id = qsqt.database_id
+            WHERE
+            (
+                qsqt.total_grant_mb IS NOT NULL
+            OR qsqt.total_reserved_threads IS NOT NULL
+            )
+            ORDER BY
+                qsq.query_id
+            OPTION(RECOMPILE);' + @nc10
+            );
 
             IF @debug = 1
             BEGIN
-                PRINT @insert_sql;
+                PRINT LEN(@sql);
+                PRINT @sql;
             END;
 
-            EXECUTE sys.sp_executesql
-                @insert_sql;
-        END;
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql =
+                    @isolation_level +
+                    N'INSERT INTO ' + @log_table_resource_stats +
+                    N' (source, database_name, query_id, object_name,' +
+                    N' total_grant_mb, last_grant_mb, min_grant_mb, max_grant_mb,' +
+                    N' total_used_grant_mb, last_used_grant_mb, min_used_grant_mb, max_used_grant_mb,' +
+                    N' total_ideal_grant_mb, last_ideal_grant_mb, min_ideal_grant_mb, max_ideal_grant_mb,' +
+                    N' total_reserved_threads, last_reserved_threads, min_reserved_threads, max_reserved_threads,' +
+                    N' total_used_threads, last_used_threads, min_used_threads, max_used_threads) ' +
+                    STUFF(@sql, 1, LEN(@isolation_level), N'');
 
-        IF @log_to_table = 0
-        BEGIN
-            EXECUTE sys.sp_executesql
-                @sql;
-        END;
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
 
-    END; /*End resource stats query*/
-    ELSE
-    BEGIN
-        IF @log_to_table = 0
+                EXECUTE sys.sp_executesql
+                    @insert_sql;
+            END;
+
+            IF @log_to_table = 0
+            BEGIN
+                EXECUTE sys.sp_executesql
+                    @sql;
+            END;
+
+        END; /*End resource stats query*/
+        ELSE
         BEGIN
-            SELECT
-                result =
-                    '#dm_exec_query_stats is empty';
+            IF @log_to_table = 0
+            BEGIN
+                SELECT
+                    result =
+                        '#dm_exec_query_stats is empty';
+            END;
         END;
-    END;
+    END; /*End resource stats*/
 
     IF @new = 1
     BEGIN
