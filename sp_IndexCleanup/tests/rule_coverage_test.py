@@ -1800,7 +1800,7 @@ def run_proc_all_databases(server, password, table_name, extra=""):
 
 WINDOW_PROC = "sp_IndexCleanup_zz_window"
 WINDOW_DATABASES = ["ic_win_old", "ic_win_mid", "ic_win_fresh",
-                    "ic_win_restored", "ic_win_replaced"]
+                    "ic_win_restored", "ic_win_replaced", "ic_win_autoclose"]
 WINDOW_SERVER_START_DAYS = 12
 # Days the scratch proc moves each database's create_date back, so a database
 # created seconds ago can stand in for an old one. A restored copy and a fresh
@@ -1809,6 +1809,7 @@ WINDOW_CREATE_SHIFT = {
     "ic_win_old": -30,
     "ic_win_mid": -10,
     "ic_win_replaced": -30,
+    "ic_win_autoclose": -30,
 }
 WINDOW_BACKUP = "ic_win_907.bak"
 
@@ -1863,7 +1864,9 @@ END;
 GO
 USE master;
 GO
-""" % {"n": name}
+""" % {"n": name} + ("""ALTER DATABASE %s SET AUTO_CLOSE ON;
+GO
+""" % name if name == "ic_win_autoclose" else "")
 
 
 def _window_restore_sql(target, replace):
@@ -2051,6 +2054,21 @@ def run_window_tests(server, password, assert_test):
             assert_test(grp, "%s: no Unused Index rows" % name,
                         len(unused(name, rows)) == 0,
                         "found %d" % len(unused(name, rows)))
+        # AUTO_CLOSE empties the usage stats each time the database closes, so a
+        # window that looks 30 days old cannot be trusted. The rule is skipped and
+        # the DATABASE row says why. Without that, this database would get an
+        # Unused Index row for the index that only looks unread.
+        assert_test(grp, "ic_win_autoclose: DATABASE row says AUTO_CLOSE skipped the unused rule",
+                    skip_note in reason("ic_win_autoclose")
+                    and "AUTO_CLOSE is on" in reason("ic_win_autoclose"),
+                    reason("ic_win_autoclose"))
+        assert_test(grp, "ic_win_autoclose: no Unused Index rows",
+                    len(unused("ic_win_autoclose", rows)) == 0,
+                    "found %d" % len(unused("ic_win_autoclose", rows)))
+        assert_test(grp, "AUTO_CLOSE note is not added to a database that has it off",
+                    "AUTO_CLOSE" not in reason("ic_win_old")
+                    and "AUTO_CLOSE" not in reason("ic_win_mid"),
+                    reason("ic_win_old") + " | " + reason("ic_win_mid"))
         assert_test(grp, "other databases in the same run are still judged: ic_win_old has an Unused row",
                     len(unused("ic_win_old", rows)) == 1,
                     "found %d" % len(unused("ic_win_old", rows)))

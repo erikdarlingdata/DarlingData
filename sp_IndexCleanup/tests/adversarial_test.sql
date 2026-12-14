@@ -56,6 +56,10 @@ DROP TABLE IF EXISTS dbo.test_ic_ks_narrow_first;
 DROP TABLE IF EXISTS dbo.test_ic_ks_wide_first;
 DROP TABLE IF EXISTS dbo.test_ic_ks_same_1;
 DROP TABLE IF EXISTS dbo.test_ic_ks_same_2;
+IF EXISTS (SELECT 1/0 FROM sys.tables AS t WHERE t.object_id = OBJECT_ID(N'dbo.test_ic_temporal') AND t.temporal_type = 2)
+    ALTER TABLE dbo.test_ic_temporal SET (SYSTEM_VERSIONING = OFF);
+DROP TABLE IF EXISTS dbo.test_ic_temporal;
+DROP TABLE IF EXISTS dbo.test_ic_temporal_hist;
 DROP TABLE IF EXISTS dbo.test_ic_idk_fk_child;
 DROP TABLE IF EXISTS dbo.test_ic_idk_fk;
 DROP TABLE IF EXISTS dbo.test_ic_idk_pair;
@@ -616,6 +620,31 @@ CREATE INDEX ix_int_c ON dbo.test_ic_interact (col_c) INCLUDE (col_b);
 /* Group 13: @min_reads filter — run separately in Python */
 GO
 
+/*
+Group 18: a system-versioned temporal table is analyzed, its history table is not.
+Each table gets an identical index pair, so a duplicate is reported only for the
+current table.
+*/
+CREATE TABLE dbo.test_ic_temporal
+(
+    id integer NOT NULL PRIMARY KEY CLUSTERED,
+    col_a integer NOT NULL,
+    col_b integer NOT NULL,
+    sys_start datetime2 GENERATED ALWAYS AS ROW START NOT NULL,
+    sys_end datetime2 GENERATED ALWAYS AS ROW END NOT NULL,
+    PERIOD FOR SYSTEM_TIME (sys_start, sys_end)
+)
+WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.test_ic_temporal_hist));
+
+INSERT INTO dbo.test_ic_temporal (id, col_a, col_b) VALUES (1, 1, 1), (2, 2, 2);
+UPDATE dbo.test_ic_temporal SET col_b = col_b + 1;
+
+CREATE INDEX ix_tmp_ab_1 ON dbo.test_ic_temporal (col_a, col_b);
+CREATE INDEX ix_tmp_ab_2 ON dbo.test_ic_temporal (col_a, col_b);
+CREATE INDEX ix_tmph_ab_1 ON dbo.test_ic_temporal_hist (col_a, col_b);
+CREATE INDEX ix_tmph_ab_2 ON dbo.test_ic_temporal_hist (col_a, col_b);
+GO
+
 /* ============================================= */
 /* Generate usage stats                          */
 /* ============================================= */
@@ -748,4 +777,8 @@ DROP TABLE IF EXISTS dbo.test_ic_ks_narrow_first;
 DROP TABLE IF EXISTS dbo.test_ic_ks_wide_first;
 DROP TABLE IF EXISTS dbo.test_ic_ks_same_1;
 DROP TABLE IF EXISTS dbo.test_ic_ks_same_2;
+IF EXISTS (SELECT 1/0 FROM sys.tables AS t WHERE t.object_id = OBJECT_ID(N'dbo.test_ic_temporal') AND t.temporal_type = 2)
+    ALTER TABLE dbo.test_ic_temporal SET (SYSTEM_VERSIONING = OFF);
+DROP TABLE IF EXISTS dbo.test_ic_temporal;
+DROP TABLE IF EXISTS dbo.test_ic_temporal_hist;
 GO
