@@ -150,5 +150,5 @@ EXECUTE dbo.sp_QueryStoreCleanup
     @debug = 1;
 ```
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 Released under MIT license

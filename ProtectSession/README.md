@@ -118,5 +118,5 @@ The proc degrades gracefully without `KILL` permission -- it just logs the failu
 * The proc loops until the protected session ends (commit, disconnect, or external kill). When it does, the outer `WHILE EXISTS` falls through and the proc returns.
 * `@check_interval_seconds = 1` is fine on idle systems but the per-cycle `dm_tran_locks` scan grows with lock-manager population; on very busy servers consider raising it.
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 Released under MIT license

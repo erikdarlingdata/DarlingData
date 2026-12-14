@@ -10,7 +10,7 @@ SET STATISTICS TIME, IO OFF;
 GO
 
 /*
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For usage and licensing details, run:
@@ -229,7 +229,7 @@ BEGIN
         RAISERROR('
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

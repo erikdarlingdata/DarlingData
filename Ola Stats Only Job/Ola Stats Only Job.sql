@@ -29,7 +29,7 @@ If you're using a version older than that, I feel sorry for your mother.
 Ola's scripts and licensing information is available here:
  * https://github.com/olahallengren/sql-server-maintenance-solution
 
-Copyright (c) 2025 Darling Data, LLC
+Copyright (c) 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction,

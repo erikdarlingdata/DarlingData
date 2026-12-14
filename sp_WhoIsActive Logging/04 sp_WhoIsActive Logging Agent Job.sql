@@ -11,7 +11,7 @@ GO
 
 /*
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 This will log sp_WhoIsActive to a table.
@@ -85,7 +85,7 @@ EXECUTE @ReturnCode =  msdb.dbo.sp_add_job
         @notify_level_netsend = 0,
         @notify_level_page = 0,
         @delete_level = 0,
-        @description = N'Copyright 2022 Darling Data, LLC
+        @description = N'Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 This will log sp_WhoIsActive to a table.

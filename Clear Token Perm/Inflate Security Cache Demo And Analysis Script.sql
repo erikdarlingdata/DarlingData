@@ -13,7 +13,7 @@ stored procdure in this repo to clear it out on a schedle.
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!PLEASE BE AWARE!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-Copyright 2024 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 https://www.erikdarling.com/
 
 For support, head over to GitHub:
@@ -21,7 +21,7 @@ https://code.erikdarling.com
 
 MIT License
 
-Copyright 2026 Darling Data, LLC
+Copyright 2027 Darling Data, LLC
 
 https://www.erikdarling.com/
 
