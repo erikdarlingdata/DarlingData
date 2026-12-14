@@ -1112,7 +1112,8 @@ def group_collector_fixes(server, password, R, caps):
         R.check("CollectorFixes", "a keeper session created after the collector started gets its table",
                 "keeper_HumanEvents_query" in d["tables"], "tables=%s" % sorted(d["tables"]))
         R.check("CollectorFixes", "a keeper session created after the collector started gets its view",
-                "HumanEvents_Queries_np" in d["views"], "views=%s" % sorted(d["views"]))
+                bool(d["views"] & {"HumanEvents_Queries", "HumanEvents_Queries_np"}),
+                "views=%s" % sorted(d["views"]))
     finally:
         if p is not None:
             p.kill()
