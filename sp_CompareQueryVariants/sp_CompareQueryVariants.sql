@@ -79,6 +79,13 @@ OFF, so it is set ON for the whole procedure (#970).
 */
 SET ANSI_PADDING ON;
 SET XACT_ABORT OFF;
+/*
+A caller with IMPLICIT_TRANSACTIONS ON would have every SELECT below open a
+transaction that holds the work tables, and the first variant that errors
+rolls them all back. The SET at the top of the file applies when the
+procedure is created, not when it runs, so it is set here too.
+*/
+SET IMPLICIT_TRANSACTIONS OFF;
 
 /*Version*/
 SELECT
@@ -153,7 +160,7 @@ BEGIN
             CASE
                 ap.name
                 WHEN N'@runs' THEN 'an integer between 1 and 20'
-                WHEN N'@result_columns' THEN 'a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL'''
+                WHEN N'@result_columns' THEN 'a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL'' (every column has to allow NULL)'
                 WHEN N'@help' THEN '0 or 1'
                 WHEN N'@debug' THEN '0 or 1'
                 WHEN N'@version' THEN 'none; OUTPUT'
@@ -258,6 +265,7 @@ DECLARE
     @control_changed bit = 0,
     @control_changed_caught bit = NULL,
     @describe_error nvarchar(4000) = NULL,
+    @not_null_column sysname = NULL,
     @type_error nvarchar(4000) = NULL,
     @original_type_error nvarchar(4000) = NULL,
     @types_match varchar(11) = NULL,
@@ -475,6 +483,36 @@ END;
 
 EXECUTE sys.sp_executesql
     @sql;
+
+/*
+If the ALTER failed (a typo in a type, an empty list), the tables still hold
+only the placeholder bit column. Carrying on would capture a one-column result
+into that bit column, and every non-zero number would compare as 1.
+*/
+IF COL_LENGTH(N'tempdb..#cqv_original_results', N'harness_placeholder') IS NOT NULL
+OR COL_LENGTH(N'tempdb..#cqv_variant_results', N'harness_placeholder') IS NOT NULL
+BEGIN
+    RAISERROR(N'Couldn''t build the capture tables from the result columns. Check @result_columns: it has to be a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL''.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+The control sets a value to NULL, so a NOT NULL capture column would make
+it fail and every run would come back untrusted.
+*/
+SELECT TOP (1)
+    @not_null_column = c.name
+FROM tempdb.sys.columns AS c
+WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+AND   c.is_nullable = 0
+ORDER BY
+    c.column_id;
+
+IF @not_null_column IS NOT NULL
+BEGIN
+    RAISERROR(N'Column %s in @result_columns is NOT NULL. Every column has to allow NULL, because the check on the comparison sets a value to NULL.', 11, 1, @not_null_column) WITH NOWAIT;
+    RETURN;
+END;
 
 /*
 The types of the original's columns, in the format the
