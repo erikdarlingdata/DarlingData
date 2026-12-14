@@ -1623,17 +1623,15 @@ AND   ca.utc_timestamp < @end_date';
         v.insert_list,
         should_collect =
             CASE
+                /* The skip flags apply whether the area was asked for by name or through 'all' */
+                WHEN v.area_name = 'locking'
+                AND  @skip_locks = 1
+                THEN 0
+                WHEN v.area_name = 'waits'
+                AND  @skip_waits = 1
+                THEN 0
                 WHEN @what_to_check = 'all'
-                THEN
-                    CASE
-                        WHEN v.area_name = 'locking'
-                        AND  @skip_locks = 1
-                        THEN 0
-                        WHEN v.area_name = 'waits'
-                        AND  @skip_waits = 1
-                        THEN 0
-                        ELSE 1
-                    END
+                THEN 1
                 WHEN @what_to_check = v.area_name
                 THEN 1
                 ELSE 0
@@ -1672,6 +1670,19 @@ AND   ca.utc_timestamp < @end_date';
         ('memory', 'memory_broker_ring_buffer_recorded', '#memory_broker', 'memory_broker'),
         ('memory', 'memory_node_oom_ring_buffer_recorded', '#memory_node_oom', 'memory_node_oom')
     ) AS v(area_name, object_name, temp_table, insert_list);
+
+    /* Asking for an area by name while its skip flag is on collects and returns nothing, so say so */
+    IF  @what_to_check = 'locking'
+    AND @skip_locks = 1
+    BEGIN
+        RAISERROR('locking skipped, @skip_locks set to 1, so there is nothing to return', 0, 0) WITH NOWAIT;
+    END;
+
+    IF  @what_to_check = 'waits'
+    AND @skip_waits = 1
+    BEGIN
+        RAISERROR('waits skipped, @skip_waits set to 1, so there is nothing to return', 0, 0) WITH NOWAIT;
+    END;
 
     IF @debug = 1
     BEGIN
@@ -2401,7 +2412,26 @@ AND   ca.utc_timestamp < @end_date';
         CROSS APPLY wi.wait_info.nodes('//event') AS w(x)
         WHERE w.x.exist('(action[@name="session_id"]/value/text())[.= 0]') = 0
         AND   w.x.exist('(action[@name="sql_text"]/value/text())') = 1
-        AND   w.x.exist('(action[@name="sql_text"]/value/text()[contains(upper-case(.), "BACKUP")] )') = 0
+        /* Skip only statements that start with BACKUP, not any text that mentions it */
+        AND   LTRIM
+              (
+                  REPLACE
+                  (
+                      REPLACE
+                      (
+                          REPLACE
+                          (
+                              LEFT(w.x.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'), 200),
+                              NCHAR(9),
+                              N' '
+                          ),
+                          NCHAR(10),
+                          N' '
+                      ),
+                      NCHAR(13),
+                      N' '
+                  )
+              ) NOT LIKE N'BACKUP%' COLLATE Latin1_General_100_CI_AS
         AND   w.x.exist('(data[@name="duration"]/value/text())[.>= sql:variable("@wait_duration_ms")]') = 1
         /* Compare the wait type as a value, not one exist() per ignored wait */
         AND   NOT EXISTS
@@ -3300,7 +3330,18 @@ AND   ca.utc_timestamp < @end_date';
                 ISNULL(i.longestPendingRequests_filePath, 'N/A')
         INTO #i
         FROM #io AS i
-        WHERE i.longestPendingRequests_duration_ms IS NOT NULL
+        /*
+        Keep a snapshot when a request was pending, the state is not CLEAN,
+        or the interval counters moved. A WARNING snapshot with no pending
+        request at that moment is still an io finding.
+        */
+        WHERE
+        (
+             i.longestPendingRequests_duration_ms IS NOT NULL
+          OR i.state <> N'CLEAN'
+          OR i.intervalLongIos > 0
+          OR i.ioLatchTimeouts > 0
+        )
         GROUP BY
             i.event_time,
             i.state,
@@ -5686,6 +5727,17 @@ AND   ca.utc_timestamp < @end_date';
             RETURN;
         END;
 
+        /*
+        The filters below compare names with a case-sensitive XQuery match.
+        DB_ID() is not case-sensitive on a case-insensitive server, so use
+        the catalog spelling of the name that passed validation.
+        */
+        IF @dbid IS NOT NULL
+        BEGIN
+            SELECT
+                @database_name = DB_NAME(@dbid);
+        END;
+
         IF @debug = 1
         BEGIN
             RAISERROR('Parsing locking stuff', 0, 0) WITH NOWAIT;
@@ -6541,6 +6593,7 @@ AND   ca.utc_timestamp < @end_date';
             x.event_date_utc,
             x.id,
             x.victim_id,
+            x.is_victim_process,
             /*
             The process element carries the name of the database it ran
             in (currentdbname), so use that. DB_NAME() of the id is a
@@ -6636,6 +6689,8 @@ AND   ca.utc_timestamp < @end_date';
                 d.victim_id,
                 d.deadlock_graph,
                 id = e.x.value('@id', 'sysname'),
+                /* A deadlock can name more than one victim, so test the whole victim-list */
+                is_victim_process = e.x.exist('.[@id = ../../victim-list/victimProcess/@id]'),
                 event_date_utc = d.event_date,
                 database_id = e.x.value('@currentdb', 'bigint'),
                 current_database_name = e.x.value('@currentdbname', 'sysname'),
@@ -6727,7 +6782,7 @@ AND   ca.utc_timestamp < @end_date';
                         END + N'
                     is_victim =
                         CASE
-                            WHEN dp.id = dp.victim_id
+                            WHEN dp.is_victim_process = 1
                             THEN 1
                             ELSE 0
                         END,
