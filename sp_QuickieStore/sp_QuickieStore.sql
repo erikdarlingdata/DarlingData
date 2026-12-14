@@ -17825,163 +17825,163 @@ BEGIN
                 CONVERT
                 (
                     nvarchar(max),
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.total_grant_mb, ''N0'')'
-                    ELSE N'qsqt.total_grant_mb'
-                END
-                + N',
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_grant_mb, ''N0'')'
+                        ELSE N'qsqt.total_grant_mb'
+                    END
+                    + N',
                 last_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.last_grant_mb, ''N0'')'
-                    ELSE N'qsqt.last_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_grant_mb, ''N0'')'
+                        ELSE N'qsqt.last_grant_mb'
+                    END
+                    + N',
                 min_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.min_grant_mb, ''N0'')'
-                    ELSE N'qsqt.min_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_grant_mb, ''N0'')'
+                        ELSE N'qsqt.min_grant_mb'
+                    END
+                    + N',
                 max_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.max_grant_mb, ''N0'')'
-                    ELSE N'qsqt.max_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_grant_mb, ''N0'')'
+                        ELSE N'qsqt.max_grant_mb'
+                    END
+                    + N',
                 total_used_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.total_used_grant_mb, ''N0'')'
-                    ELSE N'qsqt.total_used_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_used_grant_mb, ''N0'')'
+                        ELSE N'qsqt.total_used_grant_mb'
+                    END
+                    + N',
                 last_used_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.last_used_grant_mb, ''N0'')'
-                    ELSE N'qsqt.last_used_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_used_grant_mb, ''N0'')'
+                        ELSE N'qsqt.last_used_grant_mb'
+                    END
+                    + N',
                 min_used_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.min_used_grant_mb, ''N0'')'
-                    ELSE N'qsqt.min_used_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_used_grant_mb, ''N0'')'
+                        ELSE N'qsqt.min_used_grant_mb'
+                    END
+                    + N',
                 max_used_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.max_used_grant_mb, ''N0'')'
-                    ELSE N'qsqt.max_used_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_used_grant_mb, ''N0'')'
+                        ELSE N'qsqt.max_used_grant_mb'
+                    END
+                    + N',
                 total_ideal_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.total_ideal_grant_mb, ''N0'')'
-                    ELSE N'qsqt.total_ideal_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_ideal_grant_mb, ''N0'')'
+                        ELSE N'qsqt.total_ideal_grant_mb'
+                    END
+                    + N',
                 last_ideal_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.last_ideal_grant_mb, ''N0'')'
-                    ELSE N'qsqt.last_ideal_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_ideal_grant_mb, ''N0'')'
+                        ELSE N'qsqt.last_ideal_grant_mb'
+                    END
+                    + N',
                 min_ideal_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.min_ideal_grant_mb, ''N0'')'
-                    ELSE N'qsqt.min_ideal_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_ideal_grant_mb, ''N0'')'
+                        ELSE N'qsqt.min_ideal_grant_mb'
+                    END
+                    + N',
                 max_ideal_grant_mb = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.max_ideal_grant_mb, ''N0'')'
-                    ELSE N'qsqt.max_ideal_grant_mb'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_ideal_grant_mb, ''N0'')'
+                        ELSE N'qsqt.max_ideal_grant_mb'
+                    END
+                    + N',
                 total_reserved_threads = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.total_reserved_threads, ''N0'')'
-                    ELSE N'qsqt.total_reserved_threads'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_reserved_threads, ''N0'')'
+                        ELSE N'qsqt.total_reserved_threads'
+                    END
+                    + N',
                 last_reserved_threads = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.last_reserved_threads, ''N0'')'
-                    ELSE N'qsqt.last_reserved_threads'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_reserved_threads, ''N0'')'
+                        ELSE N'qsqt.last_reserved_threads'
+                    END
+                    + N',
                 min_reserved_threads = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.min_reserved_threads, ''N0'')'
-                    ELSE N'qsqt.min_reserved_threads'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_reserved_threads, ''N0'')'
+                        ELSE N'qsqt.min_reserved_threads'
+                    END
+                    + N',
                 max_reserved_threads = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.max_reserved_threads, ''N0'')'
-                    ELSE N'qsqt.max_reserved_threads'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_reserved_threads, ''N0'')'
+                        ELSE N'qsqt.max_reserved_threads'
+                    END
+                    + N',
                 total_used_threads = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.total_used_threads, ''N0'')'
-                    ELSE N'qsqt.total_used_threads'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.total_used_threads, ''N0'')'
+                        ELSE N'qsqt.total_used_threads'
+                    END
+                    + N',
                 last_used_threads = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.last_used_threads, ''N0'')'
-                    ELSE N'qsqt.last_used_threads'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.last_used_threads, ''N0'')'
+                        ELSE N'qsqt.last_used_threads'
+                    END
+                    + N',
                 min_used_threads = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.min_used_threads, ''N0'')'
-                    ELSE N'qsqt.min_used_threads'
-                END
-                + N',
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.min_used_threads, ''N0'')'
+                        ELSE N'qsqt.min_used_threads'
+                    END
+                    + N',
                 max_used_threads = '
-                +
-                CASE
-                    WHEN @format_output = 1
-                    THEN N'FORMAT(qsqt.max_used_threads, ''N0'')'
-                    ELSE N'qsqt.max_used_threads'
-                END
+                    +
+                    CASE
+                        WHEN @format_output = 1
+                        THEN N'FORMAT(qsqt.max_used_threads, ''N0'')'
+                        ELSE N'qsqt.max_used_threads'
+                    END
                 ) + N'
             FROM #query_store_query AS qsq
             JOIN #query_store_query_text AS qsqt
