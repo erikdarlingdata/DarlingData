@@ -4458,9 +4458,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         Databases that are not ONLINE (offline, restoring, recovery pending,
         and so on) are left out of the list above, so none of their checks
         run. Say so, with the state, instead of dropping them silently.
+
+        A RESTORING database that is a log shipping secondary, a mirroring
+        partner, or an availability group member is restoring on purpose,
+        so it gets no row. A RESTORING database that is none of those
+        (someone forgot WITH RECOVERY) still does. The msdb read is built
+        as dynamic SQL and left out on Managed Instance, which does not do
+        log shipping.
         */
         IF @filter_database_id IS NULL
         BEGIN
+            SET @sql = N'
             INSERT INTO
                 #results
             (
@@ -4474,16 +4482,52 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             SELECT
                 check_id = 9994,
                 priority = 50, /* Informational: database skipped */
-                category = N'Errors',
-                finding = N'Database Not Checked',
+                category = N''Errors'',
+                finding = N''Database Not Checked'',
                 database_name = d.name,
                 details =
-                    N'The database is ' +
+                    N''The database is '' +
                     d.state_desc +
-                    N', not ONLINE, so none of its checks ran.'
+                    N'', not ONLINE, so none of its checks ran.''
             FROM sys.databases AS d
             WHERE d.database_id > 4 /* Skip system databases */
-            AND   d.state <> 0; /* Not online */
+            AND   d.state <> 0 /* Not online */
+            AND   NOT
+            (
+                d.state = 1 /* RESTORING */
+                AND
+                (
+                    d.replica_id IS NOT NULL
+                    OR EXISTS
+                       (
+                           SELECT
+                               1/0
+                           FROM sys.database_mirroring AS dm
+                           WHERE dm.database_id = d.database_id
+                           AND   dm.mirroring_guid IS NOT NULL
+                       )' +
+                CASE
+                    WHEN @azure_managed_instance = 0
+                    THEN N'
+                    OR EXISTS
+                       (
+                           SELECT
+                               1/0
+                           FROM msdb.dbo.log_shipping_secondary_databases AS lss
+                           WHERE lss.secondary_database = d.name
+                       )'
+                    ELSE N''
+                END + N'
+                )
+            );';
+
+            IF @debug = 1
+            BEGIN
+                PRINT @sql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @sql;
         END;
 
         /* Check each database for accessibility using three-part naming */

@@ -5075,6 +5075,12 @@ SELECT
                                  WHEN (dqso.readonly_reason & 524288) = 524288
                                  THEN ''; Database has reached disk size limit''
                                  ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & ~983055) <> 0
+                                 THEN ''; Unknown reason: '' +
+                                      CONVERT(varchar(11), dqso.readonly_reason & ~983055)
+                                 ELSE ''''
                              END,
                              1,
                              2,
@@ -15363,6 +15369,12 @@ SELECT
                              CASE
                                  WHEN (dqso.readonly_reason & 524288) = 524288
                                  THEN ''; Database has reached disk size limit''
+                                 ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & ~983055) <> 0
+                                 THEN ''; Unknown reason: '' +
+                                      CONVERT(varchar(11), dqso.readonly_reason & ~983055)
                                  ELSE ''''
                              END,
                              1,
