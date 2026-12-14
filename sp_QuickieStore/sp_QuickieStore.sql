@@ -5075,6 +5075,12 @@ SELECT
                                  WHEN (dqso.readonly_reason & 524288) = 524288
                                  THEN ''; Database has reached disk size limit''
                                  ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & ~983055) <> 0
+                                 THEN ''; Unknown reason: '' +
+                                      CONVERT(varchar(11), dqso.readonly_reason & ~983055)
+                                 ELSE ''''
                              END,
                              1,
                              2,
@@ -5094,7 +5100,7 @@ SELECT
     max_plans_per_query,
     query_capture_mode_desc,
     size_based_cleanup_mode_desc
-FROM ' + @database_name_quoted + N'.sys.database_query_store_options AS dqso
+FROM ' + CONVERT(nvarchar(max), @database_name_quoted) + N'.sys.database_query_store_options AS dqso
 WHERE dqso.desired_state <> 4
 AND   dqso.readonly_reason <> 8
 AND   dqso.desired_state <> dqso.actual_state
@@ -15364,6 +15370,12 @@ SELECT
                                  WHEN (dqso.readonly_reason & 524288) = 524288
                                  THEN ''; Database has reached disk size limit''
                                  ELSE ''''
+                             END +
+                             CASE
+                                 WHEN (dqso.readonly_reason & ~983055) <> 0
+                                 THEN ''; Unknown reason: '' +
+                                      CONVERT(varchar(11), dqso.readonly_reason & ~983055)
+                                 ELSE ''''
                              END,
                              1,
                              2,
@@ -15415,7 +15427,7 @@ SELECT
     dqso.wait_stats_capture_mode_desc'
     END
     + N'
-FROM ' + @database_name_quoted + N'.sys.database_query_store_options AS dqso
+FROM ' + CONVERT(nvarchar(max), @database_name_quoted) + N'.sys.database_query_store_options AS dqso
 OPTION(RECOMPILE);' + @nc10;
 
 IF @debug = 1

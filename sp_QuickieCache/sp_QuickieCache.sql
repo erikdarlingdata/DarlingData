@@ -1774,7 +1774,15 @@ OPTION(RECOMPILE, MAXDOP 1);';
             s.database_id,
             s.query_hash,
             plan_count = COUNT_BIG(DISTINCT s.plan_handle),
-            plan_shape_count = COUNT_BIG(DISTINCT s.query_plan_hash),
+            /*
+            A plan hash of all zeroes is a statement with no real plan, not a
+            plan shape. Count it out by subtracting it, not with a CASE that
+            hands back NULL: that would raise the "null value is eliminated
+            by an aggregate" warning whenever a zero hash is present.
+            */
+            plan_shape_count =
+                COUNT_BIG(DISTINCT s.query_plan_hash) -
+                MAX(CASE WHEN s.query_plan_hash = 0x0000000000000000 THEN 1 ELSE 0 END),
             total_executions = SUM(s.execution_count),
             total_cpu_ms = SUM(s.total_worker_time) / 1000.0,
             total_duration_ms = SUM(s.total_elapsed_time) / 1000.0,
@@ -2923,7 +2931,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             END +
             /*
             Plan instability: the same query compiled into more than one
-            plan shape. Statements count distinct query_plan_hash values:
+            plan shape. Statements count distinct non-zero query_plan_hash values:
             plan handles also multiply for one shape (different SET options,
             or a plan that was evicted and compiled again), which is not
             instability. Procedures, functions, and triggers have no plan

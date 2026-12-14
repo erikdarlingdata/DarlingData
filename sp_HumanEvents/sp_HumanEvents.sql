@@ -4390,184 +4390,181 @@ BEGIN
     otherwise never be logged. Sessions already in the worker table are
     skipped, so only new ones are added.
     */
-    BEGIN
     /*Insert any sessions we find*/
     IF @azure = 0
-        BEGIN
-            INSERT
-                #human_events_worker WITH(TABLOCK)
-            (
-                event_type,
-                event_type_short,
-                is_table_created,
-                is_view_created,
-                last_checked,
-                last_updated,
-                output_database,
-                output_schema,
-                output_table
-            )
+    BEGIN
+        INSERT
+            #human_events_worker WITH(TABLOCK)
+        (
+            event_type,
+            event_type_short,
+            is_table_created,
+            is_view_created,
+            last_checked,
+            last_updated,
+            output_database,
+            output_schema,
+            output_table
+        )
+        SELECT
+            s.name,
+            N'',
+            0,
+            0,
+            '19000101',
+            '19000101',
+            @output_database_name,
+            @output_schema_name,
+            s.name
+        FROM sys.server_event_sessions AS s
+        JOIN sys.dm_xe_sessions AS r
+          ON r.name = s.name
+        WHERE s.name LIKE N'keeper[_]HumanEvents[_]%'
+        AND   NOT EXISTS
+        (
             SELECT
-                s.name,
-                N'',
-                0,
-                0,
-                '19000101',
-                '19000101',
-                @output_database_name,
-                @output_schema_name,
-                s.name
-            FROM sys.server_event_sessions AS s
-            JOIN sys.dm_xe_sessions AS r
-              ON r.name = s.name
-            WHERE s.name LIKE N'keeper[_]HumanEvents[_]%'
-            AND   NOT EXISTS
-            (
-                SELECT
-                    1/0
-                FROM #human_events_worker AS hew
-                WHERE hew.output_table = s.name
-            );
-        END;
-        ELSE
-        BEGIN
-            INSERT
-                #human_events_worker WITH(TABLOCK)
-            (
-                event_type,
-                event_type_short,
-                is_table_created,
-                is_view_created,
-                last_checked,
-                last_updated,
-                output_database,
-                output_schema,
-                output_table
-            )
+                1/0
+            FROM #human_events_worker AS hew
+            WHERE hew.output_table = s.name
+        );
+    END;
+    ELSE
+    BEGIN
+        INSERT
+            #human_events_worker WITH(TABLOCK)
+        (
+            event_type,
+            event_type_short,
+            is_table_created,
+            is_view_created,
+            last_checked,
+            last_updated,
+            output_database,
+            output_schema,
+            output_table
+        )
+        SELECT
+            s.name,
+            N'',
+            0,
+            0,
+            '19000101',
+            '19000101',
+            @output_database_name,
+            @output_schema_name,
+            s.name
+        FROM sys.database_event_sessions AS s
+        JOIN sys.dm_xe_database_sessions AS r
+          ON r.name = s.name
+        WHERE s.name LIKE N'keeper[_]HumanEvents[_]%'
+        AND   NOT EXISTS
+        (
             SELECT
-                s.name,
-                N'',
-                0,
-                0,
-                '19000101',
-                '19000101',
-                @output_database_name,
-                @output_schema_name,
-                s.name
-            FROM sys.database_event_sessions AS s
-            JOIN sys.dm_xe_database_sessions AS r
-              ON r.name = s.name
-            WHERE s.name LIKE N'keeper[_]HumanEvents[_]%'
-            AND   NOT EXISTS
-            (
-                SELECT
-                    1/0
-                FROM #human_events_worker AS hew
-                WHERE hew.output_table = s.name
-            );
-        END;
+                1/0
+            FROM #human_events_worker AS hew
+            WHERE hew.output_table = s.name
+        );
+    END;
 
-        /*If we're getting compiles, and the parameterization event is available*/
-        /*Add a row to the table so we account for it*/
-        IF @parameterization_events = 1
-           AND EXISTS
+    /*If we're getting compiles, and the parameterization event is available*/
+    /*Add a row to the table so we account for it*/
+    IF @parameterization_events = 1
+       AND EXISTS
+       (
+           SELECT
+               1/0
+           FROM #human_events_worker AS hew
+           WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
+           AND   hew.event_type NOT LIKE N'%[_]parameterization'
+           AND   NOT EXISTS
            (
                SELECT
                    1/0
-               FROM #human_events_worker AS hew
-               WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
-               AND   hew.event_type NOT LIKE N'%[_]parameterization'
-               AND   NOT EXISTS
-               (
-                   SELECT
-                       1/0
-                   FROM #human_events_worker AS hp
-                   WHERE hp.output_table = hew.output_table + N'_parameterization'
-               )
+               FROM #human_events_worker AS hp
+               WHERE hp.output_table = hew.output_table + N'_parameterization'
            )
-        BEGIN
-            INSERT
-                #human_events_worker WITH(TABLOCK)
-            (
-                event_type,
-                event_type_short,
-                is_table_created,
-                is_view_created,
-                last_checked,
-                last_updated,
-                last_event_time,
-                output_database,
-                output_schema,
-                output_table
-            )
-            SELECT
-                hew.event_type +
-                N'_parameterization',
-                N'',
-                1,
-                0,
-                hew.last_checked,
-                hew.last_updated,
-                hew.last_event_time,
-                hew.output_database,
-                hew.output_schema,
-                hew.output_table + N'_parameterization'
-            FROM #human_events_worker AS hew
-            WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
-            AND   hew.event_type NOT LIKE N'%[_]parameterization'
-            AND   NOT EXISTS
-            (
-                SELECT
-                    1/0
-                FROM #human_events_worker AS hp
-                WHERE hp.output_table = hew.output_table + N'_parameterization'
-            );
-        END;
-
-        /*Update this column for when we see if we need to create views.*/
-        UPDATE
-            hew
-        SET
-            hew.event_type_short =
-                CASE
-                    /*
-                    Every pattern here is anchored to the event-type
-                    segment of the session name —
-                    keeper_HumanEvents_<event_type>[_<custom_name>] —
-                    never floated over the whole string. A floating
-                    match lets @custom_name contaminate the routing: a
-                    waits session named with @custom_name = 'deadlock'
-                    contains 'lock', and a floating %lock% classified
-                    it as Blocking while the table-creation logic
-                    (correctly) built it a waits table, so the Blocking
-                    view was pointed at a waits table and the CREATE
-                    VIEW error killed the entire harvest.
-
-                    Anchored, the aliases still all land: block, blocks,
-                    blocking, lock, locks, and locking are covered by
-                    the two blocking prefixes, and the compiles branch
-                    needs no recompile exclusion because 'recomp...'
-                    cannot start with 'comp'.
-                    */
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]block%'
-                    OR   hew.event_type LIKE N'keeper[_]HumanEvents[_]lock%'
-                    THEN N'[_]Blocking'
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
-                    THEN N'[_]Compiles'
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]quer%'
-                    THEN N'[_]Queries'
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]recomp%'
-                    THEN N'[_]Recompiles'
-                    WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]wait%'
-                    THEN N'[_]Waits'
-                    ELSE N'?'
-                END
+       )
+    BEGIN
+        INSERT
+            #human_events_worker WITH(TABLOCK)
+        (
+            event_type,
+            event_type_short,
+            is_table_created,
+            is_view_created,
+            last_checked,
+            last_updated,
+            last_event_time,
+            output_database,
+            output_schema,
+            output_table
+        )
+        SELECT
+            hew.event_type +
+            N'_parameterization',
+            N'',
+            1,
+            0,
+            hew.last_checked,
+            hew.last_updated,
+            hew.last_event_time,
+            hew.output_database,
+            hew.output_schema,
+            hew.output_table + N'_parameterization'
         FROM #human_events_worker AS hew
-        WHERE hew.event_type_short = N'';
-
-        IF @debug = 1 BEGIN SELECT N'#human_events_worker' AS table_name, hew.* FROM #human_events_worker AS hew; END;
-
+        WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
+        AND   hew.event_type NOT LIKE N'%[_]parameterization'
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #human_events_worker AS hp
+            WHERE hp.output_table = hew.output_table + N'_parameterization'
+        );
     END;
+
+    /*Update this column for when we see if we need to create views.*/
+    UPDATE
+        hew
+    SET
+        hew.event_type_short =
+            CASE
+                /*
+                Every pattern here is anchored to the event-type
+                segment of the session name —
+                keeper_HumanEvents_<event_type>[_<custom_name>] —
+                never floated over the whole string. A floating
+                match lets @custom_name contaminate the routing: a
+                waits session named with @custom_name = 'deadlock'
+                contains 'lock', and a floating %lock% classified
+                it as Blocking while the table-creation logic
+                (correctly) built it a waits table, so the Blocking
+                view was pointed at a waits table and the CREATE
+                VIEW error killed the entire harvest.
+
+                Anchored, the aliases still all land: block, blocks,
+                blocking, lock, locks, and locking are covered by
+                the two blocking prefixes, and the compiles branch
+                needs no recompile exclusion because 'recomp...'
+                cannot start with 'comp'.
+                */
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]block%'
+                OR   hew.event_type LIKE N'keeper[_]HumanEvents[_]lock%'
+                THEN N'[_]Blocking'
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
+                THEN N'[_]Compiles'
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]quer%'
+                THEN N'[_]Queries'
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]recomp%'
+                THEN N'[_]Recompiles'
+                WHEN hew.event_type LIKE N'keeper[_]HumanEvents[_]wait%'
+                THEN N'[_]Waits'
+                ELSE N'?'
+            END
+    FROM #human_events_worker AS hew
+    WHERE hew.event_type_short = N'';
+
+    IF @debug = 1 BEGIN SELECT N'#human_events_worker' AS table_name, hew.* FROM #human_events_worker AS hew; END;
 
     /*This section is where tables that need tables get created*/
     IF EXISTS
