@@ -19,12 +19,12 @@ While QuickieStore digs into Query Store data, QuickieCache uses the same Pareto
 2. **High-impact queries**: Pareto-scored queries with resource shares and diagnostics
 3. **Plan cache health findings**: plan age distribution, single-use plan bloat per database, duplicate plan detection per database, USERSTORE_TOKENPERM memory pressure
 
-With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure returns only that list and skips the three result sets above. The lists are the largest single-use plans by cached size, or query hashes with more than one cached plan per database. With both set to 1, it returns both lists, single-use plans first.
+With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure returns only that list and skips the three result sets above. The lists are the largest single-use ad hoc and prepared plans by cached size, or query hashes with more than one cached plan per database. With both set to 1, it returns both lists, single-use plans first.
 
 ## Diagnostics Detected
 
 * Parameter sniffing (CPU and reads variance > 30% from average)
-* Plan instability (multiple cached plans for the same query)
+* Plan instability (the same query compiled into more than one plan shape)
 * Wait-bound queries (duration >> CPU)
 * Wasteful memory grants (< 10% utilization)
 * TempDB spills
