@@ -20,10 +20,10 @@ On SQL Server 2022 or later, a parameter sensitive plan (PSP) parent query canno
 | @cleanup_targets | varchar(100) | what to target for cleanup | all, system, maintenance (or maint), custom, none, or comma-separated combination | all |
 | @custom_query_filter | nvarchar(1024) | custom LIKE pattern for query text filtering; also applied when @cleanup_targets = all | a valid LIKE pattern | NULL |
 | @dedupe_by | varchar(50) | deduplication strategy | all, query_hash, plan_hash, none | all |
-| @min_age_days | integer | only remove queries whose last execution is older than this many days | a positive integer | NULL; no age filter |
-| @report_only | bit | report what would be removed without removing (see Report Mode). NULL is treated as 1 | 0 or 1 | 0 |
+| @min_age_days | integer | only remove queries whose last execution is older than this many days. A plan that never finished a run has no last execution, so its compile time counts instead | a positive integer | NULL; no age filter |
+| @report_only | bit | report what would be removed without removing (see Report Mode). NULL is treated as 1. Removing queries (`@report_only = 0`) needs `ALTER` permission on the database; without it the procedure stops with one error | 0 or 1 | 0 |
 | @sort_direction | varchar(10) | removal order by query_id; see Splitting a Long Removal | ASC, DESC | ASC |
-| @compact_tables | bit | afterwards, compact Query Store's internal tables; see Compacting Query Store's Tables | 0 or 1 | 0 |
+| @compact_tables | bit | afterwards, compact Query Store's internal tables; see Compacting Query Store's Tables. NULL is treated as 0 | 0 or 1 | 0 |
 | @debug | bit | prints dynamic sql and diagnostics | 0 or 1 | 0 |
 | @help | bit | how you got here | 0 or 1 | 0 |
 | @version | varchar(30) | OUTPUT; for support | none; OUTPUT | none; OUTPUT |
