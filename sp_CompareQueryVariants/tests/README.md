@@ -35,6 +35,7 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | original with zero rows | `control_caught` is `could not run`, an empty variant matches, a variant with a row does not |
 | medians | present for CPU and elapsed time, and between the minimum and maximum |
 | CPU time | non-zero for a CPU-heavy variant |
+| waits result | a second result set (`wait_ms_by_run` in the output) comes after the main one, and the main one still matches; `@check_waits = 0` returns no such result set |
 | database context | a variant that reads a table that exists only in the calling database runs, and `DB_NAME()` in a variant is the calling database |
 | decimal 1.5 against an integer, a wider type, a different decimal scale | `results_match` is `types differ` (never `yes`), `types_match` is `NO`, and `type_differences` names the column and both types |
 | different values and different types | stays `NO` |
