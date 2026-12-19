@@ -123,7 +123,7 @@ def number(value):
 
 class Case:
     def __init__(self, name, variants, setup="", params="", checks=None,
-                 message=None, pre_exec="", no_result=False):
+                 message=None, pre_exec="", no_result=False, absent=None):
         self.name = name
         self.variants = variants  # list of (id, name, sql)
         self.setup = setup
@@ -132,6 +132,7 @@ class Case:
         self.message = message  # text expected in the raw output
         self.pre_exec = pre_exec  # T-SQL that runs just before the procedure
         self.no_result = no_result  # the procedure must return no result set
+        self.absent = absent  # text that must not be in the raw output
 
 
 def build_sql(case):
@@ -365,6 +366,22 @@ def make_cases():
                 ("the original did not fail (the table is in the scratch database)",
                  lambda rows: (by_id(rows)[1]["results_match"] == "original",
                                str(by_id(rows).get(1))))]))
+
+    # ---- waits: a second result set after the one above. It has 10 columns,
+    # so parse_rows (21 columns) never mistakes it for the main one.
+    cases.append(Case(
+        "waits result comes after the main result, which is unchanged",
+        [(1, "original", HEAVY), (2, "same", HEAVY)],
+        params="@runs = 2",
+        checks=[matches(2), control_is("yes")],
+        message="wait_ms_by_run"))
+
+    cases.append(Case(
+        "@check_waits = 0 returns no waits result",
+        [(1, "original", HEAVY), (2, "same", HEAVY)],
+        params="@runs = 2, @check_waits = 0",
+        checks=[matches(2), control_is("yes")],
+        absent="wait_ms_by_run"))
 
     # ---- the type check (#970): the capture table converts a variant's
     # columns to the original's types, which hid these differences.
@@ -642,6 +659,9 @@ def run_case(case, server, password, res):
     if case.message is not None:
         res.check("output contains " + repr(case.message),
                   case.message in out, out[-600:])
+    if case.absent is not None:
+        res.check("output does not contain " + repr(case.absent),
+                  case.absent not in out, out[-600:])
     if case.no_result:
         res.check("the procedure returned no result set", len(rows) == 0,
                   out[-600:])
@@ -670,6 +690,9 @@ def run_help_and_source(server, password, res):
               out[-400:])
     res.check("help says to use a test copy", "test copy" in out, out[-400:])
     res.check("help lists @check_order", "@check_order" in out, out[-400:])
+    res.check("help lists @check_waits", "@check_waits" in out, out[-400:])
+    res.check("help describes wait_ms_by_run", "wait_ms_by_run" in out,
+              out[-400:])
     res.check("help describes order_matches", "order_matches" in out,
               out[-400:])
     res.check("help says what a tie does to the order check",

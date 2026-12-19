@@ -9,6 +9,7 @@ You put the original query and one or more rewrites in a temp table called `#var
 * checks the results against the original's: `EXCEPT` in both directions, plus a count of each distinct row, so duplicate rows count. Strings are compared in a binary collation along with their length in bytes, so case, accents and trailing spaces count;
 * runs it `@runs` more times, timed, reading the session's own CPU time and the clock in the same batch;
 * returns one row per variant: whether the results match, the CPU and elapsed time (average, minimum, median and maximum), and the error if it failed.
+* reads the session's own waits right before and after every timed run, and returns them in a second result set (see "The waits").
 
 **Run it on a test copy of the database, never on production.** It executes the text in `#variants` as you, with your permissions, and runs every variant `@runs + 1` times. A rewrite that modifies data modifies it that many times. The procedure never clears the buffer pool or the plan cache, so the first untimed run warms the cache for the timed runs.
 
@@ -57,6 +58,7 @@ The rows of each variant are captured into a table that has the original's colum
 | @runs           | integer       | timed runs per variant, after the untimed one                                | an integer between 1 and 20                                                             | 3                                               |
 | @result_columns | nvarchar(max) | only when the original can't be described, e.g. it uses temp tables          | a column list for a table definition, e.g. N'user_id integer NULL, display_name nvarchar(40) NULL' (every column has to allow NULL) | NULL; worked out from the original query if NULL |
 | @check_order    | bit           | also check that the rows come back in the same order as the original's; needs a unique ORDER BY in the original | 0 or 1; NULL is treated as 0 | 0 |
+| @check_waits    | bit           | return a second result set with the waits of each timed run, for each variant; 0 turns it off | 0 or 1; NULL is treated as 1 | 1 |
 | @help           | bit           | return available parameter details, etc.                                     | 0 or 1                                                                                  | 0                                               |
 | @debug          | bit           | prints the generated table definition and comparison statement               | 0 or 1                                                                                  | 0                                               |
 | @version        | varchar(30)   | OUTPUT; for support                                                          | none; OUTPUT                                                                            | none; OUTPUT                                    |
@@ -137,7 +139,7 @@ EXECUTE dbo.sp_CompareQueryVariants
 
 ## Output
 
-One row per variant, in `variant_id` order:
+The first result set has one row per variant, in `variant_id` order (the waits come in a second result set: see "The waits"):
 
 | column               | description                                                                                                                     |
 |----------------------|---------------------------------------------------------------------------------------------------------------------------------|
@@ -156,6 +158,36 @@ One row per variant, in `variant_id` order:
 | duration_ms_avg, duration_ms_min, duration_ms_median, duration_ms_max | elapsed time of the timed runs, in milliseconds                                      |
 | duration_vs_original | average elapsed time divided by the original's; under 1 is faster                                                               |
 | error_message        | the error, when `results_match` is `error`                                                                                      |
+
+## The waits
+
+Unless you set `@check_waits = 0`, the procedure reads `sys.dm_exec_session_wait_stats` for its own session right before and after every timed run, next to the CPU reads, and keeps the difference for each wait type, tied to the variant and the run. The second result set comes after the one above, so nothing that reads the first one changes. The untimed run is not measured.
+
+Two things to use it for:
+
+* **How the waits differ across variants and runs.** Every variant that ran gets a row for every wait type that any variant waited on, with zeros where it did not, and the rows for one wait type sit together. Compare `wait_ms_avg` across the variants.
+* **Spotting interference.** A wait the variant has no reason to have, such as `LCK_M_S` or `LCK_M_X`, in one run and not in the others, came from outside it: someone else's transaction. `wait_ms_min` and `wait_ms_max` show the spread, and `wait_ms_by_run` shows which run it was. A timing from a run like that is not worth comparing, so run it again. High `signal_ms_avg` and `SOS_SCHEDULER_YIELD` mean the run was waiting for a CPU that something else was using.
+
+| column            | description                                                                                                                      |
+|-------------------|----------------------------------------------------------------------------------------------------------------------------------|
+| variant_id        | the variant_id from `#variants`                                                                                                  |
+| variant_name      | the variant_name from `#variants`                                                                                                |
+| wait_type         | the wait type                                                                                                                    |
+| runs_with_wait    | how many of the timed runs waited on it (at least a millisecond)                                                                 |
+| wait_ms_avg       | average milliseconds waited per timed run, runs without the wait counted as 0                                                    |
+| wait_ms_min       | lowest milliseconds waited in a timed run                                                                                        |
+| wait_ms_max       | highest milliseconds waited in a timed run                                                                                       |
+| signal_ms_avg     | average milliseconds of the wait spent runnable, waiting for a CPU                                                               |
+| waiting_tasks_avg | average number of waits per timed run                                                                                            |
+| wait_ms_by_run    | the milliseconds waited in each timed run, as `run=ms`, for example `1=0, 2=1500, 3=0`                                           |
+
+Notes on the waits:
+
+* The waits are in milliseconds, never a percentage of the duration. A parallel query waits on every thread at once, so `CXPACKET` and `CXCONSUMER` can add up to more than the elapsed time.
+* A wait that did not add up to a whole millisecond in a run is not shown. Idle and background types (`SLEEP_*`, `XE_*`, `BROKER_*`, `SQLTRACE_*`, `QDS_*`, `WAIT_XTP_*` and a few like them) are left out. `ASYNC_NETWORK_IO` is not left out, but the rows go to a temp table, so it should not appear, and `WAITFOR` is not left out either, because a variant can use it.
+* The procedure's own work between the two reads (the `TRUNCATE` of the capture table, the `INSERT` into the temp table, and the DMV reads themselves) adds a few small waits, such as `MEMORY_ALLOCATION_EXT` or `SOS_SCHEDULER_YIELD`. They are the same for every variant, so compare the variants to each other, and look at the large waits.
+* Microsoft documents `VIEW SERVER STATE` (`VIEW SERVER PERFORMANCE STATE` on SQL Server 2022 and later) for `sys.dm_exec_session_wait_stats`. The read is wrapped in `TRY ... CATCH`: if it fails, the waits result is empty, a message says why, and the comparison and the timings are not affected. (On SQL Server 2016 and 2022 a login with that permission denied could still read its own session's waits, which is all the procedure reads, so in practice the message is a safety net.)
+* `@check_waits = 0` skips the reads and returns no second result set.
 
 ## Notes
 
