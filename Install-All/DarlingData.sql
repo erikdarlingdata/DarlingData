@@ -1,4 +1,4 @@
--- Compile Date: 12/14/2026 17:39:30 UTC
+-- Compile Date: 12/19/2026 18:53:15 UTC
 SET ANSI_NULLS ON;
 SET ANSI_PADDING ON;
 SET ANSI_WARNINGS ON;
@@ -60,6 +60,7 @@ ALTER PROCEDURE
     @runs integer = 3, /*timed runs per variant, after the untimed one*/
     @result_columns nvarchar(max) = NULL, /*only when the original can't be described, e.g. it uses temp tables: N'user_id integer NULL, display_name nvarchar(40) NULL'*/
     @check_order bit = 0, /*1 also checks that a variant's rows come back in the same order as the original's*/
+    @check_waits bit = 1, /*1 returns a second result set with the waits of each timed run; 0 turns it off*/
     @help bit = 0, /*return available parameter details, etc.*/
     @debug bit = 0, /*prints the generated table definition and comparison statement*/
     @version varchar(30) = NULL OUTPUT, /*OUTPUT; for support*/
@@ -163,6 +164,16 @@ BEGIN
     SELECT 'with @check_order = 1 there is a fourth check: a copy of the original''s rows with the first row moved to the end must be reported as a different order' UNION ALL
     SELECT 'if every row in the original is the same, there is no order to change, and control_caught says could not run' UNION ALL
     SELECT '' UNION ALL
+    SELECT 'how i report waits, unless you set @check_waits = 0:' UNION ALL
+    SELECT 'right before and after every timed run, i read sys.dm_exec_session_wait_stats for my own session, and keep the difference for each wait type' UNION ALL
+    SELECT 'after the results table, i return a second result set: one row per variant and wait type, in milliseconds, never as a percentage of the duration' UNION ALL
+    SELECT 'parallel queries can wait on every thread at once, so the waits of a run can add up to more than its elapsed time' UNION ALL
+    SELECT 'signal_ms_avg is the part of the wait spent runnable and waiting for a CPU: SOS_SCHEDULER_YIELD and a high signal time point at CPU pressure that is not the query''s' UNION ALL
+    SELECT 'to spot interference, look at wait_ms_min and wait_ms_max and at wait_ms_by_run: a lock wait (LCK_M_*) that shows in one run only came from outside the variant' UNION ALL
+    SELECT 'waits that are idle or background types (SLEEP_*, XE_*, BROKER_* and the like) are left out' UNION ALL
+    SELECT 'my own TRUNCATE, temp table insert and DMV reads add a few small waits to every variant alike, so compare variants to each other' UNION ALL
+    SELECT 'i only read my own session''s waits, which a login can see without VIEW SERVER STATE; if the read fails anyway, the second result set is empty, a message says why, and the run is not affected' UNION ALL
+    SELECT '' UNION ALL
     SELECT 'from your loving sql server consultant, erik darling: https://erikdarling.com';
 
     /*Parameters*/
@@ -175,6 +186,7 @@ BEGIN
                 WHEN N'@runs' THEN 'timed runs per variant, after the untimed one'
                 WHEN N'@result_columns' THEN 'only when the original can''t be described, e.g. it uses temp tables'
                 WHEN N'@check_order' THEN 'also check that the rows come back in the same order as the original''s; needs a unique ORDER BY in the original'
+                WHEN N'@check_waits' THEN 'return a second result set with the waits of each timed run, for each variant; 0 turns it off'
                 WHEN N'@help' THEN 'how you got here'
                 WHEN N'@debug' THEN 'prints the generated table definition and comparison statement'
                 WHEN N'@version' THEN 'OUTPUT; for support'
@@ -187,6 +199,7 @@ BEGIN
                 WHEN N'@runs' THEN 'an integer between 1 and 20'
                 WHEN N'@result_columns' THEN 'a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL'' (every column has to allow NULL)'
                 WHEN N'@check_order' THEN '0 or 1; NULL is treated as 0'
+                WHEN N'@check_waits' THEN '0 or 1; NULL is treated as 1'
                 WHEN N'@help' THEN '0 or 1'
                 WHEN N'@debug' THEN '0 or 1'
                 WHEN N'@version' THEN 'none; OUTPUT'
@@ -199,6 +212,7 @@ BEGIN
                 WHEN N'@runs' THEN '3'
                 WHEN N'@result_columns' THEN 'NULL; worked out from the original query if NULL'
                 WHEN N'@check_order' THEN '0'
+                WHEN N'@check_waits' THEN '1'
                 WHEN N'@help' THEN '0'
                 WHEN N'@debug' THEN '0'
                 WHEN N'@version' THEN 'none; OUTPUT'
@@ -243,7 +257,14 @@ BEGIN
             ('duration_ms_median', 'median elapsed time of the timed runs'),
             ('duration_ms_max', 'highest elapsed time of the timed runs'),
             ('duration_vs_original', 'average elapsed time divided by the original''s; under 1 is faster'),
-            ('error_message', 'the error, when results_match is error')
+            ('error_message', 'the error, when results_match is error'),
+            ('waits: variant_id, variant_name', 'second result set, unless @check_waits = 0: the variant the waits belong to'),
+            ('waits: wait_type', 'the wait type; every variant that ran has a row for every wait type that any variant waited on, with 0 where it did not wait'),
+            ('waits: runs_with_wait', 'how many of the timed runs waited on it'),
+            ('waits: wait_ms_avg, wait_ms_min, wait_ms_max', 'milliseconds waited per timed run, runs without the wait counted as 0; summed over every thread, so a parallel query can wait longer than it ran'),
+            ('waits: signal_ms_avg', 'average milliseconds of the wait spent runnable, waiting for a CPU'),
+            ('waits: waiting_tasks_avg', 'average number of waits per timed run'),
+            ('waits: wait_ms_by_run', 'the milliseconds waited in each timed run, as run=ms, e.g. 1=0, 2=1500, 3=0')
     ) AS rc (result_column, description);
 
     /*Example calls*/
@@ -261,6 +282,10 @@ BEGIN
     SELECT N'to also check that the rows come back in the same order as the original''s (the original needs a unique ORDER BY)' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
     SELECT N'EXECUTE dbo.sp_CompareQueryVariants @check_order = 1;' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'to leave out the second result set with the waits of each timed run' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants @check_waits = 0;' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
     SELECT N'if the original uses a temp table, the columns of its results can''t be worked out, so list them' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
@@ -344,6 +369,8 @@ DECLARE
     @cpu_after bigint = 0,
     @start_time datetime2(7) = SYSDATETIME(),
     @end_time datetime2(7) = SYSDATETIME(),
+    @waits_readable bit = 0,
+    @wait_error nvarchar(4000) = NULL,
     @variant_cursor CURSOR;
 
 /*
@@ -390,6 +417,11 @@ END;
 NULL is the same as off.
 */
 SET @check_order = ISNULL(@check_order, 0);
+
+/*
+NULL is the same as the default, which is on.
+*/
+SET @check_waits = ISNULL(@check_waits, 1);
 
 /*
 Two rows with the lowest variant_id would both run as the
@@ -993,6 +1025,122 @@ CREATE TABLE
     duration_ms decimal(19, 3) NOT NULL
 );
 
+/*
+Waits. sys.dm_exec_session_wait_stats counts from the start of the session,
+so each timed run is bracketed by two copies of it, and the difference goes
+in #cqv_waits with the variant and the run it belongs to. A wait type that
+did not add any milliseconds is not stored, so a run with no waits has no rows.
+*/
+CREATE TABLE
+    #cqv_waits_before
+(
+    wait_type nvarchar(60) NOT NULL,
+    waiting_tasks_count bigint NOT NULL,
+    wait_time_ms bigint NOT NULL,
+    signal_wait_time_ms bigint NOT NULL
+);
+
+CREATE TABLE
+    #cqv_waits_after
+(
+    wait_type nvarchar(60) NOT NULL,
+    waiting_tasks_count bigint NOT NULL,
+    wait_time_ms bigint NOT NULL,
+    signal_wait_time_ms bigint NOT NULL
+);
+
+CREATE TABLE
+    #cqv_waits
+(
+    variant_id integer NOT NULL,
+    run integer NOT NULL,
+    wait_type nvarchar(60) NOT NULL,
+    waiting_tasks_count bigint NOT NULL,
+    wait_time_ms bigint NOT NULL,
+    signal_wait_time_ms bigint NOT NULL
+);
+
+/*
+Idle and background wait types, as LIKE patterns. A session's own waits seldom
+include them, but a sleeping or listening wait says nothing about a variant.
+Everything else stays, ASYNC_NETWORK_IO included (the rows go to a temp table,
+so it should not show up), and so does WAITFOR, because a variant can use it.
+*/
+CREATE TABLE
+    #cqv_ignored_waits
+(
+    wait_pattern nvarchar(60) NOT NULL
+);
+
+IF @check_waits = 1
+BEGIN
+    INSERT INTO
+        #cqv_ignored_waits
+    WITH
+        (TABLOCK)
+    (
+        wait_pattern
+    )
+    VALUES
+        (N'SLEEP[_]%'),
+        (N'XE[_]%'),
+        (N'BROKER[_]%'),
+        (N'SQLTRACE[_]%'),
+        (N'QDS[_]%'),
+        (N'CHECKPOINT[_]QUEUE'),
+        (N'DIRTY[_]PAGE[_]POLL'),
+        (N'DISPATCHER[_]QUEUE[_]SEMAPHORE'),
+        (N'FT[_]IFTS[_]SCHEDULER[_]IDLE[_]WAIT'),
+        (N'HADR[_]CLUSAPI[_]CALL'),
+        (N'HADR[_]FILESTREAM[_]IOMGR[_]IOCOMPLETION'),
+        (N'HADR[_]LOGCAPTURE[_]WAIT'),
+        (N'HADR[_]NOTIFICATION[_]DEQUEUE'),
+        (N'HADR[_]TIMER[_]TASK'),
+        (N'HADR[_]WORK[_]QUEUE'),
+        (N'LAZYWRITER[_]SLEEP'),
+        (N'LOGMGR[_]QUEUE'),
+        (N'ONDEMAND[_]TASK[_]QUEUE'),
+        (N'PWAIT[_]ALL[_]COMPONENTS[_]INITIALIZED'),
+        (N'REQUEST[_]FOR[_]DEADLOCK[_]SEARCH'),
+        (N'SERVER[_]IDLE[_]CHECK'),
+        (N'SP[_]SERVER[_]DIAGNOSTICS[_]SLEEP'),
+        (N'WAITFOR[_]TASKSHUTDOWN'),
+        (N'WAIT[_]XTP[_]%'),
+        (N'XTP[_]PREEMPTIVE[_]TASK');
+
+    /*
+    Read the DMV once before any variant runs. A login without VIEW SERVER STATE
+    still sees its own session, but if the read fails for any reason, that must not
+    stop the comparison: the waits result comes back empty, and a message says why.
+    */
+    BEGIN TRY
+        INSERT INTO
+            #cqv_waits_before
+        WITH
+            (TABLOCK)
+        (
+            wait_type,
+            waiting_tasks_count,
+            wait_time_ms,
+            signal_wait_time_ms
+        )
+        SELECT
+            dews.wait_type,
+            dews.waiting_tasks_count,
+            dews.wait_time_ms,
+            dews.signal_wait_time_ms
+        FROM sys.dm_exec_session_wait_stats AS dews
+        WHERE dews.session_id = @@SPID;
+
+        SET @waits_readable = 1;
+    END TRY
+    BEGIN CATCH
+        SET @wait_error = ERROR_MESSAGE();
+
+        RAISERROR(N'Couldn''t read sys.dm_exec_session_wait_stats, so the waits result will be empty: %s The comparison and the timings are not affected. Set @check_waits = 0 to skip the waits.', 0, 1, @wait_error) WITH NOWAIT;
+    END CATCH;
+END;
+
 SET @variant_cursor =
     CURSOR
     LOCAL
@@ -1503,6 +1651,32 @@ ORDER BY
         BEGIN
             TRUNCATE TABLE #cqv_variant_results;
 
+            /*
+            The waits before the run. Outside the clock, next to the CPU read.
+            */
+            IF @waits_readable = 1
+            BEGIN
+                TRUNCATE TABLE #cqv_waits_before;
+
+                INSERT INTO
+                    #cqv_waits_before
+                WITH
+                    (TABLOCK)
+                (
+                    wait_type,
+                    waiting_tasks_count,
+                    wait_time_ms,
+                    signal_wait_time_ms
+                )
+                SELECT
+                    dews.wait_type,
+                    dews.waiting_tasks_count,
+                    dews.wait_time_ms,
+                    dews.signal_wait_time_ms
+                FROM sys.dm_exec_session_wait_stats AS dews
+                WHERE dews.session_id = @@SPID;
+            END;
+
             SELECT
                 @cpu_before = der.cpu_time
             FROM sys.dm_exec_requests AS der
@@ -1523,6 +1697,64 @@ ORDER BY
                 @cpu_after = der.cpu_time
             FROM sys.dm_exec_requests AS der
             WHERE der.session_id = @@SPID;
+
+            /*
+            The waits after the run, and the difference per wait type,
+            kept with the variant and the run. Idle types are left out.
+            */
+            IF @waits_readable = 1
+            BEGIN
+                TRUNCATE TABLE #cqv_waits_after;
+
+                INSERT INTO
+                    #cqv_waits_after
+                WITH
+                    (TABLOCK)
+                (
+                    wait_type,
+                    waiting_tasks_count,
+                    wait_time_ms,
+                    signal_wait_time_ms
+                )
+                SELECT
+                    dews.wait_type,
+                    dews.waiting_tasks_count,
+                    dews.wait_time_ms,
+                    dews.signal_wait_time_ms
+                FROM sys.dm_exec_session_wait_stats AS dews
+                WHERE dews.session_id = @@SPID;
+
+                INSERT INTO
+                    #cqv_waits
+                WITH
+                    (TABLOCK)
+                (
+                    variant_id,
+                    run,
+                    wait_type,
+                    waiting_tasks_count,
+                    wait_time_ms,
+                    signal_wait_time_ms
+                )
+                SELECT
+                    @variant_id,
+                    @run,
+                    wa.wait_type,
+                    waiting_tasks_count = wa.waiting_tasks_count - ISNULL(wb.waiting_tasks_count, 0),
+                    wait_time_ms = wa.wait_time_ms - ISNULL(wb.wait_time_ms, 0),
+                    signal_wait_time_ms = wa.signal_wait_time_ms - ISNULL(wb.signal_wait_time_ms, 0)
+                FROM #cqv_waits_after AS wa
+                LEFT JOIN #cqv_waits_before AS wb
+                  ON wb.wait_type = wa.wait_type
+                WHERE wa.wait_time_ms > ISNULL(wb.wait_time_ms, 0)
+                AND NOT EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #cqv_ignored_waits AS iw
+                    WHERE wa.wait_type LIKE iw.wait_pattern
+                );
+            END;
 
             INSERT INTO
                 #cqv_timings
@@ -1569,6 +1801,11 @@ ORDER BY
             t
         FROM #cqv_timings AS t
         WHERE t.variant_id = @variant_id;
+
+        DELETE
+            w
+        FROM #cqv_waits AS w
+        WHERE w.variant_id = @variant_id;
 
         INSERT INTO
             #cqv_results
@@ -1707,6 +1944,107 @@ LEFT JOIN timing_summary AS o
 ORDER BY
     r.variant_id
 OPTION(RECOMPILE);
+
+/*
+The waits, a second result set, after the one above so that nothing
+that reads the first one changes. Every variant that ran gets a row for
+every wait type that any variant waited on, with zeros where it did not,
+so that a wait that one variant has and another does not is easy to see.
+Each timed run counts, runs with no wait as zero, so the minimum and the
+average mean something. wait_ms_by_run says which run had which wait.
+When the DMV could not be read there are no rows, and the message
+printed up top says why.
+*/
+IF @check_waits = 1
+BEGIN
+    WITH
+        wait_types
+    (
+        wait_type
+    ) AS
+    (
+        SELECT DISTINCT
+            w.wait_type
+        FROM #cqv_waits AS w
+    ),
+        wait_runs
+    (
+        variant_id,
+        run,
+        wait_type,
+        waiting_tasks_count,
+        wait_time_ms,
+        signal_wait_time_ms
+    ) AS
+    (
+        SELECT
+            t.variant_id,
+            t.run,
+            wt.wait_type,
+            waiting_tasks_count = ISNULL(w.waiting_tasks_count, 0),
+            wait_time_ms = ISNULL(w.wait_time_ms, 0),
+            signal_wait_time_ms = ISNULL(w.signal_wait_time_ms, 0)
+        FROM #cqv_timings AS t
+        CROSS JOIN wait_types AS wt
+        LEFT JOIN #cqv_waits AS w
+          ON  w.variant_id = t.variant_id
+          AND w.run = t.run
+          AND w.wait_type = wt.wait_type
+    )
+    SELECT
+        r.variant_id,
+        r.variant_name,
+        wr.wait_type,
+        runs_with_wait =
+            SUM
+            (
+                CASE
+                    WHEN wr.wait_time_ms > 0
+                    THEN 1
+                    ELSE 0
+                END
+            ),
+        wait_ms_avg = CONVERT(decimal(19, 2), AVG(wr.wait_time_ms * 1.0)),
+        wait_ms_min = MIN(wr.wait_time_ms),
+        wait_ms_max = MAX(wr.wait_time_ms),
+        signal_ms_avg = CONVERT(decimal(19, 2), AVG(wr.signal_wait_time_ms * 1.0)),
+        waiting_tasks_avg = CONVERT(decimal(19, 2), AVG(wr.waiting_tasks_count * 1.0)),
+        wait_ms_by_run =
+            STUFF
+            (
+                (
+                    SELECT
+                        N', ' +
+                        CONVERT(nvarchar(11), br.run) +
+                        N'=' +
+                        CONVERT(nvarchar(20), br.wait_time_ms)
+                    FROM wait_runs AS br
+                    WHERE br.variant_id = wr.variant_id
+                    AND   br.wait_type = wr.wait_type
+                    ORDER BY
+                        br.run
+                    FOR
+                        XML
+                        PATH(N''),
+                        TYPE
+                ).value('(./text())[1]', 'nvarchar(max)'),
+                1,
+                2,
+                N''
+            )
+    FROM wait_runs AS wr
+    JOIN #cqv_results AS r
+      ON r.variant_id = wr.variant_id
+    GROUP BY
+        r.variant_id,
+        r.variant_name,
+        wr.variant_id,
+        wr.wait_type
+    ORDER BY
+        wr.wait_type,
+        r.variant_id
+    OPTION(RECOMPILE);
+END;
 
 END; /*Final end*/
 GO
