@@ -71,6 +71,9 @@ HEAVY = ("SELECT total = SUM(CONVERT(bigint, c1.n) * c2.n) "
          "CROSS JOIN (SELECT TOP (2000) n = c.column_id FROM sys.all_columns AS c) AS c2 "
          "OPTION (MAXDOP 1)")
 
+WAITED = ("WAITFOR DELAY '00:00:00.200'; "
+          "SELECT total = COUNT_BIG(*) FROM sys.all_columns AS c;")
+
 
 # ------------------------------------------------------------------ sqlcmd plumbing
 
@@ -368,20 +371,22 @@ def make_cases():
                                str(by_id(rows).get(1))))]))
 
     # ---- waits: a second result set after the one above. It has 10 columns,
-    # so parse_rows (21 columns) never mistakes it for the main one.
+    # so parse_rows (21 columns) never mistakes it for the main one. sqlcmd
+    # runs with -h -1 (no headers), so look for a row: WAITFOR is a wait the
+    # variant causes itself and the procedure does not filter.
     cases.append(Case(
         "waits result comes after the main result, which is unchanged",
-        [(1, "original", HEAVY), (2, "same", HEAVY)],
+        [(1, "original", WAITED), (2, "same", WAITED)],
         params="@runs = 2",
         checks=[matches(2), control_is("yes")],
-        message="wait_ms_by_run"))
+        message="WAITFOR"))
 
     cases.append(Case(
         "@check_waits = 0 returns no waits result",
-        [(1, "original", HEAVY), (2, "same", HEAVY)],
+        [(1, "original", WAITED), (2, "same", WAITED)],
         params="@runs = 2, @check_waits = 0",
         checks=[matches(2), control_is("yes")],
-        absent="wait_ms_by_run"))
+        absent="WAITFOR"))
 
     # ---- the type check (#970): the capture table converts a variant's
     # columns to the original's types, which hid these differences.
