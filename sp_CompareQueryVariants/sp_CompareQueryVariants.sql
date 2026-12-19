@@ -171,7 +171,7 @@ BEGIN
     SELECT 'to spot interference, look at wait_ms_min and wait_ms_max and at wait_ms_by_run: a lock wait (LCK_M_*) that shows in one run only came from outside the variant' UNION ALL
     SELECT 'waits that are idle or background types (SLEEP_*, XE_*, BROKER_* and the like) are left out' UNION ALL
     SELECT 'my own TRUNCATE, temp table insert and DMV reads add a few small waits to every variant alike, so compare variants to each other' UNION ALL
-    SELECT 'reading the waits needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later): without it the second result set is empty, a message says why, and the run is not affected' UNION ALL
+    SELECT 'i only read my own session''s waits, which a login can see without VIEW SERVER STATE; if the read fails anyway, the second result set is empty, a message says why, and the run is not affected' UNION ALL
     SELECT '' UNION ALL
     SELECT 'from your loving sql server consultant, erik darling: https://erikdarling.com';
 
@@ -1109,7 +1109,7 @@ BEGIN
 
     /*
     Read the DMV once before any variant runs. A login without VIEW SERVER STATE
-    (VIEW SERVER PERFORMANCE STATE on 2022 and later) can't, and that must not
+    still sees its own session, but if the read fails for any reason, that must not
     stop the comparison: the waits result comes back empty, and a message says why.
     */
     BEGIN TRY
@@ -1136,7 +1136,7 @@ BEGIN
     BEGIN CATCH
         SET @wait_error = ERROR_MESSAGE();
 
-        RAISERROR(N'Couldn''t read sys.dm_exec_session_wait_stats, so the waits result will be empty: %s The comparison and the timings are not affected. Reading it needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later), or set @check_waits = 0.', 0, 1, @wait_error) WITH NOWAIT;
+        RAISERROR(N'Couldn''t read sys.dm_exec_session_wait_stats, so the waits result will be empty: %s The comparison and the timings are not affected. Set @check_waits = 0 to skip the waits.', 0, 1, @wait_error) WITH NOWAIT;
     END CATCH;
 END;
 
