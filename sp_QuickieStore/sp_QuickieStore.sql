@@ -18827,6 +18827,9 @@ BEGIN
     With @workdays = 1 the runtime stats only cover weekdays, Monday to Friday in server local time
     (the same test the @workdays filter uses), so rule 7 divides by the weekdays in the window:
     executions per work day. The window is @start_date up to, not including, @end_date.
+    @start_date and @end_date are UTC here, set from the local dates with the offset in effect on
+    each date, so they are turned back into local dates with the same time zone. Today's offset
+    would shift local midnight an hour across a daylight saving change and could add a weekday (#1003).
     */
     IF @workdays = 1
     BEGIN
@@ -18860,9 +18863,30 @@ BEGIN
             (
                 SELECT
                     first_day =
-                        CONVERT(date, DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @start_date))),
+                        CONVERT
+                        (
+                            date,
+                            CASE
+                                WHEN @server_time_zone IS NOT NULL
+                                THEN CONVERT(datetime2(7), @start_date AT TIME ZONE @server_time_zone)
+                                ELSE DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @start_date))
+                            END
+                        ),
                     last_day =
-                        CONVERT(date, DATEADD(MICROSECOND, -1, DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @end_date))))
+                        CONVERT
+                        (
+                            date,
+                            DATEADD
+                            (
+                                MICROSECOND,
+                                -1,
+                                CASE
+                                    WHEN @server_time_zone IS NOT NULL
+                                    THEN CONVERT(datetime2(7), @end_date AT TIME ZONE @server_time_zone)
+                                    ELSE DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @end_date))
+                                END
+                            )
+                        )
             ) AS ld
         ) AS wd;
     END;
