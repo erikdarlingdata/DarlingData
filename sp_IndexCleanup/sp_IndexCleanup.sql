@@ -477,6 +477,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @usage_window_days integer = 0, /* This database's usage window, set per database before Rule 1 */
         @usage_since_server_start bit = 0,
         @skip_unused_rule bit = 0,
+        @udf_detection_available bit = 1, /* 0 when the caller cannot SELECT sys.sql_expression_dependencies in the current database */
+        @udf_apply nvarchar(max) = N'', /* The UDF-detection OUTER APPLY (or its NULL-returning stand-in) for the current database */
         @current_database_name sysname,
         @current_database_id integer,
         @error_msg nvarchar(2048),
@@ -1280,6 +1282,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     );
 
     /*
+    Databases where UDF detection was skipped because the caller cannot SELECT
+    sys.sql_expression_dependencies there. contains_udf is NULL for their rows.
+    */
+    CREATE TABLE
+        #udf_detection_skipped
+    (
+        database_name sysname NOT NULL PRIMARY KEY CLUSTERED
+    );
+
+    /*
     Databases on this replica that are availability group secondaries the current
     session cannot open, with how the local replica treats connections to its
     secondary role (READ_ONLY or NO). Empty unless the lookup below finds some.
@@ -1303,7 +1315,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         column_id integer NOT NULL,
         column_name sysname NOT NULL,
         definition nvarchar(max) NULL,
-        contains_udf bit NOT NULL,
+        contains_udf bit NULL, /* NULL = not checked: caller cannot SELECT sys.sql_expression_dependencies */
         udf_names nvarchar(max) NULL,
         PRIMARY KEY CLUSTERED
             (database_id, schema_id, object_id, column_id)
@@ -1321,7 +1333,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         constraint_id integer NOT NULL,
         constraint_name sysname NOT NULL,
         definition nvarchar(max) NULL,
-        contains_udf bit NOT NULL,
+        contains_udf bit NULL, /* NULL = not checked: caller cannot SELECT sys.sql_expression_dependencies */
         udf_names nvarchar(max) NULL,
         PRIMARY KEY CLUSTERED
             (database_id, schema_id, object_id, constraint_id)
@@ -2816,44 +2828,55 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         RAISERROR('Analyzing computed columns for UDF references', 0, 0) WITH NOWAIT;
     END;
 
-    /* Check for computed columns that potentially use UDFs */
+    /*
+    sys.sql_expression_dependencies is db_owner-only by default. A login with VIEW
+    SERVER STATE and a plain user in the database gets Msg 229 on it, which used to
+    end the whole run with no results for any database. Check the permission here and,
+    where it is missing, skip only the UDF detection: contains_udf and udf_names stay
+    NULL (NULL means "not checked", not "no UDF") and everything else is still analyzed.
+    */
     SELECT
-        @sql = N'
-    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+        @udf_detection_available =
+            CONVERT
+            (
+                bit,
+                ISNULL
+                (
+                    HAS_PERMS_BY_NAME
+                    (
+                        QUOTENAME(@current_database_name) + N'.sys.sql_expression_dependencies',
+                        N'OBJECT',
+                        N'SELECT'
+                    ),
+                    0
+                )
+            );
 
-    SELECT DISTINCT
-        fo.database_id,
-        fo.database_name,
-        fo.schema_id,
-        fo.schema_name,
-        fo.object_id,
-        fo.table_name,
-        c.column_id,
-        column_name = c.name,
-        definition = cc.definition,
-        /*
-        UDF detection: Uses sys.sql_expression_dependencies, filtered to user-defined
-        function object types (FN, IF, TF, FS, FT). This avoids the false positives
-        the previous string-heuristic produced for schema-qualified type names,
-        system functions called as [sys].[fn_xxx](), and ].[ embedded in string
-        literals or comments.
-        */
-        contains_udf =
-            CASE
-                WHEN refs.udf_names IS NOT NULL
-                THEN 1
-                ELSE 0
-            END,
-        udf_names = refs.udf_names
-    FROM #filtered_objects AS fo
-    JOIN ' + QUOTENAME(@current_database_name) + N'.sys.columns AS c
-      ON fo.object_id = c.object_id
-    JOIN ' + QUOTENAME(@current_database_name) + N'.sys.computed_columns AS cc
-      ON  c.object_id = cc.object_id
-      AND c.column_id = cc.column_id
+    IF @udf_detection_available = 0
+    BEGIN
+        INSERT INTO
+            #udf_detection_skipped
+        (
+            database_name
+        )
+        VALUES
+        (
+            @current_database_name
+        );
+
+        RAISERROR('Skipping UDF detection in %s: no SELECT permission on sys.sql_expression_dependencies. contains_udf and udf_names are NULL for computed columns and check constraints there.', 10, 1, @current_database_name) WITH NOWAIT;
+    END;
+
+    /* Check for computed columns that potentially use UDFs */
+    IF @udf_detection_available = 1
+    BEGIN
+        SELECT
+            @udf_apply =
+                N'
     OUTER APPLY
     (
         SELECT
+            udf_checked = CONVERT(bit, 1),
             udf_names =
                 STUFF
                 (
@@ -2885,7 +2908,58 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     2,
                     N''''
                 )
-    ) AS refs
+    ) AS refs';
+    END;
+    ELSE
+    BEGIN
+        SELECT
+            @udf_apply =
+                N'
+    OUTER APPLY
+    (
+        SELECT
+            udf_checked = CONVERT(bit, 0),
+            udf_names = CONVERT(nvarchar(max), NULL)
+    ) AS refs';
+    END;
+
+    SELECT
+        @sql = N'
+    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+    SELECT DISTINCT
+        fo.database_id,
+        fo.database_name,
+        fo.schema_id,
+        fo.schema_name,
+        fo.object_id,
+        fo.table_name,
+        c.column_id,
+        column_name = c.name,
+        definition = cc.definition,
+        /*
+        UDF detection: Uses sys.sql_expression_dependencies, filtered to user-defined
+        function object types (FN, IF, TF, FS, FT). This avoids the false positives
+        the previous string-heuristic produced for schema-qualified type names,
+        system functions called as [sys].[fn_xxx](), and ].[ embedded in string
+        literals or comments.
+        */
+        contains_udf =
+            CASE
+                WHEN refs.udf_checked = 0
+                THEN NULL
+                WHEN refs.udf_names IS NOT NULL
+                THEN 1
+                ELSE 0
+            END,
+        udf_names = refs.udf_names
+    FROM #filtered_objects AS fo
+    JOIN ' + QUOTENAME(@current_database_name) + N'.sys.columns AS c
+      ON fo.object_id = c.object_id
+    JOIN ' + QUOTENAME(@current_database_name) + N'.sys.computed_columns AS cc
+      ON  c.object_id = cc.object_id
+      AND c.column_id = cc.column_id
+    ' + @udf_apply + N'
     OPTION(RECOMPILE);';
 
     IF @debug = 1
@@ -2925,40 +2999,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END;
 
     /* Check for check constraints that potentially use UDFs */
-    SELECT
-        @sql = N'
-    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
-
-    SELECT DISTINCT
-        fo.database_id,
-        fo.database_name,
-        fo.schema_id,
-        fo.schema_name,
-        fo.object_id,
-        fo.table_name,
-        cc.object_id AS constraint_id,
-        constraint_name = cc.name,
-        definition = cc.definition,
-        /*
-        UDF detection: Uses sys.sql_expression_dependencies, filtered to user-defined
-        function object types (FN, IF, TF, FS, FT). This avoids the false positives
-        the previous string-heuristic produced for schema-qualified type names,
-        system functions called as [sys].[fn_xxx](), and ].[ embedded in string
-        literals or comments.
-        */
-        contains_udf =
-            CASE
-                WHEN refs.udf_names IS NOT NULL
-                THEN 1
-                ELSE 0
-            END,
-        udf_names = refs.udf_names
-    FROM #filtered_objects AS fo
-    JOIN ' + QUOTENAME(@current_database_name) + N'.sys.check_constraints AS cc
-      ON fo.object_id = cc.parent_object_id
+    IF @udf_detection_available = 1
+    BEGIN
+        SELECT
+            @udf_apply =
+                N'
     OUTER APPLY
     (
         SELECT
+            udf_checked = CONVERT(bit, 1),
             udf_names =
                 STUFF
                 (
@@ -2989,7 +3038,55 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     2,
                     N''''
                 )
-    ) AS refs
+    ) AS refs';
+    END;
+    ELSE
+    BEGIN
+        SELECT
+            @udf_apply =
+                N'
+    OUTER APPLY
+    (
+        SELECT
+            udf_checked = CONVERT(bit, 0),
+            udf_names = CONVERT(nvarchar(max), NULL)
+    ) AS refs';
+    END;
+
+    SELECT
+        @sql = N'
+    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+    SELECT DISTINCT
+        fo.database_id,
+        fo.database_name,
+        fo.schema_id,
+        fo.schema_name,
+        fo.object_id,
+        fo.table_name,
+        cc.object_id AS constraint_id,
+        constraint_name = cc.name,
+        definition = cc.definition,
+        /*
+        UDF detection: Uses sys.sql_expression_dependencies, filtered to user-defined
+        function object types (FN, IF, TF, FS, FT). This avoids the false positives
+        the previous string-heuristic produced for schema-qualified type names,
+        system functions called as [sys].[fn_xxx](), and ].[ embedded in string
+        literals or comments.
+        */
+        contains_udf =
+            CASE
+                WHEN refs.udf_checked = 0
+                THEN NULL
+                WHEN refs.udf_names IS NOT NULL
+                THEN 1
+                ELSE 0
+            END,
+        udf_names = refs.udf_names
+    FROM #filtered_objects AS fo
+    JOIN ' + QUOTENAME(@current_database_name) + N'.sys.check_constraints AS cc
+      ON fo.object_id = cc.parent_object_id
+    ' + @udf_apply + N'
     OPTION(RECOMPILE);';
 
     IF @debug = 1
@@ -9737,7 +9834,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #computed_columns_analysis AS cca
                         WHERE cca.contains_udf = 1
                     )
-                ),
+                ) +
+                CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #udf_detection_skipped AS uds
+                         )
+                    THEN N' (not checked in some databases)'
+                    ELSE N''
+                END,
             check_constraints_with_udfs =
                 CONVERT
                 (
@@ -9748,7 +9855,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #check_constraints_analysis AS cca
                         WHERE cca.contains_udf = 1
                     )
-                ),
+                ) +
+                CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #udf_detection_skipped AS uds
+                         )
+                    THEN N' (not checked in some databases)'
+                    ELSE N''
+                END,
             filtered_indexes_needing_includes =
                 CONVERT
                 (
@@ -9821,29 +9938,51 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 FORMAT(ISNULL(irs.total_max_savings_gb, 0), 'N2') +
                 N'GB',
             computed_columns_with_udfs =
-                CONVERT
-                (
-                    nvarchar(20),
-                    (
-                        SELECT
-                            COUNT_BIG(*)
-                        FROM #computed_columns_analysis AS cca
-                        WHERE cca.database_name = irs.database_name
-                        AND   cca.contains_udf = 1
-                    )
-                ),
+                CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #udf_detection_skipped AS uds
+                             WHERE uds.database_name = irs.database_name
+                         )
+                    THEN N'not checked'
+                    ELSE
+                        CONVERT
+                        (
+                            nvarchar(20),
+                            (
+                                SELECT
+                                    COUNT_BIG(*)
+                                FROM #computed_columns_analysis AS cca
+                                WHERE cca.database_name = irs.database_name
+                                AND   cca.contains_udf = 1
+                            )
+                        )
+                END,
             check_constraints_with_udfs =
-                CONVERT
-                (
-                    nvarchar(20),
-                    (
-                        SELECT
-                            COUNT_BIG(*)
-                        FROM #check_constraints_analysis AS cca
-                        WHERE cca.database_name = irs.database_name
-                        AND   cca.contains_udf = 1
-                    )
-                ),
+                CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #udf_detection_skipped AS uds
+                             WHERE uds.database_name = irs.database_name
+                         )
+                    THEN N'not checked'
+                    ELSE
+                        CONVERT
+                        (
+                            nvarchar(20),
+                            (
+                                SELECT
+                                    COUNT_BIG(*)
+                                FROM #check_constraints_analysis AS cca
+                                WHERE cca.database_name = irs.database_name
+                                AND   cca.contains_udf = 1
+                            )
+                        )
+                END,
             filtered_indexes_needing_includes =
                 CONVERT
                 (
@@ -9945,33 +10084,55 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 FORMAT(ISNULL(irs.total_max_savings_gb, 0), 'N2') +
                 N'GB',
             computed_columns_with_udfs =
-                CONVERT
-                (
-                    nvarchar(20),
-                    (
-                        SELECT
-                            COUNT_BIG(*)
-                        FROM #computed_columns_analysis AS cca
-                        WHERE cca.database_name = irs.database_name
-                        AND   cca.schema_name = irs.schema_name
-                        AND   cca.table_name = irs.table_name
-                        AND   cca.contains_udf = 1
-                    )
-                ),
+                CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #udf_detection_skipped AS uds
+                             WHERE uds.database_name = irs.database_name
+                         )
+                    THEN N'not checked'
+                    ELSE
+                        CONVERT
+                        (
+                            nvarchar(20),
+                            (
+                                SELECT
+                                    COUNT_BIG(*)
+                                FROM #computed_columns_analysis AS cca
+                                WHERE cca.database_name = irs.database_name
+                                AND   cca.schema_name = irs.schema_name
+                                AND   cca.table_name = irs.table_name
+                                AND   cca.contains_udf = 1
+                            )
+                        )
+                END,
             check_constraints_with_udfs =
-                CONVERT
-                (
-                    nvarchar(20),
-                    (
-                        SELECT
-                            COUNT_BIG(*)
-                        FROM #check_constraints_analysis AS cca
-                        WHERE cca.database_name = irs.database_name
-                        AND   cca.schema_name = irs.schema_name
-                        AND   cca.table_name = irs.table_name
-                        AND   cca.contains_udf = 1
-                    )
-                ),
+                CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #udf_detection_skipped AS uds
+                             WHERE uds.database_name = irs.database_name
+                         )
+                    THEN N'not checked'
+                    ELSE
+                        CONVERT
+                        (
+                            nvarchar(20),
+                            (
+                                SELECT
+                                    COUNT_BIG(*)
+                                FROM #check_constraints_analysis AS cca
+                                WHERE cca.database_name = irs.database_name
+                                AND   cca.schema_name = irs.schema_name
+                                AND   cca.table_name = irs.table_name
+                                AND   cca.contains_udf = 1
+                            )
+                        )
+                END,
             filtered_indexes_needing_includes =
                 CONVERT
                 (

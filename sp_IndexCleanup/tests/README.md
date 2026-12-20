@@ -16,7 +16,7 @@ script at all -- the paired `DISABLE` still runs.
 | `adversarial_test.sql` | Builds synthetic `test_ic_*` tables covering unique constraints, sort directions, filters, include merges, indexed views, heaps, and rule interactions. Self-cleaning. Driven by `run_tests.py`; run it directly only to eyeball output. |
 | `fixture_cases_test.py` | Drives `fixtures_more_dupe_indexes.sql` and asserts the `Expected:` comments in it -- cases 1 through 8d -- against the real `Users` table. **Also executes every generated MERGE/DISABLE script** inside a rolled-back transaction. ~2 minutes. |
 | `rule_coverage_test.py` | Synthetic fixtures in `Crap`, `CrapA`, `CrapB` and the `ic_win_*` scratch databases (Group A-Window). Covers Rule 1 (or the uptime guard, see below) and the `@min_reads`/`@min_writes` screen. Also covers scripts that succeed but are wrong, the multi-database loop, script generation, compression and the per-database usage window. Fast. |
-| `no_access_test.py` | Creates a login with no user-database access and asserts the `HAS_DBACCESS` preflight returns instead of spinning at 100% CPU forever (PerformanceMonitor #915). Drops the login afterward. |
+| `no_access_test.py` | Creates a login with no user-database access and asserts the `HAS_DBACCESS` preflight returns instead of spinning at 100% CPU forever (PerformanceMonitor #915). Also asserts a plain user without SELECT on `sys.sql_expression_dependencies` still gets analyzed, with only UDF detection skipped (#1002). Drops the login and scratch database afterward. |
 
 ```
 cd sp_IndexCleanup/tests
@@ -27,7 +27,7 @@ python no_access_test.py --server SQL2022
 ```
 
 All take `--server` and `--password` (default `SQL2022` / the standard local sa
-password). Expect `61`, `30`, `146`, and `4` passed. `rule_coverage_test.py`
+password). Expect `61`, `30`, `146`, and `10` passed. `rule_coverage_test.py`
 asserts `143` on a server up more than 7 days, where Group A checks Rule 1
 instead of the uptime guard (see below).
 
