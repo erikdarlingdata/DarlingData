@@ -266,6 +266,7 @@ DECLARE
     @start_date_original datetimeoffset(7),
     @end_date_original datetimeoffset(7),
     @utc_minutes_difference bigint,
+    @server_time_zone sysname = NULL,
     @product_version integer,
     @azure bit = 0,
     @sql_2017 bit = 0,
@@ -575,14 +576,60 @@ SELECT
         );
 
 /*
+Get the server's time zone name, so a local date is converted with the
+UTC offset in effect on that date, not today's offset. Without it, a
+July date read in winter was off by the daylight saving hour, and a
+window across a daylight saving change had the wrong length (#1003).
+
+CURRENT_TIMEZONE_ID() exists only on SQL Server 2022 and later and in
+Azure, so it is called in dynamic SQL: in static code the procedure would
+not compile on older versions. On older versions @server_time_zone stays
+NULL and local dates use the current UTC difference, as before.
+*/
+IF
+(
+    @product_version >= 16
+ OR @azure = 1
+)
+BEGIN
+    EXECUTE sys.sp_executesql
+        N'
+        SELECT
+            @server_time_zone =
+                CURRENT_TIMEZONE_ID();
+        ',
+        N'@server_time_zone sysname OUTPUT',
+        @server_time_zone OUTPUT;
+
+    /*Only a name AT TIME ZONE accepts is used*/
+    IF NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.time_zone_info AS tzi
+        WHERE tzi.name = @server_time_zone
+    )
+    BEGIN
+        SELECT
+            @server_time_zone = NULL;
+    END;
+END;
+
+/*
 Convert dates to UTC for filtering
 
 A value without a time zone offset arrives as +00:00 and is taken as
-local server time, so it is moved by the server's UTC difference. A value
-with an offset other than +00:00 is already an exact point in time, and
-moving it again shifted the window by the server's UTC difference a
-second time. Those are only switched to +00:00. An explicit +00:00 cannot
-be told apart from no offset, so it is still taken as local time.
+local server time. With the server's time zone known, AT TIME ZONE gives
+it the offset in effect on that date, then it is switched to +00:00. It
+is converted to datetime2 first: AT TIME ZONE on a datetimeoffset would
+treat it as a UTC time. A local time skipped by a daylight saving change
+moves forward, and a repeated local time takes the offset from before the
+change. Without the time zone, it is moved by the server's current UTC
+difference. A value with an offset other than +00:00 is already an exact
+point in time, and moving it again shifted the window by the server's UTC
+difference a second time. Those are only switched to +00:00. An explicit
++00:00 cannot be told apart from no offset, so it is still taken as local
+time.
 */
 SELECT
     @start_date =
@@ -603,6 +650,18 @@ SELECT
             WHEN @start_date IS NOT NULL
             AND  DATEPART(TZOFFSET, @start_date) <> 0
             THEN SWITCHOFFSET(@start_date_original, N'+00:00')
+            WHEN @start_date IS NOT NULL
+            AND  @server_time_zone IS NOT NULL
+            THEN
+                SWITCHOFFSET
+                (
+                    CONVERT
+                    (
+                        datetime2(7),
+                        @start_date_original
+                    ) AT TIME ZONE @server_time_zone,
+                    N'+00:00'
+                )
             WHEN @start_date IS NOT NULL
             THEN
                 DATEADD
@@ -635,6 +694,18 @@ SELECT
             WHEN @end_date IS NOT NULL
             AND  DATEPART(TZOFFSET, @end_date) <> 0
             THEN SWITCHOFFSET(@end_date_original, N'+00:00')
+            WHEN @end_date IS NOT NULL
+            AND  @server_time_zone IS NOT NULL
+            THEN
+                SWITCHOFFSET
+                (
+                    CONVERT
+                    (
+                        datetime2(7),
+                        @end_date_original
+                    ) AT TIME ZONE @server_time_zone,
+                    N'+00:00'
+                )
             WHEN @end_date IS NOT NULL
             THEN
                 DATEADD

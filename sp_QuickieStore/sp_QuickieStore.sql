@@ -2801,6 +2801,10 @@ DECLARE
     @start_date_original datetimeoffset(7),
     @end_date_original datetimeoffset(7),
     @utc_minutes_difference bigint,
+    @server_time_zone sysname = NULL,
+    @utc_offset_case nvarchar(max) = NULL,
+    @local_work_start time(0),
+    @local_work_end time(0),
     @utc_offset_string nvarchar(6),
     @df integer,
     @work_start_utc time(0),
@@ -4170,13 +4174,77 @@ BEGIN
 END;
 
 /*
+Get the server's time zone name, so a local date is converted with the
+UTC offset in effect on that date, not today's offset. Without it, a
+July date read in winter was off by the daylight saving hour, and a
+window across a daylight saving change had the wrong length (#1003).
+
+CURRENT_TIMEZONE_ID() exists only on SQL Server 2022 and later and in
+Azure, so it is called in dynamic SQL: in static code the procedure would
+not compile on older versions. @product_version and @azure are not set
+yet here, so SERVERPROPERTY is read directly. On older versions
+@server_time_zone stays NULL and local dates use the current UTC
+difference, as before.
+*/
+IF
+(
+    CONVERT
+    (
+        integer,
+        SERVERPROPERTY('EngineEdition')
+    ) IN (5, 8)
+ OR CONVERT
+    (
+        integer,
+        PARSENAME
+        (
+            CONVERT
+            (
+                sysname,
+                SERVERPROPERTY('ProductVersion')
+            ),
+            4
+        )
+    ) >= 16
+)
+BEGIN
+    EXECUTE sys.sp_executesql
+        N'
+        SELECT
+            @server_time_zone =
+                CURRENT_TIMEZONE_ID();
+        ',
+        N'@server_time_zone sysname OUTPUT',
+        @server_time_zone OUTPUT;
+
+    /*Only a name AT TIME ZONE accepts is used*/
+    IF NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.time_zone_info AS tzi
+        WHERE tzi.name = @server_time_zone
+    )
+    BEGIN
+        SELECT
+            @server_time_zone = NULL;
+    END;
+END;
+
+/*
 Convert @start_date and @end_date to UTC once, before the database loop.
 Inside the loop the second database would see the defaults the first pass
 filled in and shift them by the server's UTC offset.
 
 A date with a non-zero offset already says which instant it means,
 so it only gets switched to UTC. A date without an offset arrives
-here as +00:00 and is read as server local time.
+here as +00:00 and is read as server local time. With the server's time
+zone known, AT TIME ZONE gives it the offset in effect on that date. It
+is converted to datetime2 first: AT TIME ZONE on a datetimeoffset would
+treat it as a UTC time. A local time skipped by a daylight saving change
+moves forward, and a repeated local time takes the offset from before
+the change. Without the time zone, it is moved by the server's current
+UTC difference.
 */
 SELECT
     @utc_minutes_difference =
@@ -4207,6 +4275,18 @@ SELECT
                 SWITCHOFFSET
                 (
                     @start_date_original,
+                    '+00:00'
+                )
+            WHEN @start_date IS NOT NULL
+            AND  @server_time_zone IS NOT NULL
+            THEN
+                SWITCHOFFSET
+                (
+                    CONVERT
+                    (
+                        datetime2(7),
+                        @start_date_original
+                    ) AT TIME ZONE @server_time_zone,
                     '+00:00'
                 )
             WHEN @start_date IS NOT NULL
@@ -4244,6 +4324,18 @@ SELECT
                 SWITCHOFFSET
                 (
                     @end_date_original,
+                    '+00:00'
+                )
+            WHEN @end_date IS NOT NULL
+            AND  @server_time_zone IS NOT NULL
+            THEN
+                SWITCHOFFSET
+                (
+                    CONVERT
+                    (
+                        datetime2(7),
+                        @end_date_original
+                    ) AT TIME ZONE @server_time_zone,
                     '+00:00'
                 )
             WHEN @end_date IS NOT NULL
@@ -4774,6 +4866,17 @@ Offsets work the same way as for @start_date and @end_date.
                         @regression_baseline_start_date_original,
                         '+00:00'
                     )
+                WHEN @server_time_zone IS NOT NULL
+                THEN
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            @regression_baseline_start_date_original
+                        ) AT TIME ZONE @server_time_zone,
+                        '+00:00'
+                    )
                 ELSE
                     DATEADD
                     (
@@ -4791,6 +4894,17 @@ Offsets work the same way as for @start_date and @end_date.
                         @regression_baseline_end_date_original,
                         '+00:00'
                     )
+                WHEN @server_time_zone IS NOT NULL
+                THEN
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            @regression_baseline_end_date_original
+                        ) AT TIME ZONE @server_time_zone,
+                        '+00:00'
+                    )
                 ELSE
                     DATEADD
                     (
@@ -4799,6 +4913,189 @@ Offsets work the same way as for @start_date and @end_date.
                         @regression_baseline_end_date_original
                     )
             END;
+END;
+
+/*
+Build the UTC to local offset, in minutes, for the Query Store UTC times
+that get read as local times: the @workdays filter on runtime stats and the
+time buckets of the high impact queries. Those can run over millions of rows,
+and AT TIME ZONE costs about 4 microseconds a row, so it is not called per row.
+Instead the daylight saving changes inside the time period are found here, once,
+and the offset becomes a CASE over those few change times. That costs about what
+a single DATEADD costs, and it is exact for every row (#1003).
+
+@utc_offset_case holds the offset expression with {ts} standing for the UTC
+column. With no change in the period it is one number. It stays NULL when the
+time zone is not known, and those code paths keep using today's UTC difference.
+
+Regression mode scans the baseline period too, because its filter is the same
+text with other dates, and the change times are written into it as literals.
+
+First, the days whose UTC offset differs from the next day's. Then, in each of
+those days, the first minute with the new offset: that is the change time.
+*/
+IF @server_time_zone IS NOT NULL
+BEGIN
+    DECLARE
+        @tz_span_start datetime2(7) = CONVERT(datetime2(7), @start_date),
+        @tz_span_end datetime2(7) = CONVERT(datetime2(7), @end_date),
+        @tz_offset integer,
+        @tz_row integer = 1,
+        @tz_rows integer;
+
+    DECLARE
+        @tz_days table
+    (
+        day_start datetime2(7) NOT NULL,
+        day_offset integer NOT NULL
+    );
+
+    DECLARE
+        @tz_changes table
+    (
+        change_id integer IDENTITY PRIMARY KEY,
+        change_utc datetime2(7) NOT NULL,
+        utc_to_local integer NOT NULL
+    );
+
+    IF @regression_mode = 1
+    BEGIN
+        SELECT
+            @tz_span_start =
+                CASE
+                    WHEN @regression_baseline_start_date < @start_date
+                    THEN CONVERT(datetime2(7), @regression_baseline_start_date)
+                    ELSE @tz_span_start
+                END,
+            @tz_span_end =
+                CASE
+                    WHEN @regression_baseline_end_date > @end_date
+                    THEN CONVERT(datetime2(7), @regression_baseline_end_date)
+                    ELSE @tz_span_end
+                END;
+    END;
+
+    SELECT
+        @tz_offset =
+            DATEPART
+            (
+                TZOFFSET,
+                @tz_span_start AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+            );
+
+    INSERT
+        @tz_days
+    (
+        day_start,
+        day_offset
+    )
+    SELECT
+        day_start = d.day_start,
+        day_offset = d.day_offset
+    FROM
+    (
+        SELECT TOP (DATEDIFF(DAY, @tz_span_start, @tz_span_end) + 1)
+            day_start =
+                DATEADD
+                (
+                    DAY,
+                    ROW_NUMBER() OVER
+                    (
+                        ORDER BY
+                            (SELECT NULL)
+                    ) - 1,
+                    @tz_span_start
+                )
+        FROM sys.all_columns AS ac1
+        CROSS JOIN sys.all_columns AS ac2
+    ) AS days
+    CROSS APPLY
+    (
+        SELECT
+            day_start = days.day_start,
+            day_offset =
+                DATEPART(TZOFFSET, days.day_start AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone),
+            next_offset =
+                DATEPART(TZOFFSET, DATEADD(DAY, 1, days.day_start) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone)
+    ) AS d
+    WHERE d.day_offset <> d.next_offset;
+
+    INSERT
+        @tz_changes
+    (
+        change_utc,
+        utc_to_local
+    )
+    SELECT
+        change_utc = c.change_utc,
+        utc_to_local = c.utc_to_local
+    FROM @tz_days AS td
+    CROSS APPLY
+    (
+        SELECT TOP (1)
+            change_utc = DATEADD(MINUTE, m.minute_number, td.day_start),
+            utc_to_local =
+                DATEPART(TZOFFSET, DATEADD(MINUTE, m.minute_number, td.day_start) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone)
+        FROM
+        (
+            SELECT TOP (1440)
+                minute_number =
+                    ROW_NUMBER() OVER
+                    (
+                        ORDER BY
+                            (SELECT NULL)
+                    )
+            FROM sys.all_columns AS ac
+        ) AS m
+        WHERE DATEPART(TZOFFSET, DATEADD(MINUTE, m.minute_number, td.day_start) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone) <> td.day_offset
+        ORDER BY
+            m.minute_number
+    ) AS c
+    WHERE c.change_utc > @tz_span_start
+    AND   c.change_utc < @tz_span_end
+    ORDER BY
+        c.change_utc;
+
+    SELECT
+        @tz_rows = COUNT_BIG(*)
+    FROM @tz_changes AS tc;
+
+    IF @tz_rows = 0
+    BEGIN
+        SELECT
+            @utc_offset_case = CONVERT(nvarchar(10), @tz_offset);
+    END;
+    ELSE
+    BEGIN
+        SELECT
+            @utc_offset_case = N'CASE';
+
+        WHILE @tz_row <= @tz_rows
+        BEGIN
+            SELECT
+                @utc_offset_case +=
+                    N' WHEN {ts} < ''' +
+                    CONVERT(nvarchar(27), tc.change_utc, 126) +
+                    N'+00:00'' THEN ' +
+                    CONVERT(nvarchar(10), @tz_offset)
+            FROM @tz_changes AS tc
+            WHERE tc.change_id = @tz_row;
+
+            SELECT
+                @tz_offset = tc.utc_to_local
+            FROM @tz_changes AS tc
+            WHERE tc.change_id = @tz_row;
+
+            SELECT
+                @tz_row += 1;
+        END;
+
+        SELECT
+            @utc_offset_case +=
+                N' ELSE ' +
+                CONVERT(nvarchar(10), @tz_offset) +
+                N' END';
+    END;
 END;
 
 /*
@@ -6995,6 +7292,24 @@ GROUP BY
         ELSE N''Off-hours''
     END
 OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+
+    /*
+    With the time zone known, the offset is the one in effect at each interval's
+    start time, not today's (#1003). It is a number, or a CASE over the daylight
+    saving change times in the time period, so it is written into every place the
+    parameter was used, the SELECT and the GROUP BY alike.
+    */
+    IF @utc_offset_case IS NOT NULL
+    BEGIN
+        SELECT
+            @sql =
+                REPLACE
+                (
+                    @sql,
+                    N'@utc_minutes_original',
+                    REPLACE(@utc_offset_case, N'{ts}', N'qsrsi.start_time')
+                );
+    END;
 
     IF @debug = 1
     BEGIN
@@ -10497,6 +10812,15 @@ BEGIN
                 );
     END;
 
+    /*
+    The work hours as given, in server local time. With the time zone known the
+    filter below compares them to the local time of each row, so a daylight
+    saving change inside the time period moves no row to the wrong side (#1003).
+    */
+    SELECT
+        @local_work_start = @work_start_utc,
+        @local_work_end = @work_end_utc;
+
     SELECT
         @work_start_utc =
             DATEADD
@@ -10524,13 +10848,58 @@ BEGIN
     since 1900-01-01 was a Monday), so one predicate covers every server instead of
     only @@DATEFIRST 1 and 7 (the other values previously skipped the filter).
     */
-    SELECT
-        @where_clause += N'AND   DATEDIFF(DAY, 0, DATEADD(MINUTE, ' +
-                         CONVERT(nvarchar(20), -1 * @utc_minutes_difference) +
-                         N', qsrs.last_execution_time)) % 7 BETWEEN 0 AND 4' + @nc10;
+    IF @utc_offset_case IS NULL
+    BEGIN
+        SELECT
+            @where_clause += N'AND   DATEDIFF(DAY, 0, DATEADD(MINUTE, ' +
+                             CONVERT(nvarchar(20), -1 * @utc_minutes_difference) +
+                             N', qsrs.last_execution_time)) % 7 BETWEEN 0 AND 4' + @nc10;
+    END;
+
+    /*
+    With the time zone known, the offset is the one in effect at each row's time
+    (@utc_offset_case, built once above from the daylight saving changes in the
+    time period), not today's. The weekday and the work hours are both read from
+    the local time of the row. Local time can repeat or skip an hour at a change,
+    so the hour test is on the local time, not on a UTC window shifted by one offset.
+    The work hours can span local midnight, which the second branch covers.
+    */
+    IF @utc_offset_case IS NOT NULL
+    BEGIN
+        SELECT
+            @where_clause += N'AND   DATEDIFF(DAY, 0, DATEADD(MINUTE, ' +
+                             REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
+                             N', qsrs.last_execution_time)) % 7 BETWEEN 0 AND 4' + @nc10;
+
+        IF @local_work_start < @local_work_end
+        BEGIN
+            SELECT
+                @where_clause += N'AND   CONVERT(time(0), DATEADD(MINUTE, ' +
+                                 REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
+                                 N', qsrs.last_execution_time)) BETWEEN ''' +
+                                 CONVERT(nvarchar(8), @local_work_start, 108) +
+                                 N''' AND ''' +
+                                 CONVERT(nvarchar(8), @local_work_end, 108) +
+                                 N'''' + @nc10;
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                @where_clause += N'AND
+(' + @nc10 +
+N'      CONVERT(time(0), DATEADD(MINUTE, ' +
+                REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
+                N', qsrs.last_execution_time)) BETWEEN ''' + CONVERT(nvarchar(8), @local_work_start, 108) + N''' AND ''23:59:59'' ' + @nc10 +
+N'   OR CONVERT(time(0), DATEADD(MINUTE, ' +
+                REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
+                N', qsrs.last_execution_time)) BETWEEN ''00:00:00'' AND ''' + CONVERT(nvarchar(8), @local_work_end, 108) + N'''' + @nc10 +
+N')' + @nc10;
+        END;
+    END;
 
     IF  @work_start_utc IS NOT NULL
     AND @work_end_utc IS NOT NULL
+    AND @utc_offset_case IS NULL
     BEGIN
         /*
           depending on local TZ, work time might span midnight UTC;
@@ -18716,6 +19085,9 @@ BEGIN
     With @workdays = 1 the runtime stats only cover weekdays, Monday to Friday in server local time
     (the same test the @workdays filter uses), so rule 7 divides by the weekdays in the window:
     executions per work day. The window is @start_date up to, not including, @end_date.
+    @start_date and @end_date are UTC here, set from the local dates with the offset in effect on
+    each date, so they are turned back into local dates with the same time zone. Today's offset
+    would shift local midnight an hour across a daylight saving change and could add a weekday (#1003).
     */
     IF @workdays = 1
     BEGIN
@@ -18749,9 +19121,30 @@ BEGIN
             (
                 SELECT
                     first_day =
-                        CONVERT(date, DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @start_date))),
+                        CONVERT
+                        (
+                            date,
+                            CASE
+                                WHEN @server_time_zone IS NOT NULL
+                                THEN CONVERT(datetime2(7), @start_date AT TIME ZONE @server_time_zone)
+                                ELSE DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @start_date))
+                            END
+                        ),
                     last_day =
-                        CONVERT(date, DATEADD(MICROSECOND, -1, DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @end_date))))
+                        CONVERT
+                        (
+                            date,
+                            DATEADD
+                            (
+                                MICROSECOND,
+                                -1,
+                                CASE
+                                    WHEN @server_time_zone IS NOT NULL
+                                    THEN CONVERT(datetime2(7), @end_date AT TIME ZONE @server_time_zone)
+                                    ELSE DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @end_date))
+                                END
+                            )
+                        )
             ) AS ld
         ) AS wd;
     END;
