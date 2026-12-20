@@ -27,7 +27,7 @@ python no_access_test.py --server SQL2022
 ```
 
 All take `--server` and `--password` (default `SQL2022` / the standard local sa
-password). Expect `63`, `30`, `146`, and `4` passed. `rule_coverage_test.py`
+password). Expect `61`, `30`, `146`, and `4` passed. `rule_coverage_test.py`
 asserts `143` on a server up more than 7 days, where Group A checks Rule 1
 instead of the uptime guard (see below).
 
