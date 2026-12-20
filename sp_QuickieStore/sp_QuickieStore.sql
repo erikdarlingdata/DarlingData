@@ -2801,6 +2801,7 @@ DECLARE
     @start_date_original datetimeoffset(7),
     @end_date_original datetimeoffset(7),
     @utc_minutes_difference bigint,
+    @server_time_zone sysname = NULL,
     @utc_offset_string nvarchar(6),
     @df integer,
     @work_start_utc time(0),
@@ -4170,13 +4171,77 @@ BEGIN
 END;
 
 /*
+Get the server's time zone name, so a local date is converted with the
+UTC offset in effect on that date, not today's offset. Without it, a
+July date read in winter was off by the daylight saving hour, and a
+window across a daylight saving change had the wrong length (#1003).
+
+CURRENT_TIMEZONE_ID() exists only on SQL Server 2022 and later and in
+Azure, so it is called in dynamic SQL: in static code the procedure would
+not compile on older versions. @product_version and @azure are not set
+yet here, so SERVERPROPERTY is read directly. On older versions
+@server_time_zone stays NULL and local dates use the current UTC
+difference, as before.
+*/
+IF
+(
+    CONVERT
+    (
+        integer,
+        SERVERPROPERTY('EngineEdition')
+    ) IN (5, 8)
+ OR CONVERT
+    (
+        integer,
+        PARSENAME
+        (
+            CONVERT
+            (
+                sysname,
+                SERVERPROPERTY('ProductVersion')
+            ),
+            4
+        )
+    ) >= 16
+)
+BEGIN
+    EXECUTE sys.sp_executesql
+        N'
+        SELECT
+            @server_time_zone =
+                CURRENT_TIMEZONE_ID();
+        ',
+        N'@server_time_zone sysname OUTPUT',
+        @server_time_zone OUTPUT;
+
+    /*Only a name AT TIME ZONE accepts is used*/
+    IF NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.time_zone_info AS tzi
+        WHERE tzi.name = @server_time_zone
+    )
+    BEGIN
+        SELECT
+            @server_time_zone = NULL;
+    END;
+END;
+
+/*
 Convert @start_date and @end_date to UTC once, before the database loop.
 Inside the loop the second database would see the defaults the first pass
 filled in and shift them by the server's UTC offset.
 
 A date with a non-zero offset already says which instant it means,
 so it only gets switched to UTC. A date without an offset arrives
-here as +00:00 and is read as server local time.
+here as +00:00 and is read as server local time. With the server's time
+zone known, AT TIME ZONE gives it the offset in effect on that date. It
+is converted to datetime2 first: AT TIME ZONE on a datetimeoffset would
+treat it as a UTC time. A local time skipped by a daylight saving change
+moves forward, and a repeated local time takes the offset from before
+the change. Without the time zone, it is moved by the server's current
+UTC difference.
 */
 SELECT
     @utc_minutes_difference =
@@ -4207,6 +4272,18 @@ SELECT
                 SWITCHOFFSET
                 (
                     @start_date_original,
+                    '+00:00'
+                )
+            WHEN @start_date IS NOT NULL
+            AND  @server_time_zone IS NOT NULL
+            THEN
+                SWITCHOFFSET
+                (
+                    CONVERT
+                    (
+                        datetime2(7),
+                        @start_date_original
+                    ) AT TIME ZONE @server_time_zone,
                     '+00:00'
                 )
             WHEN @start_date IS NOT NULL
@@ -4244,6 +4321,18 @@ SELECT
                 SWITCHOFFSET
                 (
                     @end_date_original,
+                    '+00:00'
+                )
+            WHEN @end_date IS NOT NULL
+            AND  @server_time_zone IS NOT NULL
+            THEN
+                SWITCHOFFSET
+                (
+                    CONVERT
+                    (
+                        datetime2(7),
+                        @end_date_original
+                    ) AT TIME ZONE @server_time_zone,
                     '+00:00'
                 )
             WHEN @end_date IS NOT NULL
@@ -4774,6 +4863,17 @@ Offsets work the same way as for @start_date and @end_date.
                         @regression_baseline_start_date_original,
                         '+00:00'
                     )
+                WHEN @server_time_zone IS NOT NULL
+                THEN
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            @regression_baseline_start_date_original
+                        ) AT TIME ZONE @server_time_zone,
+                        '+00:00'
+                    )
                 ELSE
                     DATEADD
                     (
@@ -4789,6 +4889,17 @@ Offsets work the same way as for @start_date and @end_date.
                     SWITCHOFFSET
                     (
                         @regression_baseline_end_date_original,
+                        '+00:00'
+                    )
+                WHEN @server_time_zone IS NOT NULL
+                THEN
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            @regression_baseline_end_date_original
+                        ) AT TIME ZONE @server_time_zone,
                         '+00:00'
                     )
                 ELSE
