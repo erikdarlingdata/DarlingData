@@ -793,6 +793,16 @@ EXECUTE dbo.sp_IndexCleanup
     @dedupe_only = 1;
 GO
 
+/* @scripts_only = 1 must return exactly one result set. run_tests.py splits   */
+/* the output on these markers and counts the result sets between them.        */
+PRINT 'SCRIPTS_ONLY_BEGIN';
+EXECUTE dbo.sp_IndexCleanup
+    @database_name = N'StackOverflow2013',
+    @dedupe_only = 1,
+    @scripts_only = 1;
+PRINT 'SCRIPTS_ONLY_END';
+GO
+
 /* ============================================= */
 /* Cleanup                                       */
 /* ============================================= */

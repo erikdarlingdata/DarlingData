@@ -683,6 +683,7 @@ Current valid parameter details:
 | @min_size_gb | decimal(10,2) | 0 | Minimum size in GB for an index to be analyzed |
 | @min_rows | bigint | 0 | Minimum number of rows for a table to be analyzed |
 | @dedupe_only | bit | 0 | When set to 1, only performs index deduplication but does not mark unused indexes for removal |
+| @scripts_only | bit | 0 | When set to 1, returns only the script result set. The summary report and the additional findings result sets (UDF references, filtered indexes missing included columns, databases with no qualifying objects) are skipped, so you always get exactly one result set back. Meant for collecting scripts from many servers automatically |
 | @get_all_databases | bit | 0 | When set to 1, analyzes all eligible databases on the server. Not supported on Azure SQL Database: the procedure raises an error, so pass @database_name instead |
 | @include_databases | nvarchar(max) | NULL | Comma-separated list of databases to include (used with @get_all_databases = 1) |
 | @exclude_databases | nvarchar(max) | NULL | Comma-separated list of databases to exclude (used with @get_all_databases = 1) |
