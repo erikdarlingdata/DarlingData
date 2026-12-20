@@ -352,6 +352,7 @@ DECLARE
                 4
             )
         ),
+    @server_time_zone sysname = NULL,
     @resolve_sql nvarchar(max),
     @resolve_database_id integer,
     @resolve_file_id integer,
@@ -401,14 +402,89 @@ DECLARE
     @actual_event_count bigint,
     @reports_read bigint;
 
+/*
+Get the server's time zone name, so a local time is converted to UTC and
+back with the UTC offset in effect on that date, not today's offset.
+Without it, a July date read in winter was off by the daylight saving
+hour, and a window across a daylight saving change had the wrong length
+(#1003).
+
+CURRENT_TIMEZONE_ID() exists only on SQL Server 2022 and later, Azure SQL
+Database and Azure SQL Managed Instance, so it is called in dynamic SQL:
+in static code the procedure would not compile on older versions. On
+older versions @server_time_zone stays NULL and local times use the
+current UTC difference, as before.
+*/
+IF
+(
+    @product_version >= 16
+ OR @azure = 1
+ OR CONVERT(integer, SERVERPROPERTY('EngineEdition')) = 8
+)
+BEGIN
+    EXECUTE sys.sp_executesql
+        N'
+        SELECT
+            @server_time_zone =
+                CURRENT_TIMEZONE_ID();
+        ',
+      N'@server_time_zone sysname OUTPUT',
+        @server_time_zone OUTPUT;
+
+    /*Only a name AT TIME ZONE accepts is used*/
+    IF NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.time_zone_info AS tzi
+        WHERE tzi.name = @server_time_zone
+    )
+    BEGIN
+        SELECT
+            @server_time_zone = NULL;
+    END;
+END;
+
 /*Use some sane defaults for input parameters*/
 IF @debug = 1
 BEGIN
     RAISERROR('Setting variables', 0, 1) WITH NOWAIT;
 END;
+
+/*
+The dates the caller gives are local server time, and the extended events
+timestamps are UTC, so the window is moved to UTC here. With the server's
+time zone known, AT TIME ZONE gives each local date the offset in effect
+on that date, then it is switched to +00:00. It is converted to datetime2
+first: AT TIME ZONE on a datetimeoffset would treat it as a UTC time. A
+local time skipped by a daylight saving change moves forward, and a
+repeated local time takes the offset from before the change. Without the
+time zone, it is moved by the current UTC difference, as before (#1003).
+*/
 SELECT
     @start_date =
         CASE
+            WHEN @start_date IS NULL
+            AND  @server_time_zone IS NOT NULL
+            THEN
+                CONVERT
+                (
+                    datetime2(7),
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            DATEADD
+                            (
+                                DAY,
+                                -7,
+                                SYSDATETIME()
+                            )
+                        ) AT TIME ZONE @server_time_zone,
+                        N'+00:00'
+                    )
+                )
             WHEN @start_date IS NULL
             THEN
                 DATEADD
@@ -427,6 +503,21 @@ SELECT
                             SYSDATETIME()
                         )
                 )
+            WHEN @server_time_zone IS NOT NULL
+            THEN
+                CONVERT
+                (
+                    datetime2(7),
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            @start_date
+                        ) AT TIME ZONE @server_time_zone,
+                        N'+00:00'
+                    )
+                )
             ELSE
                 DATEADD
                 (
@@ -443,6 +534,22 @@ SELECT
     @end_date =
         CASE
             WHEN @end_date IS NULL
+            AND  @server_time_zone IS NOT NULL
+            THEN
+                CONVERT
+                (
+                    datetime2(7),
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            SYSDATETIME()
+                        ) AT TIME ZONE @server_time_zone,
+                        N'+00:00'
+                    )
+                )
+            WHEN @end_date IS NULL
             THEN
                 DATEADD
                 (
@@ -454,6 +561,21 @@ SELECT
                         GETUTCDATE()
                     ),
                     SYSDATETIME()
+                )
+            WHEN @server_time_zone IS NOT NULL
+            THEN
+                CONVERT
+                (
+                    datetime2(7),
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            @end_date
+                        ) AT TIME ZONE @server_time_zone,
+                        N'+00:00'
+                    )
                 )
             ELSE
                 DATEADD
@@ -1500,17 +1622,29 @@ BEGIN
     (
         SELECT TOP (CASE WHEN @max_blocking_events > 0 THEN @max_blocking_events ELSE 2147483647 END)
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    w.x.value('(//@timestamp)[1]', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NOT NULL
+                    THEN
+                        CONVERT
+                        (
+                            datetime2(7),
+                            w.x.value('(//@timestamp)[1]', 'datetime2')
+                            AT TIME ZONE 'UTC'
+                            AT TIME ZONE @server_time_zone
+                        )
+                    ELSE
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            w.x.value('(//@timestamp)[1]', 'datetime2')
+                        )
+                END,
             human_events_xml = w.x.query('//data[@name="data"]/value/queryProcessing/blockingTasks/blocked-process-report'),
             event_timestamp = w.x.value('(//@timestamp)[1]', 'datetime2')
         FROM #sp_server_diagnostics_component_result AS wi
@@ -2310,17 +2444,29 @@ END;
 
 SELECT
     event_time =
-        DATEADD
-        (
-            MINUTE,
-            DATEDIFF
-            (
-                MINUTE,
-                GETUTCDATE(),
-                SYSDATETIME()
-            ),
-            c.value('@timestamp', 'datetime2')
-        ),
+        CASE
+            WHEN @server_time_zone IS NOT NULL
+            THEN
+                CONVERT
+                (
+                    datetime2(7),
+                    c.value('@timestamp', 'datetime2')
+                    AT TIME ZONE 'UTC'
+                    AT TIME ZONE @server_time_zone
+                )
+            ELSE
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    c.value('@timestamp', 'datetime2')
+                )
+        END,
     /*
     The XML timestamp is already UTC. Logging keeps it as event_time_utc
     and compares its watermark on that, because event_time above is
@@ -2568,17 +2714,29 @@ END;
 
 SELECT
     event_time =
-        DATEADD
-        (
-            MINUTE,
-            DATEDIFF
-            (
-                MINUTE,
-                GETUTCDATE(),
-                SYSDATETIME()
-            ),
-            c.value('@timestamp', 'datetime2')
-        ),
+        CASE
+            WHEN @server_time_zone IS NOT NULL
+            THEN
+                CONVERT
+                (
+                    datetime2(7),
+                    c.value('@timestamp', 'datetime2')
+                    AT TIME ZONE 'UTC'
+                    AT TIME ZONE @server_time_zone
+                )
+            ELSE
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    c.value('@timestamp', 'datetime2')
+                )
+        END,
     /*
     The XML timestamp is already UTC. Logging keeps it as event_time_utc
     and compares its watermark on that, because event_time above is
@@ -4085,7 +4243,19 @@ BEGIN
                 ISNULL
                 (
                     @start_date_original,
-                    DATEADD(MINUTE, DATEDIFF(MINUTE, GETUTCDATE(), SYSDATETIME()), @start_date)
+                    CASE
+                        WHEN @server_time_zone IS NOT NULL
+                        THEN
+                            CONVERT
+                            (
+                                datetime2(7),
+                                @start_date
+                                AT TIME ZONE 'UTC'
+                                AT TIME ZONE @server_time_zone
+                            )
+                        ELSE
+                            DATEADD(MINUTE, DATEDIFF(MINUTE, GETUTCDATE(), SYSDATETIME()), @start_date)
+                    END
                 )
             ),
         @actual_end_date =
@@ -4095,7 +4265,19 @@ BEGIN
                 ISNULL
                 (
                     @end_date_original,
-                    DATEADD(MINUTE, DATEDIFF(MINUTE, GETUTCDATE(), SYSDATETIME()), @end_date)
+                    CASE
+                        WHEN @server_time_zone IS NOT NULL
+                        THEN
+                            CONVERT
+                            (
+                                datetime2(7),
+                                @end_date
+                                AT TIME ZONE 'UTC'
+                                AT TIME ZONE @server_time_zone
+                            )
+                        ELSE
+                            DATEADD(MINUTE, DATEDIFF(MINUTE, GETUTCDATE(), SYSDATETIME()), @end_date)
+                    END
                 )
             ),
         @actual_event_count = ISNULL(@actual_event_count, 0);
