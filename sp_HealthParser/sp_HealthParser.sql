@@ -304,7 +304,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @mdsql_template nvarchar(max) = N'',
         @mdsql_execute nvarchar(max) = N'',
         @start_date_debug nvarchar(50),
-        @end_date_debug nvarchar(50);
+        @end_date_debug nvarchar(50),
+        @server_time_zone sysname = NULL;
 
     IF @azure = 1
     BEGIN
@@ -315,6 +316,60 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     IF @debug = 1
     BEGIN
         RAISERROR('Fixing parameters and variables', 0, 0) WITH NOWAIT;
+    END;
+
+    /*
+    Get the server's time zone name, so a local date is converted with the
+    UTC offset in effect on that date, not today's offset. Without it, a
+    July date read in winter was off by the daylight saving hour, and a
+    window across a daylight saving change had the wrong length (#1003).
+    The event times in the results get the same treatment below.
+
+    CURRENT_TIMEZONE_ID() exists only on SQL Server 2022 and later and in
+    Azure, so it is called in dynamic SQL: in static code the procedure
+    would not compile on older versions. On older versions
+    @server_time_zone stays NULL and local times use the current UTC
+    difference, as before.
+    */
+    IF
+    (
+        @mi = 1
+     OR CONVERT
+        (
+            integer,
+            PARSENAME
+            (
+                CONVERT
+                (
+                    sysname,
+                    SERVERPROPERTY('ProductVersion')
+                ),
+                4
+            )
+        ) >= 16
+    )
+    BEGIN
+        EXECUTE sys.sp_executesql
+            N'
+            SELECT
+                @server_time_zone =
+                    CURRENT_TIMEZONE_ID();
+            ',
+            N'@server_time_zone sysname OUTPUT',
+            @server_time_zone OUTPUT;
+
+        /*Only a name AT TIME ZONE accepts is used*/
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM sys.time_zone_info AS tzi
+            WHERE tzi.name = @server_time_zone
+        )
+        BEGIN
+            SELECT
+                @server_time_zone = NULL;
+        END;
     END;
 
     /*
@@ -329,6 +384,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     datetimeoffset with an offset of +00:00, so an explicit +00:00 also
     reads as local; pass any other offset to give an exact instant.
     SWITCHOFFSET then converts to UTC.
+
+    With the server's time zone known, AT TIME ZONE gives the local value
+    the offset in effect on that date (#1003). It is converted to
+    datetime2 first: AT TIME ZONE on a datetimeoffset would treat it as a
+    UTC time. A local time skipped by a daylight saving change moves
+    forward, and a repeated local time takes the offset from before the
+    change. Without the time zone, it gets the server's current UTC
+    offset.
     */
     SELECT
         @start_date =
@@ -337,6 +400,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 SWITCHOFFSET
                 (
                     CASE
+                        WHEN DATEPART(TZOFFSET, @start_date) = 0
+                        AND  @server_time_zone IS NOT NULL
+                        THEN
+                            CONVERT(datetime2(7), @start_date) AT TIME ZONE @server_time_zone
                         WHEN DATEPART(TZOFFSET, @start_date) = 0
                         THEN
                             TODATETIMEOFFSET
@@ -361,6 +428,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 SWITCHOFFSET
                 (
                     CASE
+                        WHEN DATEPART(TZOFFSET, @end_date) = 0
+                        AND  @server_time_zone IS NOT NULL
+                        THEN
+                            CONVERT(datetime2(7), @end_date) AT TIME ZONE @server_time_zone
                         WHEN DATEPART(TZOFFSET, @end_date) = 0
                         THEN
                             TODATETIMEOFFSET
@@ -2392,17 +2463,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    w.x.value('@timestamp', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            w.x.value('@timestamp', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            w.x.value('@timestamp', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = w.x.value('@timestamp', 'datetime2'),
             wait_type = w.x.value('(data[@name="wait_type"]/text/text())[1]', 'nvarchar(60)'),
             duration_ms = CONVERT(bigint, w.x.value('(data[@name="duration"]/value/text())[1]', 'bigint')),
@@ -2668,17 +2749,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             wait_type = w2.x2.value('@waitType', 'nvarchar(60)'),
             waits = w2.x2.value('@waits', 'bigint'),
             average_wait_time_ms = CONVERT(bigint, w2.x2.value('@averageWaitTime', 'bigint')),
@@ -2817,17 +2908,31 @@ AND   ca.utc_timestamp < @end_date';
                 ' + CASE
                         WHEN @log_to_table = 1
                         THEN N'
-                DATEADD
-                (
-                    MINUTE,
-                    0 - DATEDIFF
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
                         (
                             MINUTE,
-                            GETUTCDATE(),
-                            SYSDATETIME()
-                        ),
-                    t.event_time_rounded
-                ),'
+                            0 - DATEDIFF
+                                (
+                                    MINUTE,
+                                    GETUTCDATE(),
+                                    SYSDATETIME()
+                                ),
+                            t.event_time_rounded
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            SWITCHOFFSET
+                            (
+                                CONVERT(datetime2(7), t.event_time_rounded) AT TIME ZONE @server_time_zone,
+                                ''+00:00''
+                            )
+                        )
+                END,'
                         ELSE N''
                     END + N'
                 t.wait_type,
@@ -2915,17 +3020,31 @@ AND   ca.utc_timestamp < @end_date';
                     @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE DATEADD
-                  (
-                      MINUTE,
-                      0 - DATEDIFF
+            WHERE CASE
+                      WHEN @server_time_zone IS NULL
+                      THEN
+                          DATEADD
                           (
                               MINUTE,
-                              GETUTCDATE(),
-                              SYSDATETIME()
-                          ),
-                      t.event_time_rounded
-                  ) > @max_event_time_utc';
+                              0 - DATEDIFF
+                                  (
+                                      MINUTE,
+                                      GETUTCDATE(),
+                                      SYSDATETIME()
+                                  ),
+                              t.event_time_rounded
+                          )
+                      ELSE
+                          CONVERT
+                          (
+                              datetime2(7),
+                              SWITCHOFFSET
+                              (
+                                  CONVERT(datetime2(7), t.event_time_rounded) AT TIME ZONE @server_time_zone,
+                                  ''+00:00''
+                              )
+                          )
+                  END > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -2959,8 +3078,10 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time_utc datetime2(7)',
-                    @max_event_time_utc;
+                  N'@max_event_time_utc datetime2(7),
+                    @server_time_zone sysname',
+                    @max_event_time_utc,
+                    @server_time_zone;
             END;
 
             /* Execute the query for client results */
@@ -2972,7 +3093,9 @@ AND   ca.utc_timestamp < @end_date';
                 END;
 
                 EXECUTE sys.sp_executesql
-                    @dsql;
+                    @dsql,
+                  N'@server_time_zone sysname',
+                    @server_time_zone;
             END;
         END;
 
@@ -2984,17 +3107,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             wait_type = w2.x2.value('@waitType', 'nvarchar(60)'),
             waits = w2.x2.value('@waits', 'bigint'),
             average_wait_time_ms = CONVERT(bigint, w2.x2.value('@averageWaitTime', 'bigint')),
@@ -3131,17 +3264,31 @@ AND   ca.utc_timestamp < @end_date';
                 ' + CASE
                         WHEN @log_to_table = 1
                         THEN N'
-                DATEADD
-                (
-                    MINUTE,
-                    0 - DATEDIFF
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
                         (
                             MINUTE,
-                            GETUTCDATE(),
-                            SYSDATETIME()
-                        ),
-                    t.event_time_rounded
-                ),'
+                            0 - DATEDIFF
+                                (
+                                    MINUTE,
+                                    GETUTCDATE(),
+                                    SYSDATETIME()
+                                ),
+                            t.event_time_rounded
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            SWITCHOFFSET
+                            (
+                                CONVERT(datetime2(7), t.event_time_rounded) AT TIME ZONE @server_time_zone,
+                                ''+00:00''
+                            )
+                        )
+                END,'
                         ELSE N''
                     END + N'
                 t.wait_type,
@@ -3213,17 +3360,31 @@ AND   ca.utc_timestamp < @end_date';
                     @fallback_date_utc;
 
                 SET @dsql += N'
-            WHERE DATEADD
-                  (
-                      MINUTE,
-                      0 - DATEDIFF
+            WHERE CASE
+                      WHEN @server_time_zone IS NULL
+                      THEN
+                          DATEADD
                           (
                               MINUTE,
-                              GETUTCDATE(),
-                              SYSDATETIME()
-                          ),
-                      t.event_time_rounded
-                  ) > @max_event_time_utc';
+                              0 - DATEDIFF
+                                  (
+                                      MINUTE,
+                                      GETUTCDATE(),
+                                      SYSDATETIME()
+                                  ),
+                              t.event_time_rounded
+                          )
+                      ELSE
+                          CONVERT
+                          (
+                              datetime2(7),
+                              SWITCHOFFSET
+                              (
+                                  CONVERT(datetime2(7), t.event_time_rounded) AT TIME ZONE @server_time_zone,
+                                  ''+00:00''
+                              )
+                          )
+                  END > @max_event_time_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3256,8 +3417,10 @@ AND   ca.utc_timestamp < @end_date';
 
                 EXECUTE sys.sp_executesql
                     @insert_sql,
-                  N'@max_event_time_utc datetime2(7)',
-                    @max_event_time_utc;
+                  N'@max_event_time_utc datetime2(7),
+                    @server_time_zone sysname',
+                    @max_event_time_utc,
+                    @server_time_zone;
             END;
 
             /* Execute the query for client results */
@@ -3269,7 +3432,9 @@ AND   ca.utc_timestamp < @end_date';
                 END;
 
                 EXECUTE sys.sp_executesql
-                    @dsql;
+                    @dsql,
+                  N'@server_time_zone sysname',
+                    @server_time_zone;
             END;
         END;
     END; /*End wait stats*/
@@ -3284,17 +3449,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
             ioLatchTimeouts = wi.sp_server_diagnostics_component_result.value('(/event/data/value/ioSubsystem/@ioLatchTimeouts)[1]', 'bigint'),
@@ -3528,17 +3703,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             name = wi.sp_server_diagnostics_component_result.value('(/event/@name)[1]', 'nvarchar(256)'),
             component = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="component"]/text/text())[1]', 'nvarchar(256)'),
@@ -3864,17 +4049,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    s.sp_server_diagnostics_component_result.value('(//@timestamp)[1]', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            s.sp_server_diagnostics_component_result.value('(//@timestamp)[1]', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            s.sp_server_diagnostics_component_result.value('(//@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = s.sp_server_diagnostics_component_result.value('(//@timestamp)[1]', 'datetime2'),
             lastNotification = r.c.value('@lastNotification', 'varchar(128)'),
             outOfMemoryExceptions = r.c.value('@outOfMemoryExceptions', 'bigint'),
@@ -4209,17 +4404,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    w.x.value('@timestamp', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            w.x.value('@timestamp', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            w.x.value('@timestamp', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = w.x.value('@timestamp', 'datetime2'),
             broker_id = w.x.value('(data[@name="id"]/value)[1]', 'bigint'),
             pool_metadata_id = w.x.value('(data[@name="pool_metadata_id"]/value)[1]', 'bigint'),
@@ -4507,17 +4712,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    w.x.value('@timestamp', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            w.x.value('@timestamp', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            w.x.value('@timestamp', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = w.x.value('@timestamp', 'datetime2'),
             node_id = w.x.value('(data[@name="id"]/value)[1]', 'bigint'),
             memory_node_id = w.x.value('(data[@name="memory_node_id"]/value)[1]', 'bigint'),
@@ -4932,17 +5147,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
             spinlockBackoffs = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@spinlockBackoffs)[1]', 'bigint'),
@@ -5170,17 +5395,27 @@ AND   ca.utc_timestamp < @end_date';
         */
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    sm.scheduler_monitor.value('(/event/@timestamp)[1]', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            sm.scheduler_monitor.value('(/event/@timestamp)[1]', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            sm.scheduler_monitor.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = sm.scheduler_monitor.value('(/event/@timestamp)[1]', 'datetime2'),
             sql_cpu_utilization = v.sql_cpu_utilization,
             other_process_cpu =
@@ -5433,17 +5668,27 @@ AND   ca.utc_timestamp < @end_date';
 
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    w.x.value('@timestamp', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            w.x.value('@timestamp', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            w.x.value('@timestamp', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = w.x.value('@timestamp', 'datetime2'),
             error_number = w.x.value('(data[@name="error_number"]/value)[1]', 'integer'),
             severity = w.x.value('(data[@name="severity"]/value)[1]', 'integer'),
@@ -5653,17 +5898,27 @@ AND   ca.utc_timestamp < @end_date';
     I'm pulling this out for now, until I find a good use for it.
     SELECT
         event_time =
-            DATEADD
-            (
-                MINUTE,
-                DATEDIFF
-                (
-                    MINUTE,
-                    GETUTCDATE(),
-                    SYSDATETIME()
-                ),
-                w.x.value('(//@timestamp)[1]', 'datetime2')
-            ),
+            CASE
+                WHEN @server_time_zone IS NULL
+                THEN
+                    DATEADD
+                    (
+                        MINUTE,
+                        DATEDIFF
+                        (
+                            MINUTE,
+                            GETUTCDATE(),
+                            SYSDATETIME()
+                        ),
+                        w.x.value('(//@timestamp)[1]', 'datetime2')
+                    )
+                ELSE
+                    CONVERT
+                    (
+                        datetime2(7),
+                        w.x.value('(//@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                    )
+            END,
         sessionId =
             w2.x2.value('@sessionId', 'bigint'),
         requestId =
@@ -5763,17 +6018,27 @@ AND   ca.utc_timestamp < @end_date';
         )
         SELECT
             event_time =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        GETUTCDATE(),
-                        SYSDATETIME()
-                    ),
-                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
-                ),
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                        )
+                END,
             event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             human_events_xml = wi.sp_server_diagnostics_component_result.query('/event/data/value/queryProcessing/blockingTasks/blocked-process-report')
         FROM #sp_server_diagnostics_component_result AS wi
@@ -6684,17 +6949,27 @@ AND   ca.utc_timestamp < @end_date';
         (
             SELECT
                 event_date =
-                    DATEADD
-                    (
-                        MINUTE,
-                        DATEDIFF
-                        (
-                            MINUTE,
-                            GETUTCDATE(),
-                            SYSDATETIME()
-                        ),
-                        d.event_date
-                    ),
+                    CASE
+                        WHEN @server_time_zone IS NULL
+                        THEN
+                            DATEADD
+                            (
+                                MINUTE,
+                                DATEDIFF
+                                (
+                                    MINUTE,
+                                    GETUTCDATE(),
+                                    SYSDATETIME()
+                                ),
+                                d.event_date
+                            )
+                        ELSE
+                            CONVERT
+                            (
+                                datetime2(7),
+                                d.event_date AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                            )
+                    END,
                 d.victim_id,
                 d.deadlock_graph,
                 id = e.x.value('@id', 'sysname'),
