@@ -79,6 +79,36 @@ def parse_output(stdout):
     return rows
 
 
+def parse_script_set(stdout):
+    """Parse only the script result set, the first one headed by script_type.
+
+    parse_output never drops its headers at a blank line, so on a full run it
+    also counts the rows of the result sets after the script set (the summary
+    report is wide enough to pass its column-count check). This stops at the
+    blank line sqlcmd prints after the script set, so a full run and a
+    @scripts_only = 1 run can be compared like for like.
+    """
+    rows = []
+    headers = None
+
+    for line in stdout.split("\n"):
+        if not line.strip():
+            if headers is not None:
+                break
+            continue
+        cols = [c.strip() for c in line.split("\t")]
+        if headers is None:
+            if "script_type" in cols and "index_name" in cols:
+                headers = cols
+            continue
+        if line.startswith("---"):
+            continue
+        if len(cols) >= len(headers):
+            rows.append(dict(zip(headers, cols)))
+
+    return rows
+
+
 def parse_findings(stdout):
     """Parse the findings result sets into rows, kept apart from the main rows.
 
@@ -822,6 +852,16 @@ def main():
         print("would be testing something other than what they claim.")
         sys.exit(1)
 
+    # The @scripts_only = 1 call is bracketed by markers at the end of the run.
+    # Split it off so the main call's rows and findings are parsed on their own.
+    scripts_only_out = ""
+    full_stdout = stdout
+    begin = stdout.find("SCRIPTS_ONLY_BEGIN")
+    end = stdout.find("SCRIPTS_ONLY_END")
+    if begin != -1 and end > begin:
+        scripts_only_out = stdout[begin:end]
+        stdout = stdout[:begin]
+
     rows = parse_output(stdout)
     findings = parse_findings(stdout)
     print(f"Captured {len(rows)} output rows and {len(findings)} findings from sp_IndexCleanup")
@@ -837,12 +877,33 @@ def main():
     # Group 19: the hash columns of the procedure's own temp tables are varbinary(32).
     # A column built from HASHBYTES with no CONVERT is varbinary(8000), and creating an
     # index on it prints "The index 'index_hash' has maximum length of 8000 bytes".
-    warned = "The index 'index_hash' has maximum length" in stdout + stderr
+    warned = "The index 'index_hash' has maximum length" in full_stdout + stderr
     results.append({
         "group": "19-Hash-Width",
         "name": "19a: no index_hash maximum key length warning on a run",
         "passed": not warned,
         "detail": "warning printed" if warned else "no warning",
+    })
+
+    # Group 21: @scripts_only = 1 returns exactly one result set (the script
+    # result set), with no summary report and no findings result sets, and it
+    # carries the same script rows as the full call.
+    scripts_only_sets = sum(
+        1 for line in scripts_only_out.split("\n") if line.startswith("---")
+    )
+    scripts_only_rows = parse_script_set(scripts_only_out)
+    full_script_rows = parse_script_set(stdout)
+    results.append({
+        "group": "21-Scripts-Only",
+        "name": "21a: @scripts_only = 1 returns exactly one result set",
+        "passed": scripts_only_sets == 1,
+        "detail": f"{scripts_only_sets} result sets",
+    })
+    results.append({
+        "group": "21-Scripts-Only",
+        "name": "21b: @scripts_only = 1 returns the same script rows as the full run",
+        "passed": len(full_script_rows) > 0 and len(scripts_only_rows) == len(full_script_rows),
+        "detail": f"{len(scripts_only_rows)} vs {len(full_script_rows)} script rows",
     })
 
     # Report

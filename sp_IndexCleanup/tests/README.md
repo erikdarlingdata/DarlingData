@@ -12,7 +12,7 @@ script at all -- the paired `DISABLE` still runs.
 
 | Script | What it does |
 | --- | --- |
-| `run_tests.py` | Runs `adversarial_test.sql`, parses the output, asserts 66 expectations across 20 rule groups. |
+| `run_tests.py` | Runs `adversarial_test.sql`, parses the output, asserts 68 expectations across 21 rule groups. |
 | `adversarial_test.sql` | Builds synthetic `test_ic_*` tables covering unique constraints, sort directions, filters, include merges, indexed views, heaps, and rule interactions. Self-cleaning. Driven by `run_tests.py`; run it directly only to eyeball output. |
 | `fixture_cases_test.py` | Drives `fixtures_more_dupe_indexes.sql` and asserts the `Expected:` comments in it -- cases 1 through 8d -- against the real `Users` table. **Also executes every generated MERGE/DISABLE script** inside a rolled-back transaction. ~2 minutes. |
 | `rule_coverage_test.py` | Synthetic fixtures in `Crap`, `CrapA`, `CrapB` and the `ic_win_*` scratch databases (Group A-Window). Covers Rule 1 (or the uptime guard, see below) and the `@min_reads`/`@min_writes` screen. Also covers scripts that succeed but are wrong, the multi-database loop, script generation, compression and the per-database usage window. Fast. |

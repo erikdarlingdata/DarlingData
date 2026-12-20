@@ -60,6 +60,7 @@ ALTER PROCEDURE
     @min_size_gb decimal(10,2) = 0, /*only look at tables with a minimum size*/
     @min_rows bigint = 0, /*only look at indexes with a minimum number of rows*/
     @dedupe_only bit = 'false', /*only perform deduplication, don't mark unused indexes for removal*/
+    @scripts_only bit = 'false', /*return only the script result set: no summary report and no additional findings result sets*/
     @get_all_databases bit = 'false', /*looks for all accessible user databases and returns combined results*/
     @include_databases nvarchar(max) = NULL, /*comma-separated list of databases to include (only when @get_all_databases = 1)*/
     @exclude_databases nvarchar(max) = NULL, /*comma-separated list of databases to exclude (only when @get_all_databases = 1)*/
@@ -125,6 +126,7 @@ BEGIN TRY
     SELECT
         @get_all_databases = ISNULL(@get_all_databases, 0),
         @dedupe_only = ISNULL(@dedupe_only, 0),
+        @scripts_only = ISNULL(@scripts_only, 0),
         @debug = ISNULL(@debug, 0),
         @help = ISNULL(@help, 0);
 
@@ -174,6 +176,7 @@ BEGIN TRY
                     WHEN N'@min_size_gb' THEN 'minimum size in GB for a table to be analyzed; the size is the whole table, all of its indexes together'
                     WHEN N'@min_rows' THEN 'minimum number of rows for a table to be analyzed'
                     WHEN N'@dedupe_only' THEN 'only perform index deduplication, do not mark unused indexes for removal'
+                    WHEN N'@scripts_only' THEN 'return only the script result set. Skips the summary report and every additional findings result set (UDF references, filtered indexes missing columns, databases with no qualifying objects), so the procedure always returns exactly one result set'
                     WHEN N'@get_all_databases' THEN 'set to 1 to analyze all accessible user databases. Not supported on Azure SQL Database: it raises an error, so pass @database_name instead'
                     WHEN N'@include_databases' THEN 'comma-separated list of databases to include when @get_all_databases = 1'
                     WHEN N'@exclude_databases' THEN 'comma-separated list of databases to exclude when @get_all_databases = 1'
@@ -195,6 +198,7 @@ BEGIN TRY
                     WHEN N'@min_size_gb' THEN 'any positive decimal or 0'
                     WHEN N'@min_rows' THEN 'any positive integer or 0'
                     WHEN N'@dedupe_only' THEN '0 or 1 - only perform index deduplication, do not mark unused indexes for removal'
+                    WHEN N'@scripts_only' THEN '0 or 1 - return only the script result set, for automated collection'
                     WHEN N'@get_all_databases' THEN '0 or 1'
                     WHEN N'@include_databases' THEN 'comma-separated list of database names'
                     WHEN N'@exclude_databases' THEN 'comma-separated list of database names'
@@ -216,6 +220,7 @@ BEGIN TRY
                     WHEN N'@min_size_gb' THEN '0'
                     WHEN N'@min_rows' THEN '0'
                     WHEN N'@dedupe_only' THEN 'false'
+                    WHEN N'@scripts_only' THEN 'false'
                     WHEN N'@get_all_databases' THEN 'false'
                     WHEN N'@include_databases' THEN 'NULL'
                     WHEN N'@exclude_databases' THEN 'NULL'
@@ -9713,6 +9718,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ir.index_name,
         ir.partition_number
     OPTION(RECOMPILE);
+
+    /*
+    @scripts_only = 1 returns just the script result set above, for automated
+    collection across many servers: no summary report and none of the additional
+    findings result sets that follow (UDF references, filtered indexes needing
+    included columns, databases with no qualifying objects). Nothing after this
+    point feeds the script result set, so stop here.
+    */
+    IF @scripts_only = 1
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('@scripts_only = 1: skipping the summary report and the additional findings result sets', 0, 0) WITH NOWAIT;
+        END;
+
+        RETURN;
+    END;
 
     /*
     This section now REPLACES the existing summary view rather than supplementing it
