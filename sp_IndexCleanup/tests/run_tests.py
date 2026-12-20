@@ -57,36 +57,14 @@ def run_sqlcmd(server, password):
 
 
 def parse_output(stdout):
-    """Parse sp_IndexCleanup tab-delimited output into rows."""
-    rows = []
-    lines = stdout.split("\n")
-    headers = None
+    """Parse the script result set, the first one headed by script_type.
 
-    for line in lines:
-        if not line.strip():
-            continue
-        if "script_type" in line and "index_name" in line:
-            headers = [h.strip() for h in line.split("\t")]
-            continue
-        if headers and line.startswith("---"):
-            continue
-        if headers and len(line.split("\t")) >= 6:
-            cols = [c.strip() for c in line.split("\t")]
-            if len(cols) >= len(headers):
-                row = dict(zip(headers, cols))
-                rows.append(row)
-
-    return rows
-
-
-def parse_script_set(stdout):
-    """Parse only the script result set, the first one headed by script_type.
-
-    parse_output never drops its headers at a blank line, so on a full run it
-    also counts the rows of the result sets after the script set (the summary
-    report is wide enough to pass its column-count check). This stops at the
-    blank line sqlcmd prints after the script set, so a full run and a
-    @scripts_only = 1 run can be compared like for like.
+    Capture starts at the header line and stops at the blank line sqlcmd prints
+    after the set. The summary report that follows on a full run has 31 columns,
+    enough to pass the column-count check against the script set's 15, so it has
+    to be left out here or its rows are zipped under the script set's column
+    names. Findings and the summary report are not script rows: see
+    parse_findings.
     """
     rows = []
     headers = None
@@ -891,8 +869,8 @@ def main():
     scripts_only_sets = sum(
         1 for line in scripts_only_out.split("\n") if line.startswith("---")
     )
-    scripts_only_rows = parse_script_set(scripts_only_out)
-    full_script_rows = parse_script_set(stdout)
+    scripts_only_rows = parse_output(scripts_only_out)
+    full_script_rows = rows
     results.append({
         "group": "21-Scripts-Only",
         "name": "21a: @scripts_only = 1 returns exactly one result set",
