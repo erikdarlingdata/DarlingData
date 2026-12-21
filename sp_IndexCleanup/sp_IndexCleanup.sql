@@ -467,15 +467,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         /* Why an availability group secondary was skipped, and what to do about it */
         @read_intent_reason nvarchar(100) = N'Read-intent-only secondary, reconnect with ApplicationIntent=ReadOnly',
         @non_readable_reason nvarchar(100) = N'Non-readable secondary, use the primary or a readable secondary',
+        /*
+        Whole days, from seconds. DATEDIFF(DAY, ...) counts midnights, so
+        16 hours of uptime that crossed midnight would count as 1 day, and
+        the 7 and 14 day limits below would pass up to a day too early.
+        */
         @uptime_days nvarchar(10) =
         (
             SELECT
                 DATEDIFF
                 (
-                    DAY,
+                    SECOND,
                     osi.sqlserver_start_time,
                     SYSDATETIME()
-                )
+                ) / 86400
             FROM sys.dm_os_sys_info AS osi
         ),
         @database_cursor CURSOR,
@@ -1242,7 +1247,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         /* Each database's own usage window, filled in once #databases is populated */
         usage_since datetime2(0) NULL,
         usage_since_reason nvarchar(500) NULL,
-        usage_window_days integer NULL,
+        usage_window_days integer NULL, /* Whole days, for the 7 and 14 day limits */
+        usage_rate_days decimal(38, 2) NULL, /* Divisor for the per-day columns, never less than 1 */
         skip_unused_rule bit NULL
     );
 
@@ -2108,18 +2114,24 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     a create_date within 60 seconds of the winning time is credited to the
     restore when there is one. A restore over an existing database keeps the
     old create_date, and only the restore history shows it.
+
+    Days come from seconds, because DATEDIFF(DAY, ...) counts midnights.
+    The per-day columns divide by usage_rate_days: the window with its part
+    day, or 1 when the window is shorter than a day, so a short window shows
+    the count so far and is not scaled up to a full day.
     */
     UPDATE
         db
     SET
         db.usage_since = CONVERT(datetime2(0), w.usage_since),
         db.usage_window_days =
-            DATEDIFF
-            (
-                DAY,
-                w.usage_since,
-                SYSDATETIME()
-            ),
+            w.usage_window_seconds / 86400,
+        db.usage_rate_days =
+            CASE
+                WHEN w.usage_window_seconds < 86400
+                THEN 1
+                ELSE w.usage_window_seconds / 86400.0
+            END,
         db.usage_since_reason =
             CASE
                 WHEN c.restore_date >= DATEADD(SECOND, -60, w.usage_since)
@@ -2144,18 +2156,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     CROSS APPLY
     (
         SELECT
-            usage_since =
+            usage_since = MAX(v.usage_since),
+            usage_window_seconds =
+                DATEDIFF
                 (
-                    SELECT
-                        MAX(v.usage_since)
-                    FROM
-                    (
-                        VALUES
-                            (c.restore_date),
-                            (c.create_date),
-                            (c.server_start)
-                    ) AS v (usage_since)
+                    SECOND,
+                    MAX(v.usage_since),
+                    SYSDATETIME()
                 )
+        FROM
+        (
+            VALUES
+                (c.restore_date),
+                (c.create_date),
+                (c.server_start)
+        ) AS v (usage_since)
     ) AS w
     OPTION(RECOMPILE);
 
@@ -10184,7 +10199,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             The per-day columns divide by the table's own database usage
             window, the same window the Unused Index rule used, because the
             usage and operational counters restart when a database is
-            restored or created. Server uptime is the fallback.
+            restored or created. A window under one day divides by 1.
+            Server uptime is the fallback.
             */
             daily_write_ops_saved =
                 CASE
@@ -10204,7 +10220,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                              decimal(38,2),
                                              ISNULL
                                              (
-                                                 d.usage_window_days,
+                                                 d.usage_rate_days,
                                                  @server_uptime_days
                                              )
                                          ),
@@ -10258,7 +10274,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                              decimal(38,2),
                                              ISNULL
                                              (
-                                                 d.usage_window_days,
+                                                 d.usage_rate_days,
                                                  @server_uptime_days
                                              )
                                          ),
@@ -10317,7 +10333,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                              decimal(38,2),
                                              ISNULL
                                              (
-                                                 d.usage_window_days,
+                                                 d.usage_rate_days,
                                                  @server_uptime_days
                                              )
                                          ),
