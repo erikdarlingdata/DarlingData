@@ -1803,8 +1803,8 @@ def get_uptime_days(server, password):
     """Server uptime in days, as the procedure itself computes it."""
     stdout, _ = run_sqlcmd(
         server, password, database="master",
-        query="SET NOCOUNT ON; SELECT uptime = DATEDIFF(DAY, osi.sqlserver_start_time,"
-              " SYSDATETIME()) FROM sys.dm_os_sys_info AS osi;",
+        query="SET NOCOUNT ON; SELECT uptime = DATEDIFF(SECOND, osi.sqlserver_start_time,"
+              " SYSDATETIME()) / 86400 FROM sys.dm_os_sys_info AS osi;",
     )
     for line in stdout.split("\n"):
         line = line.strip()
@@ -1818,10 +1818,10 @@ def get_usage_window_days(server, password, database_name):
     database, as the procedure computes its usage window."""
     stdout, _ = run_sqlcmd(
         server, password, database="master",
-        query="SET NOCOUNT ON; SELECT window_days = DATEDIFF(DAY, (SELECT MAX(v.d)"
+        query="SET NOCOUNT ON; SELECT window_days = DATEDIFF(SECOND, (SELECT MAX(v.d)"
               " FROM (VALUES (osi.sqlserver_start_time), (sd.create_date),"
               " ((SELECT MAX(rh.restore_date) FROM msdb.dbo.restorehistory AS rh"
-              " WHERE rh.destination_database_name = sd.name))) AS v (d)), SYSDATETIME())"
+              " WHERE rh.destination_database_name = sd.name))) AS v (d)), SYSDATETIME()) / 86400"
               " FROM sys.databases AS sd CROSS JOIN sys.dm_os_sys_info AS osi"
               " WHERE sd.name = N'%s';" % database_name,
     )
@@ -1895,16 +1895,22 @@ def run_proc_all_databases(server, password, table_name, extra=""):
 
 WINDOW_PROC = "sp_IndexCleanup_zz_window"
 WINDOW_DATABASES = ["ic_win_old", "ic_win_mid", "ic_win_fresh",
-                    "ic_win_restored", "ic_win_replaced", "ic_win_autoclose"]
+                    "ic_win_restored", "ic_win_replaced", "ic_win_autoclose",
+                    "ic_win_edge"]
 WINDOW_SERVER_START_DAYS = 12
-# Days the scratch proc moves each database's create_date back, so a database
+# 23.5 hours on top of the whole days. A window of N days and 23.5 hours crosses
+# N + 1 midnights unless the test runs after 23:30, so counting midnights
+# reports N + 1 days where N is right.
+WINDOW_PART_DAY_MINUTES = 23 * 60 + 30
+# Minutes the scratch proc moves each database's create_date back, so a database
 # created seconds ago can stand in for an old one. A restored copy and a fresh
 # database are left alone: they are the ones whose window is their own.
 WINDOW_CREATE_SHIFT = {
-    "ic_win_old": -30,
-    "ic_win_mid": -10,
-    "ic_win_replaced": -30,
-    "ic_win_autoclose": -30,
+    "ic_win_old": -30 * 1440,
+    "ic_win_mid": -10 * 1440,
+    "ic_win_replaced": -30 * 1440,
+    "ic_win_autoclose": -30 * 1440,
+    "ic_win_edge": -(7 * 1440 + WINDOW_PART_DAY_MINUTES),
 }
 WINDOW_BACKUP = "ic_win_907.bak"
 
@@ -1945,7 +1951,7 @@ USE %(n)s;
 GO
 CREATE TABLE dbo.ic_win_t (id integer NOT NULL, col_a integer NOT NULL, col_b integer NOT NULL, CONSTRAINT pk_ic_win_t PRIMARY KEY CLUSTERED (id));
 CREATE INDEX ix_win_never_read ON dbo.ic_win_t (col_a);
-INSERT INTO dbo.ic_win_t (id, col_a, col_b)
+%(dupe)sINSERT INTO dbo.ic_win_t (id, col_a, col_b)
 SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) %% 50, 1
 FROM sys.all_columns AS ac1 CROSS JOIN sys.all_columns AS ac2 OPTION(MAXDOP 1);
 GO
@@ -1959,7 +1965,11 @@ END;
 GO
 USE master;
 GO
-""" % {"n": name} + ("""ALTER DATABASE %s SET AUTO_CLOSE ON;
+""" % {"n": name,
+       # A duplicate gives ic_win_fresh a removable index without Rule 1, so its
+       # per-day columns are filled in on a window shorter than a day.
+       "dupe": "CREATE INDEX ix_win_dupe ON dbo.ic_win_t (col_a);\n"
+               if name == "ic_win_fresh" else ""} + ("""ALTER DATABASE %s SET AUTO_CLOSE ON;
 GO
 """ % name if name == "ic_win_autoclose" else "")
 
@@ -2020,7 +2030,7 @@ GO
 
 def _window_scratch_proc_sql():
     """A copy of the procedure under another name, with the server start pinned
-    12 days back and create_date moved per database (WINDOW_CREATE_SHIFT). The
+    12 days and 23.5 hours back and create_date moved per database (WINDOW_CREATE_SHIFT). The
     lab is up about a week and a CI container for minutes, so a restored
     database on a server that has been up a long time cannot happen on its own.
     Returns None when the two pinned sources are not found as expected."""
@@ -2039,11 +2049,12 @@ def _window_scratch_proc_sql():
     if body.count(start) != 2 or body.count(create) != 1:
         return None
     body = body.replace(
-        start, "DATEADD(DAY, -%d, SYSDATETIME())" % WINDOW_SERVER_START_DAYS)
+        start, "DATEADD(MINUTE, -%d, SYSDATETIME())"
+        % (WINDOW_SERVER_START_DAYS * 1440 + WINDOW_PART_DAY_MINUTES))
     cases = " ".join("WHEN N'%s' THEN %d" % (k, v)
                      for k, v in WINDOW_CREATE_SHIFT.items())
     body = body.replace(
-        create, "create_date = DATEADD(DAY, CASE sd.name %s ELSE 0 END, sd.create_date)," % cases)
+        create, "create_date = DATEADD(MINUTE, CASE sd.name %s ELSE 0 END, sd.create_date)," % cases)
     return "SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n"
 
 
@@ -2139,6 +2150,26 @@ def run_window_tests(server, password, assert_test):
                     "rows=%d got=%s want10=%s want12=%s" % (
                         len(tbl), tbl[0]["daily_write_ops_saved"] if tbl else "-",
                         want10 if len(tbl) == 1 else "-", want12 if len(tbl) == 1 else "-"))
+        # 7 days and 23.5 hours is 7 whole days but usually 8 midnights. Counting
+        # midnights let Rule 1 run on it.
+        assert_test(grp, "ic_win_edge: 7 days 23.5 hours counts as 7 days and skips the unused rule",
+                    "only 7 days of usage data" in reason("ic_win_edge"),
+                    reason("ic_win_edge"))
+        assert_test(grp, "ic_win_edge: no Unused Index rows",
+                    len(unused("ic_win_edge", rows)) == 0,
+                    "found %d" % len(unused("ic_win_edge", rows)))
+        # A window under a day divides the per-day columns by 1, not by 0 days.
+        tbl = [r for r in summary if r["level"] == "TABLE"
+               and r["database_info"].startswith("ic_win_fresh")]
+        want = ""
+        if len(tbl) == 1:
+            want = "{:,}".format(int(
+                int(tbl[0]["writes"].replace(",", ""))
+                * int(tbl[0]["removable_indexes"]) / int(tbl[0]["total_indexes"]) + 0.5))
+        assert_test(grp, "ic_win_fresh: per-day writes on a window under a day are the count so far",
+                    want not in ("", "0") and tbl[0]["daily_write_ops_saved"] == want,
+                    "rows=%d got=%s want=%s" % (
+                        len(tbl), tbl[0]["daily_write_ops_saved"] if tbl else "-", want))
         for name, want in (("ic_win_restored", "Database restore"),
                            ("ic_win_replaced", "Database restore"),
                            ("ic_win_fresh", "Database create")):
