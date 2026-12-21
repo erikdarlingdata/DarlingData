@@ -970,6 +970,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             info_type,
             value
         )
+        /*
+        Whole days come from seconds. DATEDIFF(DAY, ...) counts midnights,
+        so 16 hours of uptime that crosses midnight showed as 1 day next to
+        a correct 16-hour time part.
+        */
         SELECT
             N'Uptime',
             CONVERT
@@ -977,10 +982,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 nvarchar(30),
                 DATEDIFF
                 (
-                    DAY,
+                    SECOND,
                     osi.sqlserver_start_time,
                     SYSDATETIME()
-                )
+                ) / 86400
             ) +
             N' days, ' +
             CONVERT
@@ -1269,24 +1274,30 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             END,
         category = N'Concurrency',
         finding = N'High Number of Deadlocks',
+        /*
+        The text uses the same seconds-based uptime as the priority and the
+        WHERE. DATEDIFF(DAY, ...) and DATEDIFF(HOUR, ...) count boundaries,
+        so the per-day average in the text could differ from the rate that
+        set the priority.
+        */
         details =
             CASE
-                WHEN DATEDIFF(DAY, osi.sqlserver_start_time, SYSDATETIME()) >= 1
+                WHEN DATEDIFF(SECOND, osi.sqlserver_start_time, SYSDATETIME()) >= 86400
                 THEN
                     N'Server is averaging ' +
-                    CONVERT(nvarchar(20), CONVERT(decimal(10, 2), 1.0 * p.cntr_value /
-                      DATEDIFF(DAY, osi.sqlserver_start_time, SYSDATETIME()))) +
+                    CONVERT(nvarchar(20), CONVERT(decimal(10, 2), p.cntr_value * 86400.0 /
+                      DATEDIFF(SECOND, osi.sqlserver_start_time, SYSDATETIME()))) +
                     N' deadlocks per day since startup (' +
                     CONVERT(nvarchar(20), p.cntr_value) +
                     N' total deadlocks over ' +
-                    CONVERT(nvarchar(10), DATEDIFF(DAY, osi.sqlserver_start_time, SYSDATETIME())) +
+                    CONVERT(nvarchar(20), CONVERT(decimal(10, 1), DATEDIFF(SECOND, osi.sqlserver_start_time, SYSDATETIME()) / 86400.0)) +
                     N' days). ' +
                     N'High deadlock rates indicate concurrency issues that should be investigated.'
                 ELSE
                     N'Server has recorded ' +
                     CONVERT(nvarchar(20), p.cntr_value) +
                     N' deadlocks in ' +
-                    CONVERT(nvarchar(10), DATEDIFF(HOUR, osi.sqlserver_start_time, SYSDATETIME())) +
+                    CONVERT(nvarchar(20), CONVERT(decimal(10, 1), DATEDIFF(SECOND, osi.sqlserver_start_time, SYSDATETIME()) / 3600.0)) +
                     N' hours since startup. ' +
                     N'High deadlock rates indicate concurrency issues that should be investigated.'
             END,
