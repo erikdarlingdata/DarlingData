@@ -230,6 +230,10 @@ instance that you own.
 
 Cases for issue #1039: one-shot samples (event limit, lost-event warning, event_file flush, plan handles) and logging to tables (compiles tables, decimal compile times, a session added to a running collector, waits view rates, the keeper lost-event message). It runs collectors in the background, waits for a state with a limit, and ends them with KILL. It takes a few minutes.
 
+## LoggingFixes group
+
+Cases for issue #1062: a second logging run, the lock after a stopped or failed run, sessions made again while a run goes on, implicit and open transactions, a ring buffer that overflowed before the first pass, `@custom_name` and `@delete_retention_days` limits, the name of a session left behind, and two row waits of one blocked transaction. It uses the database `fix_dd_1062_test`.
+
 ## LoggingViews group
 
 Cases for issue #1047: which table each logging view reads when an event type has more than one keeper session (a session added while the collector runs or there at the start, a restart, a dropped table, an older view, sessions with and without plans). It needs a server with no other `keeper_HumanEvents` session, and takes a few minutes.

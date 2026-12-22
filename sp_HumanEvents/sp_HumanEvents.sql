@@ -86,6 +86,8 @@ BEGIN
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
+/* with it on, the logging run never commits what it creates and inserts */
+SET IMPLICIT_TRANSACTIONS OFF;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET ROWCOUNT 0; /*a caller's SET ROWCOUNT would cut results without a message*/
 
@@ -356,6 +358,19 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     RETURN;
 END;
 
+/*
+A logging run never ends, so inside a transaction it would never commit.
+Checked before TRY: an error from in there would roll the caller back.
+*/
+IF  @@TRANCOUNT > 0
+AND ISNULL(@output_database_name, N'') <> N''
+AND ISNULL(@output_schema_name, N'') <> N''
+AND ISNULL(@cleanup, 0) = 0
+BEGIN
+    RAISERROR(N'sp_HumanEvents can''t log to tables inside a transaction: nothing would commit, and the log tables would stay locked. Commit or roll back first.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
 BEGIN TRY
 CREATE TABLE
     #x
@@ -429,7 +444,8 @@ CREATE TABLE
     output_database sysname NOT NULL,
     output_schema sysname NOT NULL,
     output_table nvarchar(400) NOT NULL,
-    session_has_plans bit NULL /*from the session's definition, NULL when there is no session*/
+    session_has_plans bit NULL, /*from the session's definition, NULL when there is no session*/
+    session_started datetime NULL /*when the running session started: another time means it was made again*/
 );
 
 CREATE UNIQUE NONCLUSTERED INDEX
@@ -530,6 +546,11 @@ DECLARE
     @parameterization_events bit = 0,
     @session_exists bit = 0,
     @session_created bit = 0, /*1 once this call's own CREATE EVENT SESSION has succeeded*/
+    @applock_resource nvarchar(255),
+    @applock_result integer = 0,
+    @applock_held bit = 0,
+    @applock_sql nvarchar(max) = N'',
+    @applock_executer nvarchar(300),
     @trial_name nvarchar(512) = N'',
     @trial_sql nvarchar(max) = N'',
     @errorlog nvarchar(4000),
@@ -1529,6 +1550,13 @@ You can''t use special characters, or leading numbers.', 11, 1, @custom_name) WI
     RETURN;
 END;
 
+/* a session with this name would take the second table of a compiles session */
+IF LOWER(@custom_name) = N'parameterization'
+BEGIN
+    RAISERROR(N'@custom_name can''t be parameterization: the table with that suffix holds the parameterization events of a compiles session.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
 
 /* I'M LOOKING AT YOU */
 IF @debug = 1 BEGIN RAISERROR(N'Someone is going to try it.', 0, 1) WITH NOWAIT; END;
@@ -1536,6 +1564,12 @@ IF @delete_retention_days < 1
 BEGIN
     SET @delete_retention_days = CASE WHEN @delete_retention_days < 0 THEN @delete_retention_days * -1 ELSE 1 END;
     IF @debug = 1 BEGIN RAISERROR(N'Stay positive', 0, 1) WITH NOWAIT; END;
+END;
+
+/* 1,000 years: much more takes DATEADD past the first date it can hold */
+IF @delete_retention_days > 365000
+BEGIN
+    SET @delete_retention_days = 365000;
 END;
 
 /*
@@ -2201,7 +2235,16 @@ BEGIN
 
     /* This starts the event session */
     IF @debug = 1 BEGIN RAISERROR(@start_sql, 0, 1) WITH NOWAIT; END;
-    EXECUTE (@start_sql);
+    BEGIN TRY
+        EXECUTE (@start_sql);
+    END TRY
+    BEGIN CATCH
+        /* 25705: a logging run saw the new session and started it first */
+        IF ERROR_NUMBER() <> 25705
+        BEGIN
+            THROW;
+        END;
+    END CATCH;
 END;
 
 /* bail out here if we want to keep the session and not log to tables*/
@@ -4897,6 +4940,42 @@ RETURN;
 output_results:
 IF @debug = 1 BEGIN RAISERROR(N'Starting data collection.', 0, 1) WITH NOWAIT; END;
 
+/*
+One logging run per output database and schema: each run logs every keeper
+session, so a second one would log every event again. The lock is taken in
+the output database, which all callers share. A run that was cancelled leaves
+it with its connection, which may take it again.
+*/
+SELECT
+    @applock_executer = QUOTENAME(@output_database_name) + N'.sys.sp_executesql',
+    @applock_sql = N'
+SELECT
+    @resource = N''HumanEvents logging '' + CONVERT(nvarchar(11), SCHEMA_ID(@schema_name));
+
+IF APPLOCK_MODE(N''public'', @resource, N''Session'') = N''NoLock''
+BEGIN
+    EXECUTE @result = sys.sp_getapplock
+        @Resource = @resource,
+        @LockMode = N''Exclusive'',
+        @LockOwner = N''Session'',
+        @LockTimeout = 0;
+END;';
+
+EXECUTE @applock_executer
+    @applock_sql,
+  N'@schema_name sysname, @resource nvarchar(255) OUTPUT, @result integer OUTPUT',
+    @output_schema_name,
+    @applock_resource OUTPUT,
+    @applock_result OUTPUT;
+
+IF @applock_result < 0
+BEGIN
+    RAISERROR(N'Another run of sp_HumanEvents already logs to %s.%s. It picks up new keeper sessions, so this run stops here. A run that was cancelled keeps its lock until its connection closes.', 10, 1, @output_database_name, @output_schema_name) WITH NOWAIT;
+    RETURN;
+END;
+
+SET @applock_held = 1;
+
 WHILE 1 = 1
 BEGIN
     SET @the_sleeper_must_awaken = N'';
@@ -4968,8 +5047,20 @@ BEGIN
            RAISERROR(N'Starting keeper_HumanEvents... inactive sessions', 0, 1) WITH NOWAIT;
         END;
 
-        EXECUTE sys.sp_executesql
-            @the_sleeper_must_awaken;
+        BEGIN TRY
+            EXECUTE sys.sp_executesql
+                @the_sleeper_must_awaken;
+        END TRY
+        BEGIN CATCH
+            /*
+            Another call started (25705) or dropped (15151) the session after
+            the check above. The next pass looks again.
+            */
+            IF ERROR_NUMBER() NOT IN (15151, 25705)
+            BEGIN
+                THROW;
+            END;
+        END CATCH;
     END;
 
     /*
@@ -4981,6 +5072,20 @@ BEGIN
     /*Insert any sessions we find*/
     IF @azure = 0
     BEGIN
+        /*
+        A session that was made again (after @cleanup = 1, or with other
+        settings) is new: forget it, so it is added again below and its table
+        and views are checked.
+        */
+        DELETE
+            hew
+        FROM #human_events_worker AS hew
+        JOIN sys.dm_xe_sessions AS r
+          ON r.name = REPLACE(hew.output_table, N'_parameterization', N'') COLLATE DATABASE_DEFAULT
+        /* the DMV moves create_time by milliseconds between reads */
+        WHERE r.create_time > DATEADD(MILLISECOND, 500, hew.session_started)
+        OR    r.create_time < DATEADD(MILLISECOND, -500, hew.session_started);
+
         INSERT
             #human_events_worker
         WITH
@@ -4994,7 +5099,8 @@ BEGIN
             last_updated,
             output_database,
             output_schema,
-            output_table
+            output_table,
+            session_started
         )
         SELECT
             s.name,
@@ -5005,7 +5111,8 @@ BEGIN
             '19000101',
             @output_database_name,
             @output_schema_name,
-            s.name
+            s.name,
+            r.create_time
         FROM sys.server_event_sessions AS s
         JOIN sys.dm_xe_sessions AS r
           ON r.name = s.name
@@ -5020,6 +5127,20 @@ BEGIN
     END;
     ELSE
     BEGIN
+        /*
+        A session that was made again (after @cleanup = 1, or with other
+        settings) is new: forget it, so it is added again below and its table
+        and views are checked.
+        */
+        DELETE
+            hew
+        FROM #human_events_worker AS hew
+        JOIN sys.dm_xe_database_sessions AS r
+          ON r.name = REPLACE(hew.output_table, N'_parameterization', N'') COLLATE DATABASE_DEFAULT
+        /* the DMV moves create_time by milliseconds between reads */
+        WHERE r.create_time > DATEADD(MILLISECOND, 500, hew.session_started)
+        OR    r.create_time < DATEADD(MILLISECOND, -500, hew.session_started);
+
         INSERT
             #human_events_worker
         WITH
@@ -5033,7 +5154,8 @@ BEGIN
             last_updated,
             output_database,
             output_schema,
-            output_table
+            output_table,
+            session_started
         )
         SELECT
             s.name,
@@ -5044,7 +5166,8 @@ BEGIN
             '19000101',
             @output_database_name,
             @output_schema_name,
-            s.name
+            s.name,
+            r.create_time
         FROM sys.database_event_sessions AS s
         JOIN sys.dm_xe_database_sessions AS r
           ON r.name = s.name
@@ -5091,7 +5214,8 @@ BEGIN
             last_event_time,
             output_database,
             output_schema,
-            output_table
+            output_table,
+            session_started
         )
         SELECT
             hew.event_type +
@@ -5104,7 +5228,8 @@ BEGIN
             hew.last_event_time,
             hew.output_database,
             hew.output_schema,
-            hew.output_table + N'_parameterization'
+            hew.output_table + N'_parameterization',
+            hew.session_started
         FROM #human_events_worker AS hew
         WHERE hew.event_type LIKE N'keeper[_]HumanEvents[_]comp%'
         AND   hew.event_type NOT LIKE N'%[_]parameterization'
@@ -6450,7 +6575,8 @@ FROM
                         x.spid,
                         x.ecid,
                         x.transaction_id,
-                        x.activity
+                        x.activity,
+                        x.wait_resource
                     ORDER BY
                         x.event_time,
                         x.report_id
@@ -6478,6 +6604,8 @@ WHERE NOT EXISTS
     AND   (x.clientapp COLLATE DATABASE_DEFAULT = x2.client_app OR (x.clientapp IS NULL AND x2.client_app IS NULL))
     AND   (x.hostname COLLATE DATABASE_DEFAULT = x2.host_name OR (x.hostname IS NULL AND x2.host_name IS NULL))
     AND   (x.loginname COLLATE DATABASE_DEFAULT = x2.login_name OR (x.loginname IS NULL AND x2.login_name IS NULL))
+    /* object_id is 0 for row and page waits: the resource tells them apart */
+    AND   (x.wait_resource COLLATE DATABASE_DEFAULT = x2.wait_resource OR (x.wait_resource IS NULL AND x2.wait_resource IS NULL))
 )
 AND x.x = 1;
 
@@ -6503,6 +6631,7 @@ JOIN
         b.clientapp,
         b.hostname,
         b.loginname,
+        b.wait_resource,
         waittime = MAX(b.waittime)
     FROM #blocking_staging AS b
     WHERE b.activity = N''blocked''
@@ -6514,7 +6643,8 @@ JOIN
         b.ecid,
         b.clientapp,
         b.hostname,
-        b.loginname
+        b.loginname,
+        b.wait_resource
 ) AS x
     ON    x.database_id = x2.database_id
     AND   x.object_id = x2.object_id
@@ -6524,6 +6654,7 @@ JOIN
     AND   (x.clientapp COLLATE DATABASE_DEFAULT = x2.client_app OR (x.clientapp IS NULL AND x2.client_app IS NULL))
     AND   (x.hostname COLLATE DATABASE_DEFAULT = x2.host_name OR (x.hostname IS NULL AND x2.host_name IS NULL))
     AND   (x.loginname COLLATE DATABASE_DEFAULT = x2.login_name OR (x.loginname IS NULL AND x2.login_name IS NULL))
+    AND   (x.wait_resource COLLATE DATABASE_DEFAULT = x2.wait_resource OR (x.wait_resource IS NULL AND x2.wait_resource IS NULL))
 WHERE x.waittime > x2.wait_time
 OR    (x.waittime IS NOT NULL AND x2.wait_time IS NULL);
 '                                )
@@ -6635,9 +6766,7 @@ N'
 AND oa.c.exist(''(data[@name="is_recompile"]/value[. = "false"])'') = 0 '
              ELSE N''
         END) + CONVERT(nvarchar(max), N'
-AND oa.c.exist(''@timestamp[. > sql:variable("@date_filter")]'') = 1
-ORDER BY
-    event_time;'
+AND oa.c.exist(''@timestamp[. > sql:variable("@date_filter")]'') = 1;'
                             )))
                        WHEN @event_type_check LIKE N'keeper[_]HumanEvents[_]comp%' /*Compiles!*/
                        THEN
@@ -6684,9 +6813,7 @@ AND oa.c.exist(''(data[@name="is_recompile"]/value[. = "false"])'') = 1 '
              ELSE N''
         END) + CONVERT(nvarchar(max), N'
 AND   oa.c.exist(''@name[.= "sql_statement_post_compile"]'') = 1
-AND   oa.c.exist(''@timestamp[. > sql:variable("@date_filter")]'') = 1
-ORDER BY
-    event_time;' + @nc10
+AND   oa.c.exist(''@timestamp[. > sql:variable("@date_filter")]'') = 1;' + @nc10
         )))
                             + CASE WHEN @parameterization_events = 1 /*The query_parameterization_data XE is only 2017+*/
                                    THEN
@@ -6733,9 +6860,7 @@ FROM #human_events_xml_internal AS xet
 OUTER APPLY xet.human_events_xml.nodes(''//event'') AS oa(c)
 WHERE oa.c.exist(''@name[.= "query_parameterization_data"]'') = 1
 AND   oa.c.exist(''(data[@name="is_recompiled"]/value[. = "false"])'') = 1
-AND   oa.c.exist(''@timestamp[. > sql:variable("@param_date_filter")]'') = 1
-ORDER BY
-    event_time;'))
+AND   oa.c.exist(''@timestamp[. > sql:variable("@param_date_filter")]'') = 1;'))
                                    ELSE N''
                               END
                        ELSE N''
@@ -7046,7 +7171,12 @@ ORDER BY
                 /* the ring buffer has removed events: a full one does not count them as dropped */
                 AND   x.x.value('(/RingBufferTarget/@totalEventsProcessed)[1]', 'bigint') >
                       x.x.value('(/RingBufferTarget/@eventCount)[1]', 'bigint')
-                AND   x.x.value('(/RingBufferTarget/event/@timestamp)[1]', 'datetime2(7)') > hew.last_seen_event_time
+                /* NULL: nothing was logged yet, so what is gone was never logged */
+                AND
+                (
+                     hew.last_seen_event_time IS NULL
+                  OR x.x.value('(/RingBufferTarget/event/@timestamp)[1]', 'datetime2(7)') > hew.last_seen_event_time
+                )
             )
             BEGIN
                 SET @events_lost = 1;
@@ -7463,6 +7593,27 @@ BEGIN CATCH
             here could only unwind the CALLER's transaction on an internal error.
             The session cleanup below is the error handling that actually matters.
             */
+            /* the connection may stay open, so a logging run lets go of its lock */
+            IF @applock_held = 1
+            BEGIN
+                BEGIN TRY
+                    EXECUTE @applock_executer
+                        N'EXECUTE sys.sp_releaseapplock @Resource = @resource, @LockOwner = N''Session'';',
+                        N'@resource nvarchar(255)',
+                        @applock_resource;
+                END TRY
+                BEGIN CATCH
+                    RAISERROR(N'Could not release the logging lock. The original error follows.', 0, 1) WITH NOWAIT;
+                END CATCH;
+            END;
+
+            /* a logging call keeps the session it made, so say which one is left */
+            IF  @session_created = 1
+            AND @output_database_name <> N''
+            BEGIN
+                RAISERROR(N'Session %s was created by this call and is left on the server. Drop it if you don''t want it.', 10, 1, @session_name) WITH NOWAIT;
+            END;
+
             /*Only try to drop a session if we're not outputting*/
             IF (@output_database_name = N''
                   AND @output_schema_name IN (N'', N'dbo'))

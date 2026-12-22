@@ -133,6 +133,12 @@ EXECUTE dbo.sp_HumanEvents
     @output_schema_name = 'dbo';
 ```
 
+One logging run per output database and schema is enough: it logs every `keeper_HumanEvents` session on the server, whatever its own `@event_type`, including sessions created after it started. A second run for the same database and schema creates its session if it was asked to, says that another run already logs there, and returns. The first run holds an application lock in the output database to do this. A run that was stopped by an Agent job or `KILL` has let go of it. A run that was cancelled in a client such as SSMS keeps it until that window is closed, although the same window can start the run again.
+
+A logging run never ends, so it refuses to start inside a transaction.
+
+`@delete_retention_days` only reaches the tables of sessions that exist. The table of a dropped session keeps its rows. `@cleanup = 1` leaves the .xel files of `event_file` sessions on disk, and a new session with the same name logs their events again. If a run is writing to a table at the moment that `@cleanup = 1` drops it, the run ends with error 208. Start it again. `@custom_name` can't be `parameterization`.
+
 A blocking sample returns one row for each transaction, blocking pair, side (blocked or blocking) and lock resource, with the newest report of that wait.
 
 * `contentious_object` is named for table (OBJECT) and key lock waits. Other waits show "Unresolved".
@@ -140,7 +146,7 @@ A blocking sample returns one row for each transaction, blocking pair, side (blo
 * `last_transaction_started` and `last_transaction_completed` are NULL on blocking rows, because the report has no transaction times for the blocking process. `last_batch_started` and `last_batch_completed` are on both kinds of row.
 * `@session_id`, `@username`, `@client_app_name` and `@client_hostname` do not apply to blocking, because a background task raises the blocked process report.
 
-When logging blocking to a table, each blocking episode gets one row per process: the same spid, ecid, transaction, locked object and side (blocked or blocking). The row holds the first report of the episode, and later reports raise its wait_time to the longest wait seen.
+When logging blocking to a table, each blocking episode gets one row per process: the same spid, ecid, transaction, locked object, wait resource and side (blocked or blocking). The row holds the first report of the episode, and later reports raise its wait_time to the longest wait seen.
 
 Each logged row also has an event_time_utc column. The next logging run starts after the newest event_time_utc already in the table. This keeps the start point right when the clocks change for daylight saving time. A log table made by an older version gets the column on the next run. Rows logged before that have NULL in it, and the run starts after their newest event_time, converted to UTC with the current offset. A run never starts before the @delete_retention_days cutoff, so deleted rows are not logged again.
 
