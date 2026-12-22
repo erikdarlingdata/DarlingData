@@ -23300,7 +23300,7 @@ BEGIN
         object_name = tn.table_name,
         finding =
             N'The plan calls the table-valued function ' + ISNULL(tn.table_name, N'') +
-            N', which the optimizer cannot see into and usually guesses at row counts for.'
+            N', which the optimizer cannot see into and usually guesses at row counts for. If it is a T-SQL function, an inline one is usually the fix.'
     FROM #plan_operators AS po
     JOIN #plan_facts AS pf
       ON  pf.database_id = po.database_id

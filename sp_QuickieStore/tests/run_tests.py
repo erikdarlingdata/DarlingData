@@ -3533,11 +3533,11 @@ def plan_parsing_tests(server, password, R):
                     pp_has(found, ids[marker], 10),
                     "no row" + pp_scan_predicates(server, password, ids[marker]))
 
-        # Rule 11 does not say which kind of function it is
+        # Rule 11 cannot tell which kind of function it is, so its advice names the kind it fits
         tvf = full_text("r11", 11)
-        R.check(G, "rule 11 finding says table-valued function and nothing that only fits T-SQL",
+        R.check(G, "rule 11 finding says table-valued function, with advice for a T-SQL one only as an if",
                 "table-valued function" in tvf and "multi-statement" not in tvf
-                and "interleaved" not in tvf and "inline" not in tvf, tvf[:300])
+                and "interleaved" not in tvf and "If it is a T-SQL function, an inline one" in tvf, tvf[:300])
 
         # Rule 15: a bulk load is local
         bulk_ops = pp_operators(server, password, ids["r15bulk"])
