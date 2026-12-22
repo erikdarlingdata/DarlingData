@@ -969,6 +969,50 @@ def md_odd_name_tests(server, password, R):
                                  re.findall(r"Msg \d+, Level \d+[^\n]*", combined)[:2]))
 
 
+def md_skipped_last_tests(server, password, R):
+    """Only the first database has the procedure, so @procedure_name skips the
+    last one. The final output must still be built for the server it runs on,
+    and resource stats must come from the database that was read."""
+    first, last = MD_DBS
+    out, err = _sqlcmd(
+        server, password,
+        "CREATE PROCEDURE dbo.md_only_first AS SELECT t.id FROM dbo.t AS t "
+        "JOIN dbo.t AS u ON u.id = t.id ORDER BY t.id;", database=first)
+    errs = find_sql_errors(out + "\n" + err)
+    R.check("MultiDb", "md_only_first created", not errs, str(errs))
+    if errs:
+        return
+    out, _ = _sqlcmd(
+        server, password,
+        "SET NOCOUNT ON; SELECT major = CONVERT(integer, "
+        "PARSENAME(CONVERT(sysname, SERVERPROPERTY('ProductVersion')), 4));")
+    has_tempdb = any(line.strip().isdigit() and int(line) > 13
+                     for line in out.splitlines())
+
+    out, err = _sqlcmd(
+        server, password,
+        "SET NOCOUNT ON; EXECUTE %s.dbo.md_only_first; "
+        "EXECUTE %s.sys.sp_query_store_flush_db; "
+        "EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+        "@include_databases = N'%s,%s', @procedure_name = N'md_only_first', "
+        "@sort_order = 'tempdb', @expert_mode = 1;" % (first, first, first, last))
+    combined = out + "\n" + err
+    R.check("MultiDb", "a skipped last database does not fail the run",
+            completed(out) and not find_sql_errors(combined),
+            "completed=%s %s" % (completed(out), find_sql_errors(combined)))
+    if has_tempdb:
+        R.check("MultiDb",
+                "a skipped last database keeps the newer version columns",
+                any(line.startswith("source\t")
+                    and "avg_tempdb_space_used_mb" in line
+                    for line in out.splitlines()),
+                "no result header has avg_tempdb_space_used_mb")
+    R.check("MultiDb", "a skipped last database keeps the resource stats",
+            any(line.startswith("resource_stats\t%s\t" % first)
+                for line in out.splitlines()),
+            "no resource_stats row for %s" % first)
+
+
 def multi_database_tests(server, password, R):
     """Two databases whose Query Store ids collide, read in one
     @get_all_databases run: expert mode has to return the compilation stats
@@ -1035,6 +1079,7 @@ def multi_database_tests(server, password, R):
                 completed(out) and not find_sql_errors(combined) and runtime >= 8,
                 "completed=%s runtime_stats rows=%d" % (completed(out), runtime))
 
+        md_skipped_last_tests(server, password, R)
         md_odd_name_tests(server, password, R)
 
         # A listed database the caller cannot enter must be skipped and named,
