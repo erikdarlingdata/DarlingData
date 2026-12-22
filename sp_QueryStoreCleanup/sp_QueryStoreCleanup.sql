@@ -54,6 +54,16 @@ BEGIN
     SET NOCOUNT ON;
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
+    /*
+    A caller's settings must not cut the removal list (ROWCOUNT), stop the
+    compaction with Msg 8115 (NUMERIC_ROUNDABORT), or leave a transaction
+    open that undoes the removal (IMPLICIT_TRANSACTIONS). A procedure puts
+    the caller's settings back when it returns.
+    */
+    SET ROWCOUNT 0;
+    SET NUMERIC_ROUNDABORT OFF;
+    SET IMPLICIT_TRANSACTIONS OFF;
+
     SELECT
         @version = '2.0',
         @version_date = '20270101';
@@ -87,21 +97,21 @@ BEGIN
                 CASE
                     ap.name
                     WHEN N'@database_name'
-                    THEN 'the database to clean query store in'
+                    THEN 'the database to clean query store in. the default is the current database, but with a three-part call (tools.dbo.sp_QueryStoreCleanup) that is the database that holds the procedure, so it is best to pass this'
                     WHEN N'@cleanup_targets'
                     THEN 'what to target: all, system, maintenance (or maint), custom, none. an unknown item raises an error, and so does all or none together with other items'
                     WHEN N'@custom_query_filter'
                     THEN 'custom LIKE pattern for query text filtering; also applied when @cleanup_targets = all'
                     WHEN N'@dedupe_by'
-                    THEN 'deduplication strategy: all, query_hash, plan_hash, none. note: hash dedup removes ALL copies of duplicated hashes, not all-but-one. with a text filter, it only removes copies that match the filter. the variant queries of one parameter sensitive or optional parameter query count as one query'
+                    THEN 'deduplication strategy: all, query_hash, plan_hash, none. note: hash dedup removes ALL copies of duplicated hashes, not all-but-one. with a text filter, it only removes copies that match the filter. the variant queries of one parameter sensitive or optional parameter query count as one query. a query with a forced plan or a hint is never removed, protects its whole family of variants, and does not count as a copy'
                     WHEN N'@min_age_days'
-                    THEN 'only remove queries whose last execution is older than this many days; NULL = no age filter. the query and its plans are all checked. one that never finished a run has no last execution, so its compile time counts instead'
+                    THEN 'only remove queries whose last execution is older than this many days; NULL = no age filter. the query and its plans are all checked. a compile counts as a run. one variant that is too new when the list is built keeps its whole family. a query that runs again during a removal is skipped. a value above 36500 counts as 36500'
                     WHEN N'@report_only'
-                    THEN 'report what would be removed without removing: one summary row, then one row per query_hash, biggest first. @debug = 1 also lists every query_id. NULL is treated as 1, never as remove. a report also runs on a READ_ONLY Query Store or a readable secondary, and says that a removal would be refused. removing queries (@report_only = 0) needs ALTER permission on the database; the procedure checks once and stops with one error if the caller lacks it'
+                    THEN 'report what would be removed without removing: one summary row, then one row per query_hash, biggest first. @debug = 1 also lists every query_id. NULL is treated as 1, never as remove. a report also runs on a read-only database, a readable secondary or a READ_ONLY Query Store, and says when a removal would be refused. a removal also runs when Query Store went READ_ONLY on its own because it is full or low on memory, but not when OPERATION_MODE was set to READ_ONLY, or the database is read-only or a secondary. removing queries (@report_only = 0) needs ALTER permission on the database; the procedure checks once and stops with one error if the caller lacks it'
                     WHEN N'@sort_direction'
                     THEN 'removal order by query_id. to split a long removal, run two sessions at once, one ASC and one DESC. each skips queries the other already removed'
                     WHEN N'@compact_tables'
-                    THEN 'afterwards, compact every Query Store internal table index with DBCC INDEXDEFRAG, to give back the pages removed queries leave part empty. online and cancellable, but logged, so an AG ships it to secondaries. with @cleanup_targets = none and @dedupe_by = none it only compacts, and on a READ_ONLY Query Store it compacts without removing'
+                    THEN 'afterwards, compact every Query Store internal table index with DBCC INDEXDEFRAG, to give back the pages removed queries leave part empty. online and cancellable, but logged, so an AG ships it to secondaries. with @cleanup_targets = none and @dedupe_by = none it only compacts, and when OPERATION_MODE was set to READ_ONLY it compacts without removing. compacting needs sysadmin, db_owner or db_ddladmin in the database, and cannot run in a transaction or on a read-only database or secondary'
                     WHEN N'@debug'
                     THEN 'prints dynamic sql and diagnostics'
                     WHEN N'@help'
@@ -261,6 +271,16 @@ SOFTWARE.
         @sql nvarchar(max) = N'',
         @database_name_quoted nvarchar(258) = N'',
         @actual_state integer = NULL,
+        @desired_state integer = NULL,
+        @readonly_reason integer = NULL,
+        @readonly_text nvarchar(200) = N'',
+        @is_secondary bit = 0,
+        @not_writable bit = 0,
+        @can_compact bit = 0,
+        @sp_executesql nvarchar(400) = N'',
+        @compact_failed bigint = 0,
+        @compact_indexes bigint = 0,
+        @compact_failed_text nvarchar(100) = N'',
         @has_query_store_hints bit = 0,
         @include_system bit = 0,
         @include_maintenance bit = 0,
@@ -281,6 +301,7 @@ SOFTWARE.
         @dedupe_join_hint nvarchar(20) = N'',
         @removal_filters nvarchar(max) = N'',
         @age_cutoff datetime = NULL,
+        @list_started datetimeoffset(7) = NULL,
         @text_target_count bigint = 0,
         @query_hash_dupe_count bigint = 0,
         @plan_hash_dupe_count bigint = 0,
@@ -295,8 +316,13 @@ SOFTWARE.
         @was_removed tinyint = 0,
         @is_parent bit = 0,
         @has_query_variants bit = 0,
+        @has_forcing_locations bit = 0,
+        @initial_compile_start_time datetimeoffset(7),
+        @parent_query_id bigint,
+        @dispatcher_plan_id bigint,
         @variant_parents_kept bigint = 0,
         @variant_waits bigint = 0,
+        @variants_removed bit = 0,
         @compact_cursor CURSOR,
         @compact_object_id integer,
         @compact_index_id integer,
@@ -340,7 +366,9 @@ SOFTWARE.
     SELECT
         @sql = N'
 SELECT
-    @actual_state = dqso.actual_state
+    @actual_state = dqso.actual_state,
+    @desired_state = dqso.desired_state,
+    @readonly_reason = dqso.readonly_reason
 FROM ' + @database_name_quoted + N'.sys.database_query_store_options AS dqso
 OPTION(RECOMPILE);';
 
@@ -352,8 +380,10 @@ OPTION(RECOMPILE);';
 
     EXECUTE sys.sp_executesql
         @sql,
-        N'@actual_state integer OUTPUT',
-        @actual_state OUTPUT;
+        N'@actual_state integer OUTPUT, @desired_state integer OUTPUT, @readonly_reason integer OUTPUT',
+        @actual_state OUTPUT,
+        @desired_state OUTPUT,
+        @readonly_reason OUTPUT;
 
     IF @actual_state IS NULL
     OR @actual_state = 0
@@ -380,17 +410,16 @@ OPTION(RECOMPILE);';
     END;
 
     /*
-    sp_query_store_remove_query modifies Query Store data, so a removal needs
-    actual_state 2 (READ_WRITE). Against a READ_ONLY (1) Query Store or a
-    readable secondary (4, READ_CAPTURE_SECONDARY) it fails once per target in
-    the cursor, producing noisy error output and leaving the caller with no
-    useful result. Catch it up front instead. A report writes nothing, so it
-    runs in all three states.
-    With @compact_tables = 1, a READ_ONLY Query Store skips removal and only
-    compacts: DBCC INDEXDEFRAG works on the pages directly and does not need
-    Query Store to accept writes, and a store that hit MAX_STORAGE_SIZE_MB is
-    where compaction helps most. That jump comes after the parameter checks
-    below, so a bad parameter still raises an error.
+    sp_query_store_remove_query and DBCC INDEXDEFRAG both write to the
+    database, so neither works when the database is not writable: a read-only
+    database, a snapshot or a secondary replica. A report writes nothing.
+
+    A writable database can still have a READ_ONLY Query Store:
+    - desired_state 1: somebody set OPERATION_MODE = READ_ONLY on purpose.
+      Removal is refused. @compact_tables = 1 only compacts.
+    - desired_state 2: Query Store stopped writing on its own (full, or low
+      on memory). sp_query_store_remove_query still works, and this is where
+      a cleanup is needed most, so it runs.
     */
     SELECT
         @state_name =
@@ -403,28 +432,86 @@ OPTION(RECOMPILE);';
                 WHEN 4
                 THEN N'READ_CAPTURE_SECONDARY'
                 ELSE CONVERT(nvarchar(11), @actual_state)
+            END,
+        @is_secondary =
+            CASE
+                WHEN @actual_state = 4
+                OR   @readonly_reason & 8 = 8
+                THEN 1
+                ELSE 0
+            END;
+
+    SELECT
+        @not_writable =
+            CASE
+                WHEN @is_secondary = 1
+                OR   @readonly_reason & 1 = 1
+                OR   CONVERT(nvarchar(20), DATABASEPROPERTYEX(@database_name, 'Updateability')) = N'READ_ONLY'
+                THEN 1
+                ELSE 0
             END;
 
     IF  @report_only = 0
-    AND @actual_state = 1
-    AND @compact_tables = 0
+    AND @not_writable = 1
+    AND @is_secondary = 1
     BEGIN
-        RAISERROR('Query Store is in READ_ONLY state for database %s. Writes are blocked, so cleanup cannot run. This is typically caused by hitting MAX_STORAGE_SIZE_MB or by an explicit READ_ONLY operation_mode. @compact_tables = 1 can still compact its internal tables, and @report_only = 1 still reports.', 16, 1, @database_name) WITH NOWAIT;
+        RAISERROR('Database %s is a secondary replica (Query Store state %s), so queries cannot be removed and tables cannot be compacted here. Run the cleanup on the primary. @report_only = 1 still reports.', 16, 1, @database_name, @state_name) WITH NOWAIT;
         RETURN;
     END;
 
     IF  @report_only = 0
-    AND @actual_state NOT IN (1, 2)
+    AND @not_writable = 1
     BEGIN
-        RAISERROR('Query Store is in %s state for database %s, so queries cannot be removed here. On a readable secondary, run the cleanup on the primary. @report_only = 1 still reports.', 16, 1, @state_name, @database_name) WITH NOWAIT;
+        RAISERROR('Database %s is read-only (Query Store state %s), so queries cannot be removed and tables cannot be compacted. Make the database writable first. @report_only = 1 still reports.', 16, 1, @database_name, @state_name) WITH NOWAIT;
         RETURN;
     END;
 
     IF  @report_only = 1
-    AND @actual_state <> 2
-    AND NOT (@actual_state = 1 AND @compact_tables = 1)
+    AND @not_writable = 1
     BEGIN
-        RAISERROR('Query Store is in %s state for database %s. This is a report only: a removal would be refused in this state.', 0, 1, @state_name, @database_name) WITH NOWAIT;
+        IF @is_secondary = 1
+        BEGIN
+            RAISERROR('Database %s is a secondary replica (Query Store state %s). This is a report only: a removal would be refused here, and so would a compaction. Run the cleanup on the primary.', 0, 1, @database_name, @state_name) WITH NOWAIT;
+        END;
+        ELSE
+        BEGIN
+            RAISERROR('Database %s is read-only (Query Store state %s). This is a report only: a removal would be refused, and so would a compaction.', 0, 1, @database_name, @state_name) WITH NOWAIT;
+        END;
+    END;
+
+    IF  @not_writable = 0
+    AND @actual_state = 1
+    AND @desired_state = 1
+    AND @compact_tables = 0
+    BEGIN
+        IF @report_only = 0
+        BEGIN
+            RAISERROR('Query Store is in READ_ONLY state for database %s because it was set to READ_ONLY on purpose (OPERATION_MODE = READ_ONLY), so nothing is removed. Set it to READ_WRITE first, use @report_only = 1 to report, or use @compact_tables = 1 to compact only.', 16, 1, @database_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        RAISERROR('Query Store is in READ_ONLY state for database %s because it was set to READ_ONLY on purpose. This is a report only: a removal would be refused in this state.', 0, 1, @database_name) WITH NOWAIT;
+    END;
+
+    IF  @not_writable = 0
+    AND @actual_state = 1
+    AND @desired_state = 2
+    BEGIN
+        SELECT
+            @readonly_text =
+                CASE
+                    WHEN @readonly_reason & 65536 = 65536
+                    THEN N'it reached MAX_STORAGE_SIZE_MB'
+                    WHEN @readonly_reason & 131072 = 131072
+                    THEN N'it reached the limit on the number of statements'
+                    WHEN @readonly_reason & 262144 = 262144
+                    THEN N'it reached the limit on in-memory items'
+                    WHEN @readonly_reason & 524288 = 524288
+                    THEN N'the database reached its size limit'
+                    ELSE N'of readonly_reason ' + CONVERT(nvarchar(11), @readonly_reason)
+                END;
+
+        RAISERROR('Query Store is READ_ONLY for database %s because %s. Queries can still be removed, and it does not go back to READ_WRITE before there is room.', 0, 1, @database_name, @readonly_text) WITH NOWAIT;
     END;
 
     /*
@@ -468,7 +555,7 @@ OPTION(RECOMPILE);';
     Blank items are ignored.
     */
     SELECT
-        @cleanup_targets = LOWER(LTRIM(RTRIM(@cleanup_targets)));
+        @cleanup_targets = LOWER(LTRIM(RTRIM(@cleanup_targets)) COLLATE Latin1_General_100_CI_AS);
 
     SELECT
         @target_list = @cleanup_targets + ',';
@@ -563,11 +650,17 @@ OPTION(RECOMPILE);';
         RETURN;
     END;
 
+    IF  @custom_query_filter IS NOT NULL
+    AND @include_custom = 0
+    BEGIN
+        RAISERROR('@custom_query_filter is not used: @cleanup_targets = ''%s'' does not include custom.', 0, 1, @cleanup_targets) WITH NOWAIT;
+    END;
+
     /*
     Parse @dedupe_by
     */
     SELECT
-        @dedupe_by = LOWER(LTRIM(RTRIM(@dedupe_by)));
+        @dedupe_by = LOWER(LTRIM(RTRIM(@dedupe_by)) COLLATE Latin1_General_100_CI_AS);
 
     IF @dedupe_by = 'all'
     BEGIN
@@ -621,10 +714,24 @@ OPTION(RECOMPILE);';
     END;
 
     /*
+    Nothing in Query Store is older than 2015, so a longer age limit means
+    the same as 36500 days. It also keeps the cutoff inside the datetime
+    range: an overflow leaves it NULL, which turns the age filter off.
+    */
+    IF @min_age_days > 36500
+    BEGIN
+        SELECT
+            @min_age_days = 36500;
+    END;
+
+    SELECT
+        @age_cutoff = DATEADD(DAY, -@min_age_days, GETUTCDATE());
+
+    /*
     Validate @sort_direction
     */
     SELECT
-        @sort_direction = UPPER(LTRIM(RTRIM(ISNULL(@sort_direction, 'ASC'))));
+        @sort_direction = UPPER(LTRIM(RTRIM(ISNULL(@sort_direction, 'ASC'))) COLLATE Latin1_General_100_CI_AS);
 
     IF @sort_direction NOT IN ('ASC', 'DESC')
     BEGIN
@@ -647,15 +754,95 @@ OPTION(RECOMPILE);';
     END;
 
     /*
-    A READ_ONLY Query Store with @compact_tables = 1:
-    skip removal and only compact
+    DBCC INDEXDEFRAG needs more than ALTER on the database: sysadmin, or
+    db_owner or db_ddladmin in that database. Without it every index fails
+    after the removal is done, so check first, in the target database.
     */
-    IF  @actual_state = 1
+    IF  @report_only = 0
     AND @compact_tables = 1
     BEGIN
-        RAISERROR('Query Store is in READ_ONLY state for database %s, so no queries can be removed. Compacting its internal tables only.', 0, 1, @database_name) WITH NOWAIT;
+        SELECT
+            @sp_executesql = @database_name_quoted + N'.sys.sp_executesql',
+            @sql = N'
+SELECT
+    @can_compact =
+        CASE
+            WHEN IS_SRVROLEMEMBER(N''sysadmin'') = 1
+            OR   IS_ROLEMEMBER(N''db_owner'') = 1
+            OR   IS_ROLEMEMBER(N''db_ddladmin'') = 1
+            THEN 1
+            ELSE 0
+        END;';
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('/* Compaction rights check */', 0, 1) WITH NOWAIT;
+            PRINT @sql;
+        END;
+
+        EXECUTE @sp_executesql
+            @sql,
+            N'@can_compact bit OUTPUT',
+            @can_compact OUTPUT;
+
+        IF @can_compact = 0
+        BEGIN
+            RAISERROR('@compact_tables = 1 needs sysadmin, or db_owner or db_ddladmin in database %s. Nothing was removed. Run it with one of those, or with @compact_tables = 0.', 16, 1, @database_name) WITH NOWAIT;
+            RETURN;
+        END;
+    END;
+
+    /*
+    Compaction fails on every index inside a transaction. A removal works,
+    but a rollback undoes it.
+    */
+    IF  @report_only = 0
+    AND @@TRANCOUNT > 0
+    BEGIN
+        IF @compact_tables = 1
+        BEGIN
+            RAISERROR('@compact_tables = 1 cannot run in a transaction. Nothing was removed. Commit or roll back first.', 16, 1) WITH NOWAIT;
+            RETURN;
+        END;
+
+        RAISERROR('Warning: there is an open transaction. A rollback brings the removed queries back.', 0, 1) WITH NOWAIT;
+    END;
+
+    /*
+    Name the database, since the default depends on how the call was made
+    */
+    SELECT
+        @database_name = DB_NAME(@database_id);
+
+    IF @report_only = 1
+    BEGIN
+        RAISERROR('Reporting on database %s.', 0, 1, @database_name) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR('Cleaning database %s.', 0, 1, @database_name) WITH NOWAIT;
+    END;
+
+    /*
+    OPERATION_MODE = READ_ONLY with @compact_tables = 1:
+    skip removal and only compact
+    */
+    IF  @not_writable = 0
+    AND @actual_state = 1
+    AND @desired_state = 1
+    AND @compact_tables = 1
+    BEGIN
+        RAISERROR('Query Store is in READ_ONLY state for database %s because it was set to READ_ONLY on purpose, so no queries are removed. Compacting its internal tables only.', 0, 1, @database_name) WITH NOWAIT;
         GOTO compact_tables;
     END;
+
+    /*
+    A query that Query Store first sees after this is not on the list and is
+    not counted: a new variant of a family that was already read, or a new
+    query that reuses a query_id after Query Store is cleared
+    */
+    SELECT
+        @list_started = SYSDATETIMEOFFSET();
 
     /*
     Create temp tables
@@ -684,20 +871,62 @@ OPTION(RECOMPILE);';
         #removals
     (
         query_id bigint NOT NULL PRIMARY KEY,
-        is_parent bit NOT NULL DEFAULT 0
+        is_parent bit NOT NULL DEFAULT 0,
+        initial_compile_start_time datetimeoffset(7) NULL,
+        parent_query_id bigint NULL,
+        dispatcher_plan_id bigint NULL
     );
 
     CREATE TABLE
         #query_variants
     (
         parent_query_id bigint NOT NULL,
-        query_variant_query_id bigint NOT NULL
+        query_variant_query_id bigint NOT NULL,
+        dispatcher_plan_id bigint NOT NULL
     );
 
     CREATE TABLE
         #dispatcher_queries
     (
         query_id bigint NOT NULL
+    );
+
+    /*
+    Queries that are never removed, and never counted as a copy
+    */
+    CREATE TABLE
+        #protected_queries
+    (
+        query_id bigint NOT NULL PRIMARY KEY
+    );
+
+    /*
+    Queries newer than the @min_age_days cutoff
+    */
+    CREATE TABLE
+        #recent_queries
+    (
+        query_id bigint NOT NULL PRIMARY KEY
+    );
+
+    /*
+    With @min_age_days, the plans of the queries on the removal list
+    */
+    CREATE TABLE
+        #removal_plans
+    (
+        query_id bigint NOT NULL,
+        plan_id bigint NOT NULL,
+        PRIMARY KEY (query_id, plan_id)
+    );
+
+    /*
+    PSP parents whose variants are all on the removal list
+    */
+    CREATE TABLE
+        #emptied_parents
+    (
+        query_id bigint NOT NULL PRIMARY KEY
     );
 
     /*
@@ -717,13 +946,20 @@ OPTION(RECOMPILE);';
     IF @no_text_filter = 0
     BEGIN
         /*
-        Text search runs under a binary collation, which is several times
-        cheaper than a linguistic LIKE over query_sql_text. query_sql_text
-        is SQL_Latin1_General_CP1_CI_AS whatever the database collation is,
-        so a plain LIKE on it was always case-insensitive. Both sides are
-        upper-cased first so the matches stay the same, and the patterns are
-        upper-cased under the column's collation, because a Turkish collation
-        would turn i into a dotted capital I that the binary match can't find.
+        The built-in patterns search under a binary collation, which is several
+        times cheaper than a linguistic LIKE over query_sql_text. Both sides are
+        upper-cased first, and the patterns are upper-cased under the column's
+        collation, because a Turkish collation would turn i into a dotted
+        capital I that the binary match can't find.
+
+        The patterns for the start of a statement search its first 200
+        characters, with tabs and line breaks turned into spaces and runs of
+        spaces into one, so the spacing between the words doesn't matter.
+
+        The custom filter is a plain LIKE on query_sql_text, so that it matches
+        what the same LIKE shows: a binary compare gives ranges like [a-z]
+        another meaning. The column is SQL_Latin1_General_CP1_CI_AS in every
+        database, so it ignores case.
         */
         SELECT
             @search_text = N'UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2',
@@ -750,21 +986,21 @@ OR    st.search_text LIKE ' + @pattern_open + N'N''%FROM sys.%''' + @pattern_clo
         BEGIN
             SELECT
                 @text_filter += N'
-OR    st.search_text LIKE ' + @pattern_open + N'N''ALTER INDEX%''' + @pattern_close + N'
-OR    st.search_text LIKE ' + @pattern_open + N'N''ALTER TABLE%''' + @pattern_close + N'
-OR    st.search_text LIKE ' + @pattern_open + N'N''CREATE%INDEX%''' + @pattern_close + N'
-OR    st.search_text LIKE ' + @pattern_open + N'N''CREATE STATISTICS%''' + @pattern_close + N'
-OR    st.search_text LIKE ' + @pattern_open + N'N''UPDATE STATISTICS%''' + @pattern_close + N'
+OR    mt.start_text LIKE ' + @pattern_open + N'N''ALTER INDEX%''' + @pattern_close + N'
+OR    mt.start_text LIKE ' + @pattern_open + N'N''ALTER TABLE%''' + @pattern_close + N'
+OR    mt.start_text LIKE ' + @pattern_open + N'N''CREATE%INDEX%''' + @pattern_close + N'
+OR    mt.start_text LIKE ' + @pattern_open + N'N''CREATE STATISTICS%''' + @pattern_close + N'
+OR    mt.start_text LIKE ' + @pattern_open + N'N''UPDATE STATISTICS[-/ ["]%''' + @pattern_close + N'
 OR    st.search_text LIKE ' + @pattern_open + N'N''%SELECT StatMan%''' + @pattern_close + N'
-OR    st.search_text LIKE ' + @pattern_open + N'N''DBCC%''' + @pattern_close + N'
-OR    st.search_text LIKE ' + @pattern_open + N'N''(@[_]msparam%''' + @pattern_close;
+OR    mt.start_text LIKE ' + @pattern_open + N'N''DBCC%''' + @pattern_close + N'
+OR    mt.start_text LIKE ' + @pattern_open + N'N''(@[_]msparam%''' + @pattern_close;
         END;
 
         IF @include_custom = 1
         BEGIN
             SELECT
                 @text_filter += N'
-OR    st.search_text LIKE ' + @pattern_open + N'@custom_query_filter' + @pattern_close;
+OR    qsqt.query_sql_text LIKE @custom_query_filter';
         END;
 
         /*
@@ -784,12 +1020,59 @@ WITH
 )
 SELECT
     qsqt.query_text_id
-FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt' +
+        CASE
+            WHEN @include_system = 1
+            OR   @include_maintenance = 1
+            THEN N'
 CROSS APPLY
 (
     SELECT
         search_text = ' + @search_text + N'
-) AS st
+) AS st'
+            ELSE N''
+        END +
+        CASE
+            WHEN @include_maintenance = 1
+            THEN N'
+CROSS APPLY
+(
+    SELECT
+        start_text =
+            REPLACE
+            (
+                REPLACE
+                (
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                REPLACE
+                                (
+                                    UPPER(CONVERT(nvarchar(200), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2,
+                                    NCHAR(9),
+                                    N'' ''
+                                ),
+                                NCHAR(13),
+                                N'' ''
+                            ),
+                            NCHAR(10),
+                            N'' ''
+                        ),
+                        N'' '',
+                        NCHAR(1) + NCHAR(2)
+                    ),
+                    NCHAR(2) + NCHAR(1),
+                    N''''
+                ),
+                NCHAR(1) + NCHAR(2),
+                N'' ''
+            )
+) AS mt'
+            ELSE N''
+        END + N'
 ' + @text_filter + N'
 OPTION(RECOMPILE);';
 
@@ -825,19 +1108,166 @@ OPTION(RECOMPILE);';
 
     /*
     The variant queries of a parameter sensitive (or optional parameter) plan
-    have their own query_id but are one query to the application, so both
-    dedupe steps count their parent's query_id in place of theirs. Hashes
-    that only one family of variants shares are not duplicates.
+    have their own query_id but are one query to the application: a family of
+    the parent and its variants. Both dedupe steps count the parent's query_id
+    in place of a variant's. Hashes that only one family shares are not
+    duplicates, and a family is protected or too new as a whole.
     */
     IF @has_query_variants = 1
     BEGIN
         SELECT
-            @query_identity = N'ISNULL(qsqv.parent_query_id, qsq.query_id)',
+            @sql = N'
+INSERT
+    #query_variants
+WITH
+    (TABLOCK)
+(
+    parent_query_id,
+    query_variant_query_id,
+    dispatcher_plan_id
+)
+SELECT
+    qsqv.parent_query_id,
+    qsqv.query_variant_query_id,
+    qsqv.dispatcher_plan_id
+FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+OPTION(RECOMPILE);';
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('/* PSP and optional parameter families */', 0, 1) WITH NOWAIT;
+            PRINT @sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @sql;
+
+        SELECT
+            @query_identity = N'ISNULL(qv.parent_query_id, qsq.query_id)',
             @variant_join = N'
-LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
-  ON qsqv.query_variant_query_id = qsq.query_id',
+LEFT JOIN #query_variants AS qv
+  ON qv.query_variant_query_id = qsq.query_id',
             @dedupe_join_hint = N', HASH JOIN';
     END;
+
+    /*
+    One list of protected queries, for both dedupe steps and the removal list:
+    a forced plan, a Query Store hint, or a plan forced for a replica group
+    (SQL Server 2022 and up, where is_forced_plan stays 0 for a secondary).
+    */
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.all_objects AS ao
+        WHERE ao.name = N'query_store_plan_forcing_locations'
+    )
+    BEGIN
+        SELECT
+            @has_forcing_locations = 1;
+    END;
+
+    SELECT
+        @sql = N'
+INSERT
+    #protected_queries
+WITH
+    (TABLOCK)
+(
+    query_id
+)
+SELECT
+    qsp.query_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+WHERE qsp.is_forced_plan = 1' +
+        CASE
+            WHEN @has_query_store_hints = 1
+            THEN N'
+
+UNION
+
+SELECT
+    qsqh.query_id
+FROM ' + @database_name_quoted + N'.sys.query_store_query_hints AS qsqh'
+            ELSE N''
+        END +
+        CASE
+            WHEN @has_forcing_locations = 1
+            THEN N'
+
+UNION
+
+SELECT
+    pfl.query_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan_forcing_locations AS pfl'
+            ELSE N''
+        END + N'
+OPTION(RECOMPILE);';
+
+    IF @debug = 1
+    BEGIN
+        RAISERROR('/* Protected queries */', 0, 1) WITH NOWAIT;
+        PRINT @sql;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    /*
+    A family stays whole: a protected variant protects its parent,
+    and a protected parent protects all of its variants
+    */
+    INSERT
+        #protected_queries
+    WITH
+        (TABLOCK)
+    (
+        query_id
+    )
+    SELECT DISTINCT
+        qv.parent_query_id
+    FROM #query_variants AS qv
+    WHERE EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #protected_queries AS pq
+              WHERE pq.query_id = qv.query_variant_query_id
+          )
+    AND   NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #protected_queries AS pq
+              WHERE pq.query_id = qv.parent_query_id
+          )
+    OPTION(RECOMPILE);
+
+    INSERT
+        #protected_queries
+    WITH
+        (TABLOCK)
+    (
+        query_id
+    )
+    SELECT DISTINCT
+        qv.query_variant_query_id
+    FROM #query_variants AS qv
+    WHERE EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #protected_queries AS pq
+              WHERE pq.query_id = qv.parent_query_id
+          )
+    AND   NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #protected_queries AS pq
+              WHERE pq.query_id = qv.query_variant_query_id
+          )
+    OPTION(RECOMPILE);
 
     /*
     Step 2: Find query_hash duplicates
@@ -857,22 +1287,26 @@ WITH
 SELECT
     qsq.query_hash,
     total_queries = COUNT_BIG(DISTINCT ' + @query_identity + N')
-FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-  ON qsrs.plan_id = qsp.plan_id
-JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-  ON qsp.query_id = qsq.query_id' + @variant_join + N'
-WHERE qsp.is_forced_plan = 0' +
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq' +
         CASE
-            WHEN @has_query_store_hints = 1
+            WHEN @has_query_variants = 1
             THEN N'
-AND   NOT EXISTS
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+  ON qsp.query_id = qsq.query_id' + @variant_join
+            ELSE N''
+        END + N'
+WHERE NOT EXISTS
       (
           SELECT
               1/0
-          FROM ' + @database_name_quoted + N'.sys.query_store_query_hints AS qsqh
-          WHERE qsqh.query_id = qsq.query_id
-      )'
+          FROM #protected_queries AS pq
+          WHERE pq.query_id = qsq.query_id
+      )
+AND   qsq.initial_compile_start_time <= @list_started' +
+        CASE
+            WHEN @has_query_variants = 1
+            THEN N'
+AND   ISNULL(qsp.plan_type, 0) <> 1'
             ELSE N''
         END +
         CASE
@@ -900,7 +1334,9 @@ OPTION(RECOMPILE' + @dedupe_join_hint + N');';
         END;
 
         EXECUTE sys.sp_executesql
-            @sql;
+            @sql,
+            N'@list_started datetimeoffset(7)',
+            @list_started;
 
         SELECT
             @query_hash_dupe_count = ROWCOUNT_BIG();
@@ -933,22 +1369,21 @@ WITH
 SELECT
     qsp.query_plan_hash,
     total_queries = COUNT_BIG(DISTINCT ' + @query_identity + N')
-FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-  ON qsrs.plan_id = qsp.plan_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
 JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
   ON qsp.query_id = qsq.query_id' + @variant_join + N'
-WHERE qsp.is_forced_plan = 0' +
-        CASE
-            WHEN @has_query_store_hints = 1
-            THEN N'
-AND   NOT EXISTS
+WHERE NOT EXISTS
       (
           SELECT
               1/0
-          FROM ' + @database_name_quoted + N'.sys.query_store_query_hints AS qsqh
-          WHERE qsqh.query_id = qsq.query_id
-      )'
+          FROM #protected_queries AS pq
+          WHERE pq.query_id = qsq.query_id
+      )
+AND   qsq.initial_compile_start_time <= @list_started' +
+        CASE
+            WHEN @has_query_variants = 1
+            THEN N'
+AND   ISNULL(qsp.plan_type, 0) <> 1'
             ELSE N''
         END +
         CASE
@@ -976,7 +1411,9 @@ OPTION(RECOMPILE' + @dedupe_join_hint + N');';
         END;
 
         EXECUTE sys.sp_executesql
-            @sql;
+            @sql,
+            N'@list_started datetimeoffset(7)',
+            @list_started;
 
         SELECT
             @plan_hash_dupe_count = ROWCOUNT_BIG();
@@ -1003,8 +1440,103 @@ OPTION(RECOMPILE' + @dedupe_join_hint + N');';
     END;
 
     /*
-    Build removal filters applied to both Step 4 paths:
-    forced plan protection + forced hint protection + optional age filter
+    With @min_age_days, list the queries that are too new: the query or one of
+    its plans ran or compiled after the cutoff. A family with one such member
+    stays whole.
+    */
+    IF @age_cutoff IS NOT NULL
+    BEGIN
+        SELECT
+            @sql = N'
+INSERT
+    #recent_queries
+WITH
+    (TABLOCK)
+(
+    query_id
+)
+SELECT
+    qsq.query_id
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+WHERE qsq.last_execution_time > @age_cutoff
+OR    qsq.last_compile_start_time > @age_cutoff
+
+UNION
+
+SELECT
+    qsp.query_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+WHERE qsp.last_execution_time > @age_cutoff
+OR    qsp.last_compile_start_time > @age_cutoff
+OPTION(RECOMPILE);';
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('/* Queries newer than the age cutoff */', 0, 1) WITH NOWAIT;
+            PRINT @sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @sql,
+            N'@age_cutoff datetime',
+            @age_cutoff;
+
+        INSERT
+            #recent_queries
+        WITH
+            (TABLOCK)
+        (
+            query_id
+        )
+        SELECT DISTINCT
+            qv.parent_query_id
+        FROM #query_variants AS qv
+        WHERE EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #recent_queries AS rc
+                  WHERE rc.query_id = qv.query_variant_query_id
+              )
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #recent_queries AS rc
+                  WHERE rc.query_id = qv.parent_query_id
+              )
+        OPTION(RECOMPILE);
+
+        INSERT
+            #recent_queries
+        WITH
+            (TABLOCK)
+        (
+            query_id
+        )
+        SELECT DISTINCT
+            qv.query_variant_query_id
+        FROM #query_variants AS qv
+        WHERE EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #recent_queries AS rc
+                  WHERE rc.query_id = qv.parent_query_id
+              )
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #recent_queries AS rc
+                  WHERE rc.query_id = qv.query_variant_query_id
+              )
+        OPTION(RECOMPILE);
+    END;
+
+    /*
+    Build removal filters applied to both Step 4 paths and to the parents
+    added after them: protected queries + optional age filter
     */
     SELECT
         @removal_filters = N'
@@ -1012,12 +1544,11 @@ AND   NOT EXISTS
       (
           SELECT
               1/0
-          FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp_forced
-          WHERE qsp_forced.query_id = qsq.query_id
-          AND   qsp_forced.is_forced_plan = 1
+          FROM #protected_queries AS pq
+          WHERE pq.query_id = qsq.query_id
       )';
 
-    IF @has_query_store_hints = 1
+    IF @age_cutoff IS NOT NULL
     BEGIN
         SELECT
             @removal_filters += N'
@@ -1025,33 +1556,8 @@ AND   NOT EXISTS
       (
           SELECT
               1/0
-          FROM ' + @database_name_quoted + N'.sys.query_store_query_hints AS qsqh_forced
-          WHERE qsqh_forced.query_id = qsq.query_id
-      )';
-    END;
-
-    IF @min_age_days IS NOT NULL
-    BEGIN
-        SELECT
-            @age_cutoff = DATEADD(DAY, -@min_age_days, GETUTCDATE());
-
-        SELECT
-            @removal_filters += N'
-AND   NOT EXISTS
-      (
-          SELECT
-              1/0
-          FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp_age
-          WHERE qsp_age.query_id = qsq.query_id
-          AND   COALESCE(qsp_age.last_execution_time, qsp_age.last_compile_start_time) > @age_cutoff
-      )
-AND   NOT EXISTS
-      (
-          SELECT
-              1/0
-          FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq_age
-          WHERE qsq_age.query_id = qsq.query_id
-          AND   COALESCE(qsq_age.last_execution_time, qsq_age.last_compile_start_time) > @age_cutoff
+          FROM #recent_queries AS rc
+          WHERE rc.query_id = qsq.query_id
       )';
     END;
 
@@ -1186,9 +1692,7 @@ OPTION(RECOMPILE, HASH JOIN);';
     END;
 
     EXECUTE sys.sp_executesql
-        @sql,
-        N'@age_cutoff datetime',
-        @age_cutoff;
+        @sql;
 
     SELECT
         @removal_count = ROWCOUNT_BIG();
@@ -1196,7 +1700,8 @@ OPTION(RECOMPILE, HASH JOIN);';
     /*
     PSP parents: a parent can only be removed after all of its variants.
     Drop parents with a variant that is not on the list, since removing
-    them would fail every time, and mark the rest so they go last.
+    them would fail every time, add parents whose variants are all on the
+    list, so that no empty parent stays behind, and mark them to go last.
     A query that owns a dispatcher plan is marked as a parent too:
     sys.query_store_query_variant does not show variants that have not
     been flushed yet, but the removal still refuses the parent.
@@ -1206,27 +1711,6 @@ OPTION(RECOMPILE, HASH JOIN);';
     BEGIN
         SELECT
             @sql = N'
-INSERT
-    #query_variants
-WITH
-    (TABLOCK)
-(
-    parent_query_id,
-    query_variant_query_id
-)
-SELECT
-    qsqv.parent_query_id,
-    qsqv.query_variant_query_id
-FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
-WHERE EXISTS
-      (
-          SELECT
-              1/0
-          FROM #removals AS r
-          WHERE r.query_id = qsqv.parent_query_id
-      )
-OPTION(RECOMPILE, HASH JOIN);
-
 INSERT
     #dispatcher_queries
 WITH
@@ -1277,6 +1761,87 @@ OPTION(RECOMPILE, HASH JOIN);';
 
         SELECT
             @variant_parents_kept = ROWCOUNT_BIG();
+
+        INSERT
+            #emptied_parents
+        WITH
+            (TABLOCK)
+        (
+            query_id
+        )
+        SELECT DISTINCT
+            qv.parent_query_id
+        FROM #query_variants AS qv
+        WHERE NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #removals AS r
+                  WHERE r.query_id = qv.parent_query_id
+              )
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #query_variants AS qv2
+                  WHERE qv2.parent_query_id = qv.parent_query_id
+                  AND   NOT EXISTS
+                        (
+                            SELECT
+                                1/0
+                            FROM #removals AS r2
+                            WHERE r2.query_id = qv2.query_variant_query_id
+                        )
+              )
+        OPTION(RECOMPILE);
+
+        /*
+        An added parent passes the same filters as the rest of the list
+        */
+        SELECT
+            @sql = N'
+INSERT
+    #removals
+WITH
+    (TABLOCK)
+(
+    query_id
+)
+SELECT
+    qsq.query_id
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+WHERE EXISTS
+      (
+          SELECT
+              1/0
+          FROM #emptied_parents AS ep
+          WHERE ep.query_id = qsq.query_id
+      )' +
+            CASE
+                WHEN @no_text_filter = 0
+                THEN N'
+AND   EXISTS
+      (
+          SELECT
+              1/0
+          FROM #text_targets AS tt
+          WHERE tt.query_text_id = qsq.query_text_id
+      )'
+                ELSE N''
+            END + @removal_filters + N'
+OPTION(RECOMPILE, HASH JOIN);';
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('/* Step 4b: PSP parents whose variants are all on the list */', 0, 1) WITH NOWAIT;
+            PRINT @sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @sql;
+
+        SELECT
+            @removal_count += ROWCOUNT_BIG();
 
         UPDATE
             r
@@ -1360,6 +1925,8 @@ OPTION(RECOMPILE, HASH JOIN);';
             plans bigint NOT NULL,
             plan_hashes bigint NOT NULL,
             object_id bigint NOT NULL,
+            modules bigint NOT NULL,
+            queries_in_modules bigint NOT NULL,
             oldest_last_execution datetimeoffset(7) NULL,
             newest_last_execution datetimeoffset(7) NULL,
             sample_query_id bigint NOT NULL
@@ -1382,9 +1949,23 @@ SELECT
     qsq.query_id,
     qsq.query_hash,
     qsq.query_text_id,
-    qsq.object_id,
+    object_id = ' +
+        CASE
+            WHEN @has_query_variants = 1
+            THEN N'ISNULL(qsq_parent.object_id, qsq.object_id)'
+            ELSE N'qsq.object_id'
+        END + N',
     qsq.last_execution_time
-FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq' +
+        CASE
+            WHEN @has_query_variants = 1
+            THEN N'
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+  ON qsqv.query_variant_query_id = qsq.query_id
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq_parent
+  ON qsq_parent.query_id = qsqv.parent_query_id'
+            ELSE N''
+        END + N'
 WHERE EXISTS
       (
           SELECT
@@ -1451,6 +2032,8 @@ OPTION(RECOMPILE);';
             plans,
             plan_hashes,
             object_id,
+            modules,
+            queries_in_modules,
             oldest_last_execution,
             newest_last_execution,
             sample_query_id
@@ -1462,6 +2045,8 @@ OPTION(RECOMPILE);';
             plans = MAX(ISNULL(p.plans, 0)),
             plan_hashes = MAX(ISNULL(p.plan_hashes, 0)),
             object_id = MAX(rq.object_id),
+            modules = MAX(ISNULL(m.modules, 0)),
+            queries_in_modules = MAX(ISNULL(m.queries_in_modules, 0)),
             oldest_last_execution = le.oldest_last_execution,
             newest_last_execution = le.newest_last_execution,
             sample_query_id = MAX(rq.query_id)
@@ -1479,6 +2064,18 @@ OPTION(RECOMPILE);';
                 rq2.query_hash
         ) AS p
           ON p.query_hash = rq.query_hash
+        LEFT JOIN
+        (
+            SELECT
+                rq4.query_hash,
+                modules = COUNT_BIG(DISTINCT rq4.object_id),
+                queries_in_modules = COUNT_BIG(*)
+            FROM #report_queries AS rq4
+            WHERE rq4.object_id <> 0
+            GROUP BY
+                rq4.query_hash
+        ) AS m
+          ON m.query_hash = rq.query_hash
         LEFT JOIN
         (
             SELECT
@@ -1571,11 +2168,13 @@ SELECT
     rg.plan_hashes,
     object_name =
         CASE
-            WHEN rg.object_id <> 0
+            WHEN rg.modules = 1
             THEN OBJECT_SCHEMA_NAME(rg.object_id, @database_id) +
                  N''.'' +
                  OBJECT_NAME(rg.object_id, @database_id)
         END,
+    rg.modules,
+    rg.queries_in_modules,
     rg.oldest_last_execution,
     rg.newest_last_execution,
     rg.sample_query_id,
@@ -1614,16 +2213,85 @@ OPTION(RECOMPILE);';
     /*
     Removal mode: cursor through and remove each query
     */
+
+    /*
+    What the checks before each removal need: the query's first compile time,
+    which tells it apart from a later query with the same query_id (the ids
+    start again at 1 when Query Store is cleared), and a variant's parent and
+    dispatcher plan. A query first seen after the list was started gets no
+    first compile time, so it is skipped.
+    */
+    SELECT
+        @sql = N'
+UPDATE
+    r
+SET
+    r.initial_compile_start_time = qsq.initial_compile_start_time
+FROM #removals AS r
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+  ON qsq.query_id = r.query_id
+WHERE qsq.initial_compile_start_time <= @list_started
+OPTION(RECOMPILE, HASH JOIN);';
+
+    EXECUTE sys.sp_executesql
+        @sql,
+        N'@list_started datetimeoffset(7)',
+        @list_started;
+
+    IF @age_cutoff IS NOT NULL
+    BEGIN
+        SELECT
+            @sql = N'
+INSERT
+    #removal_plans
+WITH
+    (TABLOCK)
+(
+    query_id,
+    plan_id
+)
+SELECT
+    qsp.query_id,
+    qsp.plan_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+WHERE EXISTS
+      (
+          SELECT
+              1/0
+          FROM #removals AS r
+          WHERE r.query_id = qsp.query_id
+      )
+OPTION(RECOMPILE, HASH JOIN);';
+
+        EXECUTE sys.sp_executesql
+            @sql;
+    END;
+
+    UPDATE
+        r
+    SET
+        r.parent_query_id = qv.parent_query_id,
+        r.dispatcher_plan_id = qv.dispatcher_plan_id
+    FROM #removals AS r
+    JOIN #query_variants AS qv
+      ON qv.query_variant_query_id = r.query_id
+    OPTION(RECOMPILE);
+
     /*
     Skip queries that are already gone, so two sessions working
-    from opposite ends don't each retry the other's half
-    */
-    /*
-    PSP parents go last, and are skipped without a removal attempt if a
-    variant is still there (another session may not have reached it yet)
+    from opposite ends don't each retry the other's half.
 
-    A removal can run for hours, so forced plans and hints are checked again
-    just before each query is removed
+    PSP parents go last, and are skipped without a removal attempt if a
+    variant is still there (another session may not have reached it yet).
+
+    A removal can run for hours, so just before each query is removed, check
+    again that it has not run since the age cutoff, has no hint, and that a
+    variant's dispatcher plan is not forced. sys.query_store_query shows a
+    last execution only after a flush, so the plans it had when the list was
+    built are checked too, each by plan_id, and its last compile stands for a
+    run with a new plan. SQL Server itself refuses a query with a forced plan
+    or hint (Msg 12425 and 12456), so its own plans are not looked up here:
+    by query_id that gets slower as Query Store grows.
     */
     SELECT
         @remove_sql = N'
@@ -1633,38 +2301,116 @@ IF EXISTS
         1/0
     FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
     WHERE qsq.query_id = @query_id
+    AND   qsq.initial_compile_start_time = @initial_compile_start_time
 )
-BEGIN
+BEGIN' +
+        CASE
+            WHEN @age_cutoff IS NOT NULL
+            THEN N'
     IF EXISTS
     (
         SELECT
             1/0
-        FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-        WHERE qsp.query_id = @query_id
-        AND   qsp.is_forced_plan = 1
-    )' +
+        FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+        WHERE qsq.query_id = @query_id
+        AND
+        (
+             qsq.last_execution_time > @age_cutoff
+          OR qsq.last_compile_start_time > @age_cutoff
+        )
+    )
+    BEGIN
+        SELECT
+            @was_removed = 4;
+
+        RETURN;
+    END;
+
+    DECLARE
+        @plan_id bigint = 0;
+
+    WHILE @plan_id IS NOT NULL
+    BEGIN
+        SELECT
+            @plan_id = MIN(rp.plan_id)
+        FROM #removal_plans AS rp
+        WHERE rp.query_id = @query_id
+        AND   rp.plan_id > @plan_id;
+
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+            WHERE qsp.plan_id = @plan_id
+            AND   qsp.last_execution_time > @age_cutoff
+        )
+        BEGIN
+            SELECT
+                @was_removed = 4;
+
+            RETURN;
+        END;
+    END;
+'
+            ELSE N''
+        END +
         CASE
             WHEN @has_query_store_hints = 1
             THEN N'
-    OR EXISTS
+    IF EXISTS
     (
         SELECT
             1/0
         FROM ' + @database_name_quoted + N'.sys.query_store_query_hints AS qsqh
         WHERE qsqh.query_id = @query_id
-    )'
-            ELSE N''
-        END + N'
+    )
+    OR EXISTS
+    (
+        SELECT
+            1/0
+        FROM ' + @database_name_quoted + N'.sys.query_store_query_hints AS qsqh
+        WHERE qsqh.query_id = @parent_query_id
+    )
     BEGIN
         SELECT
             @was_removed = 3;
 
         RETURN;
     END;
-' +
+'
+            ELSE N''
+        END +
         CASE
             WHEN @has_query_variants = 1
             THEN N'
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+        WHERE qsp.plan_id = @dispatcher_plan_id
+        AND   qsp.is_forced_plan = 1
+    )' +
+                CASE
+                    WHEN @has_forcing_locations = 1
+                    THEN N'
+    OR EXISTS
+    (
+        SELECT
+            1/0
+        FROM ' + @database_name_quoted + N'.sys.query_store_plan_forcing_locations AS pfl
+        WHERE pfl.plan_id = @dispatcher_plan_id
+    )'
+                    ELSE N''
+                END + N'
+    BEGIN
+        SELECT
+            @was_removed = 3;
+
+        RETURN;
+    END;
+
     IF  @is_parent = 1
     AND EXISTS
         (
@@ -1706,7 +2452,10 @@ END;';
         FOR
         SELECT
             r.query_id,
-            r.is_parent
+            r.is_parent,
+            r.initial_compile_start_time,
+            r.parent_query_id,
+            r.dispatcher_plan_id
         FROM #removals AS r
         ORDER BY
             r.is_parent,
@@ -1723,7 +2472,10 @@ END;';
         FOR
         SELECT
             r.query_id,
-            r.is_parent
+            r.is_parent,
+            r.initial_compile_start_time,
+            r.parent_query_id,
+            r.dispatcher_plan_id
         FROM #removals AS r
         ORDER BY
             r.is_parent,
@@ -1736,7 +2488,10 @@ END;';
     FROM @c
     INTO
         @query_id,
-        @is_parent;
+        @is_parent,
+        @initial_compile_start_time,
+        @parent_query_id,
+        @dispatcher_plan_id;
 
     WHILE @@FETCH_STATUS = 0
     BEGIN
@@ -1749,15 +2504,25 @@ END;';
 
             EXECUTE sys.sp_executesql
                 @remove_sql,
-                N'@query_id bigint, @is_parent bit, @was_removed tinyint OUTPUT',
+                N'@query_id bigint, @is_parent bit, @initial_compile_start_time datetimeoffset(7), @parent_query_id bigint, @dispatcher_plan_id bigint, @age_cutoff datetime, @was_removed tinyint OUTPUT',
                 @query_id,
                 @is_parent,
+                @initial_compile_start_time,
+                @parent_query_id,
+                @dispatcher_plan_id,
+                @age_cutoff,
                 @was_removed OUTPUT;
 
             IF @was_removed = 1
             BEGIN
                 SELECT
-                    @removed += 1;
+                    @removed += 1,
+                    @variants_removed =
+                        CASE
+                            WHEN @parent_query_id IS NOT NULL
+                            THEN 1
+                            ELSE @variants_removed
+                        END;
 
                 RAISERROR('Query %I64d of %I64d: query_id %I64d removed', 0, 1, @current, @removal_count, @query_id) WITH NOWAIT;
             END;
@@ -1767,6 +2532,13 @@ END;';
                     @skipped += 1;
 
                 RAISERROR('Query %I64d of %I64d: query_id %I64d skipped (plan forced or hint set after the list was built)', 0, 1, @current, @removal_count, @query_id) WITH NOWAIT;
+            END;
+            ELSE IF @was_removed = 4
+            BEGIN
+                SELECT
+                    @skipped += 1;
+
+                RAISERROR('Query %I64d of %I64d: query_id %I64d skipped (ran again after the list was built)', 0, 1, @current, @removal_count, @query_id) WITH NOWAIT;
             END;
             ELSE IF @was_removed = 2
             BEGIN
@@ -1796,6 +2568,17 @@ END;';
                 RAISERROR('Query %I64d of %I64d: query_id %I64d skipped (PSP parent, variants still present)', 0, 1, @current, @removal_count, @query_id) WITH NOWAIT;
             END;
             /*
+            Msg 12425 and 12456: SQL Server refuses a query with a forced
+            plan or a Query Store hint. Not a failure.
+            */
+            ELSE IF ERROR_NUMBER() IN (12425, 12456)
+            BEGIN
+                SELECT
+                    @skipped += 1;
+
+                RAISERROR('Query %I64d of %I64d: query_id %I64d skipped (plan forced or hint set after the list was built)', 0, 1, @current, @removal_count, @query_id) WITH NOWAIT;
+            END;
+            /*
             Msg 12402: the query was there for the existence check, but
             another session removed it first. Same as already gone.
             */
@@ -1820,10 +2603,18 @@ END;';
         FROM @c
         INTO
             @query_id,
-            @is_parent;
+            @is_parent,
+            @initial_compile_start_time,
+            @parent_query_id,
+            @dispatcher_plan_id;
     END;
 
     RAISERROR('Finished: %I64d of %I64d removed (%I64d skipped, %I64d PSP parents waiting on variants, %I64d failed)', 0, 1, @removed, @removal_count, @skipped, @variant_waits, @failed) WITH NOWAIT;
+
+    IF @variants_removed = 1
+    BEGIN
+        RAISERROR('Variants of a parameter sensitive or optional parameter query were removed. Query Store does not capture them again until their plan is compiled again: sp_recompile on a table of the query does that.', 0, 1) WITH NOWAIT;
+    END;
 
 compact_tables:
 
@@ -1909,6 +2700,15 @@ OPTION(RECOMPILE);';
         EXECUTE sys.sp_executesql
             @sql;
 
+        SELECT
+            @compact_indexes = COUNT_BIG(*)
+        FROM #compact_indexes AS ci;
+
+        IF @compact_indexes = 0
+        BEGIN
+            RAISERROR('This login cannot see the internal tables of Query Store in database %s, so there is nothing to compact.', 0, 1, @database_name) WITH NOWAIT;
+        END;
+
         /*
         Smallest table first, so the large plan, text and runtime stats
         tables come last and a cancel still leaves the rest done
@@ -1974,6 +2774,7 @@ OPTION(RECOMPILE);';
                 END TRY
                 BEGIN CATCH
                     SELECT
+                        @compact_failed += 1,
                         @error_message = ERROR_MESSAGE();
 
                     RAISERROR('Compacting %s index %d failed: %s', 0, 1, @compact_table_name, @compact_index_id, @error_message) WITH NOWAIT;
@@ -2040,7 +2841,18 @@ OPTION(RECOMPILE);';
 
         IF @report_only = 0
         BEGIN
-            RAISERROR('Compacting finished: %s MB given back inside Query Store', 0, 1, @compact_saved_text) WITH NOWAIT;
+            IF @compact_failed > 0
+            BEGIN
+                SELECT
+                    @compact_failed_text =
+                        N'. ' +
+                        CONVERT(nvarchar(20), @compact_failed) +
+                        N' of ' +
+                        CONVERT(nvarchar(20), @compact_indexes) +
+                        N' indexes failed to compact';
+            END;
+
+            RAISERROR('Compacting finished: %s MB given back inside Query Store%s', 0, 1, @compact_saved_text, @compact_failed_text) WITH NOWAIT;
         END;
     END;
 

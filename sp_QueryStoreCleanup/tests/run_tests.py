@@ -39,6 +39,10 @@ What it covers:
     NULL-aggregate warning (#883), and removal takes the variants before the
     parent with no Msg 12465. SQL Server 2025 optional parameter variants are
     checked the same way.
+  - #1086: a full Query Store removes; read-only databases, secondaries and
+    OPERATION_MODE = READ_ONLY are refused with the reason; compaction rights
+    and transactions; the caller's SET options; the database line; the
+    modules columns; variants and sp_recompile.
 
 The procedure is installed from the repo file (or --proc-file) into master and
 into the qsc_tools_* databases, since CI installs from the Install-All bundle,
@@ -75,7 +79,13 @@ TOOLS_DB = "qsc_tools_%d"       # procedure installed at one compat level
 TOOLS_140 = TOOLS_DB % 140      # also home to the remove-twice copy
 MISSING_DB = "qsc_missing_db"   # never created
 ALL_COMPAT_LEVELS = range(100, 180, 10)
-ALL_DBS = ([DUPES_DB, PSP_DB, READONLY_DB, NOQS_DB, AGE_DB] +
+S_DB = "qsc_1086"               # states, rights, settings and report
+S_FULL_DB = "qsc_1086_full"     # Query Store that filled up on its own
+S_RO_DB = "qsc_1086_ro"         # read-only database
+S_PSP_DB = "qsc_1086_psp"       # PSP variants of a procedure, 2022+ only
+S_TR_DB = "qsc_1086_tr"         # procedure in a Turkish database
+ALL_DBS = ([DUPES_DB, PSP_DB, READONLY_DB, NOQS_DB, AGE_DB,
+            S_DB, S_FULL_DB, S_RO_DB, S_PSP_DB, S_TR_DB] +
            [TOOLS_DB % level for level in ALL_COMPAT_LEVELS])
 
 PROC = "dbo.sp_QueryStoreCleanup"
@@ -1424,6 +1434,933 @@ WHERE qsp.query_plan LIKE N'%OptionalParameter%';""".format(db=PSP_DB))
             len(query_ids(server, password, PSP_DB)), len(before)))
 
 
+# ---------------------------------------------------------------------------
+# States, rights, caller settings, database line, report (#1086)
+# ---------------------------------------------------------------------------
+
+S_MARK = ("@cleanup_targets = 'custom', @custom_query_filter = N'%qsc[_]1086%', "
+          "@dedupe_by = 'none'")
+S_LOGIN = "qsc_1086_login"
+
+
+def seed(server, password, db, count, mark="qsc_1086", pad=""):
+    """Capture `count` distinct queries carrying `mark`, then stop capture
+    and purge everything else. Returns the errors."""
+    ok, state, errors = query_store_on(server, password, db)
+    if not ok:
+        return errors or ["state " + state]
+    batch = ["SET NOCOUNT ON;",
+             "ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE;"]
+    for i in range(1, count + 1):
+        batch.append("SELECT /* %s %s */ c = COUNT_BIG(*) FROM sys.objects AS o "
+                     "JOIN sys.columns AS c ON c.object_id = o.object_id "
+                     "WHERE o.object_id = %d;" % (mark, pad, i))
+    batch.append("EXECUTE sys.sp_query_store_flush_db;")
+    for _ in range(5):
+        out, err = _sqlcmd(server, password, "\n".join(batch), db)
+        errors = find_sql_errors(out + "\n" + err)
+        if errors or marked_count(server, password, db, mark) >= count:
+            break
+        time.sleep(2)
+    return errors or freeze_and_purge(server, password, db, "%/* qsc[_]1086%")
+
+
+def marked_count(server, password, db, mark="qsc_1086"):
+    rows, _ = query(server, password, """
+SELECT
+    c = COUNT_BIG(*)
+FROM [{db}].sys.query_store_query AS qsq
+JOIN [{db}].sys.query_store_query_text AS qsqt
+  ON qsqt.query_text_id = qsq.query_text_id
+WHERE qsqt.query_sql_text LIKE N'%{mark}%';""".format(db=db, mark=mark.replace("_", "[_]")))
+    return int(rows[0][0]) if rows else -1
+
+
+def call(server, password, db, extra="", before="", after="", proc=PROC,
+         home="master"):
+    """The procedure inside a batch that sets something up around it."""
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; %s EXECUTE %s @database_name = N'%s', %s; %s"
+                       % (before, proc, db, extra, after), home)
+    return out, out + "\n" + err
+
+
+def one_error(text, needle):
+    return raised(text, needle) and len(find_sql_errors(text)) == 1
+
+
+def finished_all(out, count):
+    m = FINISHED.search(out)
+    return bool(m) and m.groups() == (str(count), str(count), "0", "0", "0")
+
+
+def settings_tests(server, password, R):
+    G = "Caller settings (#1086)"
+    errors = create_db(server, password, S_DB) or seed(server, password, S_DB, 8)
+    R.check(G, "fixture: 8 queries", not errors and marked_count(server, password, S_DB) == 8,
+            str(errors[:1]))
+
+    out, text = call(server, password, S_DB, S_MARK, before="SET ROWCOUNT 3;",
+                     after="SELECT kept = ao.name FROM sys.all_objects AS ao;")
+    R.check(G, "SET ROWCOUNT 3 does not cut the removal list",
+            finished_all(out, 8) and marked_count(server, password, S_DB) == 0,
+            "left %d" % marked_count(server, password, S_DB))
+    sets = result_sets(out)
+    R.check(G, "the caller's ROWCOUNT is still 3 afterwards",
+            bool(sets) and len(sets[-1][1]) == 3, str(sets[-1:])[:200])
+
+    seed(server, password, S_DB, 4)
+    out, text = call(server, password, S_DB,
+                     "@cleanup_targets = 'none', @dedupe_by = 'none', @compact_tables = 1",
+                     before="SET NUMERIC_ROUNDABORT ON;")
+    R.check(G, "NUMERIC_ROUNDABORT ON does not stop compaction",
+            not find_sql_errors(text) and "Compacting finished" in out
+            and "failed" not in out, str(find_sql_errors(text)[:1]))
+
+    out, text = call(server, password, S_DB, S_MARK,
+                     before="SET IMPLICIT_TRANSACTIONS ON;",
+                     after="SELECT open_transactions = @@TRANCOUNT, "
+                           "implicit = @@OPTIONS & 2;")
+    sets = result_sets(out)
+    R.check(G, "IMPLICIT_TRANSACTIONS ON: no transaction left open, setting restored",
+            bool(sets) and sets[-1][1] == [["0", "2"]] and finished_all(out, 4),
+            str(sets[-1:])[:200])
+
+    seed(server, password, S_DB, 4)
+    out, text = call(server, password, S_DB, S_MARK + ", @compact_tables = 1",
+                     before="BEGIN TRANSACTION;", after="ROLLBACK;")
+    R.check(G, "compaction in a transaction is one error and removes nothing",
+            one_error(text, "cannot run in a transaction") and "Finished:" not in out,
+            str(find_sql_errors(text)[:2]))
+    out, text = call(server, password, S_DB, S_MARK,
+                     before="BEGIN TRANSACTION;", after="ROLLBACK;")
+    R.check(G, "a removal in a transaction warns that a rollback undoes it",
+            not find_sql_errors(text) and finished_all(out, 4)
+            and out.count("A rollback brings the removed queries back") == 1
+            and marked_count(server, password, S_DB) == 4,
+            "left %d" % marked_count(server, password, S_DB))
+
+    off = ("SET ANSI_WARNINGS OFF; SET ARITHABORT OFF; SET CONCAT_NULL_YIELDS_NULL OFF; "
+           "SET ANSI_NULLS OFF; SET ANSI_PADDING OFF; SET QUOTED_IDENTIFIER OFF;")
+    _, report = call(server, password, S_DB, S_MARK + ", @report_only = 1", before=off)
+    out, text = call(server, password, S_DB, S_MARK + ", @compact_tables = 1", before=off)
+    R.check(G, "ANSI options and ARITHABORT off: report, removal and compaction work",
+            not find_sql_errors(report + text) and finished_all(out, 4)
+            and "Compacting finished" in out and "failed)" in out,
+            str(find_sql_errors(report + text)[:1]))
+
+
+def on_purpose_tests(server, password, R, proc_text, tools_ok):
+    G = "Not writable (#1086)"
+    errors = seed(server, password, S_DB, 3)
+    query_store_on(server, password, S_DB, state="READ_ONLY",
+                   options="OPERATION_MODE = READ_ONLY")
+    out, text = call(server, password, S_DB, S_MARK)
+    R.check(G, "OPERATION_MODE = READ_ONLY: refused as set on purpose",
+            not errors and one_error(text, "set to READ_ONLY on purpose")
+            and "READ_WRITE first" in text and marked_count(server, password, S_DB) == 3,
+            str(find_sql_errors(text)[:2]))
+
+    errors = create_db(server, password, S_RO_DB) or seed(server, password, S_RO_DB, 3)
+    out, err = _sqlcmd(server, password,
+                       "ALTER DATABASE [%s] SET READ_ONLY WITH ROLLBACK IMMEDIATE;" % S_RO_DB)
+    errors = errors or find_sql_errors(out + "\n" + err)
+    R.check(G, "fixture: read-only database with 3 queries", not errors, str(errors[:1]))
+    for name, extra in (("a removal", S_MARK),
+                        ("a compaction", "@cleanup_targets = 'none', "
+                         "@dedupe_by = 'none', @compact_tables = 1")):
+        out, text = call(server, password, S_RO_DB, extra)
+        R.check(G, "read-only database: %s is one error that says why" % name,
+                one_error(text, "is read-only") and "Compacting" not in out
+                and marked_count(server, password, S_RO_DB) == 3,
+                str(find_sql_errors(text)[:2] or out[:200]))
+    out, text = call(server, password, S_RO_DB, S_MARK + ", @report_only = 1")
+    R.check(G, "read-only database: a report runs and says a removal would be refused",
+            not find_sql_errors(text) and found_to_remove(out) == 3
+            and "a removal would be refused" in out, str(find_sql_errors(text)[:1]))
+
+    if not tools_ok:
+        return
+    copy = generated_copy(proc_text, SECONDARY_PROC, "    IF @actual_state IS NULL\n",
+                          "    SELECT @actual_state = 1, @readonly_reason = 8;\n\n"
+                          "    IF @actual_state IS NULL\n")
+    if copy is None or not install(server, password, TOOLS_140, copy, R,
+                                   "secondary (reason 8) copy into %s" % TOOLS_140):
+        R.check(G, "generate the secondary copy", False, "not installed")
+        return
+    out, text = call(server, password, S_DB, S_MARK + ", @compact_tables = 1",
+                     proc=SECONDARY_PROC, home=TOOLS_140)
+    R.check(G, "readonly_reason 8: one error that says to use the primary",
+            one_error(text, "on the primary") and "Compacting" not in out,
+            str(find_sql_errors(text)[:2]))
+
+
+def full_store_tests(server, password, R):
+    """Query Store that reached MAX_STORAGE_SIZE_MB: READ_ONLY on its own."""
+    G = "Full Query Store (#1086)"
+    errors = create_db(server, password, S_FULL_DB)
+    ok, state, more = query_store_on(
+        server, password, S_FULL_DB,
+        options="OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL, "
+                "MAX_STORAGE_SIZE_MB = 1, SIZE_BASED_CLEANUP_MODE = OFF")
+    errors = errors or more
+    state_sql = ("SELECT dqso.actual_state, dqso.desired_state, dqso.readonly_reason "
+                 "FROM [%s].sys.database_query_store_options AS dqso OPTION(RECOMPILE);" % S_FULL_DB)
+    rows = []
+    for round_number in range(4):
+        batch = ["SET NOCOUNT ON;"]
+        for i in range(round_number * 300 + 1, round_number * 300 + 301):
+            pad = " ".join(str((i * 7919 + j * 104729) % 1000003) for j in range(500))
+            batch.append("SELECT /* qsc_1086 %s %s */ c = COUNT_BIG(*) FROM sys.objects AS o "
+                         "JOIN sys.columns AS c ON c.object_id = o.object_id "
+                         "WHERE o.object_id = %d;" % ("part_a" if i % 2 else "part_b", pad, i))
+        batch.append("EXECUTE sys.sp_query_store_flush_db;")
+        _run_batch = "\n".join(batch)
+        fd, path = tempfile.mkstemp(suffix=".sql", prefix="qsc_full_")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(_run_batch)
+        try:
+            _sqlcmd_file(server, password, path, S_FULL_DB)
+        finally:
+            os.remove(path)
+        for _ in range(20):
+            rows, _ = query(server, password, state_sql)
+            if rows and rows[0][0] == "1":
+                break
+            time.sleep(1)
+        if rows and rows[0][0] == "1":
+            break
+    ok = not errors and rows == [["1", "2", "65536"]]
+    R.check(G, "fixture: full Query Store is READ_ONLY with reason 65536", ok,
+            "%s %s" % (rows, errors[:1]))
+    if not ok:
+        return
+    part = ("@cleanup_targets = 'custom', @custom_query_filter = N'%%part[_]%s%%', "
+            "@dedupe_by = 'none'")
+    before_a = marked_count(server, password, S_FULL_DB, "part_a")
+    out, text = call(server, password, S_FULL_DB, part % "a" + ", @report_only = 1")
+    R.check(G, "a report does not say a removal would be refused",
+            not find_sql_errors(text) and found_to_remove(out) == before_a
+            and "would be refused" not in out, str(find_sql_errors(text)[:1]))
+    out, text = call(server, password, S_FULL_DB, part % "a" + ", @compact_tables = 1")
+    R.check(G, "removal runs, then compacts",
+            before_a > 0 and not find_sql_errors(text) and finished_all(out, before_a)
+            and marked_count(server, password, S_FULL_DB, "part_a") == 0
+            and "Compacting finished" in out,
+            str(find_sql_errors(text)[:1] or out[:200]))
+    R.check(G, "one message says Query Store is READ_ONLY and why",
+            out.count("Query Store is READ_ONLY for database") == 1
+            and "MAX_STORAGE_SIZE_MB" in out, out[:200])
+
+
+def rights_tests(server, password, R, proc_text, tools_ok):
+    G = "Compaction rights (#1086)"
+    drop = ("IF SUSER_ID(N'{0}') IS NOT NULL DROP LOGIN [{0}];").format(S_LOGIN)
+    drop_user = "IF USER_ID(N'{0}') IS NOT NULL DROP USER [{0}];".format(S_LOGIN)
+    try:
+        seed(server, password, S_DB, 3)
+        out, err = _sqlcmd(server, password, """
+SET NOCOUNT ON; {drop_user} {drop}
+CREATE LOGIN [{login}] WITH PASSWORD = N'Qsc!viewer-7f3a9c21d4', CHECK_POLICY = OFF;
+CREATE USER [{login}] FOR LOGIN [{login}];
+GRANT EXECUTE ON {proc} TO [{login}];
+USE [{db}];
+CREATE USER [{login}] FOR LOGIN [{login}];
+GRANT VIEW DATABASE STATE TO [{login}];
+""".format(drop=drop, drop_user=drop_user, login=S_LOGIN, proc=PROC, db=S_DB))
+        errors = find_sql_errors(out + "\n" + err)
+        R.check(G, "login created", not errors, str(errors[:1]))
+        as_login = "EXECUTE AS LOGIN = N'%s';" % S_LOGIN
+
+        out, text = call(server, password, S_DB,
+                         S_MARK + ", @report_only = 1, @compact_tables = 1",
+                         before=as_login, after="REVERT;")
+        R.check(G, "a login that cannot see the internal tables is told so",
+                not find_sql_errors(text) and "cannot see the internal tables" in out,
+                str(find_sql_errors(text)[:1] or out[-300:]))
+
+        _sqlcmd(server, password, "GRANT ALTER TO [%s];" % S_LOGIN, S_DB)
+        out, text = call(server, password, S_DB, S_MARK + ", @compact_tables = 1",
+                         before=as_login, after="REVERT;")
+        R.check(G, "ALTER alone: one error before any removal",
+                one_error(text, "db_owner or db_ddladmin")
+                and marked_count(server, password, S_DB) == 3,
+                str(find_sql_errors(text)[:2]))
+
+        _sqlcmd(server, password,
+                "ALTER ROLE db_ddladmin ADD MEMBER [%s];" % S_LOGIN, S_DB)
+        out, text = call(server, password, S_DB, S_MARK + ", @compact_tables = 1",
+                         before=as_login, after="REVERT;")
+        R.check(G, "ALTER and db_ddladmin: removes and compacts every index",
+                not find_sql_errors(text) and finished_all(out, 3)
+                and "Compacting finished" in out and "failed to compact" not in out
+                and "DBCC permission" not in out,
+                str(find_sql_errors(text)[:1] or out[-300:]))
+    finally:
+        _sqlcmd(server, password, "USE [%s]; %s" % (S_DB, drop_user))
+        _sqlcmd(server, password, drop_user + " " + drop)
+
+    if not tools_ok:
+        return
+    name = "dbo.sp_QueryStoreCleanup_nodefrag"
+    copy = generated_copy(proc_text, name, "N'DBCC INDEXDEFRAG (' +",
+                          "N'RAISERROR(''qsc forced failure'', 16, 1); DBCC INDEXDEFRAG (' +")
+    if copy is None or not install(server, password, TOOLS_140, copy, R,
+                                   "failing-compaction copy into %s" % TOOLS_140):
+        R.check(G, "generate the failing-compaction copy", False, "not installed")
+        return
+    out, text = call(server, password, S_DB,
+                     "@cleanup_targets = 'none', @dedupe_by = 'none', @compact_tables = 1",
+                     proc=name, home=TOOLS_140)
+    m = re.search(r"Compacting finished: .* (\d+) of (\d+) indexes failed to compact", out)
+    R.check(G, "the last line says how many indexes failed",
+            bool(m) and m.group(1) == m.group(2) and int(m.group(1)) > 0, out[-200:])
+
+
+def line_tests(server, password, R, proc_text):
+    """The database that is named, the unused filter, and capitals."""
+    G = "Messages (#1086)"
+    seed(server, password, S_DB, 2)
+    out, _ = call(server, password, S_DB, S_MARK + ", @report_only = 1")
+    R.check(G, "a report names its database", "Reporting on database %s." % S_DB in out)
+    R.check(G, "a filter that is used is not called unused", "is not used" not in out)
+    out, _ = call(server, password, S_DB, S_MARK)
+    R.check(G, "a removal names its database", "Cleaning database %s." % S_DB in out)
+    R.check(G, "no variants removed: no sp_recompile line", "sp_recompile" not in out)
+    for target in ("none", "system", "maintenance"):
+        out, text = call(server, password, S_DB,
+                         "@cleanup_targets = '%s', @custom_query_filter = N'%%x%%', "
+                         "@report_only = 1" % target)
+        R.check(G, "@cleanup_targets = %s says the custom filter is not used" % target,
+                not find_sql_errors(text) and "@custom_query_filter is not used" in out,
+                str(find_sql_errors(text)[:1]))
+
+    errors = create_db(server, password, S_TR_DB, collate="Turkish_CI_AS")
+    ok = not errors and install(server, password, S_TR_DB, proc_text, R,
+                                "into %s" % S_TR_DB)
+    if not ok:
+        R.check(G, "fixture: procedure in a Turkish database", False, str(errors[:1]))
+        return
+    out, text = call(server, password, S_DB,
+                     "@cleanup_targets = 'MAINT', @dedupe_by = 'NONE', "
+                     "@sort_direction = 'DESC', @report_only = 1", home=S_TR_DB)
+    R.check(G, "capitals work when the procedure is in a Turkish database",
+            not find_sql_errors(text), str(find_sql_errors(text)[:1]))
+
+
+def module_report_tests(server, password, R):
+    G = "Report modules (#1086)"
+    two = ("SELECT /* qsc_1086_two */ m.val, c = COUNT_BIG(*) FROM dbo.qsc_m AS m "
+           "JOIN sys.objects AS o ON o.object_id = m.val GROUP BY m.val")
+    one = ("SELECT /* qsc_1086_one */ s = SUM(m.val) FROM dbo.qsc_m AS m "
+           "JOIN sys.columns AS c ON c.object_id = m.val")
+    errors = create_db(server, password, S_DB)
+    for sql in ("CREATE TABLE dbo.qsc_m (val integer NOT NULL);",
+                "CREATE PROCEDURE dbo.qsc_p1 AS " + two + ";",
+                "CREATE PROCEDURE dbo.qsc_p2 AS " + two + ";",
+                "CREATE PROCEDURE dbo.qsc_p3 AS " + one + ";"):
+        out, err = _sqlcmd(server, password, sql, S_DB)
+        errors = errors or find_sql_errors(out + "\n" + err)
+    ok, state, more = query_store_on(server, password, S_DB)
+    errors = errors or more
+    for _ in range(5):
+        out, err = _sqlcmd(server, password,
+                           "ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE; "
+                           "EXECUTE dbo.qsc_p1; EXECUTE dbo.qsc_p2; EXECUTE dbo.qsc_p3; "
+                           "EXECUTE sys.sp_executesql N'%s'; EXECUTE sys.sp_executesql N'%s'; "
+                           "EXECUTE sys.sp_query_store_flush_db;" % (two, one), S_DB)
+        errors = errors or find_sql_errors(out + "\n" + err)
+        if errors or marked_count(server, password, S_DB) >= 5:
+            break
+        time.sleep(2)
+    errors = errors or freeze_and_purge(server, password, S_DB, "%/* qsc[_]1086%")
+    out, text = call(server, password, S_DB, S_MARK + ", @report_only = 1")
+    groups = {}
+    for header, rows in result_sets(out):
+        if header[0] == "query_hash":
+            for row in rows:
+                r = dict(zip(header, row))
+                key = "two" if "qsc_1086_two" in r["sample_query_sql_text"] else "one"
+                groups[key] = (r.get("queries"), r.get("object_name"), r.get("modules"),
+                               r.get("queries_in_modules"))
+    R.check(G, "two modules and ad hoc: no object_name, modules 2, 2 of 3 in modules",
+            not errors and groups.get("two") == ("3", "NULL", "2", "2"),
+            "%s %s" % (groups, errors[:1]))
+    R.check(G, "one module and ad hoc: its name, modules 1, 1 of 2 in modules",
+            groups.get("one") == ("2", "dbo.qsc_p3", "1", "1"), str(groups))
+
+
+def variant_report_tests(server, password, R, major):
+    G = "PSP in a procedure (#1086)"
+    if major < 16:
+        R.skip(G, "variant object_id and recapture line", "needs SQL Server 2022 or later")
+        return
+    errors = create_db(server, password, S_PSP_DB, compat=160)
+    for sql in (PSP_TABLE_SQL,
+                "CREATE PROCEDURE dbo.qsc_1086_psp @v integer AS "
+                "SELECT /* qsc_1086 */ m = MAX(r.pad) FROM dbo.qsc_psp_rows AS r "
+                "WHERE r.val = @v;"):
+        if not errors:
+            out, err = _sqlcmd(server, password, sql, S_PSP_DB, timeout=600)
+            errors = find_sql_errors(out + "\n" + err)
+    ok, state, more = query_store_on(server, password, S_PSP_DB)
+    errors = errors or more
+    variants = []
+    for _ in range(3):
+        out, err = _sqlcmd(server, password,
+                           "ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE; "
+                           + "EXECUTE dbo.qsc_1086_psp 1; EXECUTE dbo.qsc_1086_psp 1500000; " * 2
+                           + "EXECUTE sys.sp_query_store_flush_db;", S_PSP_DB)
+        errors = errors or find_sql_errors(out + "\n" + err)
+        variants, _ = query(server, password, "SELECT qsqv.query_variant_query_id "
+                            "FROM [%s].sys.query_store_query_variant AS qsqv;" % S_PSP_DB)
+        if errors or variants:
+            break
+        time.sleep(2)
+    errors = errors or freeze_and_purge(server, password, S_PSP_DB, "%/* qsc[_]1086 */%")
+    R.check(G, "fixture: a PSP parent with variants", not errors and bool(variants),
+            str(errors[:1]))
+    if errors or not variants:
+        return
+    out, text = call(server, password, S_PSP_DB, S_MARK + ", @report_only = 1")
+    s = summary(out)
+    R.check(G, "variants count as queries in modules",
+            bool(s) and s.get("queries_in_modules") == s.get("queries_to_remove"), str(s))
+    names = [dict(zip(h, r)).get("object_name")
+             for h, rows in result_sets(out) if h[0] == "query_hash" for r in rows]
+    R.check(G, "the report names the procedure of the variants",
+            names == ["dbo.qsc_1086_psp"], str(names))
+    out, text = call(server, password, S_PSP_DB, S_MARK)
+    R.check(G, "after Finished, one line says that variants need sp_recompile",
+            not find_sql_errors(text) and out.count("sp_recompile") == 1
+            and out.find("sp_recompile") > out.find("Finished:") >= 0,
+            str(find_sql_errors(text)[:1] or out[-300:]))
+
+
+def state_rights_tests(server, password, R, proc_text, tools_ok, major):
+    settings_tests(server, password, R)
+    on_purpose_tests(server, password, R, proc_text, tools_ok)
+    full_store_tests(server, password, R)
+    rights_tests(server, password, R, proc_text, tools_ok)
+    line_tests(server, password, R, proc_text)
+    module_report_tests(server, password, R)
+    variant_report_tests(server, password, R, major)
+
+
+# ---------------------------------------------------------------------------
+# Wrong removals (#1085), in databases of their own
+# ---------------------------------------------------------------------------
+
+WRONG_DB = "qsc_wrong"            # what goes on the list
+CHECK_DB = "qsc_wrong_check"      # the checks just before each removal
+FAMILY_DB = "qsc_wrong_family"    # PSP families, 2022+
+ALL_DBS += [WRONG_DB, CHECK_DB, FAMILY_DB]
+
+REMOVE_CALL = ("    EXECUTE ' + @database_name_quoted + N'.sys.sp_query_store_remove_query\n"
+               "        @query_id = @query_id;\n")
+CUTOFF_DAYS = "DATEADD(DAY, -@min_age_days, GETUTCDATE())"
+CUTOFF_SECONDS = "DATEADD(SECOND, -@min_age_days, GETUTCDATE())"
+LOOP_START = "    OPEN @c;\n"
+START_TIMES = "    /*\n    What the checks before each removal need:"
+
+WRONG_TABLES_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.StatisticsDaily (id integer NOT NULL PRIMARY KEY, val integer NOT NULL);
+INSERT dbo.StatisticsDaily (id, val) VALUES (1, 1), (2, 2);
+CREATE TABLE dbo.qsc_two (id integer NOT NULL PRIMARY KEY CLUSTERED, val integer NOT NULL, pad char(100) NOT NULL);
+INSERT dbo.qsc_two WITH (TABLOCK) (id, val, pad)
+SELECT x.n, x.n, 'x'
+FROM
+(
+    SELECT TOP (10000)
+        n = CONVERT(integer, ROW_NUMBER() OVER (ORDER BY 1/0))
+    FROM sys.all_columns AS ac1
+    CROSS JOIN sys.all_columns AS ac2
+) AS x;
+CREATE TABLE dbo.qsc_reset (id integer NOT NULL PRIMARY KEY, val integer NOT NULL);
+CREATE TABLE dbo.qsc_sec (id integer NOT NULL PRIMARY KEY, val integer NOT NULL);
+"""
+
+# (marker, statement). UPDATE StatisticsDaily is a data change, not maintenance.
+# The other maintenance statements put two spaces, a line break or a tab
+# between the words, or a bracket right after STATISTICS.
+MAINTENANCE = [
+    ("data", "UPDATE StatisticsDaily /* qsc1085_data */ SET val = val + id;"),
+    ("us_plain", "UPDATE STATISTICS dbo.StatisticsDaily /* qsc1085_us_plain */ WITH FULLSCAN;"),
+    ("us_two", "UPDATE  STATISTICS dbo.StatisticsDaily /* qsc1085_us_two */ WITH FULLSCAN;"),
+    ("us_break", "UPDATE\nSTATISTICS dbo.StatisticsDaily /* qsc1085_us_break */ WITH FULLSCAN;"),
+    ("us_bracket", "UPDATE\tSTATISTICS[dbo].[StatisticsDaily] /* qsc1085_us_bracket */ WITH FULLSCAN;"),
+    ("us_comment", "UPDATE STATISTICS/* qsc1085_us_comment */ dbo.StatisticsDaily WITH FULLSCAN;"),
+    ("ci", "CREATE  INDEX qsc_ix ON /* qsc1085_ci */ dbo.StatisticsDaily (val);"),
+    ("ai", "ALTER\n    INDEX qsc_ix ON /* qsc1085_ai */ dbo.StatisticsDaily REBUILD;"),
+    ("at", "ALTER   TABLE /* qsc1085_at */ dbo.StatisticsDaily REBUILD;"),
+    ("cs", "CREATE \t STATISTICS qsc_st ON /* qsc1085_cs */ dbo.StatisticsDaily (val);"),
+]
+
+TWO_SQL = ("SELECT /* qsc1085_two_%s */ c = COUNT_BIG(*) FROM dbo.qsc_two AS t "
+           "JOIN dbo.qsc_two AS u ON u.id = t.id WHERE t.val = %d;")
+
+
+def as_batch(statement):
+    """The statement as its own sp_executesql text, so Query Store keeps it
+    as written."""
+    return "EXECUTE sys.sp_executesql N'%s';" % _esc(statement)
+
+
+def build_marked(server, password, R, db, setup, statements, expected,
+                 after=(), compat=None):
+    """A database whose Query Store holds only queries with a qsc1085_ marker.
+    It waits for a probe to be captured first, since Query Store can report
+    READ_WRITE a moment before it captures, and then runs the statements once
+    (some are DDL that would not run twice)."""
+    errors = create_db(server, password, db, compat=compat)
+    for batch in setup:
+        if not errors:
+            out, err = _sqlcmd(server, password, batch, db, timeout=600)
+            errors = find_sql_errors(out + "\n" + err)
+    if not errors:
+        ok, state, errors = query_store_on(server, password, db)
+        errors = errors or ([] if ok else ["state " + state])
+    if not errors:
+        for _ in range(10):
+            run_sql(server, password, db,
+                    "ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE; "
+                    "EXECUTE sys.sp_executesql N'SELECT /* qsc_probe */ c = COUNT_BIG(*) "
+                    "FROM sys.types AS t;';")
+            rows, _ = query(server, password,
+                            "SELECT n = COUNT_BIG(*) FROM sys.query_store_query_text AS t "
+                            "WHERE t.query_sql_text LIKE N'%qsc[_]probe */%' "
+                            "AND t.query_sql_text NOT LIKE N'%query[_]store%';", db)
+            if rows and rows[0][0] != "0":
+                break
+            time.sleep(1)
+        errors = []
+        for batch in ["\n".join(["SET NOCOUNT ON;"] + list(statements))] + list(after):
+            if not errors:
+                out, err = _sqlcmd(server, password, batch, db)
+                errors = find_sql_errors(out + "\n" + err)
+    if not errors:
+        out, err = _sqlcmd(server, password, "EXECUTE sys.sp_query_store_flush_db;", db)
+        errors = (find_sql_errors(out + "\n" + err)
+                  or freeze_and_purge(server, password, db, "%qsc1085[_]%"))
+    found = marked(server, password, db) if not errors else {}
+    ok = not errors and len(found) == expected
+    R.check("Fixture", "%s built with %d marked queries" % (db, expected), ok,
+            "got %s %s" % (sorted(found), errors[:1]))
+    return ok
+
+
+def marked(server, password, db):
+    """{marker: query_id} for the queries with a qsc1085_ marker."""
+    rows, _ = query(server, password, """
+SELECT
+    qsq.query_id,
+    query_sql_text = REPLACE(REPLACE(REPLACE(qsqt.query_sql_text, CHAR(9), N' '), CHAR(10), N' '), CHAR(13), N' ')
+FROM [{db}].sys.query_store_query AS qsq
+JOIN [{db}].sys.query_store_query_text AS qsqt
+  ON qsqt.query_text_id = qsq.query_text_id;""".format(db=db))
+    found = {}
+    for row in rows:
+        m = re.search(r"qsc1085_([a-z_]+)", "\t".join(row[1:]))
+        if m and row[0].isdigit():
+            found[m.group(1)] = int(row[0])
+    return found
+
+
+def listed(server, password, db, extra, proc=PROC, home="master"):
+    """(query_ids on the removal list, errors) from a report."""
+    out, all_text = run_qsc(server, password, db,
+                            extra + ", @report_only = 1, @debug = 1",
+                            proc=proc, home=home)
+    return debug_list(out), find_sql_errors(all_text)
+
+
+def custom(pattern, dedupe=None):
+    text = ", @cleanup_targets = 'custom', @custom_query_filter = N'%s'" % _esc(pattern)
+    return text + (", @dedupe_by = '%s'" % dedupe if dedupe else "")
+
+
+def run_sql(server, password, db, sql):
+    out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, db)
+    return find_sql_errors(out + "\n" + err)
+
+
+def force_first_plan(server, password, db, query_id, more=""):
+    return run_sql(server, password, db,
+                   "DECLARE @plan_id bigint = (SELECT MIN(qsp.plan_id) FROM sys.query_store_plan AS qsp "
+                   "WHERE qsp.query_id = %d); EXECUTE sys.sp_query_store_force_plan "
+                   "@query_id = %d, @plan_id = @plan_id%s;" % (query_id, query_id, more))
+
+
+def wrong_list_tests(server, password, R, major):
+    """What goes on the removal list. All reports, so nothing is removed."""
+    statements = [as_batch(s) for _, s in MAINTENANCE]
+    # An accented letter, a plain one and a digit after the same words.
+    for marker, char in (("rng_accent", "NCHAR(233)"), ("rng_letter", "N'b'"),
+                         ("rng_digit", "N'1'")):
+        statements.append(
+            "DECLARE @%s nvarchar(300) = N'SELECT /* qsc1085_%s qsc_r ' + %s + "
+            "N' */ c = COUNT_BIG(*) FROM sys.objects AS o;'; "
+            "EXECUTE sys.sp_executesql @%s;" % (marker, marker, char, marker))
+    statements += [as_batch(TWO_SQL % ("a", 5)), as_batch(TWO_SQL % ("b", 6))]
+    for table in ("reset", "sec"):
+        for name, value in (("a", 5), ("b", 6)):
+            statements.append(as_batch(
+                "SELECT /* qsc1085_%s_%s */ m = MAX(t.val) FROM dbo.qsc_%s AS t "
+                "JOIN dbo.qsc_%s AS u ON u.id = t.id WHERE t.id < %d;"
+                % (table, name, table, table, value)))
+    # A new index gives two_a a second plan.
+    after = ["CREATE INDEX ix_val ON dbo.qsc_two (val);", as_batch(TWO_SQL % ("a", 5))]
+    if not build_marked(server, password, R, WRONG_DB, [WRONG_TABLES_SQL], statements,
+                        len(MAINTENANCE) + 9, after=after):
+        return
+    ids = marked(server, password, WRONG_DB)
+
+    G = "Age limit overflow (#1085)"
+    both = {ids["reset_a"], ids["reset_b"]}
+    extra = custom("%qsc1085[_]reset%", "none")
+    found, errors = listed(server, password, WRONG_DB, extra)
+    R.check(G, "without @min_age_days both queries are listed",
+            found == both and not errors, "listed %s %s" % (found, errors[:1]))
+    for days in (100000, 110000, 2147483647):
+        found, errors = listed(server, password, WRONG_DB,
+                               extra + ", @min_age_days = %d" % days)
+        R.check(G, "@min_age_days = %d lists no new query and raises no error" % days,
+                not found and not errors, "listed %s %s" % (found, errors[:1]))
+
+    G = "Maintenance text (#1085)"
+    found, errors = listed(server, password, WRONG_DB,
+                           ", @cleanup_targets = 'maintenance', @dedupe_by = 'none'")
+    R.check(G, "UPDATE StatisticsDaily is not maintenance",
+            ids["data"] not in found and not errors, "listed %s %s" % (found, errors[:1]))
+    missed = [m for m, _ in MAINTENANCE if m != "data" and ids[m] not in found]
+    R.check(G, "two spaces, tabs, line breaks and a bracket still match",
+            not missed and len(found - {ids["data"]}) == len(MAINTENANCE) - 1,
+            "missed %s, listed %s" % (missed, found))
+
+    G = "Custom filter is LIKE (#1085)"
+    for pattern in ("%qsc[_]r [a-z] %", "%qsc[_]r [^a-z] %"):
+        rows, errors = query(server, password, """
+SELECT qsq.query_id
+FROM [{db}].sys.query_store_query AS qsq
+JOIN [{db}].sys.query_store_query_text AS qsqt
+  ON qsqt.query_text_id = qsq.query_text_id
+WHERE qsqt.query_sql_text LIKE N'{like}';""".format(db=WRONG_DB, like=pattern))
+        like = {int(r[0]) for r in rows if r and r[0].isdigit()}
+        found, more = listed(server, password, WRONG_DB, custom(pattern, "none"))
+        R.check(G, "'%s' lists what LIKE shows" % pattern,
+                bool(like) and found == like and not errors and not more,
+                "LIKE %s, listed %s %s" % (sorted(like), sorted(found), (errors + more)[:1]))
+
+    G = "Protected queries and dedupe counts (#1085)"
+    errors = force_first_plan(server, password, WRONG_DB, ids["two_a"])
+    rows, _ = query(server, password, """
+SELECT
+    plans = COUNT_BIG(*),
+    forced = SUM(CONVERT(integer, qsp.is_forced_plan))
+FROM [{db}].sys.query_store_plan AS qsp
+WHERE qsp.query_id = {q};""".format(db=WRONG_DB, q=ids["two_a"]))
+    ready = not errors and rows == [["2", "1"]]
+    R.check(G, "fixture: a query with two plans, one forced", ready,
+            "%s %s" % (rows, errors[:1]))
+    if ready:
+        found, errors = listed(server, password, WRONG_DB, custom("%qsc1085[_]two[_]%"))
+        R.check(G, "a forced query is not a copy, whatever other plans it has",
+                not found and not errors, "listed %s %s" % (found, errors[:1]))
+
+    errors = run_sql(server, password, WRONG_DB,
+                     "DECLARE @p bigint, @c CURSOR; SET @c = CURSOR LOCAL FAST_FORWARD FOR "
+                     "SELECT qsp.plan_id FROM sys.query_store_plan AS qsp WHERE qsp.query_id IN (%d, %d); "
+                     "OPEN @c; FETCH NEXT FROM @c INTO @p; WHILE @@FETCH_STATUS = 0 BEGIN "
+                     "EXECUTE sys.sp_query_store_reset_exec_stats @plan_id = @p; "
+                     "FETCH NEXT FROM @c INTO @p; END;" % (ids["reset_a"], ids["reset_b"]))
+    found, more = listed(server, password, WRONG_DB, custom("%qsc1085[_]reset[_]%"))
+    R.check(G, "a query with no runtime stats still counts as a copy",
+            found == both and not errors and not more,
+            "listed %s %s" % (found, (errors + more)[:1]))
+
+    if major < 17:
+        R.skip(G, "plan forced for a secondary replica group", "needs SQL Server 2025")
+        return
+    errors = force_first_plan(server, password, WRONG_DB, ids["sec_a"],
+                              ", @replica_group_id = 2")
+    R.check(G, "fixture: a plan forced for a secondary replica group", not errors,
+            errors[:1])
+    found, more = listed(server, password, WRONG_DB, custom("%qsc1085[_]sec[_]%", "none"))
+    R.check(G, "a plan forced for a secondary replica group is not listed",
+            found == {ids["sec_b"]} and not more, "listed %s %s" % (found, more[:1]))
+    found, more = listed(server, password, WRONG_DB, custom("%qsc1085[_]sec[_]%"))
+    R.check(G, "nor counted as a copy", not found and not more,
+            "listed %s %s" % (found, more[:1]))
+
+
+def run_copy(server, password, R, proc_text, name, replacements, db, extra):
+    """Install a copy of the procedure with pieces of text replaced, each of
+    which must be there exactly once, and run it. Returns stdout, both
+    streams and the Finished counts."""
+    text = proc_text.replace("\r\n", "\n")
+    for old, new in replacements:
+        if text.count(old) != 1:
+            R.check("Install", "generate %s" % name, False, "not found: %r" % old[:60])
+            return "", "", None
+        text = text.replace(old, new)
+    if not install(server, password, TOOLS_140, text.replace(PROC, name), R,
+                   "%s into %s" % (name, TOOLS_140)):
+        return "", "", None
+    out, all_text = run_qsc(server, password, db, extra, proc=name, home=TOOLS_140)
+    m = FINISHED.search(out)
+    return out, all_text, m.groups() if m else None
+
+
+def removal_check_tests(server, password, R, proc_text, major):
+    """What happens to a query between the list and its removal."""
+    G = "Checks before each removal (#1085)"
+    setup = [
+        "CREATE TABLE dbo.qsc_c (id integer NOT NULL PRIMARY KEY);",
+        "CREATE PROCEDURE dbo.qsc_again AS SELECT /* qsc1085_age_again */ c = COUNT_BIG(*) "
+        "FROM dbo.qsc_c AS t JOIN dbo.qsc_c AS u ON u.id = t.id;",
+        "CREATE TABLE dbo.qsc_p (id integer NOT NULL, val integer NOT NULL);",
+        "CREATE PROCEDURE dbo.qsc_replan AS SELECT /* qsc1085_age_replan */ c = COUNT_BIG(*) "
+        "FROM dbo.qsc_p AS p WHERE p.val = 5;",
+        "CREATE PROCEDURE dbo.qsc_new AS BEGIN SET NOCOUNT ON; DECLARE @n bigint; " +
+        " ".join("SELECT @n = COUNT_BIG(*) + %d FROM dbo.qsc_c AS t;" % i for i in range(40)) +
+        " END;",
+    ]
+    statements = ["EXECUTE dbo.qsc_again; EXECUTE dbo.qsc_replan;"]
+    for group in ("age_quiet", "force", "hint", "clear"):
+        for name in ("a", "b"):
+            statements.append(as_batch(
+                "SELECT /* qsc1085_%s_%s */ c = COUNT_BIG(*) FROM dbo.qsc_c AS t "
+                "JOIN dbo.qsc_c AS u ON u.id = t.id WHERE t.id > 0;" % (group, name)))
+    if not build_marked(server, password, R, CHECK_DB, setup, statements, 10):
+        return
+    db = "[%s]" % CHECK_DB
+
+    # A forced plan or a hint that arrives after every check: SQL Server
+    # refuses the removal, and that is a skip, not a failure.
+    cases = [("force",
+              "    DECLARE @late_plan_id bigint = (SELECT MIN(qsp.plan_id) FROM %s.sys.query_store_plan AS qsp "
+              "WHERE qsp.query_id = @query_id);\n"
+              "    EXECUTE %s.sys.sp_query_store_force_plan @query_id = @query_id, @plan_id = @late_plan_id;\n"
+              % (db, db), "forced plan (Msg 12425)")]
+    if major >= 16:
+        cases.append(("hint",
+                      "    EXECUTE %s.sys.sp_query_store_set_hints @query_id = @query_id, "
+                      "@query_hints = N''OPTION(MAXDOP 1)'';\n" % db, "hint (Msg 12456)"))
+    for group, inject, label in cases:
+        out, all_text, counts = run_copy(
+            server, password, R, proc_text, "dbo.sp_QueryStoreCleanup_%s" % group,
+            [(REMOVE_CALL, inject + REMOVE_CALL)], CHECK_DB,
+            custom("%%qsc1085[_]%s[_]%%" % group, "none"))
+        R.check(G, "a %s set as the removal starts counts as skipped" % label,
+                counts == ("0", "2", "2", "0", "0")
+                and "plan forced or hint set" in all_text,
+                "counts %s %s" % (counts, find_sql_errors(all_text)[:1]))
+
+    # The cutoff in seconds, so that a query can be old enough to be listed
+    # and then run again before its turn.
+    ids = marked(server, password, CHECK_DB)
+    time.sleep(8)
+    out, all_text, counts = run_copy(
+        server, password, R, proc_text, "dbo.sp_QueryStoreCleanup_again",
+        [(CUTOFF_DAYS, CUTOFF_SECONDS),
+         (LOOP_START, "    EXECUTE %s.dbo.qsc_again;\n"
+                      "    CREATE INDEX qsc_ix_p ON %s.dbo.qsc_p (val);\n"
+                      "    EXECUTE %s.dbo.qsc_replan;\n\n" % (db, db, db) + LOOP_START)],
+        CHECK_DB, custom("%qsc1085[_]age[_]%", "none") + ", @min_age_days = 5")
+    left = set(marked(server, password, CHECK_DB))
+    R.check(G, "a query that ran again after the list was built, with the same plan or a new one, is skipped",
+            counts == ("2", "4", "2", "0", "0") and {"age_again", "age_replan"} <= left
+            and not left & {"age_quiet_a", "age_quiet_b"}
+            and "ran again after the list was built" in all_text,
+            "counts %s, left %s %s" % (counts, sorted(left), find_sql_errors(all_text)[:1]))
+
+    # Query Store cleared under the list: the ids start again at 1.
+    on_list = {ids["clear_a"], ids["clear_b"]}
+    out, all_text, counts = run_copy(
+        server, password, R, proc_text, "dbo.sp_QueryStoreCleanup_clear",
+        [(LOOP_START,
+          "    ALTER DATABASE %s SET QUERY_STORE CLEAR;\n"
+          "    ALTER DATABASE %s SET QUERY_STORE (QUERY_CAPTURE_MODE = ALL);\n"
+          "    EXECUTE %s.dbo.qsc_new;\n"
+          "    EXECUTE %s.sys.sp_query_store_flush_db;\n\n" % (db, db, db, db) + LOOP_START)],
+        CHECK_DB, custom("%qsc1085[_]clear[_]%", "none"))
+    now = query_ids(server, password, CHECK_DB)
+    R.check(G, "fixture: new queries got the listed query_ids", on_list <= now,
+            "listed %s, now %d ids from %s" % (on_list, len(now), min(now or [0])))
+    R.check(G, "a new query with a listed query_id is not removed",
+            counts == ("0", "2", "2", "0", "0") and len(now) >= 40,
+            "counts %s, %d left %s" % (counts, len(now), find_sql_errors(all_text)[:1]))
+
+    # The same, but cleared before the start times of the list are read.
+    out, all_text, counts = run_copy(
+        server, password, R, proc_text, "dbo.sp_QueryStoreCleanup_early",
+        [(START_TIMES,
+          "    ALTER DATABASE %s SET QUERY_STORE CLEAR;\n"
+          "    ALTER DATABASE %s SET QUERY_STORE (QUERY_CAPTURE_MODE = ALL);\n"
+          "    EXECUTE %s.sys.sp_recompile N'dbo.qsc_new';\n"
+          "    EXECUTE %s.dbo.qsc_new;\n"
+          "    EXECUTE %s.sys.sp_query_store_flush_db;\n\n" % (db, db, db, db, db) + START_TIMES)],
+        CHECK_DB, custom("%COUNT_BIG(*) + % FROM dbo.qsc_c AS t%", "none"))
+    after = query_ids(server, password, CHECK_DB)
+    R.check(G, "nor when Query Store is cleared just after the list is built",
+            counts is not None and counts[0] == "0" and int(counts[1]) >= 40
+            and len(after & now) >= 40,
+            "counts %s, %d of the ids in use %s"
+            % (counts, len(after & now), find_sql_errors(all_text)[:1]))
+
+
+PSP_ONE_SQL = """
+SET NOCOUNT ON;
+DECLARE @sql nvarchar(200) = N'SELECT /* qsc_psp */ m = MAX(r.pad) FROM dbo.qsc_psp_rows AS r WHERE r.val = @v;';
+EXECUTE sys.sp_executesql @sql, N'@v integer', @v = 1500000;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+PSP_TWINS_SQL = """
+SET NOCOUNT ON;
+ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE;
+EXECUTE sys.sp_executesql N'SELECT /* qsc_twin_a */ m = MAX(r.pad) FROM dbo.qsc_psp_rows AS r WHERE r.val = @v;', N'@v integer', @v = 1;
+EXECUTE sys.sp_executesql N'SELECT /* qsc_twin_b */ m = MAX(r.pad) FROM dbo.qsc_psp_rows AS r WHERE r.val = @v;', N'@v integer', @v = 1500000;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+
+def family_tests(server, password, R, proc_text, major):
+    """A PSP parent and its variants are one query: protected, too new and
+    removed as a whole."""
+    G = "PSP families (#1085)"
+    if major < 16:
+        R.skip(G, "PSP parent and variants", "PSP optimization needs SQL Server 2022 or later")
+        return
+    errors = create_db(server, password, FAMILY_DB, compat=160)
+    if not errors:
+        out, err = _sqlcmd(server, password, PSP_TABLE_SQL, FAMILY_DB, timeout=600)
+        errors = find_sql_errors(out + "\n" + err)
+    if not errors:
+        ok, state, errors = query_store_on(server, password, FAMILY_DB)
+        errors = errors or ([] if ok else ["state " + state])
+    family_sql = """
+SELECT
+    qsqv.parent_query_id,
+    qsqv.query_variant_query_id,
+    qsqv.dispatcher_plan_id
+FROM [{db}].sys.query_store_query_variant AS qsqv;""".format(db=FAMILY_DB)
+    rows = []
+    if not errors:
+        for _ in range(3):
+            errors = run_sql(server, password, FAMILY_DB, PSP_WORKLOAD_SQL)
+            rows, _ = query(server, password, family_sql)
+            if errors or len(rows) >= 2:
+                break
+            time.sleep(2)
+        errors = errors or freeze_and_purge(server, password, FAMILY_DB, "%qsc[_]psp[_]rows%")
+    ok = not errors and len(rows) == 2 and len({r[0] for r in rows}) == 1
+    R.check(G, "fixture: one PSP parent with two variants", ok,
+            "%s %s" % (rows, errors[:1]))
+    if not ok:
+        return
+    parent, variant, dispatcher = int(rows[0][0]), int(rows[0][1]), int(rows[0][2])
+    family = {parent, int(rows[0][1]), int(rows[1][1])}
+    extra = custom("%qsc[_]psp[_]rows%", "none")
+    db = "[%s]" % FAMILY_DB
+
+    def listed_is(expected, name, proc=PROC, home="master", more=""):
+        found, errors = listed(server, password, FAMILY_DB, extra + more, proc=proc, home=home)
+        R.check(G, name, found == expected and not errors,
+                "listed %s, expected %s %s" % (sorted(found), sorted(expected), errors[:1]))
+
+    listed_is(family, "the whole family is listed")
+
+    hint = ("EXECUTE %s.sys.sp_query_store_set_hints @query_id = %d, "
+            "@query_hints = N'OPTION(MAXDOP 1)';" % (db, parent))
+    clear_hint = "EXECUTE sys.sp_query_store_clear_hints @query_id = %d;" % parent
+    force = ("EXECUTE %s.sys.sp_query_store_force_plan @query_id = %d, @plan_id = %d;"
+             % (db, parent, dispatcher))
+    unforce = ("EXECUTE sys.sp_query_store_unforce_plan @query_id = %d, @plan_id = %d;"
+               % (parent, dispatcher))
+
+    errors = run_sql(server, password, FAMILY_DB, hint)
+    listed_is(set(), "a hint on the parent protects its variants")
+    errors += run_sql(server, password, FAMILY_DB, clear_hint)
+    errors += run_sql(server, password, FAMILY_DB, force)
+    listed_is(set(), "a forced dispatcher plan protects the variants")
+    errors += run_sql(server, password, FAMILY_DB, unforce)
+    errors += force_first_plan(server, password, FAMILY_DB, variant)
+    listed_is(set(), "a forced variant protects the parent and the other variant")
+    errors += run_sql(server, password, FAMILY_DB,
+                      "DECLARE @p bigint = (SELECT MIN(qsp.plan_id) FROM sys.query_store_plan AS qsp "
+                      "WHERE qsp.query_id = %d); EXECUTE sys.sp_query_store_unforce_plan "
+                      "@query_id = %d, @plan_id = @p;" % (variant, variant))
+
+    for name, inject, undo, counts_expected in (
+            ("a hint set on the parent", hint, clear_hint, ("0", "3", "3", "0", "0")),
+            ("the dispatcher plan forced", force, unforce, ("0", "3", "2", "1", "0"))):
+        out, all_text, counts = run_copy(
+            server, password, R, proc_text, "dbo.sp_QueryStoreCleanup_family",
+            [(LOOP_START, "    %s\n\n" % inject + LOOP_START)], FAMILY_DB, extra)
+        R.check(G, "%s after the list was built keeps the variants" % name,
+                counts == counts_expected
+                and family <= query_ids(server, password, FAMILY_DB),
+                "counts %s %s" % (counts, find_sql_errors(all_text)[:1]))
+        errors += run_sql(server, password, FAMILY_DB, undo)
+    R.check(G, "fixture: hints and forced plans set and cleared", not errors, errors[:1])
+    if not family <= query_ids(server, password, FAMILY_DB):
+        return
+
+    # One variant runs again. The cutoff is in seconds.
+    time.sleep(12)
+    out, all_text, counts = run_copy(
+        server, password, R, proc_text, "dbo.sp_QueryStoreCleanup_seconds",
+        [(CUTOFF_DAYS, CUTOFF_SECONDS)], FAMILY_DB,
+        extra + ", @min_age_days = 10, @report_only = 1")
+    listed_is(family, "an idle family is past the age limit",
+              "dbo.sp_QueryStoreCleanup_seconds", TOOLS_140, ", @min_age_days = 10")
+    errors = run_sql(server, password, FAMILY_DB, PSP_ONE_SQL)
+    listed_is(set(), "one variant that is too new keeps the whole family",
+              "dbo.sp_QueryStoreCleanup_seconds", TOOLS_140, ", @min_age_days = 10")
+
+    # Two plain queries with the variants' plan shapes, so that plan_hash
+    # dedupe lists every variant and nothing lists the parent by itself.
+    ok, state, errors = query_store_on(server, password, FAMILY_DB,
+                                       options="QUERY_CAPTURE_MODE = ALL")
+    errors = errors or run_sql(server, password, FAMILY_DB, PSP_SWITCH_SQL % "OFF")
+    if not errors:
+        for _ in range(5):
+            errors = run_sql(server, password, FAMILY_DB, PSP_TWINS_SQL)
+            if errors or len(query_ids(server, password, FAMILY_DB)) >= 5:
+                break
+            time.sleep(2)
+        run_sql(server, password, FAMILY_DB, PSP_SWITCH_SQL % "ON")
+    errors = errors or freeze_and_purge(server, password, FAMILY_DB, "%qsc[_]psp[_]rows%")
+    everything = query_ids(server, password, FAMILY_DB)
+    rows, _ = query(server, password, """
+SELECT unmatched = COUNT_BIG(*)
+FROM [{db}].sys.query_store_query_variant AS qsqv
+JOIN [{db}].sys.query_store_plan AS qsp
+  ON qsp.query_id = qsqv.query_variant_query_id
+WHERE NOT EXISTS
+(
+    SELECT 1/0
+    FROM [{db}].sys.query_store_plan AS qsp2
+    WHERE qsp2.query_plan_hash = qsp.query_plan_hash
+    AND   qsp2.query_id NOT IN (SELECT v.query_variant_query_id FROM [{db}].sys.query_store_query_variant AS v)
+);""".format(db=FAMILY_DB))
+    ok = not errors and len(everything) == 5 and rows == [["0"]]
+    R.check(G, "fixture: two twins that share the variants' plan hashes", ok,
+            "%d queries, unmatched %s %s" % (len(everything), rows, errors[:1]))
+    if not ok:
+        return
+    extra = custom("%qsc[_]psp[_]rows%", "plan_hash")
+    listed_is(everything, "plan_hash dedupe lists the parent with its variants")
+    out, all_text = run_qsc(server, password, FAMILY_DB, extra)
+    m = FINISHED.search(out)
+    R.check(G, "and leaves no empty parent behind",
+            m is not None and m.groups() == ("5", "5", "0", "0", "0")
+            and not query_ids(server, password, FAMILY_DB),
+            "%s %s" % (m.group(0) if m else "no Finished line", find_sql_errors(all_text)[:1]))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2025")
@@ -1473,8 +2410,13 @@ def main():
         if build_readonly(server, password, R):
             readonly_tests(server, password, R)
         age_tests(server, password, R)
+        state_rights_tests(server, password, R, proc_text, tools_ok, major)
         psp_tests(server, password, R, major)
         oppo_tests(server, password, R, major)
+        wrong_list_tests(server, password, R, major)
+        if tools_ok:
+            removal_check_tests(server, password, R, proc_text, major)
+            family_tests(server, password, R, proc_text, major)
     finally:
         out, err = _sqlcmd(server, password,
                            "SET NOCOUNT ON; " + " ".join(drop_db_sql(db) for db in ALL_DBS) +

@@ -10,7 +10,7 @@ procedure reports and what it actually removes.
 
 | Script | What it does |
 | --- | --- |
-| `run_tests.py` | Builds several Query Store scratch databases, then asserts on reported and actual removal counts across parameters, report modes, compat levels, and edge cases. 140 assertions on SQL Server 2025. |
+| `run_tests.py` | Builds several Query Store scratch databases, then asserts on reported and actual removal counts across parameters, report modes, compat levels, and edge cases. 223 assertions on SQL Server 2025. |
 
 ```
 cd sp_QueryStoreCleanup/tests
