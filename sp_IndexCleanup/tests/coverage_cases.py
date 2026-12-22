@@ -211,7 +211,7 @@ def run_coverage_tests(helpers, server, password, assert_test):
         rows = helpers.parse_output(stdout)
         summary = helpers.parse_summary(stdout)
 
-        # p_cci is here for its row count only. Before SQL Server 2019 an index
+        # p_cci is here for its row count only. On SQL Server 2016 an index
         # on a table with a clustered columnstore index cannot be rebuilt
         # online (Msg 35352), and the scripts ask for ONLINE = ON.
         scripts = [r for r in rows
