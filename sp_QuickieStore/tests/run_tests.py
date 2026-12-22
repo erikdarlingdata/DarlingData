@@ -28,7 +28,7 @@ procedure, so @query_type has both kinds to separate), flushes Query Store, and
 drops the database at the end. Nothing outside that database is touched.
 
 Usage:
-    python run_tests.py [--server SQL2022] [--password L!nt0044]
+    python run_tests.py [--server SQL2022] [--password L!nt0044] [--part 1/2]
 
 Exits 1 if any assertion fails.
 """
@@ -5228,10 +5228,65 @@ def waits_forcing_tests(server, password, R):
         R.check(G, "scratch database dropped", not find_sql_errors(out + "\n" + err), "cleanup failed")
 
 
+# Every group, in run order: (function, CI part, needs build_fixture to pass).
+# CI runs each part (--part k/PART_COUNT) on its own server, so balance the
+# parts by the seconds in the [timing] lines, not by the number of groups.
+# regression_window_setup runs first in the part that has
+# regression_window_tests, so keep other groups ahead of it in that part.
+PART_COUNT = 2
+GROUPS = (
+    (smoke_tests, 2, True),
+    (sort_order_matrix, 2, True),
+    (mode_matrix, 2, True),
+    (filter_matrix, 2, True),
+    (bidirectional_tests, 2, True),
+    (case_sensitive_search_tests, 2, True),
+    (hash_totals_tests, 2, True),
+    (parameter_sensitive_tests, 2, True),
+    (high_impact_tests, 2, True),
+    (regression_window_tests, 2, False),
+    # The next groups create databases and run many procedure calls, so they
+    # go after the regression window tests, which read plan cache data.
+    (multi_database_tests, 2, True),
+    (id_list_tests, 2, True),
+    (end_date_tests, 2, True),
+    (last_values_tests, 2, False),
+    (misc_fix_tests, 2, False),
+    (plan_parsing_tests, 1, False),
+    (plan_rules_tests, 2, False),
+    (setup_tests, 2, False),
+    (special_modes_tests, 2, False),
+    (waits_forcing_tests, 1, False),
+)
+# Test functions that a group above calls.
+SUBTESTS = ("md_permission_tests", "md_odd_name_tests", "md_skipped_last_tests",
+            "regression_filter_tests", "pp_variant_hint_tests", "setup_parameter_tests")
+
+
+def select_groups(part):
+    """The groups to run: all of them, or those of one part ("k/n"). Exits if a
+    *_tests or *_matrix function outside SUBTESTS is not in GROUPS exactly once,
+    with a part that exists."""
+    listed = [g[0].__name__ for g in GROUPS]
+    wrong = [n for n in globals() if n.endswith(("_tests", "_matrix"))
+             and n not in SUBTESTS and listed.count(n) != 1]
+    wrong += [g[0].__name__ for g in GROUPS if g[1] not in range(1, PART_COUNT + 1)]
+    if wrong:
+        sys.exit("ERROR: each group must be in GROUPS once, in one part: %s"
+                 % ", ".join(wrong))
+    if part is None:
+        return list(GROUPS)
+    wanted = ["%d/%d" % (k, PART_COUNT) for k in range(1, PART_COUNT + 1)]
+    if part not in wanted:
+        sys.exit("ERROR: --part must be one of %s" % ", ".join(wanted))
+    return [g for g in GROUPS if g[1] == wanted.index(part) + 1]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
     ap.add_argument("--password", default="L!nt0044")
+    ap.add_argument("--part", help="run one part of the groups, such as 1/2")
     ap.add_argument("--only", choices=["multidb", "plan_parsing", "setup",
                                       "special_modes",
                                       "waits_forcing"],
@@ -5240,6 +5295,9 @@ def main():
                          "special_modes: the SpecialModes group, "
                          "waits_forcing: the WaitsForcing group)")
     args = ap.parse_args()
+    if args.only and args.part:
+        ap.error("--only and --part cannot be used together")
+    groups = select_groups(args.part)
 
     print("Running sp_QuickieStore assertion tests against %s..." % args.server)
     print()
@@ -5304,33 +5362,16 @@ def main():
     try:
         # Slot A of the regression fixture runs first, so the other tests
         # put time between it and slot B.
-        rm_state = regression_window_setup(args.server, args.password, R)
+        rm_state = None
+        if any(g[0] is regression_window_tests for g in groups):
+            rm_state = regression_window_setup(args.server, args.password, R)
         build_ok = build_fixture(args.server, args.password, R)
-        if build_ok:
-            smoke_tests(args.server, args.password, R)
-            sort_order_matrix(args.server, args.password, R)
-            mode_matrix(args.server, args.password, R)
-            filter_matrix(args.server, args.password, R)
-            bidirectional_tests(args.server, args.password, R)
-            case_sensitive_search_tests(args.server, args.password, R)
-            hash_totals_tests(args.server, args.password, R)
-            parameter_sensitive_tests(args.server, args.password, R)
-            high_impact_tests(args.server, args.password, R)
-        if rm_state:
-            regression_window_tests(args.server, args.password, R, rm_state)
-        # These create databases and run many procedure calls, so they go after
-        # the regression window tests, which read plan cache data.
-        if build_ok:
-            multi_database_tests(args.server, args.password, R)
-            id_list_tests(args.server, args.password, R)
-            end_date_tests(args.server, args.password, R)
-        last_values_tests(args.server, args.password, R)
-        misc_fix_tests(args.server, args.password, R)
-        plan_parsing_tests(args.server, args.password, R)
-        plan_rules_tests(args.server, args.password, R)
-        setup_tests(args.server, args.password, R)
-        special_modes_tests(args.server, args.password, R)
-        waits_forcing_tests(args.server, args.password, R)
+        for group, _, needs_fixture in groups:
+            if group is regression_window_tests:
+                if rm_state:
+                    group(args.server, args.password, R, rm_state)
+            elif build_ok or not needs_fixture:
+                group(args.server, args.password, R)
     finally:
         setup_cleanup(args.server, args.password)
         sm_cleanup(args.server, args.password)

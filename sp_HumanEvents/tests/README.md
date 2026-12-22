@@ -54,6 +54,8 @@ password. Expect `0 failed`. The run ends with a `Results: N passed, 0 failed, N
 on the target instance (there is a preflight that fails fast if it is not, and a
 guard that refuses Azure SQL DB, whose sessions are database-scoped).
 
+The whole run takes over ten minutes. `--part 1/3`, `2/3` or `3/3` runs one third of the groups, with the same setup, cleanup and hygiene checks. CI runs the three parts at the same time, each on its own server. Do not run two parts at once on one server: each drops all `keeper_HumanEvents` sessions. `GROUPS` in `run_tests.py` says which part runs each group, and the run fails if a group is missing from it.
+
 The suite has been run green on **SQL Server 2016, 2022, and 2025** (and the
 structural + DDL matrix is version-parameterized for 2017/2019 as well). The
 expected event set for each `@event_type` is not hard-coded to a version: the
