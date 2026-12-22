@@ -300,6 +300,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @log_database_schema nvarchar(1024),
         @max_event_time_utc datetime2(7),
         @fallback_date_utc datetime2(7),
+        @fallback_date_waits_utc datetime2(7),
+        @complete_date_utc datetime2(7),
         @dsql nvarchar(max) = N'',
         @mdsql_template nvarchar(max) = N'',
         @mdsql_execute nvarchar(max) = N'',
@@ -546,7 +548,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         a UTC value.
         */
         @mdsql_template = N'
-    IF OBJECT_ID(''{table_check_literal}'', ''U'') IS NOT NULL
+    IF OBJECT_ID(N''{table_check_literal}'', ''U'') IS NOT NULL
     BEGIN
         SELECT
             @max_event_time_utc = MAX(l.event_time_utc)
@@ -771,6 +773,122 @@ AND   ca.utc_timestamp < @end_date';
                 END;
 
         /*
+        The first run against an empty log table starts at
+        @fallback_date_utc. A table can be empty because the retention
+        cleanup deleted its rows, so never start further back than the
+        retention period, or the expired events are logged again.
+        */
+        IF  @log_retention_days > 0
+        AND @fallback_date_utc < DATEADD(DAY, -@log_retention_days, SYSUTCDATETIME())
+        BEGIN
+            SELECT
+                @fallback_date_utc =
+                    DATEADD(DAY, -@log_retention_days, SYSUTCDATETIME());
+        END;
+
+        /*
+        The two waits tables hold one row per time bucket, stamped with
+        the bucket start. Round their start point down to the bucket
+        size, in server local time like the buckets, so the bucket that
+        contains it is logged too. It is 100ns less, because only rows
+        newer than it are logged.
+        */
+        SELECT
+            @fallback_date_waits_utc =
+                CASE
+                    WHEN @server_time_zone IS NULL
+                    THEN
+                        CONVERT
+                        (
+                            datetime2(7),
+                            DATEADD
+                            (
+                                MINUTE,
+                                DATEDIFF
+                                (
+                                    MINUTE,
+                                    '19000101',
+                                    DATEADD
+                                    (
+                                        MINUTE,
+                                        DATEDIFF
+                                        (
+                                            MINUTE,
+                                            GETUTCDATE(),
+                                            SYSDATETIME()
+                                        ),
+                                        @fallback_date_utc
+                                    )
+                                ) / @wait_round_interval_minutes *
+                                    @wait_round_interval_minutes,
+                                '19000101'
+                            )
+                        )
+                    ELSE
+                        CONVERT
+                        (
+                            datetime2(7),
+                            SWITCHOFFSET
+                            (
+                                CONVERT
+                                (
+                                    datetime2(7),
+                                    DATEADD
+                                    (
+                                        MINUTE,
+                                        DATEDIFF
+                                        (
+                                            MINUTE,
+                                            '19000101',
+                                            CONVERT
+                                            (
+                                                datetime2(7),
+                                                @fallback_date_utc AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                                            )
+                                        ) / @wait_round_interval_minutes *
+                                            @wait_round_interval_minutes,
+                                        '19000101'
+                                    )
+                                ) AT TIME ZONE @server_time_zone,
+                                '+00:00'
+                            )
+                        )
+                END;
+
+        /* The NULL branch above is still in server local time */
+        IF @server_time_zone IS NULL
+        BEGIN
+            SELECT
+                @fallback_date_waits_utc =
+                    DATEADD
+                    (
+                        MINUTE,
+                        0 - DATEDIFF
+                            (
+                                MINUTE,
+                                GETUTCDATE(),
+                                SYSDATETIME()
+                            ),
+                        @fallback_date_waits_utc
+                    );
+        END;
+
+        /*
+        A waits bucket is logged once, so it must be complete: it has to
+        end by @end_date, and at least 2 minutes ago, because
+        system_health writes its file with a delay.
+        */
+        SELECT
+            @fallback_date_waits_utc =
+                DATEADD(NANOSECOND, -100, @fallback_date_waits_utc),
+            @complete_date_utc =
+                CASE
+                    WHEN CONVERT(datetime2(7), @end_date) < DATEADD(MINUTE, -2, SYSUTCDATETIME())
+                    THEN CONVERT(datetime2(7), @end_date)
+                    ELSE DATEADD(MINUTE, -2, SYSUTCDATETIME())
+                END;
+
+        /*
         QUOTENAME returns NULL for any input over 128 characters, and a
         NULL name turns @create_sql NULL, which sys.sp_executesql runs
         as a silent no-op — no table, no error, no logging. The longest
@@ -900,7 +1018,7 @@ AND   ca.utc_timestamp < @end_date';
                     session_id integer NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for significant waits logging.'', 0, 1, ''' + REPLACE(@log_table_significant_waits, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for significant waits logging.'', 0, 1, N''' + REPLACE(@log_table_significant_waits, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -937,7 +1055,7 @@ AND   ca.utc_timestamp < @end_date';
                     max_wait_time_ms nvarchar(30) NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for waits by count logging.'', 0, 1, ''' + REPLACE(@log_table_waits_by_count, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for waits by count logging.'', 0, 1, N''' + REPLACE(@log_table_waits_by_count, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -973,7 +1091,7 @@ AND   ca.utc_timestamp < @end_date';
                     max_wait_time_ms nvarchar(30) NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for waits by duration logging.'', 0, 1, ''' + REPLACE(@log_table_waits_by_duration, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for waits by duration logging.'', 0, 1, N''' + REPLACE(@log_table_waits_by_duration, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1012,7 +1130,7 @@ AND   ca.utc_timestamp < @end_date';
                     longestPendingRequests_filePath nvarchar(500) NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for IO issues logging.'', 0, 1, ''' + REPLACE(@log_table_io_issues, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for IO issues logging.'', 0, 1, N''' + REPLACE(@log_table_io_issues, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1057,7 +1175,7 @@ AND   ca.utc_timestamp < @end_date';
                     pending_entry_points nvarchar(max) NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for CPU tasks logging.'', 0, 1, ''' + REPLACE(@log_table_cpu_tasks, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for CPU tasks logging.'', 0, 1, N''' + REPLACE(@log_table_cpu_tasks, N'''', N'''''') + N''') WITH NOWAIT; END;
             END;
 
             /*
@@ -1082,7 +1200,7 @@ AND   ca.utc_timestamp < @end_date';
                 ADD
                     pending_user_requests bigint NULL,
                     pending_entry_points nvarchar(max) NULL;
-                IF @debug = 1 BEGIN RAISERROR(''Added the pending task columns to %s.'', 0, 1, ''' + REPLACE(@log_table_cpu_tasks, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Added the pending task columns to %s.'', 0, 1, N''' + REPLACE(@log_table_cpu_tasks, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1150,7 +1268,7 @@ AND   ca.utc_timestamp < @end_date';
                     last_os_error bigint NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory conditions logging.'', 0, 1, ''' + REPLACE(@log_table_memory_conditions, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory conditions logging.'', 0, 1, N''' + REPLACE(@log_table_memory_conditions, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1195,7 +1313,7 @@ AND   ca.utc_timestamp < @end_date';
                     notification nvarchar(256) NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory broker logging.'', 0, 1, ''' + REPLACE(@log_table_memory_broker, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory broker logging.'', 0, 1, N''' + REPLACE(@log_table_memory_broker, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1255,7 +1373,7 @@ AND   ca.utc_timestamp < @end_date';
                     is_process_virtual_memory_low nvarchar(10) NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory node OOM logging.'', 0, 1, ''' + REPLACE(@log_table_memory_node_oom, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory node OOM logging.'', 0, 1, N''' + REPLACE(@log_table_memory_node_oom, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1303,7 +1421,7 @@ AND   ca.utc_timestamp < @end_date';
                     BadPagesFixed bigint NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for system health logging.'', 0, 1, ''' + REPLACE(@log_table_system_health, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for system health logging.'', 0, 1, N''' + REPLACE(@log_table_system_health, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1367,7 +1485,7 @@ AND   ca.utc_timestamp < @end_date';
                     working_set_delta_mb decimal(19, 2) NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for scheduler issues logging.'', 0, 1, ''' + REPLACE(@log_table_scheduler_issues, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for scheduler issues logging.'', 0, 1, N''' + REPLACE(@log_table_scheduler_issues, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1406,7 +1524,7 @@ AND   ca.utc_timestamp < @end_date';
                     database_id integer NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for severe errors logging.'', 0, 1, ''' + REPLACE(@log_table_severe_errors, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for severe errors logging.'', 0, 1, N''' + REPLACE(@log_table_severe_errors, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1474,7 +1592,7 @@ AND   ca.utc_timestamp < @end_date';
                     blocked_process_report xml NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for blocking logging.'', 0, 1, ''' + REPLACE(@log_table_blocking, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for blocking logging.'', 0, 1, N''' + REPLACE(@log_table_blocking, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -1529,7 +1647,7 @@ AND   ca.utc_timestamp < @end_date';
                     deadlock_graph xml NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
-                IF @debug = 1 BEGIN RAISERROR(''Created table %s for deadlocks logging.'', 0, 1, ''' + REPLACE(@log_table_deadlocks, N'''', N'''''') + N''') WITH NOWAIT; END;
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for deadlocks logging.'', 0, 1, N''' + REPLACE(@log_table_deadlocks, N'''', N'''''') + N''') WITH NOWAIT; END;
             END';
 
         EXECUTE sys.sp_executesql
@@ -3017,7 +3135,7 @@ AND   ca.utc_timestamp < @end_date';
                   N'@max_event_time_utc datetime2(7) OUTPUT,
                     @fallback_date_utc datetime2(7)',
                     @max_event_time_utc OUTPUT,
-                    @fallback_date_utc;
+                    @fallback_date_waits_utc;
 
                 SET @dsql += N'
             WHERE CASE
@@ -3044,7 +3162,32 @@ AND   ca.utc_timestamp < @end_date';
                                   ''+00:00''
                               )
                           )
-                  END > @max_event_time_utc';
+                  END > @max_event_time_utc
+            AND   CASE
+                      WHEN @server_time_zone IS NULL
+                      THEN
+                          DATEADD
+                          (
+                              MINUTE,
+                              0 - DATEDIFF
+                                  (
+                                      MINUTE,
+                                      GETUTCDATE(),
+                                      SYSDATETIME()
+                                  ),
+                              DATEADD(MINUTE, @wait_round_interval_minutes, t.event_time_rounded)
+                          )
+                      ELSE
+                          CONVERT
+                          (
+                              datetime2(7),
+                              SWITCHOFFSET
+                              (
+                                  CONVERT(datetime2(7), DATEADD(MINUTE, @wait_round_interval_minutes, t.event_time_rounded)) AT TIME ZONE @server_time_zone,
+                                  ''+00:00''
+                              )
+                          )
+                  END <= @complete_date_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3079,9 +3222,13 @@ AND   ca.utc_timestamp < @end_date';
                 EXECUTE sys.sp_executesql
                     @insert_sql,
                   N'@max_event_time_utc datetime2(7),
-                    @server_time_zone sysname',
+                    @server_time_zone sysname,
+                    @complete_date_utc datetime2(7),
+                    @wait_round_interval_minutes bigint',
                     @max_event_time_utc,
-                    @server_time_zone;
+                    @server_time_zone,
+                    @complete_date_utc,
+                    @wait_round_interval_minutes;
             END;
 
             /* Execute the query for client results */
@@ -3357,7 +3504,7 @@ AND   ca.utc_timestamp < @end_date';
                   N'@max_event_time_utc datetime2(7) OUTPUT,
                     @fallback_date_utc datetime2(7)',
                     @max_event_time_utc OUTPUT,
-                    @fallback_date_utc;
+                    @fallback_date_waits_utc;
 
                 SET @dsql += N'
             WHERE CASE
@@ -3384,7 +3531,32 @@ AND   ca.utc_timestamp < @end_date';
                                   ''+00:00''
                               )
                           )
-                  END > @max_event_time_utc';
+                  END > @max_event_time_utc
+            AND   CASE
+                      WHEN @server_time_zone IS NULL
+                      THEN
+                          DATEADD
+                          (
+                              MINUTE,
+                              0 - DATEDIFF
+                                  (
+                                      MINUTE,
+                                      GETUTCDATE(),
+                                      SYSDATETIME()
+                                  ),
+                              DATEADD(MINUTE, @wait_round_interval_minutes, t.event_time_rounded)
+                          )
+                      ELSE
+                          CONVERT
+                          (
+                              datetime2(7),
+                              SWITCHOFFSET
+                              (
+                                  CONVERT(datetime2(7), DATEADD(MINUTE, @wait_round_interval_minutes, t.event_time_rounded)) AT TIME ZONE @server_time_zone,
+                                  ''+00:00''
+                              )
+                          )
+                  END <= @complete_date_utc';
             END;
 
             /* Add the ORDER BY clause */
@@ -3418,9 +3590,13 @@ AND   ca.utc_timestamp < @end_date';
                 EXECUTE sys.sp_executesql
                     @insert_sql,
                   N'@max_event_time_utc datetime2(7),
-                    @server_time_zone sysname',
+                    @server_time_zone sysname,
+                    @complete_date_utc datetime2(7),
+                    @wait_round_interval_minutes bigint',
                     @max_event_time_utc,
-                    @server_time_zone;
+                    @server_time_zone,
+                    @complete_date_utc,
+                    @wait_round_interval_minutes;
             END;
 
             /* Execute the query for client results */
@@ -3509,7 +3685,7 @@ AND   ca.utc_timestamp < @end_date';
             i.intervalLongIos,
             i.totalLongIos,
             longestPendingRequests_duration_ms =
-                SUM(i.longestPendingRequests_duration_ms),
+                MAX(i.longestPendingRequests_duration_ms),
             longestPendingRequests_filePath =
                 ISNULL(i.longestPendingRequests_filePath, 'N/A')
         INTO #i
@@ -4189,7 +4365,14 @@ AND   ca.utc_timestamp < @end_date';
             ) AS p
         ) AS mr
         WHERE s.component = 'RESOURCE'
-        AND  (r.c.exist('@lastNotification[.= "RESOURCE_MEMPHYSICAL_LOW"]') = @warnings_only OR @warnings_only = 0)
+        AND
+        (
+             @warnings_only = 0
+          OR s.sp_server_diagnostics_component_result.exist('/event/data[@name="state"]/text[. = "WARNING" or . = "ERROR"]') = 1
+          OR r.c.exist('@outOfMemoryExceptions[. > 0]') = 1
+          OR r.c.exist('@isAnyPoolOutOfMemory[. = 1]') = 1
+          OR r.c.exist('@lastNotification[. = "RESOURCE_MEMPHYSICAL_LOW" or . = "RESOURCE_MEMVIRTUAL_LOW"]') = 1
+        )
         OPTION(RECOMPILE, MAXDOP 1);
 
         IF @debug = 1
@@ -6802,7 +6985,7 @@ AND   ca.utc_timestamp < @end_date';
                     'available plans for blocking',
                 b.currentdbname,
                 query_text =
-                    TRY_CAST(b.query_text AS nvarchar(max)),
+                    b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
                 sql_handle =
                     CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
                 stmtstart =
@@ -6821,7 +7004,7 @@ AND   ca.utc_timestamp < @end_date';
                     CONVERT(varchar(30), 'available plans for blocking'),
                 b.currentdbname,
                 query_text =
-                    TRY_CAST(b.query_text AS nvarchar(max)),
+                    b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
                 sql_handle =
                     CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
                 stmtstart =
@@ -7430,7 +7613,14 @@ AND   ca.utc_timestamp < @end_date';
             ap.finding,
             ap.currentdbname,
             query_text =
-                TRY_CAST(ap.query_text AS xml),
+                (
+                    SELECT
+                        [processing-instruction(query)] =
+                            ap.query_text
+                    FOR XML
+                        PATH(N''),
+                        TYPE
+                ),
             ap.query_plan,
             ap.creation_time,
             ap.last_execution_time,
