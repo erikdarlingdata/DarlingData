@@ -47,7 +47,7 @@ creates is dropped, even on assertion failure:
     new sessions, and the diff is printed.
 
 Usage:
-    python run_tests.py [--server SQL2022] [--password L!nt0044]
+    python run_tests.py [--server SQL2022] [--password L!nt0044] [--part 1/3]
 
 Exits 1 if any assertion fails.
 """
@@ -4167,11 +4167,62 @@ def group_rds(server, password, R, caps):
                 "DROP DATABASE %s; END;" % (name, name, name))
 
 
+# Every group, in run order, with the CI part that runs it (--part k/PART_COUNT).
+# CI runs each part on its own server, so balance the parts by the seconds in
+# the [timing] lines, not by the number of groups.
+PART_COUNT = 3
+GROUPS = (
+    (group_smoke, 1),
+    (group_matrix_base, 1),
+    (group_matrix_filters, 1),
+    (group_debug_ddl, 1),
+    (group_rds, 1),
+    (group_live_sample, 3),
+    (group_orphan_cleanup, 2),
+    (group_startup, 1),
+    (group_collector, 3),
+    (group_collector_fixes, 3),
+    (group_collector_blocking, 2),
+    (group_collector_views, 3),
+    (group_collector_collision, 3),
+    (group_review_misc, 3),
+    (group_collector_restart_targets, 1),
+    (group_samples_and_logging, 3),
+    (group_logging_views, 3),
+    (group_blocking_sample, 2),
+    (group_query_samples, 2),
+    (group_logging_fixes, 1),
+    (group_compiles_and_waits, 1),
+    (group_blockviewer_analysis, 2),
+    (group_blockviewer_logging, 2),
+    (group_blockviewer_results, 2),
+)
+
+
+def select_groups(part):
+    """The groups to run: all of them, or those of one part ("k/n"). Exits if a
+    group_* function is not in GROUPS exactly once, with a part that exists."""
+    listed = [func.__name__ for func, _ in GROUPS]
+    wrong = [n for n in globals() if n.startswith("group_") and listed.count(n) != 1]
+    wrong += [f.__name__ for f, p in GROUPS if p not in range(1, PART_COUNT + 1)]
+    if wrong:
+        sys.exit("ERROR: each group must be in GROUPS once, in one part: %s"
+                 % ", ".join(wrong))
+    if part is None:
+        return [func for func, _ in GROUPS]
+    wanted = ["%d/%d" % (k, PART_COUNT) for k in range(1, PART_COUNT + 1)]
+    if part not in wanted:
+        sys.exit("ERROR: --part must be one of %s" % ", ".join(wanted))
+    return [func for func, p in GROUPS if p == wanted.index(part) + 1]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
     ap.add_argument("--password", default="L!nt0044")
+    ap.add_argument("--part", help="run one part of the groups, such as 1/3")
     args = ap.parse_args()
+    groups = select_groups(args.part)
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -4216,30 +4267,8 @@ def main():
         print()
 
     try:
-        group_smoke(args.server, args.password, R, caps)
-        group_matrix_base(args.server, args.password, R, caps)
-        group_matrix_filters(args.server, args.password, R, caps)
-        group_debug_ddl(args.server, args.password, R, caps)
-        group_rds(args.server, args.password, R, caps)
-        group_live_sample(args.server, args.password, R, caps)
-        group_orphan_cleanup(args.server, args.password, R, caps)
-        group_startup(args.server, args.password, R, caps)
-        group_collector(args.server, args.password, R, caps)
-        group_collector_fixes(args.server, args.password, R, caps)
-        group_collector_blocking(args.server, args.password, R, caps)
-        group_collector_views(args.server, args.password, R, caps)
-        group_collector_collision(args.server, args.password, R, caps)
-        group_review_misc(args.server, args.password, R, caps)
-        group_collector_restart_targets(args.server, args.password, R, caps)
-        group_samples_and_logging(args.server, args.password, R, caps)
-        group_logging_views(args.server, args.password, R, caps)
-        group_blocking_sample(args.server, args.password, R, caps)
-        group_query_samples(args.server, args.password, R, caps)
-        group_logging_fixes(args.server, args.password, R, caps)
-        group_compiles_and_waits(args.server, args.password, R, caps)
-        group_blockviewer_analysis(args.server, args.password, R, caps)
-        group_blockviewer_logging(args.server, args.password, R, caps)
-        group_blockviewer_results(args.server, args.password, R, caps)
+        for group in groups:
+            group(args.server, args.password, R, caps)
     finally:
         # ----- session hygiene: measure leaks, then sweep ----------------
         after_tests = list_he_sessions(args.server, args.password)

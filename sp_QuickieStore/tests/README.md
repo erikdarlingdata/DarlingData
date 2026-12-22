@@ -36,6 +36,12 @@ parameter, date and Query Store state group, add `--only setup`.
 To run only the wait, plan forcing, hint and online index group, add
 `--only waits_forcing`.
 
+`--part 1/2` or `2/2` runs one half of the groups, which is how CI runs them: at the
+same time, each on its own server. It cannot be used with `--only`, and the two
+parts share database names, so do not run both at once on one server. `GROUPS` in
+`run_tests.py` says which part runs each group, and the run fails if a group is
+missing from it.
+
 ## What it actually covers
 
 - **WaitsForcing**, in a database of its own. Lock wait totals match the wait

@@ -20,8 +20,13 @@ on:
   #     proc folder). A change to Markdown files only does not run it, and
   #     neither does an edit to this workflow that touches only comment lines
   #     (lines starting with #): the changes job checks that with git diff -I.
+  #   - The matrix is SQL Server version x part. The changes job lists the parts
+  #     that have something to run, so an unchanged slow harness starts no job.
+  #     sp_HumanEvents runs in 3 parts and sp_QuickieStore in 2 (the --part
+  #     option of their run_tests.py), sp_IndexCleanup has a part of its own,
+  #     and the part named other runs the rest of the harnesses.
   #   - The always-on steps (install, verify, help output, basic execution) run
-  #     on every matrix run.
+  #     in every matrix job. With no harness to run, the only part is other.
   #   - Each assertion harness has its own flag (perfcheck, humanevents,
   #     indexcleanup, queryreprobuilder, loghunter, quickiestore,
   #     querystorecleanup, comparequeryvariants) and runs only when that proc's
@@ -31,8 +36,9 @@ on:
   #     The StackOverflow2013 fixture step follows the indexcleanup flag.
   #   - A pull request into main runs every harness, so the dev to main
   #     promotion tests everything. A push to dev also runs everything.
-  #   - A new harness needs a flag in the changes job outputs, a case pattern for
-  #     its folder, and an if: on its step.
+  #   - A new harness needs a flag in the changes job (with a case pattern for
+  #     its folder), a place in the parts list, and an if: on its step. A quick
+  #     one goes in the other part.
   push:
     branches: [dev]
     paths:
@@ -66,13 +72,11 @@ jobs:
     outputs:
       sql: ${{ steps.filter.outputs.sql }}
       perfcheck: ${{ steps.filter.outputs.perfcheck }}
-      humanevents: ${{ steps.filter.outputs.humanevents }}
-      indexcleanup: ${{ steps.filter.outputs.indexcleanup }}
       queryreprobuilder: ${{ steps.filter.outputs.queryreprobuilder }}
       loghunter: ${{ steps.filter.outputs.loghunter }}
-      quickiestore: ${{ steps.filter.outputs.quickiestore }}
       querystorecleanup: ${{ steps.filter.outputs.querystorecleanup }}
       comparequeryvariants: ${{ steps.filter.outputs.comparequeryvariants }}
+      parts: ${{ steps.parts.outputs.parts }}
     steps:
       # Full history (the diff below needs the merge base) but no file contents
       # up front: blobs are fetched on demand, and only for the files diffed.
@@ -220,11 +224,47 @@ jobs:
             echo "comparequeryvariants=$comparequeryvariants"
           } >> "$GITHUB_OUTPUT"
 
+      # One entry for each matrix job to start on every SQL Server version. The
+      # number after the slash must match PART_COUNT in that run_tests.py, which
+      # fails the run otherwise.
+      - name: List the parts to run
+        id: parts
+        env:
+          HUMANEVENTS: ${{ steps.filter.outputs.humanevents }}
+          QUICKIESTORE: ${{ steps.filter.outputs.quickiestore }}
+          INDEXCLEANUP: ${{ steps.filter.outputs.indexcleanup }}
+          OTHER: >-
+            ${{ steps.filter.outputs.perfcheck == 'true'
+            || steps.filter.outputs.queryreprobuilder == 'true'
+            || steps.filter.outputs.loghunter == 'true'
+            || steps.filter.outputs.querystorecleanup == 'true'
+            || steps.filter.outputs.comparequeryvariants == 'true' }}
+        run: |
+          set -euo pipefail
+
+          parts=()
+          if [ "$HUMANEVENTS" = "true" ]; then
+            parts+=('"humanevents 1/3"' '"humanevents 2/3"' '"humanevents 3/3"')
+          fi
+          if [ "$QUICKIESTORE" = "true" ]; then
+            parts+=('"quickiestore 1/2"' '"quickiestore 2/2"')
+          fi
+          if [ "$INDEXCLEANUP" = "true" ]; then
+            parts+=('"indexcleanup"')
+          fi
+          # The other part also carries the always-on steps when no harness runs.
+          if [ "$OTHER" = "true" ] || [ "${#parts[@]}" -eq 0 ]; then
+            parts+=('"other"')
+          fi
+
+          joined=$(IFS=,; echo "${parts[*]}")
+          echo "parts=[$joined]" | tee -a "$GITHUB_OUTPUT"
+
   test:
     needs: changes
     if: needs.changes.outputs.sql == 'true'
     runs-on: ubuntu-latest
-    # Runs take about 13 minutes (the slowest seen is about 30). A hung harness
+    # A job takes about 3 to 7 minutes, depending on its part. A hung harness
     # should stop here, not at the 360 minute default.
     timeout-minutes: 45
     env:
@@ -234,6 +274,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        version: ['2017', '2019', '2022', '2025']
+        part: ${{ fromJSON(needs.changes.outputs.parts) }}
+        # These add the image to every job of a version.
         include:
           - version: '2017'
             image: mcr.microsoft.com/mssql/server:2017-latest
@@ -244,7 +287,7 @@ jobs:
           - version: '2025'
             image: mcr.microsoft.com/mssql/server:2025-latest
 
-    name: SQL Server ${{ matrix.version }}
+    name: SQL Server ${{ matrix.version }} (${{ matrix.part }})
 
     services:
       sqlserver:
@@ -371,7 +414,7 @@ jobs:
       # does not bypass that; there is nothing to secure on a localhost
       # throwaway container.
       - name: sp_PerfCheck assertion harness
-        if: needs.changes.outputs.perfcheck == 'true'
+        if: matrix.part == 'other' && needs.changes.outputs.perfcheck == 'true'
         env:
           SA_PASSWORD: CI_Test#2026!
           SQLCMD_BIN: /usr/local/bin/sqlcmd
@@ -380,14 +423,15 @@ jobs:
           python3 sp_PerfCheck/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
 
       - name: sp_HumanEvents assertion harness
-        if: needs.changes.outputs.humanevents == 'true'
+        if: startsWith(matrix.part, 'humanevents ')
         env:
           SA_PASSWORD: CI_Test#2026!
           SQLCMD_BIN: /usr/local/bin/sqlcmd
           SQLCMD_CONN_ARGS: "-C -N disable"
+          PART: ${{ matrix.part }}
           SPHE_TEST_FAKE_RDS: "1"
         run: |
-          python3 sp_HumanEvents/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
+          python3 sp_HumanEvents/tests/run_tests.py --server localhost --password "$SA_PASSWORD" --part "${PART#humanevents }"
 
       # sp_IndexCleanup's harness needs a StackOverflow2013 with a Users table.
       # The containers have no such database, so build a faithful-schema
@@ -395,7 +439,7 @@ jobs:
       # index reads and every rule is structural (dedupe / overlap / usage
       # floor). See sp_IndexCleanup/tests/fixture_stackoverflow2013.sql.
       - name: Create StackOverflow2013 fixture (for the sp_IndexCleanup harness)
-        if: needs.changes.outputs.indexcleanup == 'true'
+        if: matrix.part == 'indexcleanup'
         env:
           SA_PASSWORD: CI_Test#2026!
         run: |
@@ -405,7 +449,7 @@ jobs:
       # (which also EXECUTE every generated MERGE/DISABLE script), rule coverage
       # in its own scratch databases, and the no-database-access preflight guard.
       - name: sp_IndexCleanup assertion harness
-        if: needs.changes.outputs.indexcleanup == 'true'
+        if: matrix.part == 'indexcleanup'
         env:
           SA_PASSWORD: CI_Test#2026!
           SQLCMD_BIN: /usr/local/bin/sqlcmd
@@ -420,7 +464,7 @@ jobs:
       # and its one table-dependent case builds a fixture in tempdb. No user
       # database needed.
       - name: sp_QueryReproBuilder assertion harness
-        if: needs.changes.outputs.queryreprobuilder == 'true'
+        if: matrix.part == 'other' && needs.changes.outputs.queryreprobuilder == 'true'
         env:
           SA_PASSWORD: CI_Test#2026!
           SQLCMD_BIN: /usr/local/bin/sqlcmd
@@ -435,7 +479,7 @@ jobs:
       # matrix, and writes a marker to the error log via RAISERROR ... WITH LOG
       # as a positive control so the absence assertions cannot pass vacuously.
       - name: sp_LogHunter assertion harness
-        if: needs.changes.outputs.loghunter == 'true'
+        if: matrix.part == 'other' && needs.changes.outputs.loghunter == 'true'
         env:
           SA_PASSWORD: CI_Test#2026!
           SQLCMD_BIN: /usr/local/bin/sqlcmd
@@ -449,13 +493,14 @@ jobs:
       # expert/format grid, each of which executes the statement it just built.
       # It creates and drops its own Query Store scratch database.
       - name: sp_QuickieStore assertion harness
-        if: needs.changes.outputs.quickiestore == 'true'
+        if: startsWith(matrix.part, 'quickiestore ')
         env:
           SA_PASSWORD: CI_Test#2026!
           SQLCMD_BIN: /usr/local/bin/sqlcmd
           SQLCMD_CONN_ARGS: "-C -N disable"
+          PART: ${{ matrix.part }}
         run: |
-          python3 sp_QuickieStore/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
+          python3 sp_QuickieStore/tests/run_tests.py --server localhost --password "$SA_PASSWORD" --part "${PART#quickiestore }"
 
       # sp_QueryStoreCleanup removes queries from Query Store, so the harness
       # builds scratch databases with a known set of duplicates and asserts on
@@ -463,7 +508,7 @@ jobs:
       # leaves this procedure out, so the harness installs it itself. It
       # creates and drops its own qsc_* databases.
       - name: sp_QueryStoreCleanup assertion harness
-        if: needs.changes.outputs.querystorecleanup == 'true'
+        if: matrix.part == 'other' && needs.changes.outputs.querystorecleanup == 'true'
         env:
           SA_PASSWORD: CI_Test#2026!
           SQLCMD_BIN: /usr/local/bin/sqlcmd
@@ -479,7 +524,7 @@ jobs:
       # and that variants run in the calling database. It creates and drops
       # its own scratch database.
       - name: sp_CompareQueryVariants assertion harness
-        if: needs.changes.outputs.comparequeryvariants == 'true'
+        if: matrix.part == 'other' && needs.changes.outputs.comparequeryvariants == 'true'
         env:
           SA_PASSWORD: CI_Test#2026!
           SQLCMD_BIN: /usr/local/bin/sqlcmd
