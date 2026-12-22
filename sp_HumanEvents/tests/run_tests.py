@@ -2883,16 +2883,23 @@ def group_startup(server, password, R, caps):
     holder = subprocess.Popen(
         _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    holder.stdin.write((make % (old, old) + " WAITFOR DELAY '00:00:00.100';\nGO\n" +
-                        make % (live, live) + " WAITFOR DELAY '00:00:10';\nGO\n").encode())
+    holder.stdin.write((make % (old, old) + " WAITFOR DELAY '00:00:02';\nGO\n" +
+                        make % (live, live) + " WAITFOR DELAY '00:00:15';\nGO\n").encode())
     holder.stdin.close()
     holder.stdin = None
-    time.sleep(3)
-    sql(sample)
-    names = sql("SELECT s.name FROM sys.server_event_sessions AS s WHERE s.name LIKE N'HumanEvents[_]%';")
-    done(holder)
-    check("a session is dropped when its spid now runs a later request", old not in names, names)
-    check("a session is kept while the request that made it is running", live in names, names)
+    listing = "SELECT s.name FROM sys.server_event_sessions AS s WHERE s.name LIKE N'HumanEvents[_]%';"
+    names = ""
+    for _ in range(30):
+        names = sql(listing)
+        if live in names:
+            break
+        time.sleep(0.5)
+    made = old in names and live in names
+    b = sql(sample)
+    names = sql(listing)
+    detail = "made=%s after: %s B: %s holder: %s" % (made, names, b, done(holder))
+    check("a session is dropped when its spid now runs a later request", made and old not in names, detail)
+    check("a session is kept while the request that made it is running", made and live in names, detail)
     sweep_he_sessions(server, password)
 
     keep = "EXECUTE dbo.sp_HumanEvents @event_type = N'waits', @keep_alive = 1"

@@ -651,6 +651,9 @@ same spid is someone else's. This run's own spid is always an orphan. A
 session from an older version has no spid: it is dropped when stopped, or
 after 10 minutes.
 
+The request and session times of a live run can be milliseconds apart in
+either order, so the compare has a second of slack.
+
 The sessions are read first and the requests after them, so a run that
 creates its session in between is not mistaken for an orphan.
 */
@@ -729,7 +732,7 @@ OR
               1/0
           FROM sys.dm_exec_requests AS r
           WHERE r.session_id = os.owner_spid
-          AND   (os.create_time IS NULL OR r.start_time <= os.create_time)
+          AND   (os.create_time IS NULL OR r.start_time <= DATEADD(SECOND, 1, os.create_time))
       )
 )
 OPTION(RECOMPILE);
