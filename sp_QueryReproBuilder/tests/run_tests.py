@@ -2271,6 +2271,156 @@ def run_lastvalue_cases(server, password, only=None, verbose=False):
 
 # ------------------------------------------------------------------ main
 
+# Index maintenance (issue 1048): online index plans, and the statistics part
+# of an index build, whose text starts with a parameter list.
+MX_DB = "qrb_mx_db"
+MX_SETUP = """\
+SET NOCOUNT ON;
+IF DB_ID(N'qrb_mx_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_mx_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_mx_db;
+END;
+CREATE DATABASE qrb_mx_db;
+ALTER DATABASE qrb_mx_db SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+GO
+USE qrb_mx_db;
+DECLARE @tries integer = 0;
+WHILE @tries < 30
+AND   NOT EXISTS (SELECT 1/0 FROM sys.database_query_store_options AS o WHERE o.actual_state_desc = N'READ_WRITE')
+BEGIN
+    WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+CREATE TABLE dbo.qrb_mx_t (a integer NOT NULL, b integer NOT NULL);
+INSERT dbo.qrb_mx_t (a, b)
+SELECT TOP (20000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 1
+FROM sys.all_columns AS ac1 CROSS JOIN sys.all_columns AS ac2;
+GO
+"""
+# Repeated until Query Store has all three plans: the first compiles can be lost
+MX_WORKLOAD = """\
+SET NOCOUNT ON;
+DECLARE @tries integer = 0, @c bigint;
+WHILE @tries < 20
+BEGIN
+    ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE;
+    DROP INDEX IF EXISTS qrb_mx_online ON dbo.qrb_mx_t;
+    DROP INDEX IF EXISTS qrb_mx_sample ON dbo.qrb_mx_t;
+    CREATE INDEX qrb_mx_online ON dbo.qrb_mx_t (a) WITH (ONLINE = ON);
+    EXECUTE sys.sp_executesql N'CREATE INDEX qrb_mx_sample ON dbo.qrb_mx_t (b);', N'@samplePercent float', @samplePercent = 1;
+    SELECT /* qrb_mx_query */ @c = COUNT_BIG(*) FROM dbo.qrb_mx_t AS t WHERE t.b = 1;
+    EXECUTE sys.sp_query_store_flush_db;
+
+    IF
+    (
+        SELECT COUNT_BIG(DISTINCT qsq.query_text_id)
+        FROM sys.query_store_query_text AS qsqt
+        JOIN sys.query_store_query AS qsq ON qsq.query_text_id = qsqt.query_text_id
+        JOIN sys.query_store_plan AS qsp ON qsp.query_id = qsq.query_id
+        JOIN sys.query_store_runtime_stats AS qsrs ON qsrs.plan_id = qsp.plan_id
+        WHERE qsqt.query_sql_text LIKE N'%qrb[_]mx[_]%'
+        AND   qsqt.query_sql_text NOT LIKE N'%query_store%'
+        AND   qsqt.query_sql_text NOT LIKE N'DROP%'
+    ) >= 3
+    BEGIN
+        BREAK;
+    END;
+
+    WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+SELECT
+    'MX|' + CONVERT(varchar(20), qsp.plan_id) +
+    '|' + CONVERT(varchar(1), qsp.is_online_index_plan) +
+    '|' + CONVERT(varchar(20), qsq.query_hash, 1) +
+    '|' + CASE WHEN qsqt.query_sql_text LIKE N'%qrb[_]mx[_]online%' THEN 'online'
+               WHEN qsqt.query_sql_text LIKE N'(@samplePercent %' THEN 'sample' END
+FROM sys.query_store_query_text AS qsqt
+JOIN sys.query_store_query AS qsq ON qsq.query_text_id = qsqt.query_text_id
+JOIN sys.query_store_plan AS qsp ON qsp.query_id = qsq.query_id
+WHERE qsqt.query_sql_text LIKE N'%CREATE INDEX qrb[_]mx[_]%'
+AND   qsqt.query_sql_text NOT LIKE N'%query_store%';
+"""
+MX_RUN = """\
+SET NOCOUNT ON;
+EXECUTE dbo.sp_QueryReproBuilder
+    @database_name = N'qrb_mx_db',
+    @top = 100{extra};
+"""
+MX_TEARDOWN = """\
+IF DB_ID(N'qrb_mx_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_mx_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_mx_db;
+END;
+"""
+
+
+def run_maintenance_cases(server, password, only=None, verbose=False):
+    """Returns (results, setup error or None)."""
+    name = "maintenance:online_and_sampled_index_plans"
+    if only and only not in name:
+        return [], None
+    results = []
+
+    def check(ok, label, detail=""):
+        results.append((name, ok, label, detail))
+
+    try:
+        errs = find_sql_errors(_run_inline(server, password, MX_SETUP, "mx_setup"))
+        truth = _run_pipe(server, password, "USE qrb_mx_db;\nGO\n" + MX_WORKLOAD, "mx_workload")
+        errs += find_sql_errors(truth)
+        plans = {m[3]: m for m in re.findall(r"MX\|(\d+)\|([01])\|(0x[0-9A-F]+)\|(online|sample)", truth)}
+        if errs or set(plans) != {"online", "sample"} or plans["online"][1] != "1":
+            return [], ("could not build the maintenance fixture: errors=%s plans=%s"
+                        % (errs[:2], plans))
+
+        def run(extra, tag):
+            out = _run_pipe(server, password, MX_RUN.format(extra=extra), tag)
+            return out, find_sql_errors(out)
+
+        def has(out, index):
+            return "CREATE INDEX " + index in out
+
+        out, errs = run("", "mx_default")
+        check(not errs and "qrb_mx_query" in out and not has(out, "qrb_mx_online")
+              and not has(out, "qrb_mx_sample"),
+              "a default run leaves out online index plans and index build statistics",
+              "errors=%s query=%s online=%s sample=%s" % (
+                  errs[:2], "qrb_mx_query" in out, has(out, "qrb_mx_online"),
+                  has(out, "qrb_mx_sample")))
+
+        out, errs = run(", @include_maintenance = 1", "mx_maintenance")
+        check(not errs and has(out, "qrb_mx_online") and has(out, "qrb_mx_sample"),
+              "@include_maintenance = 1 shows both",
+              "errors=%s online=%s sample=%s" % (
+                  errs[:2], has(out, "qrb_mx_online"), has(out, "qrb_mx_sample")))
+
+        for label, extra, tag in (
+            ("@include_plan_ids", ", @include_plan_ids = '%s'" % plans["online"][0], "mx_plan"),
+            ("@include_query_hashes", ", @include_query_hashes = '%s'" % plans["online"][2], "mx_hash"),
+        ):
+            out, errs = run(extra, tag)
+            check(not errs and has(out, "qrb_mx_online"),
+                  "%s returns an online index plan" % label, "errors=%s" % errs[:2])
+    finally:
+        _run_inline(server, password, MX_TEARDOWN, "mx_teardown")
+
+    failed = [r for r in results if not r[1]]
+    if failed:
+        print("FAIL  %s" % name)
+        for _n, _ok, label, detail in failed:
+            print("        - %s :: %s" % (label, detail))
+    else:
+        print("PASS  %s" % name)
+        if verbose:
+            for _n, _ok, label, _d in results:
+                print("        - %s" % label)
+    return results, None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -2372,6 +2522,13 @@ def main():
         print("ERROR: " + lv_setup_error)
         sys.exit(1)
     results.extend(lv_results)
+
+    mx_results, mx_setup_error = run_maintenance_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if mx_setup_error:
+        print("ERROR: " + mx_setup_error)
+        sys.exit(1)
+    results.extend(mx_results)
 
     passed = sum(1 for (_n, ok, _l, _d) in results if ok)
     failed = sum(1 for (_n, ok, _l, _d) in results if not ok)

@@ -3022,10 +3022,33 @@ def pp_sql_errors(text):
     return re.findall(r"Msg (?:\d+, Level 1[1-9]|4060|911)[^\n]*", text)
 
 
+# The installed procedure with one more statement: the flag, per query
+PP_HINT_COPY_SQL = """
+SET NOCOUNT ON;
+DECLARE @d nvarchar(max), @at bigint;
+SELECT @d = m.definition
+FROM master.sys.sql_modules AS m
+WHERE m.object_id = OBJECT_ID(N'master.dbo.sp_QuickieStore');
+/* In front of rule 17's edition test, after the plan facts are filled */
+SELECT @at = CHARINDEX(N'IF @pp_engine_edition = 2', @d, CHARINDEX(N'Rule 17: Standard Edition batch mode DOP 2', @d));
+SELECT @d = STUFF(@d, @at, 0, N'SELECT N''HINTFLAG|'' + CONVERT(nvarchar(20), pf.query_id) + N''|'' + CONVERT(nchar(1), pf.qs_hint_maxdop_2) FROM #plan_facts AS pf;
+');
+IF LEFT(LTRIM(@d), 5) = N'ALTER'
+BEGIN
+    EXECUTE (N'CREATE PROCEDURE dbo.sp_QuickieStore AS RETURN 138;');
+END;
+EXECUTE (@d);
+SELECT 'COPY:' + CONVERT(varchar(10), COUNT_BIG(*))
+FROM sys.sql_modules AS m
+WHERE m.object_id = OBJECT_ID(N'dbo.sp_QuickieStore')
+AND   m.definition LIKE N'%HINTFLAG%';
+"""
+
+
 def pp_variant_hint_tests(server, password, R, G):
     """A MAXDOP 2 hint on a Parameter Sensitive Plan parent counts for its
-    variants. The flag only feeds rule 17, which needs Standard Edition, so it
-    is read from the #plan_facts dump that @debug = 1 prints."""
+    variants. The flag only feeds rule 17, which needs Standard Edition, so a
+    copy of the installed procedure that also selects the flag is run."""
     out, _ = _sqlcmd(server, password,
                      "SET NOCOUNT ON; SELECT 'MAJOR:' + CONVERT(varchar(10), "
                      "SERVERPROPERTY('ProductMajorVersion'));")
@@ -3058,16 +3081,19 @@ def pp_variant_hint_tests(server, password, R, G):
     if not variants:
         return
 
+    out, err = _sqlcmd(server, password, PP_HINT_COPY_SQL, database=PP_DB, timeout=600)
+    errs = pp_sql_errors(out + "\n" + err)
+    R.check(G, "a copy of the procedure that selects the hint flag is created",
+            "COPY:1" in out and not errs, str(errs[:2]) + out[-200:])
+
     def hint_flags():
-        out, _, _ = pp_run(server, password, [v for _, v in variants], ", @debug = 1")
-        flags, header = [], None
-        for line in out.splitlines():
-            parts = line.split("\t")
-            if parts[0] == "table_name" and "qs_hint_maxdop_2" in parts:
-                header = parts
-            elif header and parts[0] == "#plan_facts":
-                flags.append(parts[header.index("qs_hint_maxdop_2")])
-        return flags
+        out, _ = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @database_name = N'%s', "
+            "@plan_parsing = 1, @top = 1000, @include_query_ids = '%s';"
+            % (PP_DB, ",".join(str(v) for _, v in variants)),
+            database=PP_DB, timeout=600)
+        return re.findall(r"HINTFLAG\|\d+\|(\d)", out)
 
     flags = hint_flags()
     R.check(G, "the variants have no MAXDOP 2 hint before one is set",

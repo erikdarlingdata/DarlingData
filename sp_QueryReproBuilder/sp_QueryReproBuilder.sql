@@ -3692,9 +3692,9 @@ BEGIN
 END;
 
 /*
-Leave out index and statistics maintenance (index builds, statistics
-updates, StatMan, DBCC, WAITFOR and the like), with the same patterns as
-sp_QuickieStore, so the most recent plans are the ones sp_QuickieStore's
+Leave out index and statistics maintenance (index builds, online index
+plans, statistics updates, StatMan, DBCC, WAITFOR and the like), with the
+same patterns as sp_QuickieStore, so the most recent plans are the ones sp_QuickieStore's
 'recent' sort shows. Only when no @include_ list or @procedure_name is
 given and @include_maintenance is 0: plans and queries asked for by id,
 hash, handle or procedure come back as before, and a StatMan query among
@@ -3724,30 +3724,47 @@ BEGIN
         @sql += N'
 SELECT DISTINCT
     qsp.plan_id
-FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
 JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-  ON qsq.query_text_id = qsqt.query_text_id
-JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-  ON qsp.query_id = qsq.query_id
-CROSS APPLY
+  ON qsq.query_id = qsp.query_id
+/*
+The text patterns are matched in here so that each text is tested once,
+before the join, and not once for each of its plans.
+*/
+LEFT JOIN
 (
     SELECT
-        query_sql_text_start =
-            UPPER(CONVERT(nvarchar(40), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2
-) AS u
-WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
-OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
-OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
-OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS%''
-OR    u.query_sql_text_start LIKE N''DBCC%''
-OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
-OR    u.query_sql_text_start LIKE N''WAITFOR%''
-OR
-(
-      u.query_sql_text_start LIKE N''CREATE%''
-  AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''CREATE%INDEX%''
-)
-OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
+        qsqt.query_text_id
+    FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+    CROSS APPLY
+    (
+        SELECT
+            query_sql_text_start =
+                UPPER(CONVERT(nvarchar(40), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2
+    ) AS u
+    WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
+    OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
+    OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
+    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS%''
+    OR    u.query_sql_text_start LIKE N''DBCC%''
+    OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
+    OR    u.query_sql_text_start LIKE N''WAITFOR%''
+    OR
+    (
+          u.query_sql_text_start LIKE N''CREATE%''
+      AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''CREATE%INDEX%''
+    )
+    /* The statistics part of an index build has a parameter list in front of CREATE */
+    OR
+    (
+          u.query_sql_text_start LIKE N''(@SAMPLEPERCENT %''
+      AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''(@SAMPLEPERCENT %)CREATE%INDEX%''
+    )
+    OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
+) AS maintenance_texts
+  ON maintenance_texts.query_text_id = qsq.query_text_id
+WHERE qsp.is_online_index_plan = 1
+OR    maintenance_texts.query_text_id IS NOT NULL
 OPTION(RECOMPILE);' + @nc10;
 
     IF @debug = 1
@@ -4118,7 +4135,6 @@ SELECT @sql += N'
                   1/0
               FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
               WHERE qsp.plan_id = qsrs.plan_id
-              AND   qsp.is_online_index_plan = 0
           )';
 
 /*Add date filtering if specified*/
@@ -4400,7 +4416,7 @@ END;
 SELECT
     @sql += N'
 FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-WHERE qsp.is_online_index_plan = 0';
+WHERE 1 = 1';
 
 /*
 Add date filtering if specified.

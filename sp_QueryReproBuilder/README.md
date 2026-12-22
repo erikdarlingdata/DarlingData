@@ -39,7 +39,7 @@ You can filter queries by plan_id or query_id, and optionally specify a date ran
 | @escape_brackets | bit | set to 1 to treat [, ], and _ as literal characters in @query_text_search and @query_text_search_not | 0 or 1 | 0 |
 | @escape_character | nchar(1) | the escape character for @escape_brackets | one character; SQL standard is backslash | \ |
 | @top                   | bigint             | the number of plans you want to pull back, most recently executed first | a positive integer between 1 and 9,223,372,036,854,775,807 | 10, or every matching plan when an @include_ list or @procedure_name is given |
-| @include_maintenance   | bit                | set this bit to 1 to keep index and statistics maintenance plans (index builds, statistics updates, StatMan, DBCC) in the result set | 0 or 1 | 0 |
+| @include_maintenance   | bit                | set this bit to 1 to keep index and statistics maintenance plans (index builds, online index plans, statistics updates, StatMan, DBCC) in the result set | 0 or 1 | 0 |
 | @query_plan_xml | xml                | a single query plan XML to process directly, bypassing Query Store    | a valid ShowPlanXML document; when supplied, all Query Store filters are ignored | NULL                             |
 | @help                  | bit                | return available parameter details, etc.                              | 0 or 1                                             | 0                                |
 | @debug                 | bit                | prints dynamic sql, statement length, parameter and variable values   | 0 or 1                                             | 0                                |
