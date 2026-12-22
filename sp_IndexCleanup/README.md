@@ -25,8 +25,8 @@ The procedure requires SQL Server 2012 (11.0) or later due to the use of FORMAT 
 | @database_name | sysname | NULL | The name of the database you wish to analyze. Defaults to the current database when that is a user database |
 | @schema_name | sysname | NULL | The schema name to filter indexes by - limits analysis to tables in the specified schema when used without @table_name |
 | @table_name | sysname | NULL | The table or view name to filter indexes by. The schema defaults to dbo if @schema_name is NULL |
-| @min_reads | bigint | 0 | Minimum reads for an index to be deduped. Applied per table and per index. An index clears by meeting this or @min_writes. Does not affect unused-index detection or compression |
-| @min_writes | bigint | 0 | Minimum writes for an index to be deduped. Applied per table and per index. An index clears by meeting this or @min_reads. Does not affect unused-index detection or compression |
+| @min_reads | bigint | 0 | Minimum reads for an index to be deduped. Applied per index. An index clears by meeting this or @min_writes. Does not affect unused-index detection or compression |
+| @min_writes | bigint | 0 | Minimum writes for an index to be deduped. Applied per index. An index clears by meeting this or @min_reads. Does not affect unused-index detection or compression |
 | @min_size_gb | decimal(10,2) | 0 | Minimum size in GB for a table to be analyzed. The size is the whole table, all of its indexes together |
 | @min_rows | bigint | 0 | Minimum number of rows for a table to be analyzed |
 | @dedupe_only | bit | 0 | When set to 1, only performs index deduplication but does not mark unused indexes for removal |
@@ -96,6 +96,8 @@ EXECUTE dbo.sp_IndexCleanup
 
 ## Notes
 
+- You cannot use `INSERT ... EXECUTE` with this procedure. The procedure uses `INSERT ... EXECUTE` itself, and SQL Server does not allow it to be nested (Msg 8164).
+- Some logins cannot see every foreign key. If so, the procedure prints a message and adds a note to `usage_since_reason`. Check the foreign keys before you run a DISABLE script.
 - Index usage statistics start over when SQL Server restarts. They also start over when a database is restored or created.
 - The `DATABASE` row in the summary shows `usage_since` and `usage_since_reason`. `usage_since` is the latest of the server start, the last restore of the database in `msdb.dbo.restorehistory`, and the `create_date` of the database. `usage_since_reason` says which of those it was.
 - Uptime and usage windows are counted in whole 24-hour days, rounded down.
