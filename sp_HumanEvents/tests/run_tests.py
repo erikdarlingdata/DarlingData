@@ -1773,6 +1773,142 @@ def group_review_misc(server, password, R, caps):
         drop_all()
 
 
+def group_collector_restart_targets(server, password, R, caps):
+    """Cases for issue #1018.
+
+    1. A rejected @keep_alive = 1 call without an output database must leave
+       the running keeper session of the same name alone.
+    2. A restarted collector must not log the events it already logged, on a
+       table it made and on one made without event_time_utc.
+    4. Sessions on ring_buffer and event_file are each read from their own
+       target, whatever @target_output the collector run was given.
+    5. A session must not read the files of one whose name starts the same
+       (keeper_HumanEvents_query and keeper_HumanEvents_query_Foo).
+
+    Two scratch databases hold the load: each session is filtered to one, so
+    a row from the wrong session shows up by its database_name. The tables go
+    in a third database, because the collector makes its views there and
+    those statements would be captured by a session filtered to it."""
+    db_a = "sp_HumanEvents_test_restart"
+    db_b = "sp_HumanEvents_test_restart_b"
+    db_log = "sp_HumanEvents_test_restart_log"
+    plain = "keeper_HumanEvents_query"
+    sister = "keeper_HumanEvents_query_Foo"
+    ring = "keeper_HumanEvents_query_ring"
+    drop_db = " ".join(
+        "IF DB_ID('" + d + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + d + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + d + "]; END;" for d in (db_a, db_b, db_log))
+    drop_ses = (
+        "SET NOCOUNT ON; DECLARE @d nvarchar(max) = N''; "
+        "SELECT @d += N'DROP EVENT SESSION ' + QUOTENAME(s.name) + N' ON SERVER;' + NCHAR(10) "
+        "FROM sys.server_event_sessions AS s WHERE s.name IN "
+        "(N'" + plain + "', N'" + sister + "', N'" + ring + "', N'keeper_HumanEvents_waits'); "
+        "IF LEN(@d) > 0 EXECUTE sys.sp_executesql @d;"
+    )
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; " + drop_db + " CREATE DATABASE [" + db_a + "]; "
+                       "CREATE DATABASE [" + db_b + "]; CREATE DATABASE [" + db_log + "];")
+    setup_err = find_sql_errors(out) + find_sql_errors(err)
+    R.check("RestartTargets", "setup: scratch databases created", not setup_err, str(setup_err))
+    if setup_err:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        return
+
+    def make(extra):
+        return _sqlcmd(server, password,
+                       "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'query', "
+                       "@keep_alive = 1, @skip_plans = 1, @query_duration_ms = 0" + extra + ";",
+                       subprocess_timeout=60)
+
+    def load(db):
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; DECLARE @i integer = 0, @c integer; WHILE @i < 20 BEGIN "
+                "SELECT @c = COUNT_BIG(*) FROM sys.all_objects AS o WHERE o.object_id > @i; "
+                "SET @i += 1; END;", database=db)
+
+    def collect():
+        # The collector never ends: the query timeout stops it.
+        return _sqlcmd(server, password,
+                       "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents "
+                       "@output_database_name = N'" + db_log + "', @output_schema_name = N'dbo';",
+                       query_timeout=20, subprocess_timeout=90)
+
+    def counts(table):
+        # The last number counts the rows with no event_time_utc, and every row
+        # when the table has no such column.
+        o, _ = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; DECLARE @s nvarchar(max) = N'SELECT line = ''RESULT|n|'' + "
+                       "CONVERT(varchar(11), COUNT_BIG(*)) + ''|'' + CONVERT(varchar(11), "
+                       "ISNULL(SUM(CASE WHEN t.database_name = N''" + db_b + "'' THEN 1 ELSE 0 END), 0)) + ''|'' + "
+                       "CONVERT(varchar(11), ' + CASE WHEN COL_LENGTH(N'" + db_log + ".dbo." + table + "', N'event_time_utc') IS NULL "
+                       "THEN N'COUNT_BIG(*)' ELSE N'ISNULL(SUM(CASE WHEN t.event_time_utc IS NULL THEN 1 ELSE 0 END), 0)' "
+                       "END + N') FROM " + db_log + ".dbo." + table + " AS t;'; EXECUTE sys.sp_executesql @s;")
+        m = re.search(r"RESULT\|n\|(\d+)\|(\d+)\|(\d+)", o)
+        return tuple(int(x) for x in m.groups()) if m else (-1, -1, -1)
+
+    try:
+        # ----- case 1: rejected call keeps the running session ----------
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'waits', "
+                "@keep_alive = 1, @wait_duration_ms = 100000;", subprocess_timeout=60)
+        o, e = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'waits', "
+                       "@keep_alive = 1, @database_name = N'zz_no_such_database';",
+                       subprocess_timeout=60)
+        R.check("RestartTargets", "rejected call: the database error is raised",
+                "zz_no_such_database" in o + e, (o + e)[:200])
+        o, _ = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; SELECT line = 'RESULT|exists|' + CONVERT(varchar(11), COUNT_BIG(*)) "
+                       "FROM sys.dm_xe_sessions AS s WHERE s.name = N'keeper_HumanEvents_waits';")
+        R.check("RestartTargets", "rejected call: the running keeper session is still there",
+                "RESULT|exists|1" in o, o[:200])
+        _sqlcmd(server, password, drop_ses)
+
+        # ----- cases 2, 4, 5 --------------------------------------------
+        make(", @target_output = N'event_file', @database_name = N'" + db_a + "'")
+        make(", @target_output = N'event_file', @custom_name = N'Foo', @database_name = N'" + db_b + "'")
+        make(", @custom_name = N'ring', @database_name = N'" + db_a + "'")
+        load(db_a)
+        load(db_b)
+        # Events read from a file wait until they are 10 seconds old.
+        time.sleep(12)
+        o, e = collect()
+        R.check("RestartTargets", "first collector run: no severe SQL error",
+                not find_sql_errors(o + "\n" + e), str(find_sql_errors(o + "\n" + e)))
+        first = {t: counts(t) for t in (plain, sister, ring)}
+        R.check("RestartTargets", "mixed targets: both event_file sessions are logged",
+                first[plain][0] > 0 and first[sister][0] > 0, str(first))
+        R.check("RestartTargets", "mixed targets: the ring_buffer session is logged",
+                first[ring][0] > 0, str(first))
+        R.check("RestartTargets", "sister session: its events stay out of the other table",
+                first[plain][0] > 0 and first[plain][1] == 0, str(first))
+        R.check("RestartTargets", "logged rows carry event_time_utc",
+                all(v[2] == 0 for v in first.values()), str(first))
+
+        o, e = collect()
+        second = {t: counts(t) for t in (plain, sister, ring)}
+        R.check("RestartTargets", "restart: no event is logged twice",
+                all(first[t][0] > 0 and second[t][0] == first[t][0] for t in first),
+                "first=%s second=%s" % (first, second))
+
+        # A table made by an older version has no event_time_utc.
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; ALTER TABLE " + db_log + ".dbo." + ring + " DROP COLUMN event_time_utc;")
+        o, e = collect()
+        third = counts(ring)
+        col, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT line = 'RESULT|col|' + CONVERT(varchar(11), "
+                         "COL_LENGTH(N'" + db_log + ".dbo." + ring + "', N'event_time_utc'));")
+        R.check("RestartTargets", "upgrade: the collector adds event_time_utc and repeats nothing",
+                not find_sql_errors(o + "\n" + e) and third[0] == first[ring][0] > 0
+                and third[2] == third[0] and "RESULT|col|8" in col,
+                "first=%s after=%s %s" % (first[ring], third, find_sql_errors(o + "\n" + e)))
+    finally:
+        _sqlcmd(server, password, drop_ses)
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+
+
 def group_collector_collision(server, password, R, caps):
     """Logging-to-table mode when a view or synonym already holds the name of an
     output table. The collector has to stop with a clear message and leave the
@@ -1932,6 +2068,7 @@ def main():
         group_collector_views(args.server, args.password, R, caps)
         group_collector_collision(args.server, args.password, R, caps)
         group_review_misc(args.server, args.password, R, caps)
+        group_collector_restart_targets(args.server, args.password, R, caps)
         group_blockviewer_analysis(args.server, args.password, R, caps)
         group_blockviewer_logging(args.server, args.password, R, caps)
     finally:
