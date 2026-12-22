@@ -2930,7 +2930,7 @@ def group_query_samples(server, password, R, caps):
         (db, "EXECUTE s2.usp_same;"), (db, "EXECUTE dbo.usp_dyn;"),
         (db, "EXECUTE dbo.usp_rows 3;"),
         (db, "EXECUTE dbo.usp_rows 1; EXECUTE dbo.usp_rows 2; EXECUTE dbo.usp_rows 2;"),
-        (db, cursor),
+        (db, cursor), (db, "WAITFOR DELAY '00:00:00.100';"),
     ]
 
     def work(batches):
@@ -3008,8 +3008,12 @@ def group_query_samples(server, password, R, caps):
             [(r["executions"], r["total_rows"], float(r["avg_rows"])) for r in found]
             == [("4", "8", 2.0)] and "." in found[0]["avg_rows"], str(found[:1])[:300])
     R.check(G, "events without a query hash are counted in a message",
-            re.search(r"[1-9]\d* statements and RPC calls had no query hash", text) is not None,
+            re.search(r"[1-9]\d* statements and RPC calls .* had no query hash", text) is not None,
             text[-600:])
+
+    rows, _, text = sample("@query_duration_ms = 0, " + mine, lambda: work([(db, "EXECUTE dbo.usp_same;")]))
+    R.check(G, "a procedure call alone gives no message about events without a query hash",
+            len(find(rows, same_text)) == 1 and "had no query hash" not in text, text[-600:])
 
     # ----- a statement whose plan event is under the duration floor ------
     insert = [(db, "INSERT dbo.t_trig (id) VALUES (1);")]
@@ -3062,6 +3066,10 @@ def group_query_samples(server, password, R, caps):
         R.check(G, "@keep_prepare_rpc lists sp_prepare and sp_execute, not usp_executeAll",
                 "sp_prepare" in objects and objects.count("sp_execute") == 2
                 and "usp_executeAll" not in objects, str(objects))
+        # the call that timed out, maybe the WAITFOR in it, and a SET that was slow
+        R.check(G, "only the RPC call that timed out is counted as without a query hash",
+                re.search(r"(?<!\d)[1-3] statements and RPC calls .* had no query hash", text) is not None,
+                str(re.findall(r".*had no query hash.*", text))[:300])
         R.check(G, "a procedure called by RPC gives one row, 1 execution",
                 [r["executions"] for r in find(rows, same_text)] == ["1"], detail(rows, text))
     else:

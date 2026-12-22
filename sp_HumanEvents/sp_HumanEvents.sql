@@ -2442,6 +2442,9 @@ BEGIN
     /*
     Events without a query hash can't be grouped, so say how many there were.
     Plan events and module_end only repeat a statement or call that is counted.
+    EXECUTE and an RPC call that finished never have a hash either, but the
+    statements in them do, so counting them would say that work is missing.
+    SET, DECLARE and IF have no hash and take microseconds, hence the 1 ms.
     */
     SELECT
         @no_hash_events = COUNT_BIG(*),
@@ -2457,13 +2460,20 @@ BEGIN
             )
     FROM #human_events_xml AS xet
     CROSS APPLY xet.human_events_xml.nodes('//event') AS oa(c)
-    WHERE oa.c.exist('@name[. = ("rpc_completed", "sp_statement_completed", "sql_statement_completed")]') = 1
+    WHERE
+    (
+          oa.c.exist('@name[. = ("sp_statement_completed", "sql_statement_completed")]') = 1
+      AND UPPER(LEFT(LTRIM(ISNULL(oa.c.value('(data[@name="statement"]/value/text())[1]', 'nvarchar(max)'), N'')), 4)) <> N'EXEC'
+      OR  oa.c.exist('@name[. = "rpc_completed"]') = 1
+      AND oa.c.exist('(data[@name="result"]/text[. = "OK"])') = 0
+    )
     AND   oa.c.exist('(action[@name="query_hash_signed"]/value[. != 0])') = 0
+    AND   oa.c.value('(data[@name="duration"]/value/text())[1]', 'bigint') >= 1000
     AND   oa.c.exist('(data[@name="object_name"]/value[. = "sp_HumanEvents"])') = 0;
 
     IF @no_hash_events > 0
     BEGIN
-        RAISERROR(N'%I64d statements and RPC calls had no query hash and are not in the results (%s ms in total, and the time of a call includes the statements in it). These can be EXECUTE statements, procedure and prepared-statement RPC calls (also ones that timed out), cursor OPEN and FETCH, CREATE INDEX, or WAITFOR.', 10, 1, @no_hash_events, @no_hash_duration_ms) WITH NOWAIT;
+        RAISERROR(N'%I64d statements and RPC calls of 1 ms or longer had no query hash and are not in the results (%s ms in total). These can be cursor OPEN and FETCH, CREATE INDEX, WAITFOR, or RPC calls that timed out.', 10, 1, @no_hash_events, @no_hash_duration_ms) WITH NOWAIT;
     END;
 
     /* Add attribute StatementId to query plan if it is missing (versions before 2019) */

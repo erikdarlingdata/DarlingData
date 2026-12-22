@@ -147,7 +147,7 @@ A one-shot sample with the ring_buffer target is limited by `@max_memory_kb`, no
 
 * One row is one query hash and plan hash in one database and one procedure or trigger.
 * A statement can have a NULL plan: its plan is nested too deep for `xml` (a warning counts these), or it is slow only because of a trigger.
-* A message counts the statements and RPC calls that had no query hash. They are not in the results.
+* A message counts the work of 1 ms or longer that had no query hash: cursor `OPEN` and `FETCH`, `CREATE INDEX`, `WAITFOR`, and RPC calls that timed out. It is not in the results.
 
 ### Logging views
 
