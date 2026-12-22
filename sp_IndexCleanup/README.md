@@ -25,8 +25,8 @@ The procedure requires SQL Server 2012 (11.0) or later due to the use of FORMAT 
 | @database_name | sysname | NULL | The name of the database you wish to analyze. Defaults to the current database when that is a user database |
 | @schema_name | sysname | NULL | The schema name to filter indexes by - limits analysis to tables in the specified schema when used without @table_name |
 | @table_name | sysname | NULL | The table or view name to filter indexes by. The schema defaults to dbo if @schema_name is NULL |
-| @min_reads | bigint | 0 | Minimum reads for an index to be deduped. Applied per table and per index. An index clears by meeting this or @min_writes. Does not affect unused-index detection or compression |
-| @min_writes | bigint | 0 | Minimum writes for an index to be deduped. Applied per table and per index. An index clears by meeting this or @min_reads. Does not affect unused-index detection or compression |
+| @min_reads | bigint | 0 | Minimum reads for an index to be deduped. Applied per index. An index clears by meeting this or @min_writes. Does not affect unused-index detection or compression |
+| @min_writes | bigint | 0 | Minimum writes for an index to be deduped. Applied per index. An index clears by meeting this or @min_reads. Does not affect unused-index detection or compression |
 | @min_size_gb | decimal(10,2) | 0 | Minimum size in GB for a table to be analyzed. The size is the whole table, all of its indexes together |
 | @min_rows | bigint | 0 | Minimum number of rows for a table to be analyzed |
 | @dedupe_only | bit | 0 | When set to 1, only performs index deduplication but does not mark unused indexes for removal |
@@ -96,14 +96,21 @@ EXECUTE dbo.sp_IndexCleanup
 
 ## Notes
 
+- You cannot use `INSERT ... EXECUTE` with this procedure. The procedure uses `INSERT ... EXECUTE` itself, and SQL Server does not allow it to be nested (Msg 8164).
+- Some logins cannot see every foreign key. If so, the procedure prints a message and adds a note to `usage_since_reason`. Check the foreign keys before you run a DISABLE script.
 - Index usage statistics start over when SQL Server restarts. They also start over when a database is restored or created.
 - The `DATABASE` row in the summary shows `usage_since` and `usage_since_reason`. `usage_since` is the latest of the server start, the last restore of the database in `msdb.dbo.restorehistory`, and the `create_date` of the database. `usage_since_reason` says which of those it was.
 - Uptime and usage windows are counted in whole 24-hour days, rounded down.
 - If the usage window of a database is 7 days or less, Rule 1 (unused indexes) is skipped for that database only. Its `DATABASE` row says so.
 - Rule 1 is also skipped for a database that has AUTO_CLOSE on, because SQL Server empties the usage stats each time that database closes. It is also skipped for a database on an availability group replica that is not the primary. The usage stats on that replica only cover reads on that replica. The `DATABASE` row gives the reason.
-- SQL Server also empties the usage stats when a database goes OFFLINE and then ONLINE. The procedure cannot detect this, because `sys.databases` does not record it. After you bring a database back online, wait before you trust the Unused Index rows for that database.
+- SQL Server can also empty the usage stats without moving the window. This happens on an availability group failover, a `READ_COMMITTED_SNAPSHOT` change, a `READ_ONLY` change, a revert to a database snapshot, and OFFLINE and then ONLINE. The procedure cannot detect these, because `sys.databases` does not record them. It looks at the oldest use recorded for the user tables of the database. If that use is 7 days old or less while the window is longer, or if no use is recorded, the Unused Index rows and the `DATABASE` row carry a warning. A quiet database can get this warning with nothing wrong.
 - If the server started 7 days ago or less, `@dedupe_only` is turned on automatically for every database. This prevents removing unused indexes with insufficient usage data.
 - Unused Index rows carry a warning while server uptime or the database usage window is under 14 days. Index usage stats are not representative over a short window.
+- A table or view that was created 7 days ago or less gets no Unused Index rows. From 7 to 14 days its rows carry a warning.
+- An index that was built in the last 7 days also gets no Unused Index row, if it has no usage row, or if the table has a disabled nonclustered index with the same first key column. The statistics date shows when it was built. A statistics update moves that date too, so the date alone never skips an index.
+- These skipped indexes still take part in the duplicate and subset rules.
+- A row carries one warning. The order is: table age, emptied usage stats, server uptime or usage window.
+- A MERGE script rebuilds the index, and that empties its usage numbers. Wait before you run the procedure again.
 - `daily_write_ops_saved`, `daily_lock_waits_saved` and `daily_latch_waits_saved` on TABLE rows divide by the usage window of the database, not by server uptime. A window under one day divides by 1, so those columns show the count so far.
 - On an availability group primary with readable secondaries, the `DATABASE` row notes that reads on the secondaries are not counted.
 - Online index operations need Enterprise, Azure SQL DB or Managed Instance. Compression needs those, or Standard edition on SQL Server 2016 or later. SQL Server 2016 and 2017 cannot rebuild an index online on a table with a clustered columnstore index, so the scripts write `ONLINE = OFF` for those tables there.

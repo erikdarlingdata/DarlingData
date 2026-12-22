@@ -9,6 +9,7 @@ Usage:
 
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -798,6 +799,268 @@ def run_tests(rows, findings=()):
     return results
 
 
+# ---------------------------------------------------------------------------
+# Group 25: database lists, @min_reads / @min_writes, caller settings, messages.
+# ---------------------------------------------------------------------------
+G25_DB = "ic_inputs_test"
+G25_DB2 = "ic_inputs_two"
+G25_PROC = "master.dbo.sp_IndexCleanup"
+G25_MARK = "Foreign keys may be hidden from this login"
+
+G25_TABLES = """
+CREATE TABLE dbo.%(t)s
+(
+    id integer NOT NULL CONSTRAINT pk_%(t)s PRIMARY KEY,
+    a integer NOT NULL,
+    b integer NOT NULL,
+    c integer NOT NULL,
+    d integer NOT NULL CONSTRAINT uq_%(t)s UNIQUE
+);
+INSERT INTO dbo.%(t)s (id, a, b, c, d)
+SELECT TOP (2000) x.n, x.n %% 10, x.n %% 7, x.n %% 5, x.n
+FROM (SELECT n = ROW_NUMBER() OVER (ORDER BY 1/0) FROM sys.all_columns AS c1 CROSS JOIN sys.all_columns AS c2) AS x;
+CREATE INDEX ix_%(t)s_exact1 ON dbo.%(t)s (a, b);
+CREATE INDEX ix_%(t)s_exact2 ON dbo.%(t)s (a, b);
+CREATE INDEX ix_%(t)s_sub ON dbo.%(t)s (c) INCLUDE (b);
+CREATE INDEX ix_%(t)s_super ON dbo.%(t)s (c, a);
+CREATE INDEX ix_%(t)s_d ON dbo.%(t)s (d);
+CREATE INDEX ix_%(t)s_lonely ON dbo.%(t)s (b);
+"""
+
+
+def g25_sql(server, password, sql, database="master", login=None):
+    """Run a batch and return everything sqlcmd printed, errors included."""
+    fd, path = tempfile.mkstemp(suffix=".sql")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(sql)
+    user, secret = login or ("sa", password)
+    try:
+        result = subprocess.run(
+            [*_sqlcmd_prefix(), "-S", server, "-U", user, "-P", secret, "-I",
+             "-d", database, "-i", path, "-W", "-s", "\t"],
+            capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    finally:
+        os.remove(path)
+    return result.stdout + result.stderr
+
+
+def g25_scripts(out):
+    """(script_type, table_name, index_name) of each script row, sorted."""
+    return sorted(
+        (r["script_type"], r["table_name"], r["index_name"])
+        for r in parse_output(out)
+        if r["table_name"].startswith("ic_"))
+
+
+def g25_result_sets(out):
+    return sum(1 for line in out.split("\n") if line.startswith("---"))
+
+
+def run_group25(server, password):
+    results = []
+
+    def check(name, condition, detail=""):
+        results.append({
+            "group": "25-Inputs", "name": name,
+            "passed": bool(condition), "detail": detail,
+        })
+
+    def sql(text, database="master", login=None):
+        return g25_sql(server, password, text, database, login)
+
+    def proc(args, database="master", login=None, before="",
+             name="master.dbo.sp_IndexCleanup"):
+        return sql("%s\nEXECUTE %s %s;" % (before, name, args), database, login)
+
+    def drop_databases():
+        # One call each: go-sqlcmd did not exit after a single batch that did all of it.
+        for name in (G25_DB, G25_DB2):
+            sql("IF DB_ID(N'%(d)s') IS NOT NULL BEGIN ALTER DATABASE %(d)s SET SINGLE_USER"
+                " WITH ROLLBACK IMMEDIATE; DROP DATABASE %(d)s; END;" % {"d": name})
+
+    logins = {}
+
+    try:
+        drop_databases()
+        setup = sql("CREATE DATABASE %s;\nCREATE DATABASE %s;\n" % (G25_DB, G25_DB2))
+        setup += sql(
+            G25_TABLES % {"t": "ic_cold"} + G25_TABLES % {"t": "ic_hot"} + """
+CREATE TABLE dbo.ic_parent (id integer NOT NULL CONSTRAINT pk_ic_parent PRIMARY KEY);
+CREATE TABLE dbo.ic_child (id integer NOT NULL, p integer NOT NULL REFERENCES dbo.ic_parent (id));
+GO
+DECLARE @i integer = 0, @x integer;
+WHILE @i < 3
+BEGIN
+    SELECT @x = COUNT_BIG(*) FROM dbo.ic_hot WITH (INDEX = ix_ic_hot_exact1) WHERE a = 1;
+    SELECT @x = COUNT_BIG(*) FROM dbo.ic_hot WITH (INDEX = ix_ic_hot_exact2) WHERE a = 1;
+    SELECT @x = COUNT_BIG(*) FROM dbo.ic_hot WITH (INDEX = ix_ic_hot_sub) WHERE c = 1;
+    SELECT @x = COUNT_BIG(*) FROM dbo.ic_hot WITH (INDEX = ix_ic_hot_super) WHERE c = 1;
+    SELECT @x = COUNT_BIG(*) FROM dbo.ic_hot WITH (INDEX = ix_ic_hot_d) WHERE d = 1;
+    SELECT @x = COUNT_BIG(*) FROM dbo.ic_hot WITH (INDEX = uq_ic_hot) WHERE d = 1;
+    SET @i += 1;
+END;
+/* ic_cold is written and never read */
+INSERT INTO dbo.ic_cold (id, a, b, c, d) VALUES (100001, 1, 1, 1, 100001);
+""", G25_DB)
+        setup += sql("CREATE TABLE dbo.ic_only (id integer NOT NULL PRIMARY KEY, a integer NOT NULL);"
+                     " CREATE INDEX ix_only_1 ON dbo.ic_only (a); CREATE INDEX ix_only_2 ON dbo.ic_only (a);",
+                     G25_DB2)
+        errors = find_sql_errors(setup)
+        if errors:
+            check("25 setup", False, "; ".join(errors[:3]))
+            return results
+
+        one = "@database_name = N'%s'" % G25_DB
+        both = "@get_all_databases = 1, @include_databases = N'%s,%s'" % (G25_DB, G25_DB2)
+
+        def databases(out):
+            return sorted({r["database_name"] for r in parse_output(out)
+                           if r["database_name"] in (G25_DB, G25_DB2)})
+
+        out = proc("@get_all_databases = 1, @scripts_only = 1, @table_name = N'ic_hot',"
+                   " @exclude_databases = N'[%s]'" % G25_DB)
+        check("25a: a bracketed name in @exclude_databases excludes it",
+              databases(out) == [] and not find_sql_errors(out), str(databases(out)))
+
+        out = proc("@get_all_databases = 1, @scripts_only = 1, @include_databases = "
+                   "N'[%s],\r\n\t%s\r\n'" % (G25_DB, G25_DB2))
+        check("25b: brackets, line breaks and tabs in @include_databases",
+              databases(out) == [G25_DB, G25_DB2], str(databases(out)))
+
+        out = proc(both + ", @exclude_databases = N'[ic_no]]such]', @scripts_only = 1")
+        check("25c: an @exclude_databases name that matches nothing is named",
+              "match no database on this server: ic_no]such" in out
+              and not find_sql_errors(out))
+
+        full = g25_scripts(proc(one + ", @dedupe_only = 1, @scripts_only = 1"))
+        floor = g25_scripts(proc(one + ", @dedupe_only = 1, @scripts_only = 1, @min_reads = 1"))
+        dedupe = lambda rows: [r for r in rows if "COMPRESS" not in r[0]]
+        check("25d: @min_reads dedupes the indexes that meet it and no others",
+              dedupe(floor) == [r for r in dedupe(full) if r[1] == "ic_hot"]
+              and {"MERGE SCRIPT", "DISABLE SCRIPT", "DISABLE CONSTRAINT SCRIPT"}
+              <= {r[0] for r in dedupe(floor)},
+              "%d of %d dedupe rows: %s" % (len(dedupe(floor)), len(dedupe(full)),
+                                          sorted({r[0] for r in dedupe(floor)})))
+        check("25e: @min_reads keeps compression on a table that is never read",
+              any(r[1] == "ic_cold" and "COMPRESS" in r[0] for r in floor))
+
+        # Unused Index needs a server, table and statistics older than 7 days
+        aged = run_text(server, password, aged_copy("ic_aged25").replace(
+            "LIKE N''oldstats[_]%''", "LIKE N''%''"), G25_DB)
+        out = proc(one + ", @scripts_only = 1, @min_reads = 1",
+                   name="%s.dbo.ic_aged25" % G25_DB)
+        check("25f: @min_reads keeps unused indexes on a table that is never read",
+              any(r[1:] == ("ic_cold", "ix_ic_cold_lonely") and "DISABLE" in r[0]
+                  for r in g25_scripts(out)),
+              "; ".join(find_sql_errors(aged + out)[:2]))
+
+        out = proc(one + ", @dedupe_only = 1, @scripts_only = 1",
+                   before="SET ROWCOUNT 3;")
+        check("25g: a caller's SET ROWCOUNT does not change the scripts",
+              g25_scripts(out) == full and len(full) > 3,
+              "%d vs %d rows" % (len(g25_scripts(out)), len(full)))
+
+        out = sql("SET ROWCOUNT 3;\nEXECUTE master.dbo.sp_IndexCleanup %s, @scripts_only = 1;\n"
+                  "PRINT 'AFTER';\nSELECT o.name FROM sys.all_objects AS o;" % one)
+        after = out.split("AFTER")[-1]
+        check("25h: the caller's SET ROWCOUNT is still in force afterwards",
+              "(3 rows affected)" in after)
+
+        missing = ", @schema_name = N'dbo', @table_name = N'ic_nope'"
+        out = proc(one + missing + ", @scripts_only = 1")
+        check("25i: @scripts_only = 1 returns one result set for a missing table",
+              g25_result_sets(out) == 1 and "seem to exist" in out,
+              "%d result sets" % g25_result_sets(out))
+        out = proc(one + missing)
+        check("25j: a missing table without @scripts_only returns no result set",
+              g25_result_sets(out) == 0 and "seem to exist" in out)
+        out = proc(both + ", @schema_name = N'dbo', @table_name = N'ic_only', @scripts_only = 1")
+        check("25k: a table missing in one database does not end the others",
+              databases(out) == [G25_DB2], str(databases(out)))
+
+        sql("ALTER DATABASE %s SET READ_ONLY WITH ROLLBACK IMMEDIATE;" % G25_DB2)
+        out = proc("@database_name = N'%s'" % G25_DB2)
+        check("25l: a read-only database says that it is read-only",
+              "Database is read-only" in out, out.strip()[:200])
+        sql("ALTER DATABASE %s SET READ_WRITE WITH ROLLBACK IMMEDIATE;" % G25_DB2)
+        sql("ALTER DATABASE %s SET OFFLINE WITH ROLLBACK IMMEDIATE;" % G25_DB2)
+        out = proc("@database_name = N'%s'" % G25_DB2)
+        check("25m: an offline database says that it is not online",
+              "Database not online" in out, out.strip()[:200])
+        sql("ALTER DATABASE %s SET ONLINE;" % G25_DB2)
+
+        out = sql("BEGIN TRANSACTION;\nBEGIN TRY\n"
+                  "    EXECUTE master.dbo.sp_IndexCleanup @database_name = N'ic_no_such';\n"
+                  "END TRY\nBEGIN CATCH\n    PRINT CONCAT('TRANCOUNT=', @@TRANCOUNT);\n"
+                  "END CATCH;\nIF @@TRANCOUNT > 0 ROLLBACK;")
+        check("25n: an error in the procedure keeps the caller's transaction",
+              "TRANCOUNT=1" in out)
+
+        out = sql("CREATE TABLE #x (a integer);\nINSERT INTO #x\n"
+                  "EXECUTE master.dbo.sp_IndexCleanup %s, @scripts_only = 1;" % one)
+        check("25o: INSERT ... EXECUTE shows Msg 8164",
+              "Msg 8164" in out and "Msg 3915" not in out)
+
+        # Logins: random passwords, never printed, dropped in finally.
+        for role in ("owner", "reader", "denied", "partial"):
+            name = "ic_g25_%s_%s" % (role, secrets.token_hex(4))
+            secret = "T3st!" + secrets.token_hex(12) + "aA"
+            out = sql("CREATE LOGIN [%s] WITH PASSWORD = N'%s';\n"
+                      "GRANT VIEW SERVER STATE TO [%s];" % (name, secret, name))
+            if find_sql_errors(out):
+                print("SKIPPED 25p to 25t: this server does not let the suite create a login")
+                return results
+            logins[role] = (name, secret)
+
+        grants = {
+            "owner": "ALTER ROLE db_owner ADD MEMBER [%s];",
+            "reader": "ALTER ROLE db_datareader ADD MEMBER [%s];",
+            "denied": "ALTER ROLE db_datareader ADD MEMBER [%s];"
+                      " DENY SELECT ON dbo.ic_child TO [%s];",
+            "partial": "GRANT SELECT ON dbo.ic_parent TO [%s];",
+        }
+        for role, grant in grants.items():
+            name = logins[role][0]
+            sql("CREATE USER [%s] FOR LOGIN [%s];\n%s" % (name, name, grant.replace("%s", name)),
+                G25_DB)
+            proc_db, proc_name = G25_PROC.split(".", 1)
+            sql("CREATE USER [%s] FOR LOGIN [%s];\nGRANT EXECUTE ON %s TO [%s];"
+                % (name, name, proc_name, name), proc_db)
+
+        seen = {
+            role: proc(one, login=logins[role]) for role in grants
+        }
+
+        def ran(out):
+            # A refused login prints a Msg below the level find_sql_errors looks for.
+            return "script_type" in out and "Msg " not in out
+        check("25p: db_owner is not told that the UDF check has no permission",
+              ran(seen["owner"]) and "Skipping UDF detection" not in seen["owner"],
+              seen["owner"].strip()[:150].replace("\n", " | "))
+        for label, role, expected in (
+                ("25q: SELECT on some tables warns", "partial", True),
+                ("25r: db_datareader with a DENY warns", "denied", True),
+                ("25s: db_datareader and db_owner do not warn", "reader", False)):
+            out = seen[role]
+            if expected:
+                passed = G25_MARK in out and "foreign keys may be hidden" in out
+            else:
+                passed = (G25_MARK not in out + seen["owner"]
+                          and "foreign keys may be hidden" not in out + seen["owner"])
+            check(label, passed and ran(out),
+                  "; ".join(find_sql_errors(out)[:2]) or out.strip()[:150].replace("\n", " | "))
+        out = proc(one)
+        check("25t: sysadmin does not warn",
+              ran(out) and G25_MARK not in out and "foreign keys may be hidden" not in out)
+    finally:
+        drop_databases()
+        for name, _ in logins.values():
+            sql("IF USER_ID(N'%s') IS NOT NULL DROP USER [%s];" % (name, name),
+                G25_PROC.split(".", 1)[0])
+            sql("DROP LOGIN [%s];" % name)
+    return results
+
+
 CASE_DB = "ic_cases_1074"
 
 
@@ -1525,6 +1788,169 @@ ALTER TABLE dbo.p_uc_same SWITCH PARTITION 1 TO dbo.stage;""", PAIRS_DB)
     return results
 
 
+# Group 24 runs a copy of the procedure that sees an old server and database.
+# Tables named new_* keep their real age and mid_* are 10 days old. Indexes on
+# oldstats_* tables have old statistics.
+AGED_DB = "ic_aged_tests_%d" % os.getpid()
+
+
+def aged_copy(name, old_numbers=False):
+    """The procedure from the source file under another name, with its ages moved
+    back. old_numbers also moves the oldest recorded use back."""
+    with open(os.path.join(HERE, "..", "sp_IndexCleanup.sql"), encoding="utf-8-sig") as f:
+        text = f.read()
+
+    def replace(old, new, expected):
+        nonlocal text
+        found = text.count(old)
+        if found != expected:
+            raise RuntimeError("Group 24: found %r %d times, expected %d" % (old, found, expected))
+        text = text.replace(old, new)
+
+    alter = "ALTER PROCEDURE\n    dbo.sp_IndexCleanup\n"
+    replace(alter, "CREATE OR ALTER PROCEDURE\n    dbo.%s\n" % name, 1)
+    text = text[text.index("CREATE OR ALTER PROCEDURE\n    dbo.%s\n" % name):]
+    replace("osi.sqlserver_start_time", "DATEADD(DAY, -30, SYSDATETIME())", 2)
+    replace("create_date = sd.create_date,", "create_date = DATEADD(DAY, -30, sd.create_date),", 1)
+    replace("DATEDIFF(SECOND, o.create_date, SYSDATETIME())",
+            "DATEDIFF(SECOND, DATEADD(DAY, CASE WHEN o.name LIKE N''new[_]%'' THEN 0 "
+            "WHEN o.name LIKE N''mid[_]%'' THEN -10 ELSE -30 END, o.create_date), SYSDATETIME())", 1)
+    replace("STATS_DATE(i.object_id, i.index_id)",
+            "DATEADD(DAY, CASE WHEN o.name LIKE N''oldstats[_]%'' THEN -30 ELSE 0 END, "
+            "STATS_DATE(i.object_id, i.index_id))", 1)
+    if old_numbers:
+        replace("MIN(v.last_use)", "DATEADD(DAY, -30, MIN(v.last_use))", 1)
+    return "SET ANSI_NULLS ON;\nSET QUOTED_IDENTIFIER ON;\nGO\n" + text
+
+
+def aged_table(name, *indexes):
+    sql = ["CREATE TABLE dbo.%s (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, "
+           "b integer NOT NULL, c integer NOT NULL);" % name,
+           "INSERT INTO dbo.%s (a, b, c) SELECT TOP (1000) ac.column_id, 1, 1 "
+           "FROM sys.all_columns AS ac;" % name]
+    sql += ["CREATE INDEX %s ON dbo.%s %s;" % (i, name, d) for i, d in indexes]
+    return "\n".join(sql)
+
+
+def aged_read(table, index):
+    return "SELECT n = COUNT_BIG(*) FROM dbo.%s WITH (INDEX(%s)) WHERE a = 1;" % (table, index)
+
+
+def aged_write(table):
+    return "INSERT INTO dbo.%s (a, b, c) VALUES (1, 1, 1);" % table
+
+
+def run_aged_tests(server, password):
+    results = []
+
+    def assert_test(name, condition, detail=""):
+        results.append({"group": "24-Usage-Age", "name": name,
+                        "passed": bool(condition), "detail": detail})
+
+    def sql(text):
+        out = run_text(server, password, "SET QUOTED_IDENTIFIER ON;\nGO\n" + text, AGED_DB)
+        errors = find_sql_errors(out)
+        if errors:
+            raise RuntimeError("Group 24: " + "; ".join(errors[:3]))
+        return out
+
+    def run(proc="ic_aged_proc"):
+        out = sql("EXECUTE dbo.%s @database_name = N'%s';" % (proc, AGED_DB))
+        return parse_output(out), out
+
+    def of(rows, table, kind, index=None):
+        return [r for r in rows if r.get("table_name") == table and r.get("script_type") == kind
+                and (index is None or r.get("index_name") == index)]
+
+    def unused(rows, table):
+        return [r.get("consolidation_rule", "") for r in of(rows, table, "DISABLE SCRIPT")
+                if r.get("consolidation_rule", "").startswith("Unused Index")]
+
+    def database_note(out):
+        return any("may have been emptied" in line and AGED_DB in line for line in out.split("\n"))
+
+    drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER "
+            "WITH ROLLBACK IMMEDIATE; DROP DATABASE {0}; END;").format(AGED_DB)
+    try:
+        run_text(server, password, drop + "\nCREATE DATABASE %s;" % AGED_DB, "master")
+        sql(aged_copy("ic_aged_proc"))
+        sql(aged_copy("ic_aged_oldnumbers", old_numbers=True))
+        sql("\nGO\n".join([
+            aged_table("new_t", ("new_i", "(a)")),
+            aged_table("new_dupe", ("d1", "(a) INCLUDE (b)"), ("d2", "(a) INCLUDE (c)")),
+            aged_table("mid_t", ("mid_i", "(a)")),
+            aged_table("late_t", ("late_i", "(a)")),
+            aged_table("oldstats_t", ("old_i", "(a)")),
+            aged_table("stats_t", ("stats_i", "(a)")),
+            aged_table("merge_t", ("m1", "(a) INCLUDE (b)"), ("m2", "(a) INCLUDE (c)")),
+        ]))
+        sql("\n".join([aged_write("mid_t"), aged_write("stats_t"),
+                       "UPDATE STATISTICS dbo.stats_t stats_i;",
+                       aged_read("merge_t", "m1"), aged_read("merge_t", "m2")]))
+
+        rows, out = run()
+        assert_test("24a: an index on a new table is not called unused",
+                    not unused(rows, "new_t"), str(unused(rows, "new_t")))
+        assert_test("24b: duplicate indexes on a new table are still merged",
+                    of(rows, "new_dupe", "MERGE SCRIPT") and of(rows, "new_dupe", "DISABLE SCRIPT"))
+        assert_test("24c: a table of 10 days carries the table age warning",
+                    any("Table < 14 days" in r for r in unused(rows, "mid_t")), str(unused(rows, "mid_t")))
+        assert_test("24d: an index built lately with no usage row is not called unused",
+                    not unused(rows, "late_t"), str(unused(rows, "late_t")))
+        assert_test("24e: a recent oldest use puts a warning on the DATABASE row", database_note(out))
+
+        merge = of(rows, "merge_t", "MERGE SCRIPT")
+        disable = of(rows, "merge_t", "DISABLE SCRIPT")
+        assert_test("24f: the MERGE script row says that it empties the usage numbers",
+                    merge and "empties the usage numbers" in merge[0].get("additional_info", ""))
+        assert_test("24g: the first run merges and disables",
+                    len(merge) == 1 and len(disable) == 1,
+                    "%d merge, %d disable" % (len(merge), len(disable)))
+
+        rows_old, out_old = run("ic_aged_oldnumbers")
+        assert_test("24h: an old unused index gets its DISABLE with no warning",
+                    unused(rows_old, "oldstats_t") == ["Unused Index"], str(unused(rows_old, "oldstats_t")))
+        assert_test("24i: new statistics alone do not skip an old unused index",
+                    unused(rows_old, "stats_t") == ["Unused Index"], str(unused(rows_old, "stats_t")))
+        assert_test("24j: old usage numbers put no warning on the DATABASE row",
+                    not database_note(out_old))
+
+        if len(merge) == 1 and len(disable) == 1:
+            sql(merge[0]["script"] + "\n" + disable[0]["script"])
+            merged = merge[0]["index_name"]
+            rows, out = run()
+            found = [r for r in of(rows, "merge_t", "DISABLE SCRIPT", merged)]
+            assert_test("24k: the merged index is not called unused on the second run",
+                        not found, "%d disable" % len(found))
+            sql(aged_write("merge_t"))
+            rows, out = run()
+            found = [r for r in of(rows, "merge_t", "DISABLE SCRIPT", merged)]
+            assert_test("24l: nor after writes give it a usage row", not found, "%d disable" % len(found))
+
+        # Each of these empties the usage numbers of a database whose window stays long
+        for test, change, after, expected in (
+                ("24m: READ_COMMITTED_SNAPSHOT on",
+                 "ALTER DATABASE {0} SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;",
+                 "", "No use of a user table"),
+                ("24n: READ_ONLY then READ_WRITE",
+                 "ALTER DATABASE {0} SET READ_ONLY WITH ROLLBACK IMMEDIATE;\n"
+                 "ALTER DATABASE {0} SET READ_WRITE WITH ROLLBACK IMMEDIATE;",
+                 aged_write("stats_t"), "Oldest use recorded is")):
+            sql(aged_read("oldstats_t", "old_i"))
+            run_text(server, password, change.format(AGED_DB), "master")
+            if after:
+                sql(after)
+            rows, out = run()
+            assert_test(test + " warns on the Unused Index row",
+                        any("may have been emptied" in r for r in unused(rows, "oldstats_t")),
+                        str(unused(rows, "oldstats_t")))
+            assert_test(test + " warns on the DATABASE row",
+                        database_note(out) and expected in out)
+    finally:
+        run_text(server, password, drop, "master")
+    return results
+
+
 def main():
     server = "SQL2022"
     password = "L!nt0044"
@@ -1616,6 +2042,8 @@ def main():
     results += run_script_tests(server, password)
     results += run_dedupe_tests(server, password)
     results += run_pairs_tests(server, password)
+    results += run_aged_tests(server, password)
+    results.extend(run_group25(server, password))
 
     # Report
     passed = sum(1 for r in results if r["passed"])
