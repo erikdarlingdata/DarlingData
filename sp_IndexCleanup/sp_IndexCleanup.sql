@@ -902,7 +902,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         /* Target index to merge with or use instead of this one */
         target_index_name sysname NULL,
         /* When this is a target, the index which points to it as a supersedes in consolidation */
-        superseded_by nvarchar(4000) NULL,
+        superseded_by nvarchar(max) NULL,
         /*
         Whether this index cleared @min_reads / @min_writes on its own. Defaults
         to 1 and only drops to 0 when a caller sets a floor and this index misses
@@ -1153,7 +1153,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         script_type nvarchar(60) NULL, /* Type of script (e.g., MERGE SCRIPT, DISABLE SCRIPT, etc.) */
         consolidation_rule nvarchar(256) NULL, /* Reason for action (e.g., Exact Duplicate, Key Subset) */
         target_index_name sysname NULL, /* If this index is a duplicate, indicates which index is the preferred one */
-        superseded_info nvarchar(4000) NULL, /* If this is a kept index, indicates which indexes it supersedes */
+        superseded_info nvarchar(max) NULL, /* If this is a kept index, indicates which indexes it supersedes */
         additional_info nvarchar(max) NULL, /* Additional information about the action */
         original_index_definition nvarchar(max) NULL, /* Original statement to create the index */
         index_size_gb decimal(38, 4) NULL, /* Size of the index in GB */
@@ -4963,7 +4963,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     /*
     The head of each group of indexes on the same keys and filter: a unique one
     first, then the highest priority (a foreign key's index and IGNORE_DUP_KEY
-    weigh most there), then the most includes, then the name.
+    weigh most there), then the most includes, then the name. Where the head
+    replaces a unique constraint, an index that can be unique comes before the
+    priority. Elsewhere that must not count: it would pick a nonaligned index
+    over an aligned one.
     */
     UPDATE
         g
@@ -4981,13 +4984,35 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             di.key_filter_hash
                         ORDER BY
                             di.is_unique DESC,
-                            di.can_be_unique DESC,
+                            CASE
+                                WHEN uc.has_constraint = 1
+                                AND  uc.has_foreign_key = 0
+                                THEN di.can_be_unique
+                                ELSE 0
+                            END DESC,
                             di.index_priority DESC,
                             LEN(ISNULL(di.included_columns, N'')) DESC,
                             di.index_name
                         ROWS UNBOUNDED PRECEDING
                     )
         FROM #dedupe_index AS di
+        CROSS APPLY
+        (
+            SELECT
+                has_constraint = MAX(CONVERT(integer, c.is_unique_constraint)),
+                has_foreign_key =
+                    MAX
+                    (
+                        CASE
+                            WHEN c.is_unique_constraint = 1
+                            THEN CONVERT(integer, c.is_foreign_key_backing)
+                            ELSE 0
+                        END
+                    )
+            FROM #dedupe_index AS c
+            WHERE c.scope_hash = di.scope_hash
+            AND   c.key_filter_hash = di.key_filter_hash
+        ) AS uc
         WHERE di.is_unique_constraint = 0
     ) AS g
     OPTION(RECOMPILE);
