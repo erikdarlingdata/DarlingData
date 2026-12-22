@@ -4376,6 +4376,93 @@ BEGIN
             );
 END;
 
+/*
+These describe the server, not a database, so work them out once, before
+the database loop. The final output reads them after the loop, and they
+must not change when the last database is skipped.
+
+@ags_present starts at 0 here and is not reset per database: it stays 1
+once any database that was not skipped has found availability groups.
+*/
+SELECT
+    @azure =
+        CASE
+            WHEN
+                CONVERT
+                (
+                    sysname,
+                    SERVERPROPERTY('EDITION')
+                ) = N'SQL Azure'
+            THEN 1
+            ELSE 0
+        END,
+    @engine =
+        CONVERT
+        (
+            integer,
+            SERVERPROPERTY('ENGINEEDITION')
+        ),
+    @product_version =
+        CONVERT
+        (
+            integer,
+            PARSENAME
+            (
+                CONVERT
+                (
+                    sysname,
+                    SERVERPROPERTY('PRODUCTVERSION')
+                ),
+                4
+            )
+        ),
+    @ags_present = 0;
+
+/*
+Some things are version dependent.
+Normally, I'd check for object existence, but the documentation
+leads me to believe that certain things won't be back-ported,
+like the wait stats DMV, and tempdb spills columns
+*/
+SELECT
+    @new =
+        CASE
+            WHEN @product_version > 13
+            OR   @engine IN (5, 8)
+            THEN 1
+            ELSE 0
+        END;
+
+/*
+See if our cool new 2022 views exist.
+
+Threshold is >= 4 rather than = 5 because query_store_replicas is
+the one view in this set that standard Azure SQL Database tiers can
+be missing (replicas are managed differently there). The other four
+are what the sproc actually uses for hints, feedback, and variants,
+and those work fine on Azure SQL DB. Requiring all 5 would disable
+every 2022-era feature on DBs that are legitimately 2022-class.
+4 of 5 plus the rest being older builds is not a realistic shape —
+pre-2022 servers have 0 or 1 of these views, not 4.
+*/
+SELECT
+    @sql_2022_views =
+        CASE
+            WHEN COUNT_BIG(*) >= 4
+            THEN 1
+            ELSE 0
+        END
+FROM sys.all_objects AS ao
+WHERE ao.name IN
+      (
+          N'query_store_plan_feedback',
+          N'query_store_query_hints',
+          N'query_store_query_variant',
+          N'query_store_replicas',
+          N'query_store_plan_forcing_locations'
+      )
+OPTION(RECOMPILE);
+
 SET
     @database_cursor =
         CURSOR
@@ -4505,37 +4592,6 @@ BEGIN
 END;
 
 SELECT
-    @azure =
-        CASE
-            WHEN
-                CONVERT
-                (
-                    sysname,
-                    SERVERPROPERTY('EDITION')
-                ) = N'SQL Azure'
-            THEN 1
-            ELSE 0
-        END,
-    @engine =
-        CONVERT
-        (
-            integer,
-            SERVERPROPERTY('ENGINEEDITION')
-        ),
-    @product_version =
-        CONVERT
-        (
-            integer,
-            PARSENAME
-            (
-                CONVERT
-                (
-                    sysname,
-                    SERVERPROPERTY('PRODUCTVERSION')
-                ),
-                4
-            )
-        ),
     @database_id =
         DB_ID(@database_name),
     @database_name_quoted =
@@ -4563,7 +4619,6 @@ SELECT
                 'Collation'
             )
         ),
-    @new = 0,
     @sql = N'',
     @isolation_level =
         N'
@@ -4603,8 +4658,6 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
     @query_store_exists = 0,
     @query_store_trouble = 0,
     @query_store_waits_enabled = 0,
-    @sql_2022_views = 0,
-    @ags_present = 0,
     @current_table = N'',
     /*
     Both reusable list splitters below carry WHERE ids.ids IS NOT NULL: a
@@ -5745,52 +5798,6 @@ Check that you spelled everything correctly and you''re in the right database',
         END;
     END;
 END; /*End procedure existence checking*/
-
-/*
-Some things are version dependent.
-Normally, I'd check for object existence, but the documentation
-leads me to believe that certain things won't be back-ported,
-like the wait stats DMV, and tempdb spills columns
-*/
-IF
-(
-   @product_version > 13
-OR @engine IN (5, 8)
-)
-BEGIN
-   SELECT
-       @new = 1;
-END;
-
-/*
-See if our cool new 2022 views exist.
-
-Threshold is >= 4 rather than = 5 because query_store_replicas is
-the one view in this set that standard Azure SQL Database tiers can
-be missing (replicas are managed differently there). The other four
-are what the sproc actually uses for hints, feedback, and variants,
-and those work fine on Azure SQL DB. Requiring all 5 would disable
-every 2022-era feature on DBs that are legitimately 2022-class.
-4 of 5 plus the rest being older builds is not a realistic shape —
-pre-2022 servers have 0 or 1 of these views, not 4.
-*/
-SELECT
-    @sql_2022_views =
-        CASE
-            WHEN COUNT_BIG(*) >= 4
-            THEN 1
-            ELSE 0
-        END
-FROM sys.all_objects AS ao
-WHERE ao.name IN
-      (
-          N'query_store_plan_feedback',
-          N'query_store_query_hints',
-          N'query_store_query_variant',
-          N'query_store_replicas',
-          N'query_store_plan_forcing_locations'
-      )
-OPTION(RECOMPILE);
 
 /*
 Hints aren't in Query Store until 2022, so we can't do that on television
@@ -18170,7 +18177,18 @@ BEGIN
     IF @expert_mode = 1
     OR @log_to_table = 1
     BEGIN
-        IF @rc > 0
+        /*
+        @rc only holds the last database's row count, so look for grant
+        or thread numbers from any database
+        */
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM #query_store_query_text AS qsqt
+            WHERE qsqt.total_grant_mb IS NOT NULL
+            OR    qsqt.total_reserved_threads IS NOT NULL
+        )
         BEGIN
             SELECT
                 @current_table = 'selecting resource stats',
@@ -23935,8 +23953,20 @@ BEGIN
 
 END; /*End plan parsing*/
 
-IF  @query_store_trouble = 1
-AND @log_to_table = 0
+/*
+@query_store_trouble is reset for each database, so decide from the rows
+collected across all of them
+*/
+IF
+(
+    @log_to_table = 0
+AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #query_store_trouble AS qst
+    )
+)
 BEGIN
     SELECT
         query_store_trouble =
