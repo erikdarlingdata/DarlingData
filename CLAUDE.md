@@ -280,7 +280,7 @@ This document outlines the T-SQL coding style preferences for Erik Darling (Darl
 - **Temporary table inserts**:
   - Use TABLOCK hint with temporary table inserts
   ```sql
-  INSERT
+  INSERT INTO
       #table_name
   WITH
       (TABLOCK)
@@ -602,7 +602,7 @@ GROUP BY
     d.name,
     d.create_date
 HAVING
-    COUNT(i.index_id) > 10
+    COUNT_BIG(i.index_id) > 10
 ORDER BY
     total_size_mb DESC,
     database_name ASC
@@ -737,6 +737,11 @@ SET ANSI_NULLS ON;
 SET QUOTED_IDENTIFIER ON;
 GO
 
+/*
+This stub and ALTER is for a procedure that has to install on versions
+without CREATE OR ALTER (before SQL Server 2016 SP1). Everywhere else,
+use CREATE OR ALTER.
+*/
 IF OBJECT_ID(N'dbo.sp_MyProcedure', N'P') IS NULL
 BEGIN
     EXECUTE(N'CREATE PROCEDURE dbo.sp_MyProcedure AS RETURN 138;');
@@ -823,7 +828,7 @@ BEGIN
         /*
         Populate baseline data
         */
-        INSERT
+        INSERT INTO
             #baseline_metrics
         WITH
             (TABLOCK)
@@ -847,8 +852,8 @@ BEGIN
         IF @debug = 1
         BEGIN
             SELECT
-                baseline_rows = COUNT(*)
-            FROM #baseline_metrics;
+                baseline_rows = COUNT_BIG(*)
+            FROM #baseline_metrics AS bm;
         END;
         
         /*
