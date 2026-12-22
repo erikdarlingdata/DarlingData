@@ -4790,7 +4790,8 @@ BEGIN
         FROM #human_events_worker AS hew
         JOIN sys.dm_xe_sessions AS r
           ON r.name = REPLACE(hew.output_table, N'_parameterization', N'') COLLATE DATABASE_DEFAULT
-        WHERE r.create_time <> hew.session_started;
+        /* the DMV moves create_time by milliseconds between reads */
+        WHERE ABS(DATEDIFF(SECOND, hew.session_started, r.create_time)) > 1;
 
         INSERT
             #human_events_worker
@@ -4843,7 +4844,8 @@ BEGIN
         FROM #human_events_worker AS hew
         JOIN sys.dm_xe_database_sessions AS r
           ON r.name = REPLACE(hew.output_table, N'_parameterization', N'') COLLATE DATABASE_DEFAULT
-        WHERE r.create_time <> hew.session_started;
+        /* the DMV moves create_time by milliseconds between reads */
+        WHERE ABS(DATEDIFF(SECOND, hew.session_started, r.create_time)) > 1;
 
         INSERT
             #human_events_worker
