@@ -10,7 +10,7 @@ procedure reports and what it actually removes.
 
 | Script | What it does |
 | --- | --- |
-| `run_tests.py` | Builds several Query Store scratch databases, then asserts on reported and actual removal counts across parameters, report modes, compat levels, and edge cases. 103 assertions on SQL Server 2025. |
+| `run_tests.py` | Builds several Query Store scratch databases, then asserts on reported and actual removal counts across parameters, report modes, compat levels, and edge cases. 140 assertions on SQL Server 2025. |
 
 ```
 cd sp_QueryStoreCleanup/tests
@@ -22,13 +22,15 @@ Takes `--server` and `--password` (default `SQL2025` / the standard local
 
 | Version | Passed | Skipped |
 | --- | --- | --- |
-| SQL Server 2025 | 103 | 0 |
-| SQL Server 2022 | 99 | 0 |
-| SQL Server 2019 | 88 | 1 |
-| SQL Server 2017 | 84 | 1 |
+| SQL Server 2025 | 140 | 0 |
+| SQL Server 2022 | 134 | 1 |
+| SQL Server 2019 | 119 | 2 |
+| SQL Server 2017 | 115 | 2 |
+| SQL Server 2016 | 112 | 2 |
 
 Older versions support fewer compat levels, so they run fewer checks. Versions
-before SQL Server 2022 skip the PSP test.
+before SQL Server 2022 skip the PSP test, and versions before SQL Server 2025
+skip the optional parameter plan test.
 
 The CI bundle leaves `sp_QueryStoreCleanup` out, so the harness installs the
 procedure itself. Pass `--proc-file` to test a version other than the repo
@@ -54,7 +56,15 @@ python run_tests.py --server SQL2025 --proc-file path/to/sp_QueryStoreCleanup.sq
 - The procedure is installed at every compat level the server supports,
   from 100 up to 170. At each level, the default call runs without Msg 8622,
   finds the same 20 queries, and uses HASH JOIN in Step 4 (#867).
-- A forced plan is never removed.
+- A forced plan is never removed. A generated copy of the procedure forces a
+  plan, and on 2022 and up sets a hint, after the removal list is built: both
+  queries count as skipped and survive.
+- A report runs on a `READ_ONLY` Query Store. A readable secondary needs an
+  availability group, so a generated copy reads `actual_state` as 4: removal
+  raises one error, and a report runs.
+- `@cleanup_targets` with an unknown item, or `all` / `none` with other items,
+  raises an error that names the item.
+- `@min_age_days` keeps a query that ran recently and has no plan row.
 - A real removal removes exactly the listed query IDs and nothing else, in
   both `@sort_direction` orders.
 - A Query Store in `READ_ONLY`: the error without `@compact_tables`,
@@ -62,7 +72,9 @@ python run_tests.py --server SQL2025 --proc-file path/to/sp_QueryStoreCleanup.sq
 - Msg 12402 counts as skipped, not failed (#875). This test uses a generated
   copy of the procedure that removes each query twice.
 - On SQL Server 2022 and up: a parameter sensitive plan (PSP) parent and its
-  variants. Report mode prints no NULL-aggregate warning, and its
+  variants. The variants alone are not duplicates, and are once a second query
+  shares their `query_hash`. On 2025, optional parameter plan variants are
+  checked too. Report mode prints no NULL-aggregate warning, and its
   `oldest_last_execution` and `newest_last_execution` values match Query
   Store exactly (#883). Removal takes the variants before the parent, with
   no Msg 12465.
@@ -77,7 +89,7 @@ The harness creates and drops these databases, all prefixed `qsc_`:
 | `qsc_psp` | A parameter sensitive plan parent query and its variants (SQL Server 2022 and up only). |
 | `qsc_readonly` | A Query Store forced into `READ_ONLY`. |
 | `qsc_noqs` | Query Store off, for the "not enabled" error. |
-| `qsc_tools_100` to `qsc_tools_170` | The procedure installed at one compat level each, for the HASH JOIN test. The harness only creates the levels the server supports. `qsc_tools_140` also holds the copy for the Msg 12402 test. |
+| `qsc_tools_100` to `qsc_tools_170` | The procedure installed at one compat level each, for the HASH JOIN test. The harness only creates the levels the server supports. `qsc_tools_140` also holds the generated copies of the procedure (at compat 130 on SQL Server 2016). |
 
 `qsc_missing_db` is named in one test but never created, to check the
 "database not found" error. A `finally` block drops every database above

@@ -15,7 +15,14 @@ What it covers:
   - Text search ignores case in a case-sensitive database (#882).
   - The procedure installed at every compat level the server supports runs
     the default call without Msg 8622, and Step 4 uses HASH JOIN (#867).
-  - A forced plan is never removed.
+  - A forced plan is never removed, also when it is forced (or a hint is set,
+    2022+) after the removal list was built, using a generated copy of the
+    procedure that does that just before the first removal.
+  - A report runs on a READ_ONLY Query Store and removes nothing. A readable
+    secondary (actual_state 4) refuses a removal and allows a report, shown
+    with a generated copy that reads the state as 4.
+  - @cleanup_targets: an unknown item, or all / none with other items, errors.
+  - @min_age_days keeps a query that ran recently and has no plan row.
   - A real removal removes exactly the listed query_ids and nothing else, in
     both @sort_direction orders.
   - A READ_ONLY Query Store: the error without @compact_tables, parameter
@@ -27,8 +34,11 @@ What it covers:
   - Msg 12402 counts as skipped, not failed (#875), using a generated copy of
     the procedure that removes each query twice.
   - SQL Server 2022 and up: a parameter sensitive plan (PSP) parent and its
-    variants. Report mode prints no NULL-aggregate warning (#883), and removal
-    takes the variants before the parent with no Msg 12465.
+    variants. The variants of one parent are not duplicates of each other,
+    but are when another query shares their hash. Report mode prints no
+    NULL-aggregate warning (#883), and removal takes the variants before the
+    parent with no Msg 12465. SQL Server 2025 optional parameter variants are
+    checked the same way.
 
 The procedure is installed from the repo file (or --proc-file) into master and
 into the qsc_tools_* databases, since CI installs from the Install-All bundle,
@@ -70,6 +80,8 @@ ALL_DBS = ([DUPES_DB, PSP_DB, READONLY_DB, NOQS_DB, AGE_DB] +
 
 PROC = "dbo.sp_QueryStoreCleanup"
 TWICE_PROC = "dbo.sp_QueryStoreCleanup_twice"
+PROTECT_PROC = "dbo.sp_QueryStoreCleanup_protect"
+SECONDARY_PROC = "dbo.sp_QueryStoreCleanup_secondary"
 
 # The duplicate fixture. Each group has one substring that identifies it in
 # query_sql_text, and every statement carries a /* qsc_... */ comment so
@@ -108,6 +120,8 @@ CUSTOM_FILTER = "%qsc_custom_marker%"
 AGE_FILTER = "%qsc_age_running%"
 TWICE_FILTER = "%qsc_twice_marker%"
 PSP_FILTER = "%qsc_psp_rows%"
+C3_FILTER = "%s = COUNT[_]BIG%"
+U_FILTER = "%o.val, c = COUNT[_]BIG%"
 
 SEPARATOR = re.compile(r"^-+(\t-+)*$")
 FOUND_REMOVE = re.compile(r"Found (\d+) queries to remove")
@@ -536,6 +550,16 @@ def twice_copy(proc_text):
 # Tests
 # ---------------------------------------------------------------------------
 
+def generated_copy(proc_text, name, old, new):
+    """The procedure under another name with one piece of text replaced, or
+    None if that text is not there exactly once."""
+    text = proc_text.replace("\r\n", "\n")
+    if text.count(old) != 1:
+        return None
+    text = text.replace(old, new)
+    return text.replace(PROC, name)
+
+
 def help_tests(server, password, R):
     out, _ = _sqlcmd(server, password,
                      "SET NOCOUNT ON; EXECUTE dbo.sp_QueryStoreCleanup @help = 1;")
@@ -548,6 +572,15 @@ def parameter_tests(server, password, R):
     G = "Parameters"
     cases = [
         ("bad @cleanup_targets", ", @cleanup_targets = 'bogus'",
+         "Unknown item in @cleanup_targets: 'bogus'"),
+        ("unknown item beside a good one", ", @cleanup_targets = 'system, systems'",
+         "Unknown item in @cleanup_targets: 'systems'"),
+        ("'all' with another item",
+         ", @cleanup_targets = 'all,custom', @custom_query_filter = N'x'",
+         "item 'all' cannot be combined"),
+        ("'none' with another item", ", @cleanup_targets = 'system,none'",
+         "item 'none' cannot be combined"),
+        ("empty @cleanup_targets", ", @cleanup_targets = ' , '",
          "No valid cleanup targets specified"),
         ("bad @dedupe_by", ", @dedupe_by = 'bogus'", "@dedupe_by must be"),
         ("@min_age_days = 0", ", @min_age_days = 0",
@@ -582,6 +615,13 @@ def parameter_tests(server, password, R):
     R.check(G, "trimmed ' all ' / ' desc ' are accepted",
             not find_sql_errors(all_text) and found_to_remove(out) == 20,
             "errors %s, found %s" % (find_sql_errors(all_text)[:1], found_to_remove(out)))
+
+    for targets in (" system , maint ,", "all,"):
+        out, all_text = run_qsc(server, password, DUPES_DB,
+                                ", @cleanup_targets = '%s', @report_only = 1" % targets)
+        R.check(G, "spaces and blank items are accepted: '%s'" % targets,
+                not find_sql_errors(all_text) and found_to_remove(out) == 20,
+                "errors %s, found %s" % (find_sql_errors(all_text)[:1], found_to_remove(out)))
 
 
 def report_tests(server, password, R):
@@ -847,6 +887,149 @@ AND   qsp.is_forced_plan = 1;""".format(db=DUPES_DB, q=forced))
             "removed %d" % len(before - after))
 
 
+def state_tests(server, password, R, proc_text, tools_ok):
+    """A report writes nothing, so a READ_ONLY Query Store allows it. A
+    readable secondary needs an availability group, so a generated copy of
+    the procedure reads actual_state as 4 instead."""
+    G = "Query Store state"
+    ok, state, errors = query_store_on(server, password, DUPES_DB, state="READ_ONLY",
+                                       options="OPERATION_MODE = READ_ONLY")
+    R.check(G, "fixture: duplicate database Query Store READ_ONLY", ok,
+            "actual_state_desc = %s %s" % (state, errors[:1]))
+    if ok:
+        out, all_text = run_qsc(server, password, DUPES_DB, ", @report_only = 1")
+        R.check(G, "a report runs on a READ_ONLY Query Store",
+                not find_sql_errors(all_text) and found_to_remove(out) == 20
+                and bool(summary(out)),
+                "errors %s, found %s" % (find_sql_errors(all_text)[:1], found_to_remove(out)))
+        R.check(G, "the READ_ONLY report says a removal would be refused",
+                "a removal would be refused" in all_text)
+        _, all_text = run_qsc(server, password, DUPES_DB, "")
+        R.check(G, "a removal is still refused",
+                raised(all_text, "READ_ONLY state"), "no READ_ONLY error")
+    ok, state, errors = query_store_on(server, password, DUPES_DB,
+                                       options="OPERATION_MODE = READ_WRITE")
+    R.check(G, "fixture: duplicate database Query Store back to READ_WRITE", ok,
+            "actual_state_desc = %s %s" % (state, errors[:1]))
+
+    if not tools_ok:
+        return
+    text = generated_copy(proc_text, SECONDARY_PROC,
+                          "    IF @actual_state IS NULL\n",
+                          "    SELECT @actual_state = 4;\n\n    IF @actual_state IS NULL\n")
+    if text is None or not install(server, password, TOOLS_140, text, R,
+                                   "readable-secondary copy into %s" % TOOLS_140):
+        R.check(G, "generate the readable-secondary copy", False, "not installed")
+        return
+    extra = (", @cleanup_targets = 'custom', @custom_query_filter = N'%s', "
+             "@dedupe_by = 'none'" % C3_FILTER)
+    before = query_ids(server, password, DUPES_DB)
+    for name, more in (("a removal", ""), ("a removal with @compact_tables = 1",
+                                           ", @compact_tables = 1")):
+        out, all_text = run_qsc(server, password, DUPES_DB, extra + more,
+                                proc=SECONDARY_PROC, home=TOOLS_140)
+        R.check(G, "state 4: %s raises one error and removes nothing" % name,
+                raised(all_text, "READ_CAPTURE_SECONDARY")
+                and len(find_sql_errors(all_text)) == 1
+                and query_ids(server, password, DUPES_DB) == before,
+                "errors %s" % find_sql_errors(all_text)[:2])
+    out, all_text = run_qsc(server, password, DUPES_DB, extra + ", @report_only = 1",
+                            proc=SECONDARY_PROC, home=TOOLS_140)
+    R.check(G, "state 4: a report runs and says a removal would be refused",
+            not find_sql_errors(all_text) and found_to_remove(out) == 1
+            and "a removal would be refused" in all_text,
+            "errors %s, found %s" % (find_sql_errors(all_text)[:1], found_to_remove(out)))
+
+
+def no_plan_age_tests(server, password, R):
+    """A query whose only plan was removed still has its own last execution,
+    so @min_age_days must keep it."""
+    G = "Query with no plan"
+    c3 = [q for q, g in fixture_queries(server, password).items() if g == "C3"]
+    rows, errors = query(server, password, """
+DECLARE @plan_id bigint =
+(
+    SELECT TOP (1) qsp.plan_id
+    FROM [{db}].sys.query_store_plan AS qsp
+    WHERE qsp.query_id = {q}
+);
+EXECUTE [{db}].sys.sp_query_store_remove_plan
+    @plan_id = @plan_id;
+SELECT
+    plans =
+    (
+        SELECT COUNT_BIG(*)
+        FROM [{db}].sys.query_store_plan AS qsp
+        WHERE qsp.query_id = {q}
+    ),
+    ran_today = COUNT_BIG(*)
+FROM [{db}].sys.query_store_query AS qsq
+WHERE qsq.query_id = {q}
+AND   qsq.last_execution_time > DATEADD(DAY, -1, SYSUTCDATETIME());""".format(
+        db=DUPES_DB, q=c3[0] if c3 else -1))
+    ok = not errors and rows == [["0", "1"]]
+    R.check(G, "fixture: one query with no plan row that ran today", ok,
+            "%s %s" % (rows, errors[:1]))
+    if not ok:
+        return
+    extra = (", @cleanup_targets = 'custom', @custom_query_filter = N'%s', "
+             "@dedupe_by = 'none', @report_only = 1" % C3_FILTER)
+    out, all_text = run_qsc(server, password, DUPES_DB, extra)
+    R.check(G, "without @min_age_days it is listed",
+            not find_sql_errors(all_text) and found_to_remove(out) == 1,
+            "found %s" % found_to_remove(out))
+    out, all_text = run_qsc(server, password, DUPES_DB, extra + ", @min_age_days = 30")
+    R.check(G, "@min_age_days keeps it",
+            not find_sql_errors(all_text) and found_to_remove(out) == 0,
+            "found %s" % found_to_remove(out))
+
+
+def late_protection_tests(server, password, R, proc_text, major):
+    """A plan forced or a hint set after the removal list is built, as happens
+    during a long removal. The generated copy does both just before the first
+    removal. The 4 U queries are the list."""
+    G = "Protected during a removal"
+    u = sorted(q for q, g in fixture_queries(server, password).items() if g == "U")
+    if len(u) != 4:
+        R.check(G, "fixture: the 4 U queries are there", False, "%d" % len(u))
+        return
+    protected = {u[1]}
+    inject = ("""    DECLARE @late_plan_id bigint =
+    (
+        SELECT TOP (1) qsp.plan_id
+        FROM [{db}].sys.query_store_plan AS qsp
+        WHERE qsp.query_id = {q}
+    );
+    EXECUTE [{db}].sys.sp_query_store_force_plan
+        @query_id = {q},
+        @plan_id = @late_plan_id;
+""").format(db=DUPES_DB, q=u[1])
+    if major >= 16:
+        protected.add(u[2])
+        inject += ("""    EXECUTE [{db}].sys.sp_query_store_set_hints
+        @query_id = {q},
+        @query_hints = N'OPTION(MAXDOP 1)';
+""").format(db=DUPES_DB, q=u[2])
+    text = generated_copy(proc_text, PROTECT_PROC, "    OPEN @c;\n",
+                          inject + "\n    OPEN @c;\n")
+    if text is None or not install(server, password, TOOLS_140, text, R,
+                                   "late-protection copy into %s" % TOOLS_140):
+        R.check(G, "generate the late-protection copy", False, "not installed")
+        return
+    out, all_text = run_qsc(server, password, DUPES_DB,
+                            ", @cleanup_targets = 'custom', @custom_query_filter = N'%s', "
+                            "@dedupe_by = 'none'" % U_FILTER,
+                            proc=PROTECT_PROC, home=TOOLS_140)
+    after = query_ids(server, password, DUPES_DB)
+    m = FINISHED.search(out)
+    expected = (str(4 - len(protected)), "4", str(len(protected)), "0", "0")
+    R.check(G, "%d of 4 removed, %d reported as skipped" % (4 - len(protected), len(protected)),
+            m is not None and m.groups() == expected and not find_sql_errors(all_text),
+            m.group(0) if m else "no Finished line %s" % find_sql_errors(all_text)[:1])
+    R.check(G, "the queries protected after the list was built survive",
+            after & set(u) == protected, "left %s, protected %s" % (after & set(u), protected))
+
+
 def msg12402_tests(server, password, R, proc_text):
     G = "Msg 12402 (#875)"
     text = twice_copy(proc_text)
@@ -880,7 +1063,7 @@ def readonly_tests(server, password, R):
              "@sort_direction must be ASC or DESC"),
             ("bad @dedupe_by", ", @dedupe_by = 'bogus'", "@dedupe_by must be"),
             ("bad @cleanup_targets", ", @cleanup_targets = 'bogus'",
-             "No valid cleanup targets specified"),
+             "Unknown item in @cleanup_targets"),
             ("@min_age_days = 0", ", @min_age_days = 0",
              "@min_age_days must be a positive integer")):
         _, all_text = run_qsc(server, password, READONLY_DB,
@@ -913,6 +1096,7 @@ def permission_tests(server, password, R):
     G = "ALTER permission"
     sql = """
 SET NOCOUNT ON;
+IF USER_ID(N'{login}') IS NOT NULL DROP USER [{login}];
 IF SUSER_ID(N'{login}') IS NOT NULL DROP LOGIN [{login}];
 CREATE LOGIN [{login}] WITH PASSWORD = N'Qsc!viewer-7f3a9c21d4', CHECK_POLICY = OFF;
 CREATE USER [{login}] FOR LOGIN [{login}];
@@ -1050,6 +1234,30 @@ EXECUTE sys.sp_query_store_flush_db;
 """
 
 
+# Its own batch: the workload batch would not see the change.
+PSP_SWITCH_SQL = "ALTER DATABASE SCOPED CONFIGURATION SET PARAMETER_SENSITIVE_PLAN_OPTIMIZATION = %s;"
+
+PSP_TWIN_SQL = """
+SET NOCOUNT ON;
+ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE;
+DECLARE @sql nvarchar(300) = N'SELECT /* qsc_psp_twin */ m = MAX(r.pad) FROM dbo.qsc_psp_rows AS r WHERE r.val = @v;';
+EXECUTE sys.sp_executesql @sql, N'@v integer', @v = 1500000;
+EXECUTE sys.sp_executesql @sql, N'@v integer', @v = 1500000;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+OPPO_WORKLOAD_SQL = """
+SET NOCOUNT ON;
+ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE;
+DECLARE @sql nvarchar(200) = N'SELECT /* qsc_psp */ n = COUNT_BIG(r.pad) FROM dbo.qsc_psp_rows AS r WHERE (r.val = @v OR @v IS NULL);';
+EXECUTE sys.sp_executesql @sql, N'@v integer', @v = NULL;
+EXECUTE sys.sp_executesql @sql, N'@v integer', @v = 1500000;
+EXECUTE sys.sp_executesql @sql, N'@v integer', @v = NULL;
+EXECUTE sys.sp_executesql @sql, N'@v integer', @v = 1500000;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+
 def psp_state(server, password):
     """(parents, variants) of the PSP fixture query."""
     rows, _ = query(server, password, """
@@ -1091,10 +1299,51 @@ def psp_tests(server, password, R, major):
         return
     expected = 1 + variants
 
-    extra = ", @cleanup_targets = 'custom', @custom_query_filter = N'%s'" % PSP_FILTER
+    custom = ", @cleanup_targets = 'custom', @custom_query_filter = N'%s'" % PSP_FILTER
+    before = query_ids(server, password, PSP_DB)
+    for name, extra in (
+            ("custom filter, default dedupe", custom),
+            ("no filter, query_hash", ", @cleanup_targets = 'none', @dedupe_by = 'query_hash'"),
+            ("no filter, plan_hash", ", @cleanup_targets = 'none', @dedupe_by = 'plan_hash'")):
+        out, all_text = run_qsc(server, password, PSP_DB, extra)
+        R.check(G, "%s: the variants of one parent are not duplicates" % name,
+                not find_sql_errors(all_text) and "No duplicates found." in all_text
+                and query_ids(server, password, PSP_DB) == before,
+                "errors %s, left %d of %d" % (find_sql_errors(all_text)[:1],
+                len(query_ids(server, password, PSP_DB)), len(before)))
+    if query_ids(server, password, PSP_DB) != before:
+        return
+
+    # A second, different query with the same query_hash and no variants.
+    ok, state, errors = query_store_on(server, password, PSP_DB,
+                                       options="QUERY_CAPTURE_MODE = ALL")
+    if not errors:
+        out, err = _sqlcmd(server, password, PSP_SWITCH_SQL % "OFF", PSP_DB)
+        errors = find_sql_errors(out + "\n" + err)
+    if not errors:
+        # Capture can lag behind the setting, as in build_dupes.
+        for _ in range(5):
+            out, err = _sqlcmd(server, password, PSP_TWIN_SQL, PSP_DB)
+            errors = find_sql_errors(out + "\n" + err)
+            if errors or len(query_ids(server, password, PSP_DB)) > expected:
+                break
+            time.sleep(2)
+        _sqlcmd(server, password, PSP_SWITCH_SQL % "ON", PSP_DB)
+    errors = errors or freeze_and_purge(server, password, PSP_DB, "%qsc[_]psp[_]rows%")
+    rows, _ = query(server, password, """
+SELECT
+    queries = COUNT_BIG(*),
+    hashes = COUNT_BIG(DISTINCT qsq.query_hash)
+FROM [{db}].sys.query_store_query AS qsq;""".format(db=PSP_DB))
+    R.check(G, "fixture: a twin with the same query_hash and no variants",
+            not errors and rows == [[str(expected + 1), "1"]] and psp_state(server, password)
+            == (1, variants), "%s %s" % (rows, errors[:1]))
+    expected += 1
+
+    extra = custom
     out, all_text = run_qsc(server, password, PSP_DB, extra + ", @report_only = 1")
     s = summary(out)
-    R.check(G, "report lists the parent and its %d variants" % variants,
+    R.check(G, "a real duplicate: report lists the twin, the parent and its %d variants" % variants,
             not find_sql_errors(all_text) and s.get("queries_to_remove") == str(expected)
             and s.get("psp_parents_to_remove") == "1",
             "summary %s" % s)
@@ -1134,6 +1383,47 @@ FROM [{db}].sys.query_store_query_variant AS qsqv;""".format(db=PSP_DB))
             and not query_ids(server, password, PSP_DB))
 
 
+def oppo_tests(server, password, R, major):
+    """SQL Server 2025 optional parameter plans use the same variant view."""
+    G = "Optional parameter plans"
+    if major < 17:
+        R.skip(G, "variants are not duplicates", "needs SQL Server 2025 or later")
+        return
+    out, err = _sqlcmd(server, password,
+                       "ALTER DATABASE [%s] SET COMPATIBILITY_LEVEL = 170; "
+                       "ALTER DATABASE [%s] SET QUERY_STORE CLEAR;" % (PSP_DB, PSP_DB))
+    errors = find_sql_errors(out + "\n" + err)
+    ok, state, more = query_store_on(server, password, PSP_DB,
+                                     options="QUERY_CAPTURE_MODE = ALL")
+    errors = errors or more
+    if not errors:
+        out, err = _sqlcmd(server, password, OPPO_WORKLOAD_SQL, PSP_DB)
+        errors = find_sql_errors(out + "\n" + err)
+    errors = errors or freeze_and_purge(server, password, PSP_DB, "%qsc[_]psp[_]rows%")
+    rows, _ = query(server, password, """
+SELECT
+    parents = COUNT_BIG(DISTINCT qsqv.parent_query_id),
+    variants = COUNT_BIG(*)
+FROM [{db}].sys.query_store_query_variant AS qsqv
+JOIN [{db}].sys.query_store_plan AS qsp
+  ON qsp.plan_id = qsqv.dispatcher_plan_id
+WHERE qsp.query_plan LIKE N'%OptionalParameter%';""".format(db=PSP_DB))
+    ok = not errors and bool(rows) and rows[0][0] == "1" and int(rows[0][1]) >= 2
+    R.check(G, "fixture: one optional parameter parent with variants", ok,
+            "%s %s" % (rows, errors[:1]))
+    if not ok:
+        return
+    before = query_ids(server, password, PSP_DB)
+    out, all_text = run_qsc(server, password, PSP_DB,
+                            ", @cleanup_targets = 'custom', @custom_query_filter = N'%s'"
+                            % PSP_FILTER)
+    R.check(G, "variants are not duplicates",
+            not find_sql_errors(all_text) and "No duplicates found." in all_text
+            and query_ids(server, password, PSP_DB) == before,
+            "errors %s, left %d of %d" % (find_sql_errors(all_text)[:1],
+            len(query_ids(server, password, PSP_DB)), len(before)))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2025")
@@ -1161,29 +1451,36 @@ def main():
             raise SystemExit(1)
         help_tests(server, password, R)
 
-        tools_ok = not create_db(server, password, TOOLS_140, compat=140)
+        # SQL Server 2016 stops at compat 130, and its tools database with it.
+        tools_ok = not create_db(server, password, TOOLS_140,
+                                 compat=min(140, major * 10))
         tools_ok = tools_ok and install(server, password, TOOLS_140, proc_text, R,
-                                        "into %s (compat 140)" % TOOLS_140)
+                                        "into %s" % TOOLS_140)
 
         if build_dupes(server, password, R) and build_noqs(server, password, R):
             parameter_tests(server, password, R)
             report_tests(server, password, R)
             permission_tests(server, password, R)
             case_tests(server, password, R)
+            state_tests(server, password, R, proc_text, tools_ok)
             if tools_ok:
                 compat_tests(server, password, R, major, proc_text)
             forced_plan_and_removal_tests(server, password, R)
             if tools_ok:
                 msg12402_tests(server, password, R, proc_text)
+                late_protection_tests(server, password, R, proc_text, major)
+            no_plan_age_tests(server, password, R)
         if build_readonly(server, password, R):
             readonly_tests(server, password, R)
         age_tests(server, password, R)
         psp_tests(server, password, R, major)
+        oppo_tests(server, password, R, major)
     finally:
         out, err = _sqlcmd(server, password,
                            "SET NOCOUNT ON; " + " ".join(drop_db_sql(db) for db in ALL_DBS) +
+                           " IF USER_ID(N'%s') IS NOT NULL DROP USER [%s];"
                            " IF SUSER_ID(N'%s') IS NOT NULL DROP LOGIN [%s];"
-                           % (VIEWER_LOGIN, VIEWER_LOGIN))
+                           % ((VIEWER_LOGIN,) * 4))
         R.check("Fixture", "scratch databases dropped",
                 not find_sql_errors(out + "\n" + err), "cleanup failed")
 
