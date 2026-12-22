@@ -335,6 +335,7 @@ DECLARE
     @compare_select nvarchar(max) = N'',
     @compare_names nvarchar(max) = N'',
     @compare_sql nvarchar(max) = N'',
+    @counts_sql nvarchar(max) = N'',
     @column_list nvarchar(max) = N'',
     @types_hidden bit = 0,
     @capture_error nvarchar(4000) = NULL,
@@ -728,7 +729,9 @@ collation, which usually ignores case, so UPPER() on a
 column would still "match". String columns get compared
 as nvarchar with a binary collation, and with their length
 in bytes, because = ignores trailing spaces under every
-collation. sql_variant columns keep their own comparison,
+collation. The nvarchar is sized from the column's max_length,
+because short strings compare much faster that way than as
+nvarchar(max). sql_variant columns keep their own comparison,
 plus the same exact-string one. Every column gets a new
 name (h1, h1_bytes, ...), so nothing can collide.
 167 varchar, 175 char, 231 nvarchar and sysname, 239 nchar,
@@ -756,7 +759,17 @@ SELECT
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N')), ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_json = CONVERT(nvarchar(max), CONVERT(json, ' + QUOTENAME(c.name) + N')) COLLATE Latin1_General_100_BIN2'
                         WHEN c.system_type_id IN (167, 175, 231, 239)
-                        THEN N'CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
+                        THEN N'CONVERT(' +
+                             CASE
+                                 WHEN c.system_type_id IN (167, 175)
+                                 AND  c.max_length BETWEEN 1 AND 4000
+                                 THEN N'nvarchar(' + CONVERT(nvarchar(10), c.max_length) + N')'
+                                 WHEN c.system_type_id IN (231, 239)
+                                 AND  c.max_length > 0
+                                 THEN N'nvarchar(' + CONVERT(nvarchar(10), c.max_length / 2) + N')'
+                                 ELSE N'nvarchar(max)'
+                             END +
+                             N', ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
                         WHEN c.system_type_id IN (241, 244)
                         THEN N'CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
@@ -900,10 +913,11 @@ Grouping with a count first fixes that: a row that shows up
 twice in one and once in the other makes the counts differ.
 Both sides go through @compare_select first, so strings
 compare exactly: case, accents, and trailing spaces count.
-This one statement compares the original's results to whatever
+This one batch compares the original's results to whatever
 is in #cqv_variant_results. The variants and the checks on the
 comparison itself all go through it, so a check can't pass
 by using a different comparison than the one variants get.
+The counts statement is also kept by itself, for those checks.
 */
 SET @compare_sql = N'
 SELECT
@@ -956,6 +970,9 @@ FROM
     ) AS o
 ) AS x;
 
+';
+
+SET @counts_sql = N'
 SELECT
     @counts_differ = COUNT_BIG(*)
 FROM
@@ -986,6 +1003,8 @@ FROM
     GROUP BY
         ' + @compare_names + N'
 ) AS x;';
+
+SET @compare_sql += @counts_sql;
 
 IF @debug = 1
 BEGIN
@@ -1262,6 +1281,10 @@ BEGIN
             EXCEPT can't see, so that one only passes when the counts
             work. Anything that goes
             wrong while running the checks counts as not caught.
+
+            A check is caught when any of the three statements sees it.
+            The counts one runs first, and the other two only if it did
+            not. The added row can only be seen by the counts.
             */
             IF @original_rows = 0
             BEGIN
@@ -1279,21 +1302,37 @@ FROM #cqv_variant_results AS cv;';
                         @sql;
 
                     EXECUTE sys.sp_executesql
-                        @compare_sql,
-                        N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
-                        @missing_rows OUTPUT,
-                        @extra_rows OUTPUT,
+                        @counts_sql,
+                        N'@counts_differ bigint OUTPUT',
                         @counts_differ OUTPUT;
 
                     SELECT
                         @control_removed_caught =
                             CASE
-                                WHEN @missing_rows > 0
-                                OR   @extra_rows > 0
-                                OR   @counts_differ > 0
+                                WHEN @counts_differ > 0
                                 THEN 1
                                 ELSE 0
                             END;
+
+                    IF @control_removed_caught = 0
+                    BEGIN
+                        EXECUTE sys.sp_executesql
+                            @compare_sql,
+                            N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
+                            @missing_rows OUTPUT,
+                            @extra_rows OUTPUT,
+                            @counts_differ OUTPUT;
+
+                        SELECT
+                            @control_removed_caught =
+                                CASE
+                                    WHEN @missing_rows > 0
+                                    OR   @extra_rows > 0
+                                    OR   @counts_differ > 0
+                                    THEN 1
+                                    ELSE 0
+                                END;
+                    END;
 
                     TRUNCATE TABLE #cqv_variant_results;
 
@@ -1312,10 +1351,8 @@ FROM #cqv_original_results AS o;';
                         @sql;
 
                     EXECUTE sys.sp_executesql
-                        @compare_sql,
-                        N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
-                        @missing_rows OUTPUT,
-                        @extra_rows OUTPUT,
+                        @counts_sql,
+                        N'@counts_differ bigint OUTPUT',
                         @counts_differ OUTPUT;
 
                     SELECT
@@ -1344,21 +1381,37 @@ FROM #cqv_original_results AS o;';
                     IF @control_changed = 1
                     BEGIN
                         EXECUTE sys.sp_executesql
-                            @compare_sql,
-                            N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
-                            @missing_rows OUTPUT,
-                            @extra_rows OUTPUT,
+                            @counts_sql,
+                            N'@counts_differ bigint OUTPUT',
                             @counts_differ OUTPUT;
 
                         SELECT
                             @control_changed_caught =
                                 CASE
-                                    WHEN @missing_rows > 0
-                                    OR   @extra_rows > 0
-                                    OR   @counts_differ > 0
+                                    WHEN @counts_differ > 0
                                     THEN 1
                                     ELSE 0
                                 END;
+
+                        IF @control_changed_caught = 0
+                        BEGIN
+                            EXECUTE sys.sp_executesql
+                                @compare_sql,
+                                N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
+                                @missing_rows OUTPUT,
+                                @extra_rows OUTPUT,
+                                @counts_differ OUTPUT;
+
+                            SELECT
+                                @control_changed_caught =
+                                    CASE
+                                        WHEN @missing_rows > 0
+                                        OR   @extra_rows > 0
+                                        OR   @counts_differ > 0
+                                        THEN 1
+                                        ELSE 0
+                                    END;
+                        END;
                     END;
 
                     /*
