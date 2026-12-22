@@ -5254,7 +5254,9 @@ GROUPS = (
     (misc_fix_tests, 2, False),
     (plan_parsing_tests, 1, False),
     (plan_rules_tests, 2, False),
-    (setup_tests, 2, False),
+    # Without plan_parsing_tests ahead of it, two setup_tests checks fail on
+    # SQL Server 2025, so the two stay in one part.
+    (setup_tests, 1, False),
     (special_modes_tests, 2, False),
     (waits_forcing_tests, 1, False),
 )
