@@ -174,6 +174,11 @@ EXECUTE dbo.sp_QuickieStore
     @regression_direction = 'regressed';
 
 -- Find the vital few queries consuming disproportionate resources
+-- The summary counts the rows in the detail result. A metric with a total of 0
+-- does not count in the score (tempdb is NULL before SQL Server 2017).
+-- primary_window is Unknown when a 1440 minute Query Store interval can cross
+-- a window boundary. This mode and @find_parameter_sensitive read every
+-- interval that overlaps the time window
 EXECUTE dbo.sp_QuickieStore
     @find_high_impact = 1;
 

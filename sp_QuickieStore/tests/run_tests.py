@@ -4357,13 +4357,274 @@ def setup_tests(server, password, R):
             "%s %s" % (out.strip(), find_sql_errors(combined)[:2]))
 
 
+# ---------------------------------------------------------------------------
+# SpecialModes: @find_high_impact and @find_parameter_sensitive (#1027).
+# --only special_modes runs this group by itself.
+SM_DB = "quickiestore_sm"            # 60 minute intervals
+SM_DAY_DB = "quickiestore_sm_day"    # 1440 minute intervals
+SM_TEXT_DB = "quickiestore_sm_text"  # lowercase statements
+
+SM_CREATE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+"""
+
+# Tables are loaded before Query Store is turned on, so the loads are not in it
+# and the writes, memory and tempdb totals of the SELECT workload stay 0.
+SM_TABLES_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.n (i integer NOT NULL PRIMARY KEY CLUSTERED);
+INSERT dbo.n (i)
+SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL))
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+CREATE TABLE dbo.p (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL);
+INSERT dbo.p (a, b) SELECT n.i % 100, n.i % 100 FROM dbo.n AS n;
+CREATE TABLE dbo.src (id integer NOT NULL PRIMARY KEY, filler char(8000) NOT NULL);
+INSERT dbo.src (id, filler) SELECT n.i, 'x' FROM dbo.n AS n WHERE n.i <= 1200;
+CREATE TABLE dbo.w (id integer NOT NULL PRIMARY KEY, filler char(8000) NOT NULL);
+ALTER DATABASE CURRENT SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = {minutes},
+     QUERY_CAPTURE_MODE = ALL);
+"""
+
+# One query that leads every metric that is not 0, and several small ones.
+SM_SELECTS_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 0;
+WHILE @i < 10
+BEGIN
+    SELECT c = COUNT_BIG(*) FROM dbo.n AS a JOIN dbo.n AS b ON b.i <= a.i OPTION(MAXDOP 1, LOOP JOIN);
+    SET @i += 1;
+END;
+SELECT m = MIN(n.i) FROM dbo.n AS n;
+SELECT m = MAX(n.i) FROM dbo.n AS n;
+SELECT s = SUM(n.i) FROM dbo.n AS n WHERE n.i < 5;
+SELECT s = AVG(n.i) FROM dbo.n AS n WHERE n.i < 7;
+SELECT c = COUNT_BIG(*) FROM dbo.n AS n WHERE n.i = 9;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+SM_LOWER_SQL = [
+    "insert into dbo.w (id, filler) select s.id, s.filler from dbo.src as s;",
+    "checkpoint;",  # the update only counts writes on clean pages
+    "update w set w.filler = 'y' from dbo.w as w;",
+    "select c = count_big(*) from dbo.p as p cross join dbo.n as n where p.a = 7 option (recompile);",
+    "select c = count_big(*) from dbo.p as p cross join dbo.n as n where p.b = 7;",
+    # new indexes give both selects a second plan
+    "create index pa on dbo.p (a); create index pb on dbo.p (b);",
+    "select c = count_big(*) from dbo.p as p cross join dbo.n as n where p.a = 7 option (recompile);",
+    "select c = count_big(*) from dbo.p as p cross join dbo.n as n where p.b = 7;",
+    "select m = min(n.i) from dbo.n as n;",
+    "select m = max(n.i) from dbo.n as n;",
+    "select s = sum(n.i) from dbo.n as n where n.i < 5;",
+    "select s = avg(n.i) from dbo.n as n where n.i < 7;",
+    "execute sys.sp_query_store_flush_db;",
+]
+
+
+def sm_run(server, password, db, extra):
+    return run_qs(server, password, extra, database_name=db, width=400)
+
+
+def sm_table(stdout, marker):
+    """Rows, as dicts, of the result set whose header line has the marker."""
+    lines = stdout.splitlines()
+    for i, line in enumerate(lines):
+        header = line.split("\t")
+        if marker in header:
+            rows = []
+            for data in lines[i + 2:]:
+                fields = data.split("\t")
+                if len(fields) != len(header):
+                    break
+                rows.append(dict(zip(header, fields)))
+            return rows
+    return []
+
+
+def sm_query(server, password, db, sql):
+    out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=db,
+                       width=400)
+    return [l.split("\t") for l in out.splitlines()[2:] if l.strip()]
+
+
+def sm_cleanup(server, password):
+    for db in (SM_DB, SM_DAY_DB, SM_TEXT_DB):
+        _sqlcmd(server, password, CLEANUP_SQL.replace(TEST_DB, db))
+
+
+def sm_build(server, password, R, db, minutes):
+    out, err = _sqlcmd(server, password, SM_CREATE_SQL.format(db=db))
+    errs = find_sql_errors(out + "\n" + err)
+    out, err = _sqlcmd(server, password, SM_TABLES_SQL.format(minutes=minutes),
+                       database=db)
+    errs += find_sql_errors(out + "\n" + err)
+    R.check("SpecialModes", "%s is built" % db, not errs, str(errs[:2]))
+    return not errs
+
+
+def special_modes_tests(server, password, R):
+    G = "SpecialModes"
+    version = sm_query(server, password, "master",
+                       "SELECT CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));")
+    has_tempdb = bool(version) and int(version[0][0]) >= 14
+
+    if not sm_build(server, password, R, SM_DB, 60):
+        return
+    out, err = _sqlcmd(server, password, SM_SELECTS_SQL, database=SM_DB)
+    errs = find_sql_errors(out + "\n" + err)
+    R.check(G, "select workload runs", not errs, str(errs[:2]))
+
+    out, combined = sm_run(server, password, SM_DB, ", @find_high_impact = 1")
+    errs = find_sql_errors(combined)
+    R.check(G, "high impact runs cleanly", not errs, str(errs[:2]))
+    detail = sm_table(out, "impact_score")
+    summary = sm_table(out, "workload_profile")
+    R.check(G, "high impact returns a summary and detail rows",
+            len(summary) == 1 and len(detail) > 0,
+            "summary=%d detail=%d" % (len(summary), len(detail)))
+    if not (summary and detail):
+        return
+    summary = summary[0]
+
+    # A metric with a total of 0 does not count in the score.
+    heavy = [r for r in detail if "b.i <= a.i" in r["query_sql_text"]]
+    R.check(G, "the query that leads every metric that is not 0 scores 1.00",
+            len(heavy) == 1 and heavy[0]["impact_score"] == "1.00",
+            str([(r["impact_score"], r["high_signals"], r["writes_share"],
+                  r["memory_share"]) for r in heavy]))
+    want = "0.000000" if has_tempdb else "NULL"
+    R.check(G, "total_tempdb_mb is %s" % ("0" if has_tempdb else "NULL before 2017"),
+            all(r["total_tempdb_mb"] == want for r in detail),
+            str(sorted(set(r["total_tempdb_mb"] for r in detail))))
+    if not has_tempdb:
+        R.check(G, "top_n_tempdb_pct is NULL before 2017",
+                summary["top_n_tempdb_pct"] == "NULL", summary["top_n_tempdb_pct"])
+
+    # The summary counts the rows that the detail result shows.
+    cpu = sum(float(r["cpu_share"]) for r in detail if r["cpu_share"] != "NULL")
+    R.check(G, "surfaced_query_hashes is the number of detail rows",
+            int(summary["surfaced_query_hashes"]) == len(detail),
+            "summary=%s detail=%d" % (summary["surfaced_query_hashes"], len(detail)))
+    R.check(G, "top_n_cpu_pct is the sum of the detail cpu_share",
+            abs(float(summary["top_n_cpu_pct"]) - cpu) < 0.05,
+            "summary=%s detail=%.1f" % (summary["top_n_cpu_pct"], cpu))
+
+    shown = [r["primary_window"].split(" ")[0] for r in detail]
+    absent = next(w for w in ("Weekend", "Business", "Off-hours") if w not in shown)
+    out, combined = sm_run(server, password, SM_DB,
+                           ", @find_high_impact = 1, @primary_window = '%s'"
+                           % absent[0].lower())
+    rows = sm_table(out, "impact_score")
+    s = sm_table(out, "workload_profile")
+    R.check(G, "@primary_window with no match: the summary says there are no rows",
+            bool(s) and len(rows) == 0
+            and s[0]["surfaced_query_hashes"] == "0"
+            and s[0]["workload_profile"] == "No results"
+            and "@primary_window" in s[0]["recommendation"],
+            "rows=%d summary=%s" % (len(rows), s))
+
+    # A window inside one interval, and one that starts inside an interval.
+    local = ("CONVERT(varchar(19), SWITCHOFFSET(DATEADD(MINUTE, %d, qsrsi.%s), "
+             "DATENAME(TZOFFSET, SYSDATETIMEOFFSET())), 126)")
+    bounds = sm_query(
+        server, password, SM_DB,
+        "SELECT TOP (1) %s, %s, %s FROM sys.query_store_runtime_stats_interval AS qsrsi "
+        "JOIN sys.query_store_runtime_stats AS qsrs "
+        "ON qsrs.runtime_stats_interval_id = qsrsi.runtime_stats_interval_id "
+        "GROUP BY qsrsi.start_time, qsrsi.end_time "
+        "ORDER BY SUM(qsrs.count_executions) DESC;"
+        % (local % (1, "start_time"), local % (-1, "end_time"),
+           local % (60, "end_time")))
+    R.check(G, "an interval with runtime stats is found", bool(bounds), str(bounds))
+    if bounds:
+        inside_start, inside_end, later = bounds[0]
+        for label, start, end in (
+                ("inside one interval", inside_start, inside_end),
+                ("starting inside an interval", inside_start, later)):
+            window = ", @start_date = '%s', @end_date = '%s'" % (start, end)
+            out, combined = sm_run(server, password, SM_DB,
+                                   ", @find_high_impact = 1" + window)
+            s = sm_table(out, "workload_profile")
+            rows = sm_table(out, "impact_score")
+            R.check(G, "high impact reads a window %s" % label,
+                    len(rows) > 0 and any("b.i <= a.i" in r["query_sql_text"]
+                                          for r in rows),
+                    "summary=%s rows=%d" % (s, len(rows)))
+            out, combined = sm_run(server, password, SM_DB,
+                                   ", @find_parameter_sensitive = 1, "
+                                   "@execution_count = 1, @duration_ms = 0" + window)
+            s = sm_table(out, "multi_shape_query_hashes")
+            R.check(G, "parameter sensitive reads a window %s" % label,
+                    bool(s) and int(s[0]["total_shapes"]) > 0
+                    and int(s[0]["surfaced_shapes"]) > 0,
+                    str(s))
+
+    # A 1440 minute interval cannot tell the window, except on a weekend.
+    if sm_build(server, password, R, SM_DAY_DB, 1440):
+        _sqlcmd(server, password, SM_SELECTS_SQL, database=SM_DAY_DB)
+        shift = "SWITCHOFFSET(%s, DATENAME(TZOFFSET, SYSDATETIMEOFFSET()))"
+        weekend = "DATEDIFF(DAY, 0, CONVERT(datetime, %s)) %% 7 IN (5, 6)"
+        kind = sm_query(
+            server, password, SM_DAY_DB,
+            "SELECT DISTINCT CASE WHEN %s AND %s THEN 'Weekend (100.0%%)' "
+            "ELSE 'Unknown' END FROM sys.query_store_runtime_stats_interval AS qsrsi;"
+            % (weekend % (shift % "qsrsi.start_time"),
+               weekend % (shift % "DATEADD(MINUTE, -1, qsrsi.end_time)")))
+        expected = set(k[0] for k in kind)
+        out, combined = sm_run(server, password, SM_DAY_DB, ", @find_high_impact = 1")
+        rows = sm_table(out, "impact_score")
+        got = set(r["primary_window"] for r in rows)
+        R.check(G, "1440 minute interval: primary_window is %s" % sorted(expected),
+                bool(rows) and got <= expected, "got %s" % sorted(got))
+        out, combined = sm_run(server, password, SM_DAY_DB,
+                               ", @find_high_impact = 1, @primary_window = 'business'")
+        s = sm_table(out, "workload_profile")
+        R.check(G, "1440 minute interval: @primary_window warns when the window is unknown",
+                ("primary_window is Unknown" in combined) == ("Unknown" in expected)
+                and bool(s) and s[0]["surfaced_query_hashes"] == "0",
+                "summary=%s" % s)
+
+    # Lowercase statements, which matters where tempdb is case sensitive.
+    if sm_build(server, password, R, SM_TEXT_DB, 60):
+        errs = []
+        for sql in SM_LOWER_SQL:
+            out, err = _sqlcmd(server, password, sql, database=SM_TEXT_DB)
+            errs += find_sql_errors(out + "\n" + err)
+        R.check(G, "lowercase workload runs", not errs, str(errs[:2]))
+        out, combined = sm_run(server, password, SM_TEXT_DB, ", @find_high_impact = 1")
+        rows = sm_table(out, "impact_score")
+
+        def diagnostics(part):
+            return [r["diagnostics"] for r in rows if part in r["query_sql_text"]]
+
+        for part in ("insert into dbo.w", "update w set"):
+            found = diagnostics(part)
+            R.check(G, "lowercase %s is not reported as spills/spools" % part,
+                    len(found) == 1 and "spills/spools" not in found[0], str(found))
+        found = diagnostics("p.b = 7")
+        R.check(G, "two plans without recompile are reported as plan instability "
+                   "(positive control)",
+                len(found) == 1 and "plan instability" in found[0], str(found))
+        found = diagnostics("option (recompile)")
+        R.check(G, "lowercase option (recompile) is not reported as plan instability",
+                len(found) == 1 and "plan instability" not in found[0], str(found))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
     ap.add_argument("--password", default="L!nt0044")
-    ap.add_argument("--only", choices=["multidb", "plan_parsing", "setup"],
+    ap.add_argument("--only", choices=["multidb", "plan_parsing", "setup",
+                                      "special_modes"],
                     help="run one group by itself (multidb: the MultiDb group, "
-                         "plan_parsing: the PlanParsing group, setup: the Setup group)")
+                         "plan_parsing: the PlanParsing group, setup: the Setup group, "
+                         "special_modes: the SpecialModes group)")
     args = ap.parse_args()
 
     print("Running sp_QuickieStore assertion tests against %s..." % args.server)
@@ -4391,6 +4652,16 @@ def main():
             setup_tests(args.server, args.password, R)
         finally:
             setup_cleanup(args.server, args.password)
+        for item in R.items:
+            print("  [%s] %s: %s  (%s)" % ("PASS" if item["passed"] else "FAIL",
+                                           item["group"], item["name"], item["detail"]))
+        print("Total: %d passed, %d failed" % (R.passed, R.failed))
+        sys.exit(1 if R.failed else 0)
+    if args.only == "special_modes":
+        try:
+            special_modes_tests(args.server, args.password, R)
+        finally:
+            sm_cleanup(args.server, args.password)
         for item in R.items:
             print("  [%s] %s: %s  (%s)" % ("PASS" if item["passed"] else "FAIL",
                                            item["group"], item["name"], item["detail"]))
@@ -4437,8 +4708,10 @@ def main():
         plan_parsing_tests(args.server, args.password, R)
         plan_rules_tests(args.server, args.password, R)
         setup_tests(args.server, args.password, R)
+        special_modes_tests(args.server, args.password, R)
     finally:
         setup_cleanup(args.server, args.password)
+        sm_cleanup(args.server, args.password)
         out, err = _sqlcmd(args.server, args.password, CLEANUP_SQL + RM_CLEANUP_SQL + LV_CLEANUP_SQL + QM_CLEANUP_SQL)
         R.check("Fixture", "scratch databases dropped",
                 not find_sql_errors(out + "\n" + err), "cleanup failed")
