@@ -1166,6 +1166,41 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         keeper_is_unique_constraint bit NOT NULL
     );
 
+    /*
+    For the hint and forced plan warning, loaded for one database at a time.
+    Text is upper cased and compared in a binary collation.
+    */
+    CREATE TABLE
+        #hint_text
+    (
+        source_name nvarchar(600) NOT NULL,
+        hint_text nvarchar(max) COLLATE Latin1_General_BIN2 NOT NULL
+    );
+
+    CREATE TABLE
+        #forced_plan
+    (
+        query_id bigint NOT NULL,
+        query_plan nvarchar(max) COLLATE Latin1_General_BIN2 NOT NULL
+    );
+
+    CREATE TABLE
+        #disabled_index
+    (
+        schema_name sysname NOT NULL,
+        table_name sysname NOT NULL,
+        index_name sysname NOT NULL
+    );
+
+    CREATE TABLE
+        #index_hint
+    (
+        schema_name sysname NOT NULL,
+        table_name sysname NOT NULL,
+        index_name sysname NOT NULL,
+        source_name nvarchar(600) NOT NULL
+    );
+
     CREATE TABLE
         #index_cleanup_results
     (
@@ -5241,7 +5276,22 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         can_be_unique
     )
     SELECT
-        ia.scope_hash,
+        /*
+        Here the scope is the table plus how the index itself is partitioned:
+        partition scheme and partitioning column, or nothing when it is not
+        partitioned. Only indexes that agree on that are ever paired.
+        */
+        scope_hash =
+            CONVERT
+            (
+                varbinary(32),
+                HASHBYTES
+                (
+                    'SHA2_256',
+                    ia.scope_hash +
+                    CONVERT(varbinary(max), ISNULL(pt.partitioned_on, N''))
+                )
+            ),
         ia.index_hash,
         ia.index_name,
         key_columns = ISNULL(ia.key_columns, N''),
@@ -5296,6 +5346,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM #index_details AS id
         WHERE id.index_hash = ia.index_hash
     ) AS id
+    OUTER APPLY
+    (
+        SELECT TOP (1)
+            partitioned_on =
+                ps_on.built_on + N'|' + ps_on.partition_columns
+        FROM #partition_stats AS ps_on
+        WHERE ps_on.index_hash = ia.index_hash
+        AND   ps_on.partition_function_name IS NOT NULL
+    ) AS pt
     WHERE ia.database_id = @current_database_id
     /* Not already claimed by Rule 1 */
     AND   ia.consolidation_rule IS NULL
@@ -5307,10 +5366,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     /*
     The head of each group of indexes on the same keys and filter: a unique one
     first, then the highest priority (a foreign key's index and IGNORE_DUP_KEY
-    weigh most there), then the most includes, then the name. Where the head
-    replaces a unique constraint, an index that can be unique comes before the
-    priority. Elsewhere that must not count: it would pick a nonaligned index
-    over an aligned one.
+    weigh most there), then the most includes, then the name.
     */
     UPDATE
         g
@@ -5328,35 +5384,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             di.key_filter_hash
                         ORDER BY
                             di.is_unique DESC,
-                            CASE
-                                WHEN uc.has_constraint = 1
-                                AND  uc.has_foreign_key = 0
-                                THEN di.can_be_unique
-                                ELSE 0
-                            END DESC,
                             di.index_priority DESC,
                             LEN(ISNULL(di.included_columns, N'')) DESC,
                             di.index_name
                         ROWS UNBOUNDED PRECEDING
                     )
         FROM #dedupe_index AS di
-        CROSS APPLY
-        (
-            SELECT
-                has_constraint = MAX(CONVERT(integer, c.is_unique_constraint)),
-                has_foreign_key =
-                    MAX
-                    (
-                        CASE
-                            WHEN c.is_unique_constraint = 1
-                            THEN CONVERT(integer, c.is_foreign_key_backing)
-                            ELSE 0
-                        END
-                    )
-            FROM #dedupe_index AS c
-            WHERE c.scope_hash = di.scope_hash
-            AND   c.key_filter_hash = di.key_filter_hash
-        ) AS uc
         WHERE di.is_unique_constraint = 0
     ) AS g
     OPTION(RECOMPILE);
@@ -5540,8 +5573,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia.target_index_name = t.index_name
     FROM #index_analysis AS ia
     JOIN #dedupe_index AS di
-      ON  di.scope_hash = ia.scope_hash
-      AND di.index_hash = ia.index_hash
+      ON di.index_hash = ia.index_hash
     JOIN #dedupe_index AS t
       ON  t.scope_hash = di.scope_hash
       AND t.index_hash = di.target_hash
@@ -5573,8 +5605,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             END
     FROM #index_analysis AS ia
     JOIN #dedupe_index AS di
-      ON  di.scope_hash = ia.scope_hash
-      AND di.index_hash = ia.index_hash
+      ON di.index_hash = ia.index_hash
     CROSS APPLY
     (
         SELECT
@@ -5621,8 +5652,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia.action = N'KEEP'
     FROM #index_analysis AS ia
     JOIN #dedupe_index AS di
-      ON  di.scope_hash = ia.scope_hash
-      AND di.index_hash = ia.index_hash
+      ON di.index_hash = ia.index_hash
     WHERE di.is_unique_constraint = 1
     AND   di.target_hash IS NULL
     AND   EXISTS
@@ -6098,8 +6128,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         SELECT
             1/0
         FROM #dedupe_index AS di
-        WHERE di.scope_hash = ia.scope_hash
-        AND   di.target_hash = ia.index_hash
+        WHERE di.target_hash = ia.index_hash
     )
     OPTION(RECOMPILE);
 
@@ -7563,6 +7592,281 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND ia_uc.consolidation_rule = N'Unique Constraint Replacement'
         AND ia_uc.database_id = @current_database_id
     OPTION(RECOMPILE);
+
+    /*
+    Warn on a row that disables an index or drops a constraint when the name is
+    in an INDEX hint in a module or plan guide, or in a forced Query Store plan.
+    The text matches are by name only, not parsed, so the warning says "may".
+    Each source is read on its own: one that cannot be read is skipped.
+    */
+    TRUNCATE TABLE
+        #hint_text;
+    TRUNCATE TABLE
+        #forced_plan;
+    TRUNCATE TABLE
+        #disabled_index;
+    TRUNCATE TABLE
+        #index_hint;
+
+    INSERT INTO
+        #disabled_index
+    (
+        schema_name,
+        table_name,
+        index_name
+    )
+    SELECT DISTINCT
+        ir.schema_name,
+        ir.table_name,
+        ir.index_name
+    FROM #index_cleanup_results AS ir
+    WHERE ir.database_name = @current_database_name
+    AND   ir.script_type IN (N'DISABLE SCRIPT', N'DISABLE CONSTRAINT SCRIPT')
+    OPTION(RECOMPILE);
+
+    IF ROWCOUNT_BIG() > 0
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Looking for hints and forced plans', 0, 0) WITH NOWAIT;
+        END;
+
+        /* Modules with the word INDEX or FORCESEEK followed by ( or = */
+        BEGIN TRY
+            SELECT
+                @sql = N'
+            SELECT
+                source_name =
+                    N''module '' +
+                    ISNULL
+                    (
+                        QUOTENAME(s.name) + N''.'' + QUOTENAME(o.name),
+                        ISNULL(QUOTENAME(t.name), CONVERT(nvarchar(20), m.object_id))
+                    ),
+                m.hint_text
+            FROM
+            (
+                SELECT
+                    sm.object_id,
+                    hint_text =
+                        UPPER(sm.definition COLLATE Latin1_General_100_CI_AS)
+                        COLLATE Latin1_General_BIN2
+                FROM ' + QUOTENAME(@current_database_name) + N'.sys.sql_modules AS sm
+            ) AS m
+            LEFT JOIN ' + QUOTENAME(@current_database_name) + N'.sys.objects AS o
+              ON o.object_id = m.object_id
+            LEFT JOIN ' + QUOTENAME(@current_database_name) + N'.sys.schemas AS s
+              ON s.schema_id = o.schema_id
+            LEFT JOIN ' + QUOTENAME(@current_database_name) + N'.sys.triggers AS t
+              ON t.object_id = m.object_id
+            CROSS APPLY
+            (
+                SELECT
+                    compact =
+                        REPLACE(REPLACE(REPLACE(REPLACE(m.hint_text,
+                        N'' '', N''''), NCHAR(9), N''''), NCHAR(10), N''''), NCHAR(13), N'''')
+            ) AS c
+            WHERE (m.hint_text LIKE N''%INDEX%'' OR m.hint_text LIKE N''%FORCESEEK%'')
+            AND   (c.compact LIKE N''%INDEX[(=]%'' OR c.compact LIKE N''%FORCESEEK(%'')
+            OPTION(RECOMPILE);';
+
+            INSERT INTO
+                #hint_text
+            (
+                source_name,
+                hint_text
+            )
+            EXECUTE sys.sp_executesql
+                @sql;
+        END TRY
+        BEGIN CATCH
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Could not read modules for hints', 0, 0) WITH NOWAIT;
+            END;
+        END CATCH;
+
+        BEGIN TRY
+            SELECT
+                @sql = N'
+            SELECT
+                source_name =
+                    N''plan guide '' + QUOTENAME(pg.name),
+                hint_text =
+                    UPPER
+                    (
+                        (ISNULL(pg.hints, N'''') + N'' '' + ISNULL(pg.query_text, N''''))
+                        COLLATE Latin1_General_100_CI_AS
+                    )
+            FROM ' + QUOTENAME(@current_database_name) + N'.sys.plan_guides AS pg
+            WHERE pg.is_disabled = 0
+            AND
+            (
+                 pg.hints COLLATE Latin1_General_100_CI_AS LIKE N''%INDEX%''
+              OR pg.hints COLLATE Latin1_General_100_CI_AS LIKE N''%FORCESEEK%''
+              OR pg.query_text COLLATE Latin1_General_100_CI_AS LIKE N''%INDEX%''
+              OR pg.query_text COLLATE Latin1_General_100_CI_AS LIKE N''%FORCESEEK%''
+            )
+            OPTION(RECOMPILE);';
+
+            INSERT INTO
+                #hint_text
+            (
+                source_name,
+                hint_text
+            )
+            EXECUTE sys.sp_executesql
+                @sql;
+        END TRY
+        BEGIN CATCH
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Could not read plan guides for hints', 0, 0) WITH NOWAIT;
+            END;
+        END CATCH;
+
+        BEGIN TRY
+            SELECT
+                @sql = N'
+            SELECT
+                qsp.query_id,
+                qsp.query_plan
+            FROM ' + QUOTENAME(@current_database_name) + N'.sys.query_store_plan AS qsp
+            WHERE qsp.is_forced_plan = 1
+            AND   qsp.query_plan IS NOT NULL
+            OPTION(RECOMPILE);';
+
+            INSERT INTO
+                #forced_plan
+            (
+                query_id,
+                query_plan
+            )
+            EXECUTE sys.sp_executesql
+                @sql;
+        END TRY
+        BEGIN CATCH
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Could not read Query Store forced plans', 0, 0) WITH NOWAIT;
+            END;
+        END CATCH;
+
+        /* The whole name: no identifier character on either side of it */
+        INSERT INTO
+            #index_hint
+        (
+            schema_name,
+            table_name,
+            index_name,
+            source_name
+        )
+        SELECT
+            d.schema_name,
+            d.table_name,
+            d.index_name,
+            h.source_name
+        FROM #disabled_index AS d
+        CROSS APPLY
+        (
+            SELECT
+                name =
+                    UPPER(d.index_name COLLATE Latin1_General_100_CI_AS)
+                    COLLATE Latin1_General_BIN2
+        ) AS n
+        JOIN #hint_text AS h
+          ON CHARINDEX(n.name, h.hint_text) > 0
+        WHERE N' ' + h.hint_text + N' ' LIKE
+                  N'%[^A-Z0-9_@#$]' +
+                  REPLACE(REPLACE(REPLACE(n.name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') +
+                  N'[^A-Z0-9_@#$]%'
+        OPTION(RECOMPILE);
+
+        /* Showplan names the object as Schema, Table and Index attributes */
+        INSERT INTO
+            #index_hint
+        (
+            schema_name,
+            table_name,
+            index_name,
+            source_name
+        )
+        SELECT
+            d.schema_name,
+            d.table_name,
+            d.index_name,
+            source_name =
+                N'forced plan of Query Store query id ' +
+                CONVERT(nvarchar(20), fp.query_id)
+        FROM #disabled_index AS d
+        CROSS APPLY
+        (
+            SELECT
+                object_text =
+                    (
+                        N'Schema="' +
+                        REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.schema_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') +
+                        N'" Table="' +
+                        REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.table_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') +
+                        N'" Index="' +
+                        REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.index_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') +
+                        N'"'
+                    ) COLLATE Latin1_General_BIN2
+        ) AS o
+        JOIN #forced_plan AS fp
+          ON CHARINDEX(o.object_text, fp.query_plan) > 0
+        OPTION(RECOMPILE);
+
+        /* Name up to three places */
+        UPDATE
+            ir
+        SET
+            ir.additional_info =
+                ISNULL(ir.additional_info + N' ', N'') +
+                N'WARNING: a hint or forced plan may use this index, and can fail once it is disabled. Check ' +
+                STUFF
+                (
+                    (
+                        SELECT TOP (3)
+                            N', ' + ih.source_name
+                        FROM #index_hint AS ih
+                        WHERE ih.schema_name = ir.schema_name
+                        AND   ih.table_name = ir.table_name
+                        AND   ih.index_name = ir.index_name
+                        GROUP BY
+                            ih.source_name
+                        ORDER BY
+                            ih.source_name
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('./text()[1]', 'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                ) +
+                CASE
+                    WHEN x.sources > 3
+                    THEN N' and ' + CONVERT(nvarchar(20), x.sources - 3) + N' more'
+                    ELSE N''
+                END +
+                N'.'
+        FROM #index_cleanup_results AS ir
+        CROSS APPLY
+        (
+            SELECT
+                sources = COUNT_BIG(DISTINCT ih.source_name)
+            FROM #index_hint AS ih
+            WHERE ih.schema_name = ir.schema_name
+            AND   ih.table_name = ir.table_name
+            AND   ih.index_name = ir.index_name
+        ) AS x
+        WHERE ir.database_name = @current_database_name
+        AND   ir.script_type IN (N'DISABLE SCRIPT', N'DISABLE CONSTRAINT SCRIPT')
+        AND   x.sources > 0
+        OPTION(RECOMPILE);
+    END;
 
     /* Insert per-partition compression scripts */
     IF @debug = 1
