@@ -240,8 +240,98 @@ def control_is(value):
     return "control_caught is {}".format(value), check
 
 
+def values_match(variant_id):
+    """The values match and no type difference is reported. types_match is
+    'not checked' when the client is not told about json and vector."""
+    def check(rows):
+        r = by_id(rows).get(variant_id)
+        if r is None:
+            return False, "variant {} missing from results".format(variant_id)
+        ok = (r["results_match"] == "yes"
+              and r["types_match"] in ("yes", "not checked")
+              and r["missing_rows"] == "0"
+              and r["extra_rows"] == "0" and r["counts_differ"] == "0")
+        return ok, "row={}".format(r)
+    return "variant {} reports the same values".format(variant_id), check
+
+
+def json_vector_cases():
+    """json and vector exist from SQL Server 2025 (#1020)."""
+    cases = []
+
+    doc = "SELECT id = v.id, j = CONVERT(json, v.j) FROM (VALUES (1, N'{}'), (2, N'{}'), (3, NULL)) AS v (id, j)"
+    original = doc.format('{"a":1}', '{"b":"x"}')
+    rewrites = [(1, "original", original),
+                (2, "other whitespace", doc.format('{ "a" : 1 }', '{"b":"x"}')),
+                (3, "other case", doc.format('{"a":1}', '{"b":"X"}')),
+                (4, "trailing space", doc.format('{"a":1}', '{"b":"x "}'))]
+    cases.append(Case(
+        "json with @result_columns: equal and different rewrites",
+        rewrites,
+        params="@result_columns = N'id integer NULL, j json NULL', @check_order = 1",
+        checks=[control_is("yes"), values_match(2), mismatch(3), mismatch(4)]))
+
+    # sqlcmd is not told about the json type, so the original's json column is
+    # described as nvarchar(max) and can't be captured.
+    cases.append(Case(
+        "json without @result_columns: the message says to pass the column as json",
+        rewrites,
+        message="with that column as json",
+        no_result=True))
+
+    cases.append(Case(
+        "json against nvarchar(max): not reported as a type difference by a client that can't see json",
+        [(1, "original", "SELECT j = CONVERT(json, N'{\"a\":1}')"),
+         (2, "text", "SELECT j = CONVERT(nvarchar(max), N'{\"a\":1}')")],
+        params="@result_columns = N'j json NULL'",
+        checks=[values_match(2)]))
+
+    vec = ("SELECT v = CONVERT(vector(2), N'{}') "
+           "UNION ALL SELECT CONVERT(vector(2), N'[3,4]')")
+    vectors = [(1, "original", vec.format("[1000.00006103515625,1]")),
+               (2, "same", vec.format("[1000.00006103515625,1]")),
+               (3, "other", vec.format("[1000.00006103515625,2]")),
+               # the next float up, which has the same 8-digit text
+               (4, "next float", vec.format("[1000.0001220703125,1]"))]
+    cases.append(Case(
+        "vector with @result_columns: equal and different rewrites",
+        vectors,
+        params="@result_columns = N'v vector(2) NULL', @check_order = 1",
+        checks=[control_is("yes"), values_match(2), mismatch(3), mismatch(4)]))
+
+    cases.append(Case(
+        "vector without @result_columns: equal and different rewrites",
+        vectors[:3],
+        checks=[control_is("yes"), values_match(2), mismatch(3)]))
+
+    return cases
+
+
 def make_cases():
     cases = []
+
+    # ---- numeric and decimal are one type (#1020)
+    cases.append(Case(
+        "numeric against decimal: the same precision and scale is the same type",
+        [(1, "original", "SELECT a = 1.5, b = CONVERT(numeric(5, 2), 1.5)"),
+         (2, "decimal", "SELECT a = CONVERT(decimal(2, 1), 1.5), b = CONVERT(decimal(5, 2), 1.5)"),
+         (3, "another scale", "SELECT a = 1.5, b = CONVERT(decimal(5, 3), 1.5)")],
+        checks=[matches(2), types_differ(3, "c2: decimal(5,2) in the original, decimal(5,3) here")]))
+
+    cases.append(Case(
+        "numeric against decimal with @result_columns",
+        [(1, "original", "SELECT a = CONVERT(decimal(5, 2), 1.5)"),
+         (2, "numeric", "SELECT a = CONVERT(numeric(5, 2), 1.5)"),
+         (3, "another scale", "SELECT a = CONVERT(numeric(5, 1), 1.5)")],
+        params="@result_columns = N'a numeric(5, 2) NULL'",
+        checks=[matches(2), types_differ(3, "decimal(5,2)", "decimal(5,1)")]))
+
+    cases.append(Case(
+        "sql_variant: numeric and decimal are the same base type",
+        [(1, "original", "SELECT v = CONVERT(sql_variant, 1.5)"),
+         (2, "decimal", "SELECT v = CONVERT(sql_variant, CONVERT(decimal(2, 1), 1.5))"),
+         (3, "another scale", "SELECT v = CONVERT(sql_variant, CONVERT(decimal(3, 2), 1.5))")],
+        checks=[matches(2), mismatch(3)]))
 
     cases.append(Case(
         "identical variant matches",
@@ -739,12 +829,22 @@ def main():
         print("sp_CompareQueryVariants is not installed in master")
         return 1
 
+    version = run_sql(server, password,
+                      "SELECT v = 'MAJOR=' + CONVERT(varchar(10), "
+                      "SERVERPROPERTY('ProductMajorVersion'));")
+    found = re.search(r"MAJOR=(\d+)", version)
+    cases = make_cases()
+    if found and int(found.group(1)) >= 17:
+        cases += json_vector_cases()
+    else:
+        print("json and vector cases skipped: they need SQL Server 2025")
+
     run_sql(server, password,
             "IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET "
             "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}]; END;\n"
             "CREATE DATABASE [{0}];".format(DB), "create_db.sql")
     try:
-        for case in make_cases():
+        for case in cases:
             if args.only and args.only.lower() not in case.name.lower():
                 continue
             run_case(case, server, password, res)

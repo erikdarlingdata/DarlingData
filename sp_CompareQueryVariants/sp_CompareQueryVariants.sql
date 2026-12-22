@@ -125,6 +125,8 @@ BEGIN
     SELECT 'every variant''s rows are compared to the original''s with EXCEPT in both directions, plus a count of each distinct row, so duplicates count' UNION ALL
     SELECT 'strings are compared in a binary collation with their length in bytes, so case, accents and trailing spaces count' UNION ALL
     SELECT 'xml columns are captured as xml and compared as their text in a binary collation, with the length of that text in bytes' UNION ALL
+    SELECT 'json columns are compared the same way; vector columns too, along with the text of the vector converted to json, which shows more digits of large values' UNION ALL
+    SELECT 'a client that is not told about json and vector sees both as nvarchar(max) or varchar(max): pass them as json or vector(n) in @result_columns to compare them as what they are' UNION ALL
     SELECT 'sql_variant values are compared with their base type, precision, scale and max length, so int 1 and smallmoney 1 are different' UNION ALL
     SELECT 'binary and varbinary values are compared with their length too, because EXCEPT ignores trailing zero bytes' UNION ALL
     SELECT 'datetimeoffset values are compared with their offset too, because EXCEPT compares them as a moment in UTC, so 10:00 +00:00 and 11:00 +01:00 are different' UNION ALL
@@ -148,6 +150,7 @@ BEGIN
     SELECT 'because that conversion can hide a difference (1.5 stored as 1), i also describe the result columns of every variant with sys.dm_exec_describe_first_result_set' UNION ALL
     SELECT 'and compare them to the original''s by position, with the full type name: int vs bigint, decimal(10,2) vs decimal(10,4), datetime2(3) vs datetime2(7), float vs real' UNION ALL
     SELECT 'text, ntext and image are mapped to varchar(max), nvarchar(max) and varbinary(max) first, the way the original''s columns are' UNION ALL
+    SELECT 'numeric and decimal are the same type, so both are shown as decimal; precision and scale still have to match' UNION ALL
     SELECT 'char and varchar columns are also compared by code page, so a variant in Polish_CI_AS against an original in Latin1_General_CI_AS is reported: characters the original''s code page lacks are lost on the way in' UNION ALL
     SELECT 'types_match says if the types are the same: yes, NO, or not checked' UNION ALL
     SELECT 'if the rows match after conversion but the types differ, results_match says types differ, never yes' UNION ALL
@@ -333,6 +336,8 @@ DECLARE
     @compare_names nvarchar(max) = N'',
     @compare_sql nvarchar(max) = N'',
     @column_list nvarchar(max) = N'',
+    @types_hidden bit = 0,
+    @capture_error nvarchar(4000) = NULL,
     @control_copy_sql nvarchar(max) = N'',
     @control_change_sql nvarchar(max) = N'',
     @control_changed bit = 0,
@@ -657,7 +662,15 @@ WITH
 )
 SELECT
     d.column_ordinal,
-    d.system_type_name,
+    /*
+    numeric and decimal are two names for one type
+    */
+    system_type_name =
+        CASE
+            WHEN d.system_type_name LIKE N'numeric(%'
+            THEN STUFF(d.system_type_name, 1, 7, N'decimal')
+            ELSE d.system_type_name
+        END,
     d.collation_name,
     d.error_message
 FROM sys.dm_exec_describe_first_result_set(N'SELECT * FROM #cqv_original_results', NULL, 0) AS d
@@ -678,6 +691,38 @@ ORDER BY
     ot.column_ordinal;
 
 /*
+A client that is not told about json and vector (244 is json, 255 is the
+vector user_type_id) gets them described as nvarchar(max) or
+varchar(max), depending on the client, for the
+original and for the variants alike. No column of the describe function
+shows the real type then, so a variant's json or vector column can't be
+told apart from that, and its types are not reported as matching.
+*/
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM tempdb.sys.columns AS c
+    WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+    AND
+    (
+         c.system_type_id = 244
+      OR c.user_type_id = 255
+    )
+)
+AND NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #cqv_original_types AS ot
+    WHERE ot.system_type_name = N'json'
+    OR    ot.system_type_name LIKE N'vector%'
+)
+BEGIN
+    SET @types_hidden = 1;
+END;
+
+/*
 What the comparison looks at. Temp tables get tempdb's
 collation, which usually ignores case, so UPPER() on a
 column would still "match". String columns get compared
@@ -687,8 +732,12 @@ collation. sql_variant columns keep their own comparison,
 plus the same exact-string one. Every column gets a new
 name (h1, h1_bytes, ...), so nothing can collide.
 167 varchar, 175 char, 231 nvarchar and sysname, 239 nchar,
-98 sql_variant, 241 xml, which gets compared as its text in
-the same way (EXCEPT and GROUP BY can't take xml), 240 the CLR types
+98 sql_variant, 241 xml and 244 json, which get compared as their text in
+the same way (EXCEPT and GROUP BY can't take either), 255 the vector
+user_type_id (its system_type_id is varbinary's, so it is tested first):
+they can't take vector either, and its text keeps only 8 significant
+digits, so the text of it converted to json, with 10 decimal places, is
+compared as well. 240 the CLR types
 (hierarchyid, geometry, geography), which get compared as bytes. EXCEPT ignores trailing
 zero bytes in binary and varbinary, so those get their length too
 (165 varbinary, 173 binary), and it compares datetimeoffset as a
@@ -702,17 +751,21 @@ SELECT
                 SELECT
                     N', h' + CONVERT(nvarchar(10), c.column_id) + N' = ' +
                     CASE
+                        WHEN c.user_type_id = 255
+                        THEN N'CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N')), ' +
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_json = CONVERT(nvarchar(max), CONVERT(json, ' + QUOTENAME(c.name) + N')) COLLATE Latin1_General_100_BIN2'
                         WHEN c.system_type_id IN (167, 175, 231, 239)
                         THEN N'CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
-                        WHEN c.system_type_id = 241
+                        WHEN c.system_type_id IN (241, 244)
                         THEN N'CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2, ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N'))'
                         WHEN c.system_type_id = 98
                         THEN QUOTENAME(c.name) + N', ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_text = CASE WHEN SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'') IN (''varchar'', ''char'', ''nvarchar'', ''nchar'') THEN CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2 END, ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N'), ' +
-                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_props = CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Precision'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Scale'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''MaxLength''))'
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_props = REPLACE(CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'')), N''numeric'', N''decimal'') + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Precision'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Scale'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''MaxLength''))'
                         WHEN c.system_type_id = 240
                         THEN N'CONVERT(varbinary(max), ' + QUOTENAME(c.name) + N'), ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
@@ -745,7 +798,9 @@ SELECT
                 SELECT
                     N', h' + CONVERT(nvarchar(10), c.column_id) +
                     CASE
-                        WHEN c.system_type_id IN (167, 175, 231, 239, 241)
+                        WHEN c.user_type_id = 255
+                        THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes, h' + CONVERT(nvarchar(10), c.column_id) + N'_json'
+                        WHEN c.system_type_id IN (167, 175, 231, 239, 241, 244)
                         THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes'
                         WHEN c.system_type_id = 98
                         THEN N', h' + CONVERT(nvarchar(10), c.column_id) + N'_text, h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes, h' + CONVERT(nvarchar(10), c.column_id) + N'_props'
@@ -1447,6 +1502,8 @@ ORDER BY
                         THEN N'varbinary(max)'
                         WHEN d.system_type_name = N'timestamp'
                         THEN N'binary(8)'
+                        WHEN d.system_type_name LIKE N'numeric(%'
+                        THEN STUFF(d.system_type_name, 1, 7, N'decimal')
                         ELSE d.system_type_name
                     END,
                 d.collation_name,
@@ -1530,10 +1587,17 @@ ORDER BY
 
                 SET @types_match =
                     CASE
-                        WHEN @type_differences IS NULL
-                        THEN 'yes'
-                        ELSE 'NO'
+                        WHEN @type_differences IS NOT NULL
+                        THEN 'NO'
+                        WHEN @types_hidden = 1
+                        THEN 'not checked'
+                        ELSE 'yes'
                     END;
+
+                IF @types_match = 'not checked'
+                BEGIN
+                    SET @type_differences = N'the original has a json or vector column, and this client is not told about those types: the server describes them as nvarchar(max) or varchar(max), so they can''t be told apart from that';
+                END;
             END;
 
             INSERT INTO
@@ -1788,6 +1852,20 @@ ORDER BY
         */
         IF @variant_id = @original_id
         BEGIN
+            /*
+            A client that is not told about json gets a json column described
+            as nvarchar(max) or varchar(max), so that is what the capture column
+            is, and json does not convert to it on its own (Msg 257).
+            */
+            IF  ERROR_NUMBER() = 257
+            AND ERROR_MESSAGE() LIKE N'%json%varchar%'
+            BEGIN
+                SET @capture_error = ERROR_MESSAGE();
+
+                RAISERROR(N'The original returns a json column that could not be captured: the column it goes into is nvarchar(max) or varchar(max), which is what the server calls a json column for a client that is not told about the json type. Pass the columns in @result_columns, with that column as json, e.g. N''id integer NULL, document json NULL''. The error was: %s', 11, 1, @capture_error) WITH NOWAIT;
+                RETURN;
+            END;
+
             THROW;
         END;
 

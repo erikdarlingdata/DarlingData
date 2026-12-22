@@ -34,7 +34,7 @@ By default the order of the rows does not count: a rewrite that returns the righ
 
 ## The check on the types
 
-The rows of each variant are captured into a table that has the original's column types, and that conversion can hide a difference: an original that returns the integer `1` and a rewrite that returns the decimal `1.5` are both stored as `1`. So for each rewrite the procedure also describes its result columns with `sys.dm_exec_describe_first_result_set`, maps `text`, `ntext`, `image` and `timestamp` the way the original's columns are mapped (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `binary(8)`), and compares them to the original's by position, using the full type name, so `decimal(10,2)` and `decimal(10,4)` differ, and so do `int` and `bigint`, `float` and `real`, or `datetime2(3)` and `datetime2(7)`. The original's types are read from the capture table, whether they were described or came from `@result_columns`.
+The rows of each variant are captured into a table that has the original's column types, and that conversion can hide a difference: an original that returns the integer `1` and a rewrite that returns the decimal `1.5` are both stored as `1`. So for each rewrite the procedure also describes its result columns with `sys.dm_exec_describe_first_result_set`, maps `text`, `ntext`, `image` and `timestamp` the way the original's columns are mapped (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `binary(8)`), and compares them to the original's by position, using the full type name, so `decimal(10,2)` and `decimal(10,4)` differ (`numeric` and `decimal` are one type, shown as `decimal`), and so do `int` and `bigint`, `float` and `real`, or `datetime2(3)` and `datetime2(7)`. The original's types are read from the capture table, whether they were described or came from `@result_columns`.
 
 * `types_match` is `yes` or `NO`, or `not checked` when the variant can't be described, for example because it creates and reads its own temp table. `type_differences` lists the columns that differ (`c2: int in the original, decimal(10,2) here`), or says why the types were not checked.
 * If the values match after conversion but the types differ, `results_match` says `types differ`, never `yes`. A variant whose values differ stays `NO`.
@@ -43,6 +43,9 @@ The rows of each variant are captured into a table that has the original's colum
 ## What is compared
 
 * `xml` columns are captured as `xml` and compared as their text in a binary collation, along with the length of that text in bytes.
+* `json` columns (SQL Server 2025) are compared as their text in a binary collation, along with the length of that text.
+* `vector` columns (SQL Server 2025) are compared as their text and as the text of the vector converted to `json`. The plain text keeps 8 significant digits, so two different values can read the same; the `json` form keeps 10 decimal places. Two values below about 0.001 that differ only past the 8th significant digit can still match.
+* `numeric` and `decimal` with the same precision and scale are the same type, also inside `sql_variant`.
 * `sql_variant` values are compared with their base type, precision, scale and maximum length, so `int` `1` and `smallmoney` `1` are different.
 * `binary` and `varbinary` values are compared with their length, because `EXCEPT` ignores trailing zero bytes.
 * `datetimeoffset` values are compared with their offset, because `EXCEPT` compares them as a moment in UTC, so `10:00 +00:00` and `11:00 +01:00` are different.
@@ -50,6 +53,15 @@ The rows of each variant are captured into a table that has the original's colum
 * `rowversion` columns are captured as `binary(8)`.
 * A `char` or `varchar` column listed in `@result_columns` without a `COLLATE` clause takes `tempdb`'s collation, so a rewrite in another code page is reported as a type difference. Put `COLLATE` in `@result_columns` to choose.
 * `char` and `varchar` columns are also compared by code page. A rewrite whose column uses a different code page than the original's (`Polish_CI_AS` against `Latin1_General_CI_AS`) has types that differ, because characters the original's code page lacks are lost when the rewrite's rows are captured. Two collations in the same code page are not reported.
+
+## json and vector with a client that does not know them
+
+The server tells a client that does not know the `json` or `vector` type that such a column is `nvarchar(max)` or `varchar(max)`, and nothing in the describe function shows the real type. go-sqlcmd (it sees `nvarchar(max)`) and ODBC Driver 18 (`varchar(max)`) are such clients. With such a client:
+
+* An original with a `json` column can't be captured without `@result_columns`: the procedure stops and says to pass the column as `json`.
+* An original with a `vector` column runs without `@result_columns`, but the column is captured as that string type: it is compared as the 8-digit text only, and a rewrite that returns that text as the same string type is not told apart. Pass it as `vector(n)` in `@result_columns` to compare it as a vector.
+* With `json` or `vector` in `@result_columns`, `types_match` says `not checked` for a rewrite with no other type difference, because its types can't be told apart from that string type.
+* Don't compare an `nvarchar(max)` rewrite against a `vector` column. On SQL Server 2025, `INSERT ... EXECUTE` of an `nvarchar(max)` value into a `vector` column ends the session with an internal error (Msg 596), which the procedure can't catch. This is true for every client.
 
 ## Parameters
 
