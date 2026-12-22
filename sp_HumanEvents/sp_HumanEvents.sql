@@ -87,6 +87,7 @@ SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+SET ROWCOUNT 0; /*a caller's SET ROWCOUNT would cut results without a message*/
 
 SELECT
     @version = '8.0',
@@ -369,6 +370,14 @@ CREATE TABLE
 );
 
 CREATE TABLE
+    #old_sessions
+(
+    session_name sysname NOT NULL,
+    owner_spid integer NULL, /*from the end of the name, NULL for an older version's session*/
+    create_time datetime NULL /*when the session started, NULL when it is stopped*/
+);
+
+CREATE TABLE
     #user_waits
 (
     wait_type nvarchar(60)
@@ -520,12 +529,16 @@ DECLARE
     @parameterization_events bit = 0,
     @session_exists bit = 0,
     @session_created bit = 0, /*1 once this call's own CREATE EVENT SESSION has succeeded*/
+    @trial_name nvarchar(512) = N'',
+    @trial_sql nvarchar(max) = N'',
+    @errorlog nvarchar(4000),
+    @xel_pattern nvarchar(4000), /*the files of this call's one-shot event_file session*/
     @fully_formed_babby nvarchar(1000) = N'',
     @s_out integer,
     @s_sql nvarchar(max) = N'',
     @s_params nvarchar(max) = N'',
     @object_id sysname = N'',
-    @requested_memory_kb nvarchar(11) = N'',
+    @requested_memory_kb nvarchar(20) = N'',
     @the_sleeper_must_awaken nvarchar(max) = N'',
     @min_id integer,
     @max_id integer,
@@ -617,110 +630,117 @@ IF NOT EXISTS
     END;
 
 /*
+A NULL gets the declared default, before anything uses the value.
+@event_type is trimmed here because it goes into the session name.
+*/
+SELECT
+    @event_type = LTRIM(RTRIM(@event_type)),
+    @seconds_sample = ISNULL(@seconds_sample, 10),
+    @sample_divisor = ISNULL(@sample_divisor, 5),
+    @target_output = ISNULL(@target_output, N'ring_buffer'),
+    @max_memory_kb = ISNULL(@max_memory_kb, 102400),
+    @keep_alive = ISNULL(@keep_alive, 0);
+
+/*
 Clean up any old/dormant sessions.
 
-The pattern is anchored to the prefix and the literal underscore is
-escaped with a bracket class. The old N'HumanEvents%' treated _ as a
-single-character wildcard and had nothing after the prefix, so a user
-session named HumanEventsAudit matched and got dropped on every run.
+Only the one-shot HumanEvents_<event_type>_<guid>_<spid> sessions belong
+here. The pattern is anchored and its underscore escaped, so a user session
+like HumanEventsAudit is not matched. keeper_HumanEvents_ sessions are left
+out: they exist to survive between runs, and @cleanup = 1 drops them.
 
-Only the one-shot HumanEvents_<event_type>_<guid> sessions belong here.
-keeper_HumanEvents_ sessions are deliberately left out: they exist to
-survive between runs when @keep_alive = 1, and the logging loop polls
-them. Dropping those is only correct under @cleanup = 1, which the
-cleanup label handles separately.
+The spid at the end of the name is the run that created the session. The
+session is kept while that spid has an active request, and a running session
+only when the request started before the session did: a later request on the
+same spid is someone else's. This run's own spid is always an orphan. A
+session from an older version has no spid: it is dropped when stopped, or
+after 10 minutes.
 
-A running one-shot session can belong to someone else's run that is
-still sampling. @seconds_sample is a tinyint, so a run lasts up to
-255 seconds plus the time to shred the results. The old one-minute
-cutoff dropped those live sessions, and the other run came back empty
-with Msg 15151. Stopped sessions are always orphans. A running one-shot
-session ends with the spid of the run that created it
-(HumanEvents_<event_type>_<guid>_<spid>): it is dropped when that spid is
-this run, or is not currently executing sp_HumanEvents. A run on a long
-shred and output phase therefore keeps its session no matter how long it
-takes. A running session from an older version has no spid in its name,
-so it is still treated as an orphan after 10 minutes.
+The request and session times of a live run can be milliseconds apart in
+either order, so the compare has a second of slack.
+
+The sessions are read first and the requests after them, so a run that
+creates its session in between is not mistaken for an orphan.
 */
 IF @azure = 0
 BEGIN
     INSERT
-        #drop_commands WITH(TABLOCK)
+        #old_sessions WITH(TABLOCK)
     (
-        drop_command
+        session_name,
+        owner_spid,
+        create_time
     )
     SELECT
-        N'DROP EVENT SESSION ' +
-        QUOTENAME(ses.name) +
-        N' ON SERVER;'
+        ses.name,
+        TRY_CONVERT
+        (
+            integer,
+            RIGHT(ses.name, NULLIF(CHARINDEX(N'_', REVERSE(ses.name)), 0) - 1)
+        ),
+        dxe.create_time
     FROM sys.server_event_sessions AS ses
     LEFT JOIN sys.dm_xe_sessions AS dxe
       ON dxe.name = ses.name
-    CROSS APPLY
-    (
-        SELECT
-            owner_spid =
-                TRY_CONVERT
-                (
-                    integer,
-                    RIGHT(ses.name, NULLIF(CHARINDEX(N'_', REVERSE(ses.name)), 0) - 1)
-                )
-    ) AS os
-    WHERE ses.name LIKE N'HumanEvents[_]%'
-    AND  (dxe.create_time IS NULL
-    OR    (os.owner_spid IS NULL AND dxe.create_time < DATEADD(MINUTE, -10, SYSDATETIME()))
-    OR    os.owner_spid = @@SPID
-    OR    (os.owner_spid IS NOT NULL
-           AND NOT EXISTS
-           (
-               SELECT
-                   1/0
-               FROM sys.dm_exec_requests AS r
-               CROSS APPLY sys.dm_exec_input_buffer(r.session_id, r.request_id) AS ib
-               WHERE r.session_id = os.owner_spid
-               AND   ib.event_info LIKE N'%sp[_]HumanEvents%'
-           )));
+    WHERE ses.name LIKE N'HumanEvents[_]%';
 END;
 
 IF @azure = 1
 BEGIN
     INSERT
-        #drop_commands WITH(TABLOCK)
+        #old_sessions WITH(TABLOCK)
     (
-        drop_command
+        session_name,
+        owner_spid,
+        create_time
     )
     SELECT
-        N'DROP EVENT SESSION ' +
-        QUOTENAME(ses.name) +
-        N' ON DATABASE;'
+        ses.name,
+        TRY_CONVERT
+        (
+            integer,
+            RIGHT(ses.name, NULLIF(CHARINDEX(N'_', REVERSE(ses.name)), 0) - 1)
+        ),
+        dxe.create_time
     FROM sys.database_event_sessions AS ses
     LEFT JOIN sys.dm_xe_database_sessions AS dxe
       ON dxe.name = ses.name
-    CROSS APPLY
-    (
-        SELECT
-            owner_spid =
-                TRY_CONVERT
-                (
-                    integer,
-                    RIGHT(ses.name, NULLIF(CHARINDEX(N'_', REVERSE(ses.name)), 0) - 1)
-                )
-    ) AS os
-    WHERE ses.name LIKE N'HumanEvents[_]%'
-    AND  (dxe.create_time IS NULL
-    OR    (os.owner_spid IS NULL AND dxe.create_time < DATEADD(MINUTE, -10, SYSDATETIME()))
-    OR    os.owner_spid = @@SPID
-    OR    (os.owner_spid IS NOT NULL
-           AND NOT EXISTS
-           (
-               SELECT
-                   1/0
-               FROM sys.dm_exec_requests AS r
-               CROSS APPLY sys.dm_exec_input_buffer(r.session_id, r.request_id) AS ib
-               WHERE r.session_id = os.owner_spid
-               AND   ib.event_info LIKE N'%sp[_]HumanEvents%'
-           )));
+    WHERE ses.name LIKE N'HumanEvents[_]%';
 END;
+
+INSERT
+    #drop_commands WITH(TABLOCK)
+(
+    drop_command
+)
+SELECT
+    N'DROP EVENT SESSION ' +
+    QUOTENAME(os.session_name) +
+    CASE
+        WHEN @azure = 1
+        THEN N' ON DATABASE;'
+        ELSE N' ON SERVER;'
+    END
+FROM #old_sessions AS os
+WHERE
+(
+      os.owner_spid IS NULL
+  AND (os.create_time IS NULL OR os.create_time < DATEADD(MINUTE, -10, SYSDATETIME()))
+)
+OR os.owner_spid = @@SPID
+OR
+(
+      os.owner_spid IS NOT NULL
+  AND NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM sys.dm_exec_requests AS r
+          WHERE r.session_id = os.owner_spid
+          AND   (os.create_time IS NULL OR r.start_time <= DATEADD(SECOND, 1, os.create_time))
+      )
+)
+OPTION(RECOMPILE);
 
 IF EXISTS
 (
@@ -755,7 +775,17 @@ BEGIN
     WHILE @@FETCH_STATUS = 0
     BEGIN
         PRINT @drop_old_sql;
-        EXECUTE (@drop_old_sql);
+
+        /* 15151: another run dropped it first */
+        BEGIN TRY
+            EXECUTE (@drop_old_sql);
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() <> 15151
+            BEGIN
+                THROW;
+            END;
+        END CATCH;
 
         FETCH NEXT
         FROM @drop_cursor
@@ -815,18 +845,18 @@ IF @azure = 1
 BEGIN
     SELECT TOP (1)
         @max_memory_kb =
-            CONVERT
-            (
-                bigint,
-                (rg.max_memory * .10) * 1024
-            )
+            CASE
+                WHEN CONVERT(bigint, (rg.max_memory * .10) * 1024) < @max_memory_kb
+                THEN CONVERT(bigint, (rg.max_memory * .10) * 1024)
+                ELSE @max_memory_kb
+            END
     FROM sys.dm_user_db_resource_governance AS rg
     WHERE UPPER(rg.database_name) = UPPER(@database_name)
     OR    @database_name = ''
     ORDER BY
         max_memory DESC;
 
-    IF @debug = 1 BEGIN RAISERROR(N'Setting lower max memory for ringbuffer due to Azure, setting to %I64d kb',  0, 1, @max_memory_kb) WITH NOWAIT; END;
+    IF @debug = 1 BEGIN RAISERROR(N'Ring buffer max memory on Azure is %I64d kb',  0, 1, @max_memory_kb) WITH NOWAIT; END;
 END;
 
 /*
@@ -1046,18 +1076,11 @@ END;
 
 /*
 @seconds_sample drives the WAITFOR DELAY that controls how long the XE session
-samples before we shred results. When NULL it's treated as unset. When
-explicitly 0 the user is asking for no sampling, which would hit the
-unconditional WAITFOR below with an empty @waitfor string and raise a
-syntax error. Coerce NULL and 0 to 1 second — the minimum meaningful
-value — and warn if 0 was explicit.
+samples before we shred results. 0 would leave @waitfor empty and raise a
+syntax error, so it becomes 1 second, with a warning.
 */
 IF @debug = 1 BEGIN RAISERROR(N'Checking seconds_sample parameter', 0, 1) WITH NOWAIT; END;
-IF @seconds_sample IS NULL
-BEGIN
-    SET @seconds_sample = 1;
-END;
-ELSE IF @seconds_sample = 0
+IF @seconds_sample = 0
 BEGIN
     RAISERROR(N'@seconds_sample = 0 is not meaningful (nothing would be sampled). Using 1 second instead. Pass a larger value for real sampling.', 0, 1) WITH NOWAIT;
     SET @seconds_sample = 1;
@@ -1350,7 +1373,8 @@ END;
 
 /* check that the output schema exists */
 IF @debug = 1 BEGIN RAISERROR(N'Does the output schema exist?', 0, 1) WITH NOWAIT; END;
-IF @output_schema_name NOT IN (N'dbo', N'')
+IF  @output_schema_name NOT IN (N'dbo', N'')
+AND @output_database_name <> N'' /*without one, the next check raises*/
 BEGIN
     SELECT
         @s_sql = N'
@@ -1358,7 +1382,7 @@ BEGIN
         @is_out =
             COUNT_BIG(*)
     FROM ' + QUOTENAME(@output_database_name) + N'.sys.schemas AS s
-    WHERE s.name = ' + QUOTENAME(@output_schema_name, '''') + N';',
+    WHERE s.name = N' + QUOTENAME(@output_schema_name, N'''') + N';',
         @s_params  =
             N'@is_out integer OUTPUT';
 
@@ -1547,7 +1571,7 @@ BEGIN
         RAISERROR(N'Warning: @requested_memory_mb is ignored when @skip_plans = 1, because the memory grant is read from the actual execution plan event that @skip_plans = 1 turns off.', 10, 1) WITH NOWAIT;
     END;
 
-    SET @requested_memory_kb = @requested_memory_mb * 1024.;
+    SET @requested_memory_kb = CONVERT(nvarchar(20), CONVERT(bigint, @requested_memory_mb) * 1024);
     SET @requested_memory_mb_filter += N'     AND requested_memory_kb >= ' + @requested_memory_kb + @nc10;
 END;
 
@@ -2004,6 +2028,21 @@ BEGIN
     */
     IF @debug = 1 BEGIN RAISERROR(N'Make sure the session doesn''t exist already', 0, 1) WITH NOWAIT; END;
 
+    /*
+    CREATE EVENT SESSION can refuse a definition, for a tiny @max_memory_kb for
+    one. Create a keeper definition under a throwaway name first, so a refusal
+    leaves the old session and its events in place.
+    */
+    IF @keep_alive = 1
+    BEGIN
+        SET @trial_name = N'HumanEvents_trial_' + REPLACE(CONVERT(nvarchar(36), NEWID()), N'-', N'') + N'_' + CONVERT(nvarchar(11), @@SPID);
+        SET @trial_sql = REPLACE(@session_sql, N'CREATE EVENT SESSION ' + @session_name, N'CREATE EVENT SESSION ' + @trial_name);
+        EXECUTE (@trial_sql);
+
+        SET @trial_sql = REPLACE(@drop_sql, @session_name, @trial_name);
+        EXECUTE (@trial_sql);
+    END;
+
     IF @azure = 0
     BEGIN
         IF EXISTS
@@ -2048,6 +2087,21 @@ BEGIN
     remove it, a failed start included.
     */
     SET @session_created = 1;
+
+    /*
+    The folder of the error log is where a file name without a path goes.
+    The separator is a backslash on Windows and a slash on Linux.
+    */
+    IF  @keep_alive = 0
+    AND @azure = 0
+    AND LOWER(@target_output) = N'event_file'
+    BEGIN
+        SET @errorlog = CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'));
+        SET @xel_pattern =
+            LEFT(@errorlog, LEN(@errorlog) - CHARINDEX(N'\', REPLACE(REVERSE(@errorlog), N'/', N'\')) + 1) +
+            @session_name +
+            N'_0_*.xel';
+    END;
 
     /* This starts the event session */
     IF @debug = 1 BEGIN RAISERROR(@start_sql, 0, 1) WITH NOWAIT; END;
@@ -4580,22 +4634,13 @@ BEGIN
     it wants one absolute path pattern. Where it does not exist, say
     where the file was left rather than leaving it silently.
     */
-    IF  @azure = 0
-    AND LOWER(@target_output) = N'event_file'
+    IF @xel_pattern IS NOT NULL
     BEGIN
-        DECLARE
-            @xel_pattern nvarchar(4000) =
-                LEFT
-                (
-                    CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName')),
-                    LEN(CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'))) -
-                    CHARINDEX(N'\', REVERSE(CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'))))
-                ) +
-                N'\' +
-                @session_name +
-                N'_0_*.xel';
-
-        IF EXISTS
+        IF ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0) = 0
+        BEGIN
+            RAISERROR(N'Only sysadmin can delete files from T-SQL; session files matching %s were left behind.', 10, 1, @xel_pattern) WITH NOWAIT;
+        END;
+        ELSE IF EXISTS
         (
             SELECT
                 1/0
@@ -7285,6 +7330,25 @@ BEGIN CATCH
                         RAISERROR(N'Could not drop the event session while cleaning up. The original error follows.', 0, 1) WITH NOWAIT;
                     END CATCH;
                 END;
+            END;
+
+            /*An error must not leave the one-shot session's files behind*/
+            IF @xel_pattern IS NOT NULL
+            BEGIN
+                BEGIN TRY
+                    IF IS_SRVROLEMEMBER(N'sysadmin') = 1
+                    BEGIN
+                        EXECUTE sys.xp_delete_files
+                            @xel_pattern;
+                    END;
+                    ELSE
+                    BEGIN
+                        RAISERROR(N'Only sysadmin can delete files from T-SQL; session files matching %s were left behind.', 10, 1, @xel_pattern) WITH NOWAIT;
+                    END;
+                END TRY
+                BEGIN CATCH
+                    RAISERROR(N'Could not delete session files matching %s; clean them up manually.', 10, 1, @xel_pattern) WITH NOWAIT;
+                END CATCH;
             END;
 
             THROW;
