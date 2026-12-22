@@ -410,6 +410,9 @@ def matrix_case(server, password, R, group, label, event_type,
     combined = out + "\n" + err
     d = parse_results(out)
     exp = expected_events(event_type, caps, skip_plans)
+    # sql_statement_completed can't filter on an object, so it is left out
+    if any(p[0] == "@object_name" for p in params):
+        exp.discard("sql_statement_completed")
 
     R.check(group, "%s: no severe SQL error" % label,
             not find_sql_errors(combined), str(find_sql_errors(combined)))
