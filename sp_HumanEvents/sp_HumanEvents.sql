@@ -165,7 +165,7 @@ BEGIN
                 WHEN N'@delete_retention_days' THEN N'how many days of logged data you want to keep'
                 WHEN N'@cleanup' THEN N'deletes all sessions, tables, and views. requires output database and schema.'
                 WHEN N'@max_memory_kb' THEN N'set a max ring buffer size to log data to'
-                WHEN N'@target_output' THEN N'choose between ring_buffer or event_file (not available for Azure SQL DB or Managed Instance)'
+                WHEN N'@target_output' THEN N'choose between ring_buffer or event_file (not available for Azure SQL DB or Managed Instance) for the session being created; a logging run reads each session from its own target'
                 WHEN N'@help' THEN N'well you''re here so you figured this one out'
                 WHEN N'@version' THEN N'to make sure you have the most recent bits'
                 WHEN N'@version_date' THEN N'to make sure you have the most recent bits'
@@ -407,7 +407,9 @@ CREATE TABLE
     last_checked datetime2(7) NOT NULL DEFAULT '19000101',
     last_updated datetime2(7) NOT NULL DEFAULT '19000101',
     last_event_time datetime2(7) NOT NULL DEFAULT '19000101', /*UTC time of the newest event logged: the next pass reads events after it*/
+    last_param_event_time datetime2(7) NOT NULL DEFAULT '19000101', /*the same for the _parameterization table of a compiles session*/
     is_truncation_warned bit NOT NULL DEFAULT 0,
+    is_target_warned bit NOT NULL DEFAULT 0,
     output_database sysname NOT NULL,
     output_schema sysname NOT NULL,
     output_table nvarchar(400) NOT NULL
@@ -510,6 +512,7 @@ DECLARE
     @compile_events bit = 0,
     @parameterization_events bit = 0,
     @session_exists bit = 0,
+    @session_created bit = 0, /*1 once this call's own CREATE EVENT SESSION has succeeded*/
     @fully_formed_babby nvarchar(1000) = N'',
     @s_out integer,
     @s_sql nvarchar(max) = N'',
@@ -537,6 +540,19 @@ DECLARE
     @view_database sysname = N'',
     @date_filter datetime2(7),
     @max_event_time datetime2(7),
+    @param_date_filter datetime2(7),
+    @read_filter datetime2(7),
+    @read_limit datetime2(7),
+    @session_target sysname,
+    @session_defined bit,
+    @xel_name nvarchar(4000),
+    @xel_name_like nvarchar(4000),
+    @xel_read_pattern nvarchar(4000),
+    @is_log_session bit,
+    @mark_sql nvarchar(max),
+    @mark datetime2(7),
+    @param_mark datetime2(7),
+    @retention_floor datetime2(7),
     @Time time,
     @delete_tracker integer,
     @the_deleter_must_awaken nvarchar(max) = N'',
@@ -1974,6 +1990,12 @@ BEGIN
 
     EXECUTE (@session_sql);
 
+    /*
+    The session is this call's own from here, so the error handler may
+    remove it, a failed start included.
+    */
+    SET @session_created = 1;
+
     /* This starts the event session */
     IF @debug = 1 BEGIN RAISERROR(@start_sql, 0, 1) WITH NOWAIT; END;
     EXECUTE (@start_sql);
@@ -2095,7 +2117,7 @@ BEGIN
             )
     FROM sys.fn_xe_file_target_read_file
     (
-        @session_name + N'*.xel',
+        @session_name + N'_0_*.xel',
         NULL,
         NULL,
         NULL
@@ -4276,7 +4298,7 @@ BEGIN
                 ) +
                 N'\' +
                 @session_name +
-                N'*.xel';
+                N'_0_*.xel';
 
         IF EXISTS
         (
@@ -4614,7 +4636,13 @@ BEGIN
                     N'.' +
                     QUOTENAME(hew.output_schema) +
                     N'.' +
-                    QUOTENAME(REPLACE(hew.output_table, N'_parameterization', N'') + N'_parameterization')
+                    QUOTENAME(REPLACE(hew.output_table, N'_parameterization', N'') + N'_parameterization'),
+                @is_log_session =
+                    CASE
+                        WHEN hew.event_type_short = N'?'
+                        THEN 0
+                        ELSE 1
+                    END
             FROM #human_events_worker AS hew
             WHERE hew.id = @min_id
             AND   hew.is_table_created = 0;
@@ -4642,7 +4670,7 @@ BEGIN
                             THEN N'CREATE TABLE ' + @object_name_check + @nc10 +
                                  N'( id bigint PRIMARY KEY IDENTITY, server_name sysname NULL, event_time datetime2 NULL, event_type sysname NULL,  ' + @nc10 +
                                  N'  database_name sysname NULL, wait_type nvarchar(60) NULL, duration_ms bigint NULL, signal_duration_ms bigint NULL, ' + @nc10 +
-                                 N'  wait_resource sysname NULL, query_plan_hash_signed binary(8) NULL, query_hash_signed binary(8) NULL, plan_handle varbinary(64) NULL );'
+                                 N'  wait_resource sysname NULL, query_plan_hash_signed binary(8) NULL, query_hash_signed binary(8) NULL, plan_handle varbinary(64) NULL, event_time_utc datetime2(7) NULL );'
                             WHEN @event_type_check LIKE N'keeper[_]HumanEvents[_]block%'
                             OR   @event_type_check LIKE N'keeper[_]HumanEvents[_]lock%'
                             THEN N'CREATE TABLE ' + @object_name_check + @nc10 +
@@ -4651,7 +4679,7 @@ BEGIN
                                  N'  transaction_id bigint NULL, resource_owner_type sysname NULL, monitor_loop integer NULL, spid integer NULL, ecid integer NULL, query_text nvarchar(max) NULL, ' +
                                  N'  wait_time bigint NULL, transaction_name sysname NULL, last_transaction_started nvarchar(30) NULL, wait_resource nvarchar(100) NULL, ' + @nc10 +
                                  N'  lock_mode nvarchar(10) NULL, status nvarchar(10) NULL, priority integer NULL, transaction_count integer NULL, ' + @nc10 +
-                                 N'  client_app sysname NULL, host_name sysname NULL, login_name sysname NULL, isolation_level nvarchar(30) NULL, sql_handle varbinary(64) NULL, blocked_process_report XML NULL );'
+                                 N'  client_app sysname NULL, host_name sysname NULL, login_name sysname NULL, isolation_level nvarchar(30) NULL, sql_handle varbinary(64) NULL, blocked_process_report XML NULL, event_time_utc datetime2(7) NULL );'
                             WHEN @event_type_check LIKE N'keeper[_]HumanEvents[_]quer%'
                             THEN N'CREATE TABLE ' + @object_name_check + @nc10 +
                                  N'( id bigint PRIMARY KEY IDENTITY, server_name sysname NULL, event_time datetime2 NULL, event_type sysname NULL, ' + @nc10 +
@@ -4660,17 +4688,17 @@ BEGIN
                                  N'  physical_reads decimal(18,2) NULL, duration_ms decimal(18,2) NULL, writes_mb decimal(18,2) NULL,' + @nc10 +
                                  N'  spills_mb decimal(18,2) NULL, row_count decimal(18,2) NULL, estimated_rows decimal(18,2) NULL, dop integer NULL,  ' + @nc10 +
                                  N'  serial_ideal_memory_mb decimal(18,2) NULL, requested_memory_mb decimal(18,2) NULL, used_memory_mb decimal(18,2) NULL, ideal_memory_mb decimal(18,2) NULL, ' + @nc10 +
-                                 N'  granted_memory_mb decimal(18,2) NULL, query_plan_hash_signed binary(8) NULL, query_hash_signed binary(8) NULL, plan_handle varbinary(64) NULL );'
+                                 N'  granted_memory_mb decimal(18,2) NULL, query_plan_hash_signed binary(8) NULL, query_hash_signed binary(8) NULL, plan_handle varbinary(64) NULL, event_time_utc datetime2(7) NULL );'
                             WHEN @event_type_check LIKE N'keeper[_]HumanEvents[_]recomp%'
                             THEN N'CREATE TABLE ' + @object_name_check + @nc10 +
                                  N'( id bigint PRIMARY KEY IDENTITY, server_name sysname NULL, event_time datetime2 NULL, event_type sysname NULL,  ' + @nc10 +
                                  N'  database_name sysname NULL, object_name nvarchar(512) NULL, recompile_cause sysname NULL, statement_text nvarchar(max) NULL, statement_text_checksum AS CHECKSUM(database_name + statement_text) PERSISTED '
-                                 + CASE WHEN @compile_events = 1 THEN N', compile_cpu_ms bigint NULL, compile_duration_ms bigint NULL );' ELSE N' );' END
+                                 + CASE WHEN @compile_events = 1 THEN N', compile_cpu_ms bigint NULL, compile_duration_ms bigint NULL' ELSE N'' END + N', event_time_utc datetime2(7) NULL );'
                             WHEN @event_type_check LIKE N'keeper[_]HumanEvents[_]comp%'
                             THEN N'CREATE TABLE ' + @object_name_check + @nc10 +
                                  N'( id bigint PRIMARY KEY IDENTITY, server_name sysname NULL, event_time datetime2 NULL, event_type sysname NULL,  ' + @nc10 +
                                  N'  database_name sysname NULL, object_name nvarchar(512) NULL, statement_text nvarchar(max) NULL, statement_text_checksum AS CHECKSUM(database_name + statement_text) PERSISTED '
-                                 + CASE WHEN @compile_events = 1 THEN N', compile_cpu_ms bigint NULL, compile_duration_ms bigint NULL );' ELSE N' );' END
+                                 + CASE WHEN @compile_events = 1 THEN N', compile_cpu_ms bigint NULL, compile_duration_ms bigint NULL' ELSE N'' END + N', event_time_utc datetime2(7) NULL );'
                                  + CASE WHEN @parameterization_events = 1
                                         THEN
                                  @nc10 +
@@ -4678,7 +4706,7 @@ BEGIN
                                  N'( id bigint PRIMARY KEY IDENTITY, server_name sysname NULL, event_time datetime2 NULL,  event_type sysname NULL,  ' + @nc10 +
                                  N'  database_name sysname NULL, sql_text nvarchar(max) NULL, compile_cpu_time_ms bigint NULL, compile_duration_ms bigint NULL, query_param_type integer NULL,  ' + @nc10 +
                                  N'  is_cached bit NULL, is_recompiled bit NULL, compile_code sysname NULL, has_literals bit NULL, is_parameterizable bit NULL, parameterized_values_count bigint NULL, ' + @nc10 +
-                                 N'  query_plan_hash binary(8) NULL, query_hash binary(8) NULL, plan_handle varbinary(64) NULL, statement_sql_hash varbinary(64) NULL );'
+                                 N'  query_plan_hash binary(8) NULL, query_hash binary(8) NULL, plan_handle varbinary(64) NULL, statement_sql_hash varbinary(64) NULL, event_time_utc datetime2(7) NULL );'
                                         ELSE N''
                                    END
                             ELSE N''
@@ -4700,6 +4728,110 @@ BEGIN
 
                 SET @table_sql = N'';
             END;
+
+            /*
+            Where logging of this session starts. A restarted collector finds
+            the events it already logged still in the target, so it starts
+            after the newest one in the table. It never starts before the
+            retention cutoff, so deleted rows do not come back. A compiles
+            session fills two tables, and each has its own start point.
+            */
+            SELECT
+                @mark = NULL,
+                @param_mark = NULL,
+                @retention_floor =
+                    ISNULL
+                    (
+                        DATEADD(DAY, (-1 * @delete_retention_days), SYSUTCDATETIME()),
+                        '19000101'
+                    );
+
+            IF  @is_log_session = 1
+            AND COL_LENGTH(@object_name_check, N'event_time') IS NOT NULL
+            BEGIN
+                /* Tables made by an older version get the column here; their rows keep it NULL */
+                IF COL_LENGTH(@object_name_check, N'event_time_utc') IS NULL
+                BEGIN
+                    SET @mark_sql = N'ALTER TABLE ' + @object_name_check + N' ADD event_time_utc datetime2(7) NULL;';
+
+                    IF @debug = 1 BEGIN RAISERROR(N'%s', 0, 1, @mark_sql) WITH NOWAIT; END;
+                    EXECUTE sys.sp_executesql
+                        @mark_sql;
+                END;
+
+                /* Rows with no UTC time have their local time converted with the current offset */
+                SET @mark_sql = N'
+SELECT
+    @mark =
+        ISNULL
+        (
+            MAX(t.event_time_utc),
+            DATEADD
+            (
+                MINUTE,
+                DATEDIFF(MINUTE, SYSDATETIME(), GETUTCDATE()),
+                MAX(t.event_time)
+            )
+        )
+FROM ' + @object_name_check + N' AS t;';
+
+                EXECUTE sys.sp_executesql
+                    @mark_sql,
+                  N'@mark datetime2(7) OUTPUT',
+                    @mark OUTPUT;
+
+                SET @param_mark = @mark;
+
+                IF  @event_type_check LIKE N'keeper[_]HumanEvents[_]comp%'
+                AND OBJECT_ID(@param_table_check, N'U') IS NOT NULL
+                BEGIN
+                    IF COL_LENGTH(@param_table_check, N'event_time_utc') IS NULL
+                    BEGIN
+                        SET @mark_sql = N'ALTER TABLE ' + @param_table_check + N' ADD event_time_utc datetime2(7) NULL;';
+
+                        IF @debug = 1 BEGIN RAISERROR(N'%s', 0, 1, @mark_sql) WITH NOWAIT; END;
+                        EXECUTE sys.sp_executesql
+                            @mark_sql;
+                    END;
+
+                    SET @mark_sql = N'
+SELECT
+    @mark =
+        ISNULL
+        (
+            MAX(t.event_time_utc),
+            DATEADD
+            (
+                MINUTE,
+                DATEDIFF(MINUTE, SYSDATETIME(), GETUTCDATE()),
+                MAX(t.event_time)
+            )
+        )
+FROM ' + @param_table_check + N' AS t;';
+
+                    EXECUTE sys.sp_executesql
+                        @mark_sql,
+                      N'@mark datetime2(7) OUTPUT',
+                        @param_mark OUTPUT;
+                END;
+            END;
+
+            UPDATE
+                #human_events_worker
+            SET
+                last_event_time =
+                    CASE
+                        WHEN @mark > @retention_floor
+                        THEN @mark
+                        ELSE @retention_floor
+                    END,
+                last_param_event_time =
+                    CASE
+                        WHEN @param_mark > @retention_floor
+                        THEN @param_mark
+                        ELSE @retention_floor
+                    END
+            WHERE id = @min_id;
 
             IF @debug = 1 BEGIN RAISERROR(N'Updating #human_events_worker to set is_table_created for %s', 0, 1, @event_type_check) WITH NOWAIT; END;
             UPDATE
@@ -5113,7 +5245,15 @@ END;
                 pass would fall below that time and never be logged.
                 */
                 @date_filter =
-                    hew.last_event_time
+                    hew.last_event_time,
+                @param_date_filter =
+                    hew.last_param_event_time,
+                @read_filter =
+                    CASE
+                        WHEN hew.last_param_event_time < hew.last_event_time
+                        THEN hew.last_param_event_time
+                        ELSE hew.last_event_time
+                    END
             FROM #human_events_worker AS hew
             WHERE hew.id = @min_id
             AND   hew.is_table_created = 1;
@@ -5133,7 +5273,7 @@ END;
                                  nvarchar(max),
                              N'INSERT INTO ' + @object_name_check + N' WITH(TABLOCK) ' + @nc10 +
                              N'( server_name, event_time, event_type, database_name, wait_type, duration_ms, ' + @nc10 +
-                             N'  signal_duration_ms, wait_resource,  query_plan_hash_signed, query_hash_signed, plan_handle )' + @nc10 +
+                             N'  signal_duration_ms, wait_resource,  query_plan_hash_signed, query_hash_signed, plan_handle, event_time_utc )' + @nc10 +
                              N'SELECT
         server_name = @@SERVERNAME,
         event_time =
@@ -5173,7 +5313,8 @@ END
                 binary(8),
                 c.value(''(action[@name="query_hash_signed"]/value/text())[1]'', ''bigint'')
             ),
-        plan_handle = c.value(''xs:hexBinary((action[@name="plan_handle"]/value/text())[1])'', ''varbinary(64)'')
+        plan_handle = c.value(''xs:hexBinary((action[@name="plan_handle"]/value/text())[1])'', ''varbinary(64)''),
+        event_time_utc = c.value(''@timestamp'', ''datetime2'')
 FROM #human_events_xml_internal AS xet
 OUTER APPLY xet.human_events_xml.nodes(''//event'') AS oa(c)
 /* Match the live parser''s @gimme_danger semantic — without it, the
@@ -5215,6 +5356,7 @@ FROM
                     SYSDATETIME()
                 ), oa.c.value(''@timestamp'', ''datetime2'')
             ),
+        event_time_utc = oa.c.value(''@timestamp'', ''datetime2''),
         activity = ''blocked'',
         database_name =
             COALESCE
@@ -5365,6 +5507,7 @@ FROM
                 ),
                 oa.c.value(''@timestamp'', ''datetime2'')
             ),
+        event_time_utc = oa.c.value(''@timestamp'', ''datetime2''),
         activity = ''blocking'',
         database_name =
             COALESCE
@@ -5489,12 +5632,12 @@ OPTION(MAXDOP 1);
                              N'( server_name, event_time, activity, database_name, database_id, object_id, ' + @nc10 +
                              N'  transaction_id, resource_owner_type, monitor_loop, spid, ecid, query_text, wait_time, ' + @nc10 +
                              N'  transaction_name,  last_transaction_started, wait_resource, lock_mode, status, priority, ' + @nc10 +
-                             N'  transaction_count, client_app, host_name, login_name, isolation_level, sql_handle, blocked_process_report )' + @nc10 +
+                             N'  transaction_count, client_app, host_name, login_name, isolation_level, sql_handle, blocked_process_report, event_time_utc )' + @nc10 +
 CONVERT(nvarchar(max), N'
 SELECT server_name, event_time, activity, database_name, database_id, object_id,
        transaction_id, resource_owner_type, monitor_loop, spid, ecid, text, waittime,
        transactionname,  lasttranstarted, wait_resource, lockmode, status, priority,
-       trancount, clientapp, hostname, loginname, isolationlevel, sqlhandle, process_report
+       trancount, clientapp, hostname, loginname, isolationlevel, sqlhandle, process_report, event_time_utc
 FROM
 (
     /*
@@ -5603,7 +5746,7 @@ OR    (x.waittime IS NOT NULL AND x2.wait_time IS NULL);
                             N'  showplan_xml, cpu_ms, logical_reads, physical_reads, duration_ms, writes_mb, ' + @nc10 +
                             N'  spills_mb, row_count, estimated_rows, dop,  serial_ideal_memory_mb, ' + @nc10 +
                             N'  requested_memory_mb, used_memory_mb, ideal_memory_mb, granted_memory_mb, ' + @nc10 +
-                            N'  query_plan_hash_signed, query_hash_signed, plan_handle )' + @nc10 +
+                            N'  query_plan_hash_signed, query_hash_signed, plan_handle, event_time_utc )' + @nc10 +
                             CONVERT(nvarchar(max), N'SELECT
     server_name = @@SERVERNAME,
     event_time =
@@ -5650,7 +5793,8 @@ OR    (x.waittime IS NOT NULL AND x2.wait_time IS NULL);
             binary(8),
             oa.c.value(''(action[@name="query_hash_signed"]/value/text())[1]'', ''bigint'')
         ),
-    plan_handle = oa.c.value(''xs:hexBinary((action[@name="plan_handle"]/value/text())[1])'', ''varbinary(64)'')
+    plan_handle = oa.c.value(''xs:hexBinary((action[@name="plan_handle"]/value/text())[1])'', ''varbinary(64)''),
+    event_time_utc = oa.c.value(''@timestamp'', ''datetime2'')
 FROM #human_events_xml_internal AS xet
 OUTER APPLY xet.human_events_xml.nodes(''//event'') AS oa(c)
 WHERE oa.c.exist(''@timestamp[. > sql:variable("@date_filter")]'') = 1
@@ -5664,7 +5808,7 @@ AND   oa.c.exist(''(action[@name="query_hash_signed"]/value[. != 0])'') = 1; '
                             N'INSERT INTO ' + @object_name_check + N' WITH(TABLOCK) ' + @nc10 +
                             N'( server_name, event_time,  event_type,  ' + @nc10 +
                             N'  database_name, object_name, recompile_cause, statement_text '
-                            + CONVERT(nvarchar(max), CASE WHEN @compile_events = 1 THEN N', compile_cpu_ms, compile_duration_ms )' ELSE N' )' END) + @nc10 +
+                            + CONVERT(nvarchar(max), CASE WHEN @compile_events = 1 THEN N', compile_cpu_ms, compile_duration_ms, event_time_utc )' ELSE N', event_time_utc )' END) + @nc10 +
                             CONVERT(nvarchar(max), N'SELECT
     server = @@SERVERNAME,
     event_time =
@@ -5689,7 +5833,8 @@ AND   oa.c.exist(''(action[@name="query_hash_signed"]/value[. != 0])'') = 1; '
     compile_cpu_ms = oa.c.value(''(data[@name="cpu_time"]/value/text())[1]'', ''bigint''),
     compile_duration_ms = oa.c.value(''(data[@name="duration"]/value/text())[1]'', ''bigint'')'
           ELSE N''
-     END) + N'
+     END) + N',
+    event_time_utc = oa.c.value(''@timestamp'', ''datetime2'')
 FROM #human_events_xml_internal AS xet
 OUTER APPLY xet.human_events_xml.nodes(''//event'') AS oa(c)
 WHERE 1 = 1 '
@@ -5711,7 +5856,7 @@ ORDER BY
                             N'INSERT INTO ' + REPLACE(@object_name_check, N'_parameterization', N'') + N' WITH(TABLOCK) ' + @nc10 +
                             N'( server_name, event_time,  event_type,  ' + @nc10 +
                             N'  database_name, object_name, statement_text '
-                            + CONVERT(nvarchar(max), CASE WHEN @compile_events = 1 THEN N', compile_cpu_ms, compile_duration_ms )' ELSE N' )' END) + @nc10 +
+                            + CONVERT(nvarchar(max), CASE WHEN @compile_events = 1 THEN N', compile_cpu_ms, compile_duration_ms, event_time_utc )' ELSE N', event_time_utc )' END) + @nc10 +
                             CONVERT(nvarchar(max), N'SELECT
     server_name = @@SERVERNAME,
     event_time =
@@ -5736,7 +5881,8 @@ ORDER BY
     compile_cpu_ms = oa.c.value(''(data[@name="cpu_time"]/value/text())[1]'', ''bigint''),
     compile_duration_ms = oa.c.value(''(data[@name="duration"]/value/text())[1]'', ''bigint'')'
           ELSE N''
-     END) + N'
+     END) + N',
+    event_time_utc = oa.c.value(''@timestamp'', ''datetime2'')
 FROM #human_events_xml_internal AS xet
 OUTER APPLY xet.human_events_xml.nodes(''//event'') AS oa(c)
 WHERE 1 = 1 '
@@ -5760,7 +5906,7 @@ ORDER BY
                             N'INSERT INTO ' + @param_table_check + N' WITH(TABLOCK) ' + @nc10 +
                             N'( server_name, event_time,  event_type, database_name, sql_text, compile_cpu_time_ms, ' + @nc10 +
                             N'  compile_duration_ms, query_param_type, is_cached, is_recompiled, compile_code, has_literals, ' + @nc10 +
-                            N'  is_parameterizable, parameterized_values_count, query_plan_hash, query_hash, plan_handle, statement_sql_hash ) ' + @nc10 +
+                            N'  is_parameterizable, parameterized_values_count, query_plan_hash, query_hash, plan_handle, statement_sql_hash, event_time_utc ) ' + @nc10 +
                             CONVERT(nvarchar(max), N'SELECT
     server_name = @@SERVERNAME,
     event_time =
@@ -5790,12 +5936,13 @@ ORDER BY
     query_plan_hash = oa.c.value(''xs:hexBinary((data[@name="query_plan_hash"]/value/text())[1])'', ''binary(8)''),
     query_hash = oa.c.value(''xs:hexBinary((data[@name="query_hash"]/value/text())[1])'', ''binary(8)''),
     plan_handle = oa.c.value(''xs:hexBinary((action[@name="plan_handle"]/value/text())[1])'', ''varbinary(64)''),
-    statement_sql_hash = oa.c.value(''xs:hexBinary((data[@name="statement_sql_hash"]/value/text())[1])'', ''varbinary(64)'')
+    statement_sql_hash = oa.c.value(''xs:hexBinary((data[@name="statement_sql_hash"]/value/text())[1])'', ''varbinary(64)''),
+    event_time_utc = oa.c.value(''@timestamp'', ''datetime2'')
 FROM #human_events_xml_internal AS xet
 OUTER APPLY xet.human_events_xml.nodes(''//event'') AS oa(c)
 WHERE oa.c.exist(''@name[.= "query_parameterization_data"]'') = 1
 AND   oa.c.exist(''(data[@name="is_recompiled"]/value[. = "false"])'') = 1
-AND   oa.c.exist(''@timestamp[. > sql:variable("@date_filter")]'') = 1
+AND   oa.c.exist(''@timestamp[. > sql:variable("@param_date_filter")]'') = 1
 ORDER BY
     event_time;'))
                                    ELSE N''
@@ -5804,8 +5951,81 @@ ORDER BY
                   END
                   );
 
+            /*
+            Read each session from the target it really has, whatever
+            @target_output this run was given. @target_output only picks the
+            target of a session being created. A session with both is read
+            from the one @target_output names. Azure SQL Database can only be
+            read from a ring_buffer here.
+            */
+            SELECT
+                @session_target = NULL,
+                @session_defined = 0,
+                @xel_name = NULL,
+                @read_limit = NULL;
+
+            IF @azure = 0
+            BEGIN
+                SELECT TOP (1)
+                    @session_defined = 1,
+                    @session_target = t.name,
+                    @xel_name = CONVERT(nvarchar(4000), f.value)
+                FROM sys.server_event_sessions AS ses
+                LEFT JOIN sys.server_event_session_targets AS t
+                  ON  t.event_session_id = ses.event_session_id
+                  AND t.name IN (N'ring_buffer', N'event_file')
+                LEFT JOIN sys.server_event_session_fields AS f
+                  ON  f.event_session_id = t.event_session_id
+                  AND f.object_id = t.target_id
+                  AND f.name = N'filename'
+                WHERE ses.name = @event_type_check
+                ORDER BY
+                    CASE
+                        WHEN t.name = LOWER(@target_output)
+                        THEN 0
+                        ELSE 1
+                    END,
+                    t.name DESC;
+            END;
+            ELSE
+            BEGIN
+                SELECT TOP (1)
+                    @session_defined = 1,
+                    @session_target = t.name
+                FROM sys.database_event_sessions AS ses
+                LEFT JOIN sys.database_event_session_targets AS t
+                  ON  t.event_session_id = ses.event_session_id
+                  AND t.name = N'ring_buffer'
+                WHERE ses.name = @event_type_check;
+            END;
+
+            /*
+            A _parameterization worker row is not a session of its own, so it
+            is not defined here and gets no warning.
+            */
+            IF  @session_defined = 1
+            AND @session_target IS NULL
+            AND EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #human_events_worker AS hew
+                WHERE hew.id = @min_id
+                AND   hew.is_target_warned = 0
+            )
+            BEGIN
+                RAISERROR(N'Warning: session %s has no target this procedure can read (ring_buffer, or event_file outside Azure SQL Database), so nothing is logged from it.', 10, 1, @event_type_check) WITH NOWAIT;
+
+                UPDATE
+                    hew
+                SET
+                    hew.is_target_warned = 1
+                FROM #human_events_worker AS hew
+                WHERE hew.id = @min_id;
+            END;
+
             /* this table is only used for the inserts, hence the "internal" in the name */
-            IF LOWER(@target_output) = N'ring_buffer'
+            IF @session_target = N'ring_buffer'
             BEGIN
                 IF @azure = 0
                 BEGIN
@@ -5848,12 +6068,44 @@ ORDER BY
                     AND   t.target_name = N'ring_buffer';
                 END;
             END;
-            ELSE IF LOWER(@target_output) = N'event_file'
+            ELSE IF @session_target = N'event_file'
             BEGIN
                 /*
                 Read from event file target
                 Azure SQL Database and Managed Instance are not supported for event_file
+
+                Each CPU has its own buffer, so a newer event can reach the
+                file before an older one. Only events older than this limit
+                are taken, and the newer ones wait for a later pass: the mark
+                never passes an event that is not written yet. The sessions
+                this procedure creates dispatch within 5 seconds.
                 */
+                SET @read_limit = DATEADD(SECOND, -10, SYSUTCDATETIME());
+
+                /*
+                Extended Events adds _0_<number>.xel to the file name in the
+                target definition. Matching on that keeps a session from
+                reading the files of one whose name merely starts the same.
+                The NOT LIKE below drops a name that itself starts with _0_,
+                which the wildcard would still match.
+                */
+                IF @xel_name LIKE N'%.xel'
+                BEGIN
+                    SET @xel_name = LEFT(@xel_name, LEN(@xel_name) - 4);
+                END;
+
+                SELECT
+                    @xel_read_pattern = @xel_name + N'_0_*.xel',
+                    @xel_name_like =
+                        RIGHT
+                        (
+                            @xel_name,
+                            CHARINDEX(N'\', REVERSE(REPLACE(@xel_name, N'/', N'\')) + N'\') - 1
+                        );
+
+                SET @xel_name_like =
+                    REPLACE(REPLACE(REPLACE(@xel_name_like, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]');
+
                 INSERT
                     #x WITH(TABLOCK)
                 (
@@ -5868,11 +6120,12 @@ ORDER BY
                         )
                 FROM sys.fn_xe_file_target_read_file
                 (
-                    @event_type_check + N'*.xel',
+                    @xel_read_pattern,
                     NULL,
                     NULL,
                     NULL
-                ) AS f;
+                ) AS f
+                WHERE f.file_name NOT LIKE N'%' + @xel_name_like + N'[_]0[_]%[^0-9]%.xel';
             END;
 
             /*
@@ -5882,7 +6135,7 @@ ORDER BY
             everything SQL Server returns, and nothing newer from this
             session is ever logged. Warn once per session.
             */
-            IF  LOWER(@target_output) = N'ring_buffer'
+            IF  @session_target = N'ring_buffer'
             AND EXISTS
             (
                 SELECT
@@ -5899,7 +6152,7 @@ ORDER BY
                 AND   hew.is_truncation_warned = 0
             )
             BEGIN
-                RAISERROR(N'Warning: the ring buffer XML for session %s is truncated. SQL Server returns only the oldest events, so newer events from this session are not logged. Recreate the session with @target_output = N''event_file'' and run this collector with @target_output = N''event_file'', or use @skip_plans = 1 or tighter filters.', 10, 1, @event_type_check) WITH NOWAIT;
+                RAISERROR(N'Warning: the ring buffer XML for session %s is truncated. SQL Server returns only the oldest events, so newer events from this session are not logged. Recreate the session with @target_output = N''event_file'', or use @skip_plans = 1 or tighter filters.', 10, 1, @event_type_check) WITH NOWAIT;
 
                 UPDATE
                     hew
@@ -5913,7 +6166,7 @@ ORDER BY
             Parse XML events based on target output type
             ring_buffer wraps events in RingBufferTarget node, event_file does not
             */
-            IF LOWER(@target_output) = N'ring_buffer'
+            IF @session_target = N'ring_buffer'
             BEGIN
                 INSERT
                     #human_events_xml_internal WITH(TABLOCK)
@@ -5925,9 +6178,9 @@ ORDER BY
                         e.x.query('.')
                     FROM #x AS x
                 CROSS APPLY x.x.nodes('/RingBufferTarget/event') AS e(x)
-                WHERE e.x.exist('@timestamp[. > sql:variable("@date_filter")]') = 1;
+                WHERE e.x.exist('@timestamp[. > sql:variable("@read_filter")]') = 1;
             END;
-            ELSE IF LOWER(@target_output) = N'event_file'
+            ELSE IF @session_target = N'event_file'
             BEGIN
                 INSERT
                     #human_events_xml_internal WITH(TABLOCK)
@@ -5939,7 +6192,8 @@ ORDER BY
                         e.x.query('.')
                     FROM #x AS x
                 CROSS APPLY x.x.nodes('/event') AS e(x)
-                WHERE e.x.exist('@timestamp[. > sql:variable("@date_filter")]') = 1;
+                WHERE e.x.exist('@timestamp[. > sql:variable("@read_filter")]') = 1
+                AND   e.x.exist('@timestamp[. <= sql:variable("@read_limit")]') = 1;
             END;
 
             /*
@@ -5977,8 +6231,9 @@ ORDER BY
             /* this executes the insert */
             EXECUTE sys.sp_executesql
                 @table_sql,
-              N'@date_filter datetime2(7), @gimme_danger bit',
+              N'@date_filter datetime2(7), @param_date_filter datetime2(7), @gimme_danger bit',
                 @date_filter,
+                @param_date_filter,
                 @gimme_danger;
 
             /*Update the worker table's last checked, and conditionally, updated dates*/
@@ -5993,8 +6248,19 @@ ORDER BY
                         THEN SYSDATETIME()
                         ELSE hew.last_updated
                     END,
+                /* A mark only moves forward */
                 hew.last_event_time =
-                    ISNULL(@max_event_time, hew.last_event_time)
+                    CASE
+                        WHEN @max_event_time > hew.last_event_time
+                        THEN @max_event_time
+                        ELSE hew.last_event_time
+                    END,
+                hew.last_param_event_time =
+                    CASE
+                        WHEN @max_event_time > hew.last_param_event_time
+                        THEN @max_event_time
+                        ELSE hew.last_param_event_time
+                    END
             FROM #human_events_worker AS hew
             WHERE hew.id = @min_id;
 
@@ -6276,7 +6542,10 @@ BEGIN CATCH
                   AND @output_schema_name IN (N'', N'dbo'))
             BEGIN
                 /*
-                Only stop and drop the session if it actually got created.
+                Only stop and drop the session if this call actually created it.
+                A session of the same name that was already there, a keeper
+                session with collected events for one, is left alone when the
+                call is rejected.
                 If setup failed before the session existed (for example, when
                 @event_type = 'blocking' but the blocked process report isn't
                 configured), trying to stop a session that was never created
@@ -6332,7 +6601,8 @@ BEGIN CATCH
                     SET @session_exists = 0;
                 END CATCH;
 
-                IF @session_exists = 1
+                IF  @session_exists = 1
+                AND @session_created = 1
                 BEGIN
                     IF @debug = 1
                     BEGIN

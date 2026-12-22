@@ -19,7 +19,19 @@ While QuickieStore digs into Query Store data, QuickieCache uses the same Pareto
 2. **High-impact queries**: Pareto-scored queries with resource shares and diagnostics
 3. **Plan cache health findings**: plan age distribution, single-use plan bloat per database, duplicate plan detection per database, USERSTORE_TOKENPERM memory pressure
 
+When no query matches the filters, only the health findings return.
+
+A database is reported for duplicate plans when more than 5% of its own plans with execution stats belong to query hashes with more than 5 plans in that database, and as severe, priority 1, above 75%.
+
 With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure returns only that list and skips the three result sets above. The lists are the largest single-use ad hoc and prepared plans by cached size, or query hashes with more than one cached plan per database. With both set to 1, it returns both lists, single-use plans first.
+
+A single-use plan with no query stats, such as a batch that only calls a procedure, is listed with no times or hashes. @start_date and @end_date leave those plans out, because their compile time is unknown.
+
+## Shares and Captured Percentages
+
+* The share columns (cpu_share and the rest) measure a row against the work of all cached statements in scope, including those run fewer times than @minimum_execution_count.
+* cpu_captured_pct, reads_captured_pct, duration_captured_pct, and grant_captured_pct are the work of each statement that surfaced or that belongs to a surfaced procedure, function, or trigger, counted once. A procedure that only calls others adds nothing of its own.
+* The cache keeps only the last execution of a statement that recompiles each time. For such a statement in a procedure, function, or trigger, the work of the missing executions is estimated for CPU, duration, physical reads, and writes, and never exceeds what the object itself used. It is not estimated for ad hoc statements, memory grants, or spills. The row for the statement still shows only what the cache holds.
 
 ## Diagnostics Detected
 
@@ -91,7 +103,8 @@ EXECUTE dbo.sp_QuickieCache
 
 ## Requirements
 
-* SQL Server 2016 SP1+ for full memory grant and spill analysis
+* SQL Server 2016 or later for memory grant analysis
+* SQL Server 2016 SP2 or 2017 CU3, or later, for spill analysis
 * Older versions will work but with reduced metric coverage
 
 ## Resources

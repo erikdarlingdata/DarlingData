@@ -90,8 +90,8 @@ ALTER PROCEDURE
     @hide_help_table bit = 0, /*hides the "bottom table" that shows help and support information*/
     @format_output bit = 1, /*returns numbers formatted with commas and most decimals rounded away*/
     @get_all_databases bit = 0, /*looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped*/
-    @include_databases nvarchar(max) = NULL, /*comma-separated list of databases to include (only when @get_all_databases = 1)*/
-    @exclude_databases nvarchar(max) = NULL, /*comma-separated list of databases to exclude (only when @get_all_databases = 1)*/
+    @include_databases nvarchar(max) = NULL, /*comma-separated (or one per line) list of databases to include (only when @get_all_databases = 1)*/
+    @exclude_databases nvarchar(max) = NULL, /*comma-separated (or one per line) list of databases to exclude (only when @get_all_databases = 1)*/
     @workdays bit = 0, /*Use this to filter out weekends and after-hours queries*/
     @work_start time(0) = '9am', /*Use this to set a specific start of your work days*/
     @work_end time(0) = '5pm', /*Use this to set a specific end of your work days*/
@@ -195,8 +195,8 @@ BEGIN
                 WHEN N'@hide_help_table' THEN 'hides the "bottom table" that shows help and support information'
                 WHEN N'@format_output' THEN 'returns numbers formatted with commas and most decimals rounded away'
                 WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped'
-                WHEN N'@include_databases' THEN 'comma-separated list of databases to include (only when @get_all_databases = 1)'
-                WHEN N'@exclude_databases' THEN 'comma-separated list of databases to exclude (only when @get_all_databases = 1)'
+                WHEN N'@include_databases' THEN 'comma-separated (or one per line) list of databases to include (only when @get_all_databases = 1)'
+                WHEN N'@exclude_databases' THEN 'comma-separated (or one per line) list of databases to exclude (only when @get_all_databases = 1)'
                 WHEN N'@workdays' THEN 'use this to filter out weekends and after-hours queries'
                 WHEN N'@work_start' THEN 'use this to set a specific start of your work days'
                 WHEN N'@work_end' THEN 'use this to set a specific end of your work days'
@@ -671,7 +671,7 @@ SELECT
     @sort_order = LOWER(@sort_order),
     @regression_comparator = LOWER(@regression_comparator),
     @regression_direction = LOWER(@regression_direction),
-    @execution_type_desc = LOWER(@execution_type_desc),
+    @execution_type_desc = NULLIF(LOWER(@execution_type_desc), ''),
     @wait_filter = LOWER(@wait_filter);
 
 
@@ -1457,7 +1457,7 @@ CREATE TABLE
     database_id integer NOT NULL,
     desired_state_desc nvarchar(60) NULL,
     actual_state_desc nvarchar(60) NULL,
-    readonly_reason nvarchar(100) NULL,
+    readonly_reason nvarchar(1000) NULL,
     current_storage_size_mb bigint NULL,
     flush_interval_seconds bigint NULL,
     interval_length_minutes bigint NULL,
@@ -1482,7 +1482,7 @@ CREATE TABLE
     database_id integer NOT NULL,
     desired_state_desc nvarchar(60) NULL,
     actual_state_desc nvarchar(60) NULL,
-    readonly_reason nvarchar(100) NULL,
+    readonly_reason nvarchar(1000) NULL,
     current_storage_size_mb bigint NULL,
     flush_interval_seconds bigint NULL,
     interval_length_minutes bigint NULL,
@@ -3604,7 +3604,7 @@ BEGIN
                 database_name sysname NULL,
                 desired_state_desc nvarchar(60) NULL,
                 actual_state_desc nvarchar(60) NULL,
-                readonly_reason nvarchar(100) NULL,
+                readonly_reason nvarchar(1000) NULL,
                 current_storage_size_mb bigint NULL,
                 flush_interval_seconds bigint NULL,
                 interval_length_minutes bigint NULL,
@@ -3620,6 +3620,41 @@ BEGIN
                 size_based_cleanup_mode_desc nvarchar(60) NULL,
                 PRIMARY KEY CLUSTERED (collection_time, id)
             );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /*
+    Upgrade path: _QueryStoreOptions tables created with a narrower
+    readonly_reason cannot hold two reasons at once, and the insert fails.
+    max_length is in bytes, and -1 is max
+    */
+    SET @create_sql = N'
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+              ON c.object_id = t.object_id
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_QueryStoreOptions''
+            AND   s.name = @schema_name
+            AND   c.name = N''readonly_reason''
+            AND   c.max_length BETWEEN 1 AND 1999
+        )
+        BEGIN
+            ALTER TABLE ' + @log_table_query_store_options + N'
+                ALTER COLUMN readonly_reason nvarchar(1000) NULL;
+            IF @debug = 1 BEGIN RAISERROR(''Widened the readonly_reason column of %s for Query Store options logging.'', 0, 1, ''' + REPLACE(@log_table_query_store_options, N'''', N'''''') + N''') WITH NOWAIT; END;
         END';
 
     EXECUTE sys.sp_executesql
@@ -3788,7 +3823,7 @@ SELECT
             DATEADD
             (
                 DAY,
-                7,
+                CASE WHEN @regression_baseline_start_date < '99991224' THEN 7 ELSE 0 END,
                 @regression_baseline_start_date
             )
         );
@@ -3865,7 +3900,10 @@ BEGIN
                         N'<i>' +
                         REPLACE
                         (
-                            REPLACE(REPLACE(REPLACE(@include_databases, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
+                            REPLACE(REPLACE(REPLACE(
+                            /* a line break or tab separates names too, so a list can have one name per line */
+                            REPLACE(REPLACE(REPLACE(@include_databases, NCHAR(13), N','), NCHAR(10), N','), NCHAR(9), N','),
+                            N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
                             N',',
                             N'</i><i>'
                         ) +
@@ -3911,7 +3949,10 @@ BEGIN
                         N'<i>' +
                         REPLACE
                         (
-                            REPLACE(REPLACE(REPLACE(@exclude_databases, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
+                            REPLACE(REPLACE(REPLACE(
+                            /* a line break or tab separates names too, so a list can have one name per line */
+                            REPLACE(REPLACE(REPLACE(@exclude_databases, NCHAR(13), N','), NCHAR(10), N','), NCHAR(9), N','),
+                            N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
                             N',',
                             N'</i><i>'
                         ) +
@@ -4359,7 +4400,7 @@ BEGIN
             DATEADD
             (
                 DAY,
-                7,
+                CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date
             ),
         /*
@@ -4371,9 +4412,277 @@ BEGIN
             DATEADD
             (
                 DAY,
-                7,
+                CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date_original
             );
+END;
+
+/*
+Same conversion for @regression_baseline_start_date and @regression_baseline_end_date.
+*/
+IF @regression_mode = 1
+BEGIN
+/*
+We set both _date_original variables earlier.
+Offsets work the same way as for @start_date and @end_date.
+*/
+    SELECT
+        @regression_baseline_start_date =
+            CASE
+                WHEN DATEPART(TZOFFSET, @regression_baseline_start_date_original) <> 0
+                THEN
+                    SWITCHOFFSET
+                    (
+                        @regression_baseline_start_date_original,
+                        '+00:00'
+                    )
+                WHEN @server_time_zone IS NOT NULL
+                THEN
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            @regression_baseline_start_date_original
+                        ) AT TIME ZONE @server_time_zone,
+                        '+00:00'
+                    )
+                ELSE
+                    DATEADD
+                    (
+                        MINUTE,
+                        @utc_minutes_difference,
+                        @regression_baseline_start_date_original
+                    )
+            END,
+        @regression_baseline_end_date =
+            CASE
+                WHEN DATEPART(TZOFFSET, @regression_baseline_end_date_original) <> 0
+                THEN
+                    SWITCHOFFSET
+                    (
+                        @regression_baseline_end_date_original,
+                        '+00:00'
+                    )
+                WHEN @server_time_zone IS NOT NULL
+                THEN
+                    SWITCHOFFSET
+                    (
+                        CONVERT
+                        (
+                            datetime2(7),
+                            @regression_baseline_end_date_original
+                        ) AT TIME ZONE @server_time_zone,
+                        '+00:00'
+                    )
+                ELSE
+                    DATEADD
+                    (
+                        MINUTE,
+                        @utc_minutes_difference,
+                        @regression_baseline_end_date_original
+                    )
+            END;
+END;
+
+/*
+Build the UTC to local offset, in minutes, for the Query Store UTC times
+that get read as local times: the @workdays filter on runtime stats and the
+time buckets of the high impact queries. Those can run over millions of rows,
+and AT TIME ZONE costs about 4 microseconds a row, so it is not called per row.
+Instead the daylight saving changes inside the time period are found here, once,
+and the offset becomes a CASE over those few change times. That costs about what
+a single DATEADD costs, and it is exact for every row (#1003).
+
+@utc_offset_case holds the offset expression with {ts} standing for the UTC
+column. With no change in the period it is one number. It stays NULL when the
+time zone is not known, and those code paths keep using today's UTC difference.
+
+Regression mode scans the baseline period too, because its filter is the same
+text with other dates, and the change times are written into it as literals.
+
+First, the days whose UTC offset differs from the next day's. Then, in each of
+those days, the first minute with the new offset: that is the change time.
+*/
+IF @server_time_zone IS NOT NULL
+BEGIN
+    DECLARE
+        @tz_span_start datetime2(7) = CONVERT(datetime2(7), @start_date),
+        @tz_span_end datetime2(7) = CONVERT(datetime2(7), @end_date),
+        @tz_offset integer,
+        @tz_row integer = 1,
+        @tz_rows integer;
+
+    DECLARE
+        @tz_days table
+    (
+        day_start datetime2(7) NOT NULL,
+        day_offset integer NOT NULL
+    );
+
+    DECLARE
+        @tz_changes table
+    (
+        change_id integer IDENTITY PRIMARY KEY,
+        change_utc datetime2(7) NOT NULL,
+        utc_to_local integer NOT NULL
+    );
+
+    IF @regression_mode = 1
+    BEGIN
+        SELECT
+            @tz_span_start =
+                CASE
+                    WHEN @regression_baseline_start_date < @start_date
+                    THEN CONVERT(datetime2(7), @regression_baseline_start_date)
+                    ELSE @tz_span_start
+                END,
+            @tz_span_end =
+                CASE
+                    WHEN @regression_baseline_end_date > @end_date
+                    THEN CONVERT(datetime2(7), @regression_baseline_end_date)
+                    ELSE @tz_span_end
+                END;
+    END;
+
+    /*
+    No runtime stats exist past now, so the span ends a day after now at the
+    latest. It has one row per day and adds a day to each, which overflows
+    for an end date of 9999-12-31. A start date after that moves back with it.
+    */
+    IF @tz_span_end > DATEADD(DAY, 1, SYSUTCDATETIME())
+    BEGIN
+        SELECT
+            @tz_span_end = DATEADD(DAY, 1, SYSUTCDATETIME());
+    END;
+
+    IF @tz_span_start > @tz_span_end
+    BEGIN
+        SELECT
+            @tz_span_start = @tz_span_end;
+    END;
+
+    SELECT
+        @tz_offset =
+            DATEPART
+            (
+                TZOFFSET,
+                @tz_span_start AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+            );
+
+    INSERT
+        @tz_days
+    (
+        day_start,
+        day_offset
+    )
+    SELECT
+        day_start = d.day_start,
+        day_offset = d.day_offset
+    FROM
+    (
+        SELECT TOP (DATEDIFF(DAY, @tz_span_start, @tz_span_end) + 1)
+            day_start =
+                DATEADD
+                (
+                    DAY,
+                    ROW_NUMBER() OVER
+                    (
+                        ORDER BY
+                            (SELECT NULL)
+                    ) - 1,
+                    @tz_span_start
+                )
+        FROM sys.all_columns AS ac1
+        CROSS JOIN sys.all_columns AS ac2
+    ) AS days
+    CROSS APPLY
+    (
+        SELECT
+            day_start = days.day_start,
+            day_offset =
+                DATEPART(TZOFFSET, days.day_start AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone),
+            next_offset =
+                DATEPART(TZOFFSET, DATEADD(DAY, 1, days.day_start) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone)
+    ) AS d
+    WHERE d.day_offset <> d.next_offset;
+
+    INSERT
+        @tz_changes
+    (
+        change_utc,
+        utc_to_local
+    )
+    SELECT
+        change_utc = c.change_utc,
+        utc_to_local = c.utc_to_local
+    FROM @tz_days AS td
+    CROSS APPLY
+    (
+        SELECT TOP (1)
+            change_utc = DATEADD(MINUTE, m.minute_number, td.day_start),
+            utc_to_local =
+                DATEPART(TZOFFSET, DATEADD(MINUTE, m.minute_number, td.day_start) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone)
+        FROM
+        (
+            SELECT TOP (1440)
+                minute_number =
+                    ROW_NUMBER() OVER
+                    (
+                        ORDER BY
+                            (SELECT NULL)
+                    )
+            FROM sys.all_columns AS ac
+        ) AS m
+        WHERE DATEPART(TZOFFSET, DATEADD(MINUTE, m.minute_number, td.day_start) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone) <> td.day_offset
+        ORDER BY
+            m.minute_number
+    ) AS c
+    WHERE c.change_utc > @tz_span_start
+    AND   c.change_utc < @tz_span_end
+    ORDER BY
+        c.change_utc;
+
+    SELECT
+        @tz_rows = COUNT_BIG(*)
+    FROM @tz_changes AS tc;
+
+    IF @tz_rows = 0
+    BEGIN
+        SELECT
+            @utc_offset_case = CONVERT(nvarchar(10), @tz_offset);
+    END;
+    ELSE
+    BEGIN
+        SELECT
+            @utc_offset_case = N'CASE';
+
+        WHILE @tz_row <= @tz_rows
+        BEGIN
+            SELECT
+                @utc_offset_case +=
+                    N' WHEN {ts} < ''' +
+                    CONVERT(nvarchar(27), tc.change_utc, 126) +
+                    N'+00:00'' THEN ' +
+                    CONVERT(nvarchar(10), @tz_offset)
+            FROM @tz_changes AS tc
+            WHERE tc.change_id = @tz_row;
+
+            SELECT
+                @tz_offset = tc.utc_to_local
+            FROM @tz_changes AS tc
+            WHERE tc.change_id = @tz_row;
+
+            SELECT
+                @tz_row += 1;
+        END;
+
+        SELECT
+            @utc_offset_case +=
+                N' ELSE ' +
+                CONVERT(nvarchar(10), @tz_offset) +
+                N' END';
+    END;
 END;
 
 /*
@@ -4783,12 +5092,13 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
             tp.end_time = GETDATE()
         FROM #troubleshoot_performance AS tp
         WHERE tp.current_table = @current_table
+        AND   tp.end_time IS NULL
         OPTION(RECOMPILE);
         ',
     @troubleshoot_info = N'
         SELECT
             (
-                SELECT
+                SELECT TOP (1)
                     runtime_ms =
                         tp.runtime_ms,
                     current_table =
@@ -4799,6 +5109,8 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
                         @sql
                 FROM #troubleshoot_performance AS tp
                 WHERE tp.current_table = @current_table
+                ORDER BY
+                    tp.id DESC
                 FOR XML
                     PATH(N''''),
                     TYPE
@@ -4879,8 +5191,6 @@ SELECT
         NULLIF(@wait_filter, ''),
     @query_type =
         NULLIF(@query_type, ''),
-    @execution_type_desc =
-        NULLIF(@execution_type_desc, ''),
     @format_output =
         ISNULL(@format_output, 1),
     @help =
@@ -4899,257 +5209,6 @@ SELECT
         ISNULL(@include_maintenance, 0),
     @plan_parsing =
         ISNULL(@plan_parsing, 0);
-
-/*
-Same conversion for @regression_baseline_start_date and @regression_baseline_end_date.
-*/
-IF @regression_mode = 1
-BEGIN
-/*
-We set both _date_original variables earlier.
-Offsets work the same way as for @start_date and @end_date.
-*/
-    SELECT
-        @regression_baseline_start_date =
-            CASE
-                WHEN DATEPART(TZOFFSET, @regression_baseline_start_date_original) <> 0
-                THEN
-                    SWITCHOFFSET
-                    (
-                        @regression_baseline_start_date_original,
-                        '+00:00'
-                    )
-                WHEN @server_time_zone IS NOT NULL
-                THEN
-                    SWITCHOFFSET
-                    (
-                        CONVERT
-                        (
-                            datetime2(7),
-                            @regression_baseline_start_date_original
-                        ) AT TIME ZONE @server_time_zone,
-                        '+00:00'
-                    )
-                ELSE
-                    DATEADD
-                    (
-                        MINUTE,
-                        @utc_minutes_difference,
-                        @regression_baseline_start_date_original
-                    )
-            END,
-        @regression_baseline_end_date =
-            CASE
-                WHEN DATEPART(TZOFFSET, @regression_baseline_end_date_original) <> 0
-                THEN
-                    SWITCHOFFSET
-                    (
-                        @regression_baseline_end_date_original,
-                        '+00:00'
-                    )
-                WHEN @server_time_zone IS NOT NULL
-                THEN
-                    SWITCHOFFSET
-                    (
-                        CONVERT
-                        (
-                            datetime2(7),
-                            @regression_baseline_end_date_original
-                        ) AT TIME ZONE @server_time_zone,
-                        '+00:00'
-                    )
-                ELSE
-                    DATEADD
-                    (
-                        MINUTE,
-                        @utc_minutes_difference,
-                        @regression_baseline_end_date_original
-                    )
-            END;
-END;
-
-/*
-Build the UTC to local offset, in minutes, for the Query Store UTC times
-that get read as local times: the @workdays filter on runtime stats and the
-time buckets of the high impact queries. Those can run over millions of rows,
-and AT TIME ZONE costs about 4 microseconds a row, so it is not called per row.
-Instead the daylight saving changes inside the time period are found here, once,
-and the offset becomes a CASE over those few change times. That costs about what
-a single DATEADD costs, and it is exact for every row (#1003).
-
-@utc_offset_case holds the offset expression with {ts} standing for the UTC
-column. With no change in the period it is one number. It stays NULL when the
-time zone is not known, and those code paths keep using today's UTC difference.
-
-Regression mode scans the baseline period too, because its filter is the same
-text with other dates, and the change times are written into it as literals.
-
-First, the days whose UTC offset differs from the next day's. Then, in each of
-those days, the first minute with the new offset: that is the change time.
-*/
-IF @server_time_zone IS NOT NULL
-BEGIN
-    DECLARE
-        @tz_span_start datetime2(7) = CONVERT(datetime2(7), @start_date),
-        @tz_span_end datetime2(7) = CONVERT(datetime2(7), @end_date),
-        @tz_offset integer,
-        @tz_row integer = 1,
-        @tz_rows integer;
-
-    DECLARE
-        @tz_days table
-    (
-        day_start datetime2(7) NOT NULL,
-        day_offset integer NOT NULL
-    );
-
-    DECLARE
-        @tz_changes table
-    (
-        change_id integer IDENTITY PRIMARY KEY,
-        change_utc datetime2(7) NOT NULL,
-        utc_to_local integer NOT NULL
-    );
-
-    IF @regression_mode = 1
-    BEGIN
-        SELECT
-            @tz_span_start =
-                CASE
-                    WHEN @regression_baseline_start_date < @start_date
-                    THEN CONVERT(datetime2(7), @regression_baseline_start_date)
-                    ELSE @tz_span_start
-                END,
-            @tz_span_end =
-                CASE
-                    WHEN @regression_baseline_end_date > @end_date
-                    THEN CONVERT(datetime2(7), @regression_baseline_end_date)
-                    ELSE @tz_span_end
-                END;
-    END;
-
-    SELECT
-        @tz_offset =
-            DATEPART
-            (
-                TZOFFSET,
-                @tz_span_start AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
-            );
-
-    INSERT
-        @tz_days
-    (
-        day_start,
-        day_offset
-    )
-    SELECT
-        day_start = d.day_start,
-        day_offset = d.day_offset
-    FROM
-    (
-        SELECT TOP (DATEDIFF(DAY, @tz_span_start, @tz_span_end) + 1)
-            day_start =
-                DATEADD
-                (
-                    DAY,
-                    ROW_NUMBER() OVER
-                    (
-                        ORDER BY
-                            (SELECT NULL)
-                    ) - 1,
-                    @tz_span_start
-                )
-        FROM sys.all_columns AS ac1
-        CROSS JOIN sys.all_columns AS ac2
-    ) AS days
-    CROSS APPLY
-    (
-        SELECT
-            day_start = days.day_start,
-            day_offset =
-                DATEPART(TZOFFSET, days.day_start AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone),
-            next_offset =
-                DATEPART(TZOFFSET, DATEADD(DAY, 1, days.day_start) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone)
-    ) AS d
-    WHERE d.day_offset <> d.next_offset;
-
-    INSERT
-        @tz_changes
-    (
-        change_utc,
-        utc_to_local
-    )
-    SELECT
-        change_utc = c.change_utc,
-        utc_to_local = c.utc_to_local
-    FROM @tz_days AS td
-    CROSS APPLY
-    (
-        SELECT TOP (1)
-            change_utc = DATEADD(MINUTE, m.minute_number, td.day_start),
-            utc_to_local =
-                DATEPART(TZOFFSET, DATEADD(MINUTE, m.minute_number, td.day_start) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone)
-        FROM
-        (
-            SELECT TOP (1440)
-                minute_number =
-                    ROW_NUMBER() OVER
-                    (
-                        ORDER BY
-                            (SELECT NULL)
-                    )
-            FROM sys.all_columns AS ac
-        ) AS m
-        WHERE DATEPART(TZOFFSET, DATEADD(MINUTE, m.minute_number, td.day_start) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone) <> td.day_offset
-        ORDER BY
-            m.minute_number
-    ) AS c
-    WHERE c.change_utc > @tz_span_start
-    AND   c.change_utc < @tz_span_end
-    ORDER BY
-        c.change_utc;
-
-    SELECT
-        @tz_rows = COUNT_BIG(*)
-    FROM @tz_changes AS tc;
-
-    IF @tz_rows = 0
-    BEGIN
-        SELECT
-            @utc_offset_case = CONVERT(nvarchar(10), @tz_offset);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            @utc_offset_case = N'CASE';
-
-        WHILE @tz_row <= @tz_rows
-        BEGIN
-            SELECT
-                @utc_offset_case +=
-                    N' WHEN {ts} < ''' +
-                    CONVERT(nvarchar(27), tc.change_utc, 126) +
-                    N'+00:00'' THEN ' +
-                    CONVERT(nvarchar(10), @tz_offset)
-            FROM @tz_changes AS tc
-            WHERE tc.change_id = @tz_row;
-
-            SELECT
-                @tz_offset = tc.utc_to_local
-            FROM @tz_changes AS tc
-            WHERE tc.change_id = @tz_row;
-
-            SELECT
-                @tz_row += 1;
-        END;
-
-        SELECT
-            @utc_offset_case +=
-                N' ELSE ' +
-                CONVERT(nvarchar(10), @tz_offset) +
-                N' END';
-    END;
-END;
 
 /*
 Let's make sure things will work
@@ -5454,7 +5513,7 @@ FROM ' + CONVERT(nvarchar(max), @database_name_quoted) + N'.sys.database_query_s
 WHERE dqso.desired_state <> 4
 AND   dqso.readonly_reason <> 8
 AND   dqso.desired_state <> dqso.actual_state
-AND   dqso.actual_state IN (0, 3)
+AND   dqso.actual_state IN (1, 3)
 OPTION(RECOMPILE);' + @nc10;
 
 IF @debug = 1
@@ -5524,21 +5583,21 @@ BEGIN
         @current_table = 'checking procedure existence',
         @sql = @isolation_level;
 
-    IF @troubleshoot_performance = 1
-    BEGIN
-        EXECUTE sys.sp_executesql
-            @troubleshoot_insert,
-          N'@current_table nvarchar(100)',
-            @current_table;
-
-        SET STATISTICS XML ON;
-    END;
-
     IF CHARINDEX(N'%', @procedure_name) > 0
     BEGIN
         SELECT
             @current_table = 'getting procedure object ids for wildcard',
             @sql = @isolation_level;
+
+        IF @troubleshoot_performance = 1
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @troubleshoot_insert,
+              N'@current_table nvarchar(100)',
+                @current_table;
+
+            SET STATISTICS XML ON;
+        END;
 
         SELECT @sql += N'
 SELECT
