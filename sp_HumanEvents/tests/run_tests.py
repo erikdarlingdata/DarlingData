@@ -2640,9 +2640,10 @@ def group_samples_and_logging(server, password, R, caps):
                 str(find_sql_errors(setup)))
 
         # ----- 1: no event limit, and a lost event is reported -------------
+        # the smallest buffer that SQL Server takes grows with the CPUs: over 2.5 MB on 16
         started, limit, out = one_shot(
             "@event_type = N'query', @skip_plans = 1, @query_duration_ms = 0, "
-            "@seconds_sample = 10, @max_memory_kb = 2048",
+            "@seconds_sample = 10, @max_memory_kb = 4096",
             ("ring", "EXECUTE dbo.spin @n = 20000;"))
         R.check(G, "1: one-shot ring buffer session has no event limit",
                 started and limit == "0", "started=%s limit=%s" % (started, limit))
