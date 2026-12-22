@@ -44,7 +44,8 @@ Data sources:
  * sys.dm_exec_function_stats   (scalar/table-valued functions)
  * sys.dm_exec_trigger_stats    (triggers)
 
-Requires SQL Server 2016 SP1+ for memory grant and spill columns.
+Memory grant columns need SQL Server 2016 or later.
+Spill columns need SQL Server 2016 SP2 or 2017 CU3, or later.
 */
 
 IF OBJECT_ID(N'dbo.sp_QuickieCache', N'P') IS NULL
@@ -576,9 +577,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             sus.sql_handle,
             sup.plan_handle
         FROM #single_use_plans AS sup
-        JOIN #single_use_statements AS sus
+        /*
+        A batch that only calls a procedure has a cached plan and no
+        query stats. The health check counts it, so list it too, with
+        no times or hashes. Its text comes from the plan handle.
+        */
+        LEFT JOIN #single_use_statements AS sus
           ON sus.plan_handle = sup.plan_handle
-        CROSS APPLY sys.dm_exec_sql_text(sus.sql_handle) AS st
+        OUTER APPLY sys.dm_exec_sql_text(sup.plan_handle) AS st
         /*
         One elapsed-minutes figure per age, taken from a seconds
         DATEDIFF, then split into days, hours and minutes. DATEDIFF
@@ -864,6 +870,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         sql_handle varbinary(64) NULL,
         statement_start_offset integer NULL,
         statement_end_offset integer NULL,
+        plan_generation_num bigint NULL,
         execution_count bigint NULL,
         total_worker_time bigint NULL,
         total_elapsed_time bigint NULL,
@@ -904,6 +911,7 @@ WITH
     sql_handle,
     statement_start_offset,
     statement_end_offset,
+    plan_generation_num,
     execution_count,
     total_worker_time,
     total_elapsed_time,
@@ -938,6 +946,7 @@ SELECT
     qs.sql_handle,
     qs.statement_start_offset,
     qs.statement_end_offset,
+    qs.plan_generation_num,
     qs.execution_count,
     qs.total_worker_time,
     qs.total_elapsed_time,
@@ -1004,7 +1013,21 @@ OPTION(RECOMPILE, MAXDOP 1);';
     IF @debug = 1
     BEGIN
         RAISERROR(N'Plan cache materialization SQL:', 0, 1) WITH NOWAIT;
-        RAISERROR(N'%s', 0, 1, @sql) WITH NOWAIT;
+
+        /*
+        RAISERROR cuts a %s argument off at 2047 characters,
+        so this one is printed in pieces of 4000
+        */
+        DECLARE
+            @print_start integer = 1;
+
+        WHILE @print_start <= LEN(@sql)
+        BEGIN
+            PRINT SUBSTRING(@sql, @print_start, 4000);
+
+            SELECT
+                @print_start += 4000;
+        END;
     END;
 
     EXECUTE sys.sp_executesql
@@ -1377,111 +1400,50 @@ OPTION(RECOMPILE, MAXDOP 1);';
     Same query_hash compiled into multiple plans suggests
     SET option differences or parameterization issues.
 
-    @duplicate_plans counts each plan once. It used to add up the plan
-    count of every qualifying hash, and a plan holds one hash per
-    statement, so a batch of 120 statements counted 120 times. Against
-    the distinct-plan denominator that went past 999.99%, and the
-    decimal(5, 2) assignment failed with Msg 8115.
+    Each database is judged on its own plans: the plans in its
+    duplicated hashes, as a percentage of its plans with execution
+    stats. A percentage for the whole server called a database with a
+    few duplicates severe because of another database, and left out a
+    database that was mostly duplicates.
+
+    Each plan is counted once. A plan holds one hash per statement, so
+    adding up the plan count of every hash counted a batch of 120
+    statements 120 times.
 
     A hash qualifies when it has more than 5 plans in one database, the
-    same (database, query_hash) grain as @find_duplicate_plans. The same
-    statement hashes the same in every database, so counting its plans
-    across databases let a hash with one plan in each of six databases
-    qualify, and every database was then reported with its single plan.
+    same (database, query_hash) grain as @find_duplicate_plans.
     */
-    DECLARE
-        @duplicate_hashes bigint = 0,
-        @duplicate_plans bigint = 0,
-        @pct_duplicate decimal(5, 2) = 0;
+    CREATE TABLE
+        #duplicate_plans
+    (
+        database_id integer NOT NULL,
+        duplicate_hashes bigint NOT NULL,
+        duplicate_plans bigint NOT NULL,
+        pct_duplicate decimal(5, 2) NOT NULL
+    );
 
+    INSERT
+        #duplicate_plans
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        duplicate_hashes,
+        duplicate_plans,
+        pct_duplicate
+    )
     SELECT
-        @duplicate_hashes = COUNT_BIG(*)
+        d.database_id,
+        d.duplicate_hashes,
+        d.duplicate_plans,
+        pct_duplicate =
+            d.duplicate_plans * 100.0 / p.total_plans
     FROM
     (
         SELECT
             s.database_id,
-            s.query_hash
-        FROM #dm_exec_query_stats AS s
-        WHERE s.query_hash <> 0x0000000000000000
-        GROUP BY
-            s.database_id,
-            s.query_hash
-        HAVING
-            COUNT_BIG(DISTINCT s.plan_handle) > 5
-    ) AS x
-    OPTION(RECOMPILE);
-
-    SELECT
-        @duplicate_plans = COUNT_BIG(DISTINCT s.plan_handle)
-    FROM
-    (
-        SELECT
-            s.database_id,
-            s.query_hash
-        FROM #dm_exec_query_stats AS s
-        WHERE s.query_hash <> 0x0000000000000000
-        GROUP BY
-            s.database_id,
-            s.query_hash
-        HAVING
-            COUNT_BIG(DISTINCT s.plan_handle) > 5
-    ) AS x
-    JOIN #dm_exec_query_stats AS s
-      ON  s.database_id = x.database_id
-      AND s.query_hash = x.query_hash
-    OPTION(RECOMPILE);
-
-    IF @total_plans > 0
-    AND @duplicate_plans > 0
-    BEGIN
-        SELECT
-            @pct_duplicate = @duplicate_plans * 100.0 / @total_plans;
-    END;
-
-    IF @pct_duplicate > 5
-    BEGIN
-        INSERT
-            #plan_cache_health
-        (
-            finding_group,
-            finding,
-            database_name,
-            priority,
-            details
-        )
-        SELECT TOP (5)
-            finding_group =
-                CASE
-                    WHEN @pct_duplicate > 75
-                    THEN N'Severe Plan Duplication'
-                    ELSE N'Plan Duplication'
-                END,
-            finding =
-                CASE
-                    WHEN @pct_duplicate > 75
-                    THEN N'Massive duplicate plan compilation'
-                    ELSE N'Notable duplicate plan compilation'
-                END,
-            database_name = DB_NAME(s2.database_id),
-            priority =
-                CASE
-                    WHEN @pct_duplicate > 75
-                    THEN 1
-                    ELSE 254
-                END,
-            details =
-                FORMAT(COUNT_BIG(DISTINCT s2.query_hash), N'N0') +
-                N' query hashes with more than 5 plans, totaling ' +
-                FORMAT(COUNT_BIG(DISTINCT s2.plan_handle), N'N0') + N' plans. ' +
-                N'Most likely unparameterized queries. SET option differences between sessions can also cause this. Consider Forced Parameterization.'
-        /*
-        Both sides now read the same filtered set, so the hashes counted
-        here are the same hashes @duplicate_hashes and @duplicate_plans
-        were computed from. The inner query used to scan the DMV with no
-        database predicate at all while the outer one was filtered, which
-        let a hash qualify on the strength of plans in databases the
-        caller had excluded.
-        */
+            duplicate_hashes = COUNT_BIG(DISTINCT s.query_hash),
+            duplicate_plans = COUNT_BIG(DISTINCT s.plan_handle)
         FROM
         (
             SELECT
@@ -1495,16 +1457,65 @@ OPTION(RECOMPILE, MAXDOP 1);';
             HAVING
                 COUNT_BIG(DISTINCT s.plan_handle) > 5
         ) AS x
-        JOIN #dm_exec_query_stats AS s2
-          ON  s2.database_id = x.database_id
-          AND s2.query_hash = x.query_hash
-        WHERE s2.database_id IS NOT NULL
+        JOIN #dm_exec_query_stats AS s
+          ON  s.database_id = x.database_id
+          AND s.query_hash = x.query_hash
         GROUP BY
-            s2.database_id
-        ORDER BY
-            COUNT_BIG(DISTINCT s2.plan_handle) DESC
-        OPTION(RECOMPILE);
-    END;
+            s.database_id
+    ) AS d
+    JOIN
+    (
+        SELECT
+            s.database_id,
+            total_plans = COUNT_BIG(DISTINCT s.plan_handle)
+        FROM #dm_exec_query_stats AS s
+        GROUP BY
+            s.database_id
+    ) AS p
+      ON p.database_id = d.database_id
+    OPTION(RECOMPILE);
+
+    INSERT
+        #plan_cache_health
+    (
+        finding_group,
+        finding,
+        database_name,
+        priority,
+        details
+    )
+    SELECT TOP (5)
+        finding_group =
+            CASE
+                WHEN dp.pct_duplicate > 75
+                THEN N'Severe Plan Duplication'
+                ELSE N'Plan Duplication'
+            END,
+        finding =
+            CASE
+                WHEN dp.pct_duplicate > 75
+                THEN N'Massive duplicate plan compilation'
+                ELSE N'Notable duplicate plan compilation'
+            END,
+        database_name = DB_NAME(dp.database_id),
+        priority =
+            CASE
+                WHEN dp.pct_duplicate > 75
+                THEN 1
+                ELSE 254
+            END,
+        details =
+            FORMAT(dp.duplicate_hashes, N'N0') +
+            N' query hashes with more than 5 plans in this database, totaling ' +
+            FORMAT(dp.duplicate_plans, N'N0') + N' plans (' +
+            CONVERT(nvarchar(10), dp.pct_duplicate) +
+            N'% of its plans with execution stats). ' +
+            N'Most likely unparameterized queries. SET option differences between sessions can also cause this. Consider Forced Parameterization.'
+    FROM #duplicate_plans AS dp
+    WHERE dp.pct_duplicate > 5
+    ORDER BY
+        dp.duplicate_plans DESC
+    OPTION(RECOMPILE);
 
     /*
     USERSTORE_TOKENPERM memory pressure:
@@ -1584,7 +1595,10 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT
             @debug_msg =
-                N'Duplicates: ' + CONVERT(nvarchar(10), @pct_duplicate) + N'%';
+                N'Duplicates, highest database: ' +
+                CONVERT(nvarchar(10), ISNULL(MAX(dp.pct_duplicate), 0)) + N'%'
+        FROM #duplicate_plans AS dp;
+
         RAISERROR(N'%s', 0, 1, @debug_msg) WITH NOWAIT;
 
         SELECT
@@ -1611,7 +1625,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         id integer NOT NULL IDENTITY(1, 1),
         query_type varchar(20) NOT NULL,
+        database_id integer NULL,
         database_name sysname NULL,
+        object_id integer NULL,
         object_name nvarchar(517) NULL,
         query_hash binary(8) NULL,
         plan_count integer NOT NULL DEFAULT 0,
@@ -1699,6 +1715,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (TABLOCK)
     (
         query_type,
+        database_id,
         database_name,
         query_hash,
         plan_count,
@@ -1735,6 +1752,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     )
     SELECT
         query_type = 'Statement',
+        database_id = totals.database_id,
         database_name = DB_NAME(totals.database_id),
         query_hash = totals.query_hash,
         plan_count = totals.plan_count,
@@ -2161,7 +2179,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (TABLOCK)
     (
         query_type,
+        database_id,
         database_name,
+        object_id,
         object_name,
         plan_count,
         total_executions,
@@ -2178,7 +2198,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
     )
     SELECT
         query_type = totals.query_type,
+        database_id = totals.database_id,
         database_name = DB_NAME(totals.database_id),
+        object_id = totals.object_id,
         object_name =
             QUOTENAME(OBJECT_SCHEMA_NAME(totals.object_id, totals.database_id)) +
             N'.' +
@@ -2284,8 +2306,274 @@ OPTION(RECOMPILE, MAXDOP 1);';
     )
     BEGIN
         RAISERROR(N'No queries found in the plan cache matching the filter criteria.', 10, 1) WITH NOWAIT;
+
+        /*
+        The health checks measure the whole cache, not the filtered
+        queries, so they still have something to say
+        */
+        SELECT
+            pch.finding_group,
+            pch.finding,
+            pch.database_name,
+            pch.priority,
+            pch.details
+        FROM #plan_cache_health AS pch
+        ORDER BY
+            pch.priority,
+            pch.finding_group,
+            pch.id
+        OPTION(RECOMPILE);
+
         RETURN;
     END;
+
+    /*
+    ╔══════════════════════════════════════════════════╗
+    ║  Statement work                                  ║
+    ╚══════════════════════════════════════════════════╝
+
+    One row per cached statement. The workload totals and the captured
+    percentages both come from these rows, so work is counted once:
+    object totals overlap, because a procedure's total includes the
+    procedures that it calls.
+
+    Every statement the date filters allow is here, including those run
+    fewer times than @minimum_execution_count, and so is every statement
+    of a collected procedure, function, or trigger.
+
+    The cache keeps only the last execution of a statement that
+    recompiles each time, so its work is nearly all missing, and an
+    object's share of the total came out as 100%. For a statement of an
+    object with plan_generation_num > 1 and fewer executions than the
+    object, the missing executions are estimated at its average. The
+    estimates of one object plan are held to the difference between
+    the object's total and its cached statements, so they are never
+    more than the object really used. Grants and spills have no object
+    total to hold them to, so they get no estimate.
+    */
+    CREATE TABLE
+        #statement_work
+    (
+        database_id integer NULL,
+        query_hash binary(8) NULL,
+        plan_handle varbinary(64) NULL,
+        sql_handle varbinary(64) NULL,
+        in_date_range bit NOT NULL,
+        execution_count bigint NOT NULL,
+        worker_time bigint NOT NULL,
+        elapsed_time bigint NOT NULL,
+        physical_reads bigint NOT NULL,
+        logical_writes bigint NOT NULL,
+        grant_kb bigint NOT NULL,
+        spills bigint NOT NULL
+    );
+
+    WITH
+        object_plans AS
+    (
+        SELECT
+            os.plan_handle,
+            os.sql_handle,
+            execution_count = SUM(os.execution_count),
+            total_worker_time = SUM(os.total_worker_time),
+            total_elapsed_time = SUM(os.total_elapsed_time),
+            total_physical_reads = SUM(os.total_physical_reads),
+            total_logical_writes = SUM(os.total_logical_writes)
+        FROM #dm_exec_object_stats AS os
+        GROUP BY
+            os.plan_handle,
+            os.sql_handle
+    ),
+        statements AS
+    (
+        SELECT
+            s.database_id,
+            s.query_hash,
+            s.plan_handle,
+            s.sql_handle,
+            in_date_range =
+                CASE
+                    WHEN s.creation_time >= ISNULL(@start_date, s.creation_time)
+                    AND  s.creation_time < ISNULL(@end_date, DATEADD(DAY, 1, s.creation_time))
+                    THEN 1
+                    ELSE 0
+                END,
+            in_object =
+                CASE
+                    WHEN op.plan_handle IS NOT NULL
+                    THEN 1
+                    ELSE 0
+                END,
+            s.execution_count,
+            s.total_worker_time,
+            s.total_elapsed_time,
+            s.total_physical_reads,
+            s.total_logical_writes,
+            total_grant_kb = ISNULL(s.total_grant_kb, 0),
+            total_spills = ISNULL(s.total_spills, 0),
+            missing_executions =
+                CASE
+                    WHEN s.plan_generation_num > 1
+                    AND  s.execution_count < op.execution_count
+                    THEN op.execution_count - s.execution_count
+                    ELSE 0
+                END,
+            worker_time_gap =
+                ISNULL(op.total_worker_time, 0) -
+                SUM(s.total_worker_time) OVER
+                (
+                    PARTITION BY
+                        s.plan_handle,
+                        s.sql_handle
+                ),
+            elapsed_time_gap =
+                ISNULL(op.total_elapsed_time, 0) -
+                SUM(s.total_elapsed_time) OVER
+                (
+                    PARTITION BY
+                        s.plan_handle,
+                        s.sql_handle
+                ),
+            physical_reads_gap =
+                ISNULL(op.total_physical_reads, 0) -
+                SUM(s.total_physical_reads) OVER
+                (
+                    PARTITION BY
+                        s.plan_handle,
+                        s.sql_handle
+                ),
+            logical_writes_gap =
+                ISNULL(op.total_logical_writes, 0) -
+                SUM(s.total_logical_writes) OVER
+                (
+                    PARTITION BY
+                        s.plan_handle,
+                        s.sql_handle
+                )
+        FROM #dm_exec_query_stats AS s
+        LEFT JOIN object_plans AS op
+          ON  op.plan_handle = s.plan_handle
+          AND op.sql_handle = s.sql_handle
+    ),
+        estimates AS
+    (
+        SELECT
+            st.*,
+            worker_time_estimate =
+                ISNULL(st.total_worker_time * 1.0E0 / NULLIF(st.execution_count, 0) * st.missing_executions, 0),
+            elapsed_time_estimate =
+                ISNULL(st.total_elapsed_time * 1.0E0 / NULLIF(st.execution_count, 0) * st.missing_executions, 0),
+            physical_reads_estimate =
+                ISNULL(st.total_physical_reads * 1.0E0 / NULLIF(st.execution_count, 0) * st.missing_executions, 0),
+            logical_writes_estimate =
+                ISNULL(st.total_logical_writes * 1.0E0 / NULLIF(st.execution_count, 0) * st.missing_executions, 0)
+        FROM statements AS st
+    ),
+        estimate_sums AS
+    (
+        SELECT
+            e.*,
+            worker_time_estimates =
+                SUM(e.worker_time_estimate) OVER
+                (
+                    PARTITION BY
+                        e.plan_handle,
+                        e.sql_handle
+                ),
+            elapsed_time_estimates =
+                SUM(e.elapsed_time_estimate) OVER
+                (
+                    PARTITION BY
+                        e.plan_handle,
+                        e.sql_handle
+                ),
+            physical_reads_estimates =
+                SUM(e.physical_reads_estimate) OVER
+                (
+                    PARTITION BY
+                        e.plan_handle,
+                        e.sql_handle
+                ),
+            logical_writes_estimates =
+                SUM(e.logical_writes_estimate) OVER
+                (
+                    PARTITION BY
+                        e.plan_handle,
+                        e.sql_handle
+                )
+        FROM estimates AS e
+    )
+    INSERT
+        #statement_work
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        query_hash,
+        plan_handle,
+        sql_handle,
+        in_date_range,
+        execution_count,
+        worker_time,
+        elapsed_time,
+        physical_reads,
+        logical_writes,
+        grant_kb,
+        spills
+    )
+    SELECT
+        es.database_id,
+        es.query_hash,
+        es.plan_handle,
+        es.sql_handle,
+        es.in_date_range,
+        es.execution_count,
+        worker_time =
+            es.total_worker_time +
+            CASE
+                WHEN es.worker_time_gap <= 0
+                OR   es.worker_time_estimates <= 0
+                THEN 0
+                WHEN es.worker_time_estimates > es.worker_time_gap
+                THEN es.worker_time_estimate * es.worker_time_gap / es.worker_time_estimates
+                ELSE es.worker_time_estimate
+            END,
+        elapsed_time =
+            es.total_elapsed_time +
+            CASE
+                WHEN es.elapsed_time_gap <= 0
+                OR   es.elapsed_time_estimates <= 0
+                THEN 0
+                WHEN es.elapsed_time_estimates > es.elapsed_time_gap
+                THEN es.elapsed_time_estimate * es.elapsed_time_gap / es.elapsed_time_estimates
+                ELSE es.elapsed_time_estimate
+            END,
+        physical_reads =
+            es.total_physical_reads +
+            CASE
+                WHEN es.physical_reads_gap <= 0
+                OR   es.physical_reads_estimates <= 0
+                THEN 0
+                WHEN es.physical_reads_estimates > es.physical_reads_gap
+                THEN es.physical_reads_estimate * es.physical_reads_gap / es.physical_reads_estimates
+                ELSE es.physical_reads_estimate
+            END,
+        logical_writes =
+            es.total_logical_writes +
+            CASE
+                WHEN es.logical_writes_gap <= 0
+                OR   es.logical_writes_estimates <= 0
+                THEN 0
+                WHEN es.logical_writes_estimates > es.logical_writes_gap
+                THEN es.logical_writes_estimate * es.logical_writes_gap / es.logical_writes_estimates
+                ELSE es.logical_writes_estimate
+            END,
+        es.total_grant_kb,
+        es.total_spills
+    FROM estimate_sums AS es
+    WHERE es.in_date_range = 1
+    OR    es.in_object = 1
+    OPTION(RECOMPILE);
 
     /*
     ╔══════════════════════════════════════════════════╗
@@ -2301,35 +2589,35 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @total_spills bigint = 0,
         @total_executions bigint = 0,
         @total_entries bigint = 0,
-        @statement_entries bigint = 0;
+        @statement_rows bigint = 0;
 
-    /*
-    The workload totals come from the statement rows only.
-
-    The statements of a procedure, function, or trigger are cached as
-    statement rows too, so an object row and its statement rows hold
-    the same work. Adding up every row counted that work twice, so the
-    totals were too big and every share too small: in one test, a
-    procedure that used 59% of the CPU showed 37% on its own row and
-    37% again on the row for its one statement.
-
-    When there are no statement rows at all, the totals fall back to
-    every row, so the object rows still get shares that mean something.
-    */
     SELECT
-        @total_cpu_ms = SUM(CASE WHEN qs.query_type = 'Statement' THEN qs.total_cpu_ms ELSE 0 END),
-        @total_duration_ms = SUM(CASE WHEN qs.query_type = 'Statement' THEN qs.total_duration_ms ELSE 0 END),
-        @total_physical_reads = SUM(CASE WHEN qs.query_type = 'Statement' THEN qs.total_physical_reads ELSE 0 END),
-        @total_logical_writes = SUM(CASE WHEN qs.query_type = 'Statement' THEN qs.total_logical_writes ELSE 0 END),
-        @total_grant_mb = SUM(CASE WHEN qs.query_type = 'Statement' THEN qs.total_grant_mb ELSE 0 END),
-        @total_spills = SUM(CASE WHEN qs.query_type = 'Statement' THEN qs.total_spills ELSE 0 END),
-        @total_executions = SUM(CASE WHEN qs.query_type = 'Statement' THEN qs.total_executions ELSE 0 END),
-        @total_entries = COUNT_BIG(*),
-        @statement_entries = SUM(CASE WHEN qs.query_type = 'Statement' THEN 1 ELSE 0 END)
+        @total_entries = COUNT_BIG(*)
     FROM #query_stats AS qs
     OPTION(RECOMPILE);
 
-    IF @statement_entries = 0
+    /*
+    The totals come from statement rows only. An object row and its
+    statement rows hold the same work, so adding up both counted it
+    twice and made every share too small.
+    */
+    SELECT
+        @statement_rows = COUNT_BIG(*),
+        @total_cpu_ms = ISNULL(SUM(w.worker_time), 0) / 1000.0,
+        @total_duration_ms = ISNULL(SUM(w.elapsed_time), 0) / 1000.0,
+        @total_physical_reads = ISNULL(SUM(w.physical_reads), 0),
+        @total_logical_writes = ISNULL(SUM(w.logical_writes), 0),
+        @total_grant_mb = ISNULL(SUM(w.grant_kb), 0) / 1024.0,
+        @total_spills = ISNULL(SUM(w.spills), 0),
+        @total_executions = ISNULL(SUM(w.execution_count), 0)
+    FROM #statement_work AS w
+    OPTION(RECOMPILE);
+
+    /*
+    When there are no statement rows at all, the totals fall back to
+    the object rows, so those still get shares that mean something
+    */
+    IF @statement_rows = 0
     BEGIN
         SELECT
             @total_cpu_ms = SUM(qs.total_cpu_ms),
@@ -2461,7 +2749,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         id integer NOT NULL,
         query_type varchar(20) NOT NULL,
+        database_id integer NULL,
         database_name sysname NULL,
+        object_id integer NULL,
         object_name nvarchar(517) NULL,
         query_hash binary(8) NULL,
         plan_count integer NOT NULL,
@@ -2533,77 +2823,119 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 CASE
                     WHEN @total_cpu_ms > 0
                     AND  qs.total_cpu_ms * 1.0 / @total_cpu_ms >= 0.001
-                    THEN PERCENT_RANK() OVER
-                         (
-                             ORDER BY
-                                 qs.total_cpu_ms
-                         )
+                    THEN
+                        CASE
+                            WHEN @total_entries = 1
+                            THEN 1
+                            ELSE
+                                PERCENT_RANK() OVER
+                                (
+                                    ORDER BY
+                                        qs.total_cpu_ms
+                                )
+                        END
                     ELSE NULL
                 END,
             duration_pctl =
                 CASE
                     WHEN @total_duration_ms > 0
                     AND  qs.total_duration_ms * 1.0 / @total_duration_ms >= 0.001
-                    THEN PERCENT_RANK() OVER
-                         (
-                             ORDER BY
-                                 qs.total_duration_ms
-                         )
+                    THEN
+                        CASE
+                            WHEN @total_entries = 1
+                            THEN 1
+                            ELSE
+                                PERCENT_RANK() OVER
+                                (
+                                    ORDER BY
+                                        qs.total_duration_ms
+                                )
+                        END
                     ELSE NULL
                 END,
             reads_pctl =
                 CASE
                     WHEN @total_physical_reads > 0
                     AND  qs.total_physical_reads * 1.0 / @total_physical_reads >= 0.001
-                    THEN PERCENT_RANK() OVER
-                         (
-                             ORDER BY
-                                 qs.total_physical_reads
-                         )
+                    THEN
+                        CASE
+                            WHEN @total_entries = 1
+                            THEN 1
+                            ELSE
+                                PERCENT_RANK() OVER
+                                (
+                                    ORDER BY
+                                        qs.total_physical_reads
+                                )
+                        END
                     ELSE NULL
                 END,
             writes_pctl =
                 CASE
                     WHEN @total_logical_writes > 0
                     AND  qs.total_logical_writes * 1.0 / @total_logical_writes >= 0.001
-                    THEN PERCENT_RANK() OVER
-                         (
-                             ORDER BY
-                                 qs.total_logical_writes
-                         )
+                    THEN
+                        CASE
+                            WHEN @total_entries = 1
+                            THEN 1
+                            ELSE
+                                PERCENT_RANK() OVER
+                                (
+                                    ORDER BY
+                                        qs.total_logical_writes
+                                )
+                        END
                     ELSE NULL
                 END,
             grant_pctl =
                 CASE
                     WHEN @total_grant_mb > 0
                     AND  qs.total_grant_mb * 1.0 / @total_grant_mb >= 0.001
-                    THEN PERCENT_RANK() OVER
-                         (
-                             ORDER BY
-                                 qs.total_grant_mb
-                         )
+                    THEN
+                        CASE
+                            WHEN @total_entries = 1
+                            THEN 1
+                            ELSE
+                                PERCENT_RANK() OVER
+                                (
+                                    ORDER BY
+                                        qs.total_grant_mb
+                                )
+                        END
                     ELSE NULL
                 END,
             spills_pctl =
                 CASE
                     WHEN @total_spills > 0
                     AND  qs.total_spills * 1.0 / @total_spills >= 0.001
-                    THEN PERCENT_RANK() OVER
-                         (
-                             ORDER BY
-                                 qs.total_spills
-                         )
+                    THEN
+                        CASE
+                            WHEN @total_entries = 1
+                            THEN 1
+                            ELSE
+                                PERCENT_RANK() OVER
+                                (
+                                    ORDER BY
+                                        qs.total_spills
+                                )
+                        END
                     ELSE NULL
                 END,
             executions_pctl =
                 CASE
                     WHEN @total_executions > 0
                     AND  qs.total_executions * 1.0 / @total_executions >= 0.001
-                    THEN PERCENT_RANK() OVER
-                         (
-                             ORDER BY
-                                 qs.total_executions
-                         )
+                    THEN
+                        CASE
+                            WHEN @total_entries = 1
+                            THEN 1
+                            ELSE
+                                PERCENT_RANK() OVER
+                                (
+                                    ORDER BY
+                                        qs.total_executions
+                                )
+                        END
                     ELSE NULL
                 END
         /*
@@ -2622,7 +2954,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         id,
         query_type,
+        database_id,
         database_name,
+        object_id,
         object_name,
         query_hash,
         plan_count,
@@ -2674,7 +3008,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
     SELECT
         id = r.id,
         query_type = r.query_type,
+        database_id = r.database_id,
         database_name = r.database_name,
+        object_id = r.object_id,
         object_name = r.object_name,
         query_hash = r.query_hash,
         plan_count = r.plan_count,
@@ -3122,70 +3458,119 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @surfaced_duration_pct decimal(5, 2) = 0,
         @surfaced_grant_pct decimal(5, 2) = 0;
 
-    /*
-    A surfaced statement that belongs to a surfaced procedure is the
-    same work as the procedure row, so only the procedure row is added
-    in. Function and trigger statements carry no link to their object,
-    so the sums are held at 100.
-    */
     SELECT
-        @surfaced_count = x.surfaced_count,
-        @surfaced_cpu_pct =
-            CASE
-                WHEN x.cpu_pct > 100
-                THEN 100
-                ELSE x.cpu_pct
-            END,
-        @surfaced_reads_pct =
-            CASE
-                WHEN x.reads_pct > 100
-                THEN 100
-                ELSE x.reads_pct
-            END,
-        @surfaced_duration_pct =
-            CASE
-                WHEN x.duration_pct > 100
-                THEN 100
-                ELSE x.duration_pct
-            END,
-        @surfaced_grant_pct =
-            CASE
-                WHEN x.grant_pct > 100
-                THEN 100
-                ELSE x.grant_pct
-            END
-    FROM
-    (
+        @surfaced_count = COUNT_BIG(*)
+    FROM #scored AS s
+    WHERE s.impact_score >= @impact_threshold
+    OPTION(RECOMPILE);
+
+    /*
+    The captured percentages are the work of each cached statement that
+    surfaced, or that belongs to a surfaced procedure, function, or
+    trigger, counted once. Adding up the shares of the surfaced rows
+    counted a called procedure again inside its caller.
+    */
+    IF @statement_rows > 0
+    BEGIN
         SELECT
-            surfaced_count = COUNT_BIG(*),
-            cpu_pct = ISNULL(SUM(c.counted * s.cpu_share), 0),
-            reads_pct = ISNULL(SUM(c.counted * s.reads_share), 0),
-            duration_pct = ISNULL(SUM(c.counted * s.duration_share), 0),
-            grant_pct = ISNULL(SUM(c.counted * s.grant_share), 0)
-        FROM #scored AS s
-        CROSS APPLY
+            @surfaced_cpu_pct =
+                CASE
+                    WHEN @total_cpu_ms > 0
+                    AND  ISNULL(SUM(w.worker_time), 0) / 1000.0 >= @total_cpu_ms
+                    THEN 100
+                    WHEN @total_cpu_ms > 0
+                    THEN ISNULL(SUM(w.worker_time), 0) / 1000.0 * 100.0 / @total_cpu_ms
+                    ELSE 0
+                END,
+            @surfaced_reads_pct =
+                CASE
+                    WHEN @total_physical_reads > 0
+                    AND  ISNULL(SUM(w.physical_reads), 0) >= @total_physical_reads
+                    THEN 100
+                    WHEN @total_physical_reads > 0
+                    THEN ISNULL(SUM(w.physical_reads), 0) * 100.0 / @total_physical_reads
+                    ELSE 0
+                END,
+            @surfaced_duration_pct =
+                CASE
+                    WHEN @total_duration_ms > 0
+                    AND  ISNULL(SUM(w.elapsed_time), 0) / 1000.0 >= @total_duration_ms
+                    THEN 100
+                    WHEN @total_duration_ms > 0
+                    THEN ISNULL(SUM(w.elapsed_time), 0) / 1000.0 * 100.0 / @total_duration_ms
+                    ELSE 0
+                END,
+            @surfaced_grant_pct =
+                CASE
+                    WHEN @total_grant_mb > 0
+                    AND  ISNULL(SUM(w.grant_kb), 0) / 1024.0 >= @total_grant_mb
+                    THEN 100
+                    WHEN @total_grant_mb > 0
+                    THEN ISNULL(SUM(w.grant_kb), 0) / 1024.0 * 100.0 / @total_grant_mb
+                    ELSE 0
+                END
+        FROM #statement_work AS w
+        WHERE
+        (
+                w.in_date_range = 1
+            AND EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #scored AS s
+                    WHERE s.query_type = 'Statement'
+                    AND   s.database_id = w.database_id
+                    AND   s.query_hash = w.query_hash
+                    AND   s.impact_score >= @impact_threshold
+                )
+        )
+        OR EXISTS
         (
             SELECT
-                counted =
-                    CASE
-                        WHEN s.query_type = 'Statement'
-                        AND  EXISTS
-                             (
-                                 SELECT
-                                     1/0
-                                 FROM #scored AS p
-                                 WHERE p.query_type = 'Procedure'
-                                 AND   p.database_name = s.database_name
-                                 AND   p.object_name = s.object_name
-                                 AND   p.impact_score >= @impact_threshold
-                             )
-                        THEN 0
-                        ELSE 1
-                    END
-        ) AS c
+                1/0
+            FROM #scored AS s
+            JOIN #dm_exec_object_stats AS os
+              ON  os.query_type = s.query_type
+              AND os.database_id = s.database_id
+              AND os.object_id = s.object_id
+            WHERE os.plan_handle = w.plan_handle
+            AND   os.sql_handle = w.sql_handle
+            AND   s.impact_score >= @impact_threshold
+        )
+        OPTION(RECOMPILE);
+    END;
+    ELSE
+    BEGIN
+        /* No statement rows: add up the object rows, held at 100 */
+        SELECT
+            @surfaced_cpu_pct =
+                CASE
+                    WHEN ISNULL(SUM(s.cpu_share), 0) > 100
+                    THEN 100
+                    ELSE ISNULL(SUM(s.cpu_share), 0)
+                END,
+            @surfaced_reads_pct =
+                CASE
+                    WHEN ISNULL(SUM(s.reads_share), 0) > 100
+                    THEN 100
+                    ELSE ISNULL(SUM(s.reads_share), 0)
+                END,
+            @surfaced_duration_pct =
+                CASE
+                    WHEN ISNULL(SUM(s.duration_share), 0) > 100
+                    THEN 100
+                    ELSE ISNULL(SUM(s.duration_share), 0)
+                END,
+            @surfaced_grant_pct =
+                CASE
+                    WHEN ISNULL(SUM(s.grant_share), 0) > 100
+                    THEN 100
+                    ELSE ISNULL(SUM(s.grant_share), 0)
+                END
+        FROM #scored AS s
         WHERE s.impact_score >= @impact_threshold
-    ) AS x
-    OPTION(RECOMPILE);
+        OPTION(RECOMPILE);
+    END;
 
     SELECT
         total_plan_cache_entries = @total_entries,
