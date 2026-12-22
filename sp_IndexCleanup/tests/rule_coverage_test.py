@@ -1853,6 +1853,16 @@ def get_database_id(server, password, database_name):
     return None
 
 
+def run_wide(server, password, query):
+    """
+    Run a procedure call with room for long script columns. By default sqlcmd
+    cuts an nvarchar(max) value at 256 characters.
+    """
+    return run_sql_script(server, password,
+                          ":setvar SQLCMDMAXVARTYPEWIDTH 8000\n" + query + "\n",
+                          database="master")
+
+
 def run_proc(server, password, table_name, extra="", debug=False):
     """Run sp_IndexCleanup scoped to one table and return (rows, stdout)."""
     query = (
@@ -1860,7 +1870,7 @@ def run_proc(server, password, table_name, extra="", debug=False):
         "@database_name = '%s', @schema_name = 'dbo', @table_name = '%s'%s%s;"
         % (TEST_DATABASE, table_name, extra, ", @debug = 1" if debug else "")
     )
-    stdout, _ = run_sqlcmd(server, password, database="master", query=query)
+    stdout, _ = run_wide(server, password, query)
     return parse_output(stdout), stdout
 
 
@@ -1871,7 +1881,7 @@ def run_proc_schema(server, password, schema_name, extra=""):
         "@database_name = '%s', @schema_name = '%s'%s;"
         % (TEST_DATABASE, schema_name, extra)
     )
-    stdout, _ = run_sqlcmd(server, password, database="master", query=query)
+    stdout, _ = run_wide(server, password, query)
     return parse_output(stdout), stdout
 
 
@@ -1889,7 +1899,7 @@ def run_proc_all_databases(server, password, table_name, extra=""):
         "@get_all_databases = 1, @schema_name = 'dbo', @table_name = '%s'%s;"
         % (table_name, extra)
     )
-    stdout, _ = run_sqlcmd(server, password, database="master", query=query)
+    stdout, _ = run_wide(server, password, query)
     return parse_output(stdout), stdout
 
 
