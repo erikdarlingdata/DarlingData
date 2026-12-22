@@ -5711,7 +5711,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         QUOTENAME(idc.column_name)
                     FROM #index_details AS idc
                     WHERE idc.is_included_column = 1
-                    AND   idc.scope_hash = ia_winner.scope_hash
+                    AND   idc.scope_hash = ia.scope_hash
                     AND
                     (
                         /* The winner's own includes */
