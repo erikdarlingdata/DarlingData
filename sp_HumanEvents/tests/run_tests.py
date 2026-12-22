@@ -3304,6 +3304,7 @@ def group_query_samples(server, password, R, caps):
             % seconds + params + ";"]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if _f1039_wait(session_up, 60, proc):
+            time.sleep(1)  # the session is listed before its events are on
             job()
         try:
             out, err = proc.communicate(timeout=180)
@@ -3513,6 +3514,7 @@ def group_compiles_and_waits(server, password, R, caps):
         and give the output rows split into columns."""
         proc = start("EXECUTE " + procedure + " " + params + ";")
         if _f1039_wait(lambda: value(mine) not in (None, "0"), 60, proc):
+            time.sleep(1)  # the session is listed before its events are on
             for database, sql in work:
                 run(sql, database=database)
         try:
