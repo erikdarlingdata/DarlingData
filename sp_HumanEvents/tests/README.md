@@ -233,3 +233,7 @@ Cases for issue #1039: one-shot samples (event limit, lost-event warning, event_
 ## LoggingViews group
 
 Cases for issue #1047: which table each logging view reads when an event type has more than one keeper session (a session added while the collector runs or there at the start, a restart, a dropped table, an older view, sessions with and without plans). It needs a server with no other `keeper_HumanEvents` session, and takes a few minutes.
+
+## QuerySamples group
+
+Cases for issue #1058: one-shot query samples and logging with a plan too deep for `xml`, one row per database and object, statements without a plan, events without a query hash, `@object_name` without plans, the prepared-statement RPC list, `avg_rows` and the memory sort order without plans. The RPC cases need `pyodbc` with ODBC Driver 17, and are left out without them.
