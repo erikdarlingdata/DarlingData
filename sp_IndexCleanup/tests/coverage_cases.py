@@ -292,7 +292,7 @@ def run_coverage_tests(helpers, server, password, assert_test):
         summary = helpers.parse_summary(stdout)
 
         scripts = [r for r in rows
-                   if r.get("script", "").startswith(("CREATE ", "ALTER "))]
+                   if r.get("script", "").startswith(("SET ", "CREATE ", "ALTER "))]
         errors = errors_of(helpers.run_sql_script(
             server, password,
             "\nGO\n".join(r["script"] for r in scripts) + "\nGO\n",

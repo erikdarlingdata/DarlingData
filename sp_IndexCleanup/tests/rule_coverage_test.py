@@ -1651,7 +1651,7 @@ def run_sqlcmd(server, password, input_file=None, query=None,
         *_sqlcmd_prefix(),
         "-S", server, "-U", "sa", "-P", password,
         "-d", database,
-        "-W",  # trim trailing spaces
+        "-y", "8000",  # -W would cut the scripts at 256 characters
         "-s", "\t",  # tab delimiter
     ]
     if input_file is not None:
@@ -1660,7 +1660,10 @@ def run_sqlcmd(server, password, input_file=None, query=None,
         cmd += ["-Q", query]
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    return result.stdout, result.stderr
+    # Without -W every column is padded, so trim each one here
+    stdout = "\n".join("\t".join(c.strip() for c in line.split("\t"))
+                       for line in result.stdout.split("\n"))
+    return stdout, result.stderr
 
 
 def run_sql_script(server, password, sql, database=TEST_DATABASE, timeout=600):

@@ -122,6 +122,7 @@ EXECUTE dbo.sp_IndexCleanup
 - @get_all_databases is not supported on Azure SQL Database. The procedure raises an error there, so pass @database_name instead
 - With @get_all_databases, the system databases (master, model, msdb, tempdb) and rdsadmin are excluded. A system database that you name in @database_name is analyzed.
 - System-versioned temporal tables are analyzed. Their history tables are not.
+- Memory-optimized tables are never analyzed. With `@table_name` set to one, the output says so.
 - Indexes on graph tables that use a graph column (`$node_id`, `$from_id` or `$to_id`) are never merged or disabled as duplicates. SQL Server does not let a script name those columns. They can still be reported as unused.
 - The key index of a full-text index is never merged or disabled as a duplicate. The full-text index depends on it.
 - When using @get_all_databases, results for all databases are combined in a single result set

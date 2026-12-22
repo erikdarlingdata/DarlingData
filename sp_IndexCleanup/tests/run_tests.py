@@ -798,6 +798,171 @@ def run_tests(rows, findings=()):
     return results
 
 
+CASE_DB = "ic_cases_1074"
+
+
+def run_case_sql(server, password, sql, database=None):
+    """Run a batch and return its output, tab separated."""
+    with tempfile.NamedTemporaryFile(
+            "w", suffix=".sql", delete=False, encoding="utf-8") as handle:
+        handle.write("SET NOCOUNT ON;\nSET QUOTED_IDENTIFIER ON;\n" + sql + "\nGO\n")
+    try:
+        result = subprocess.run(
+            [*_sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password,
+             "-d", database or CASE_DB, "-i", handle.name, "-W", "-s", "\t"],
+            capture_output=True, text=True, timeout=300)
+    finally:
+        os.remove(handle.name)
+    return result.stdout + result.stderr
+
+
+def drop_case_db(server, password):
+    run_case_sql(server, password, f"""
+IF DB_ID(N'{CASE_DB}') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1/0 FROM sys.databases WHERE name = N'{CASE_DB}' AND is_cdc_enabled = 1)
+        EXECUTE {CASE_DB}.sys.sp_cdc_disable_db;
+    ALTER DATABASE {CASE_DB} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {CASE_DB};
+END;""", "master")
+
+
+def new_case_db(server, password):
+    drop_case_db(server, password)
+    run_case_sql(server, password, f"CREATE DATABASE {CASE_DB};", "master")
+
+
+def run_table_cases(server, password):
+    """Cases for compression, savings, filter text, memory-optimized and CDC tables."""
+    results = []
+
+    def check(name, passed, detail=""):
+        results.append({"group": "26-Tables", "name": name,
+                        "passed": bool(passed), "detail": detail})
+
+    def cleanup(args=""):
+        return run_case_sql(
+            server, password,
+            f"EXECUTE dbo.sp_IndexCleanup @database_name = N'{CASE_DB}'{args};")
+
+    def report_line(out, table):
+        return next((x for x in out.split("\n")
+                     if x.startswith("TABLE\t") and f"\t{table}\t" in x), "")
+
+    new_case_db(server, password)
+    run_case_sql(server, password, """
+CREATE PARTITION FUNCTION pf (integer) AS RANGE RIGHT FOR VALUES (1000);
+CREATE PARTITION SCHEME ps AS PARTITION pf ALL TO ([PRIMARY]);
+CREATE TABLE dbo.mixed (id integer NOT NULL, pad char(4000) NOT NULL,
+    CONSTRAINT pk_mixed PRIMARY KEY (id)) ON ps (id);
+CREATE TABLE dbo.plain (id integer NOT NULL, pad char(100) NOT NULL,
+    CONSTRAINT pk_plain PRIMARY KEY (id)) ON ps (id);
+INSERT dbo.mixed SELECT TOP (10000) ROW_NUMBER() OVER (ORDER BY 1/0) + 999,
+    CONVERT(char(4000), CONVERT(varchar(4000), CRYPT_GEN_RANDOM(2000), 2))
+    FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+INSERT dbo.mixed VALUES (1, 'x');
+INSERT dbo.plain VALUES (1, 'x'), (2000, 'x');
+ALTER TABLE dbo.mixed REBUILD PARTITION = 2 WITH (DATA_COMPRESSION = ROW);
+CREATE TABLE dbo.lob (id integer NOT NULL PRIMARY KEY, big varchar(max) NOT NULL);
+INSERT dbo.lob SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY 1/0),
+    REPLICATE(CONVERT(varchar(max), 'a'), 40000) FROM sys.all_columns;
+CREATE TABLE dbo.overflow (id integer NOT NULL PRIMARY KEY, a varchar(8000) NOT NULL, b varchar(8000) NOT NULL);
+INSERT dbo.overflow SELECT TOP (4000) ROW_NUMBER() OVER (ORDER BY 1/0),
+    REPLICATE('a', 8000), REPLICATE('b', 100) FROM sys.all_columns;
+CREATE TABLE dbo.filtered (id integer NOT NULL PRIMARY KEY, a integer NOT NULL,
+    s varchar(20) NOT NULL, Status integer NOT NULL);
+INSERT dbo.filtered VALUES (1, 1, 'x', 1), (2, 2, 'x', 2);
+CREATE INDEX f_literal ON dbo.filtered (a) WHERE s = '[Status]';
+CREATE INDEX f_column ON dbo.filtered (id) WHERE s = 'it''s' AND Status = 1;""")
+    out = cleanup()
+    rows = parse_output(out)
+    whole = find_rows(rows, script_type="COMPRESSION SCRIPT", table_name="mixed")
+    everything = [r for r in rows if r.get("table_name") == "mixed"
+                  and "PARTITION = ALL" in r.get("script", "")]
+    single = find_rows(rows, script_type="COMPRESSION SCRIPT - PARTITION", table_name="mixed")
+    check("26a: a table with a compressed partition gets no whole-index rebuild",
+          not whole and not everything, f"{len(whole)} whole, {len(everything)} ALL")
+    check("26b: its uncompressed partition still gets its own script",
+          len(single) == 1 and "PARTITION = 1 " in single[0].get("script", ""),
+          f"{len(single)} partition scripts")
+    check("26c: a partitioned table with nothing compressed keeps the whole-index script",
+          find_rows(rows, script_type="COMPRESSION SCRIPT", table_name="plain"))
+    for letter, table, what in (("d", "mixed", "compressed partitions"),
+                                ("e", "lob", "LOB pages"),
+                                ("f", "overflow", "row-overflow pages")):
+        line = report_line(out, table)
+        check(f"26{letter}: no compression savings counted for {what}",
+              "maximum 0.00GB" in line and "total maximum: 0.00GB" in line,
+              line[:200] or "no TABLE row")
+    findings = parse_findings(out)
+    literal = [f for f in findings if f.get("index_name") == "f_literal"]
+    real = [f for f in findings if f.get("index_name") == "f_column"]
+    check("26g: a column name inside a string literal is not a filter column",
+          not any("[Status]" in f.get("missing_included_columns", "") for f in literal),
+          f"{len(literal)} findings")
+    check("26h: a real filter column next to a literal with a quote is still found",
+          any("[Status]" in str(f) for f in real), f"{len(real)} findings")
+
+    new_case_db(server, password)
+    setup = run_case_sql(server, password, f"""
+DECLARE @p nvarchar(500) =
+    CONVERT(nvarchar(400), SERVERPROPERTY('InstanceDefaultDataPath')) + N'{CASE_DB}_xtp';
+ALTER DATABASE {CASE_DB} ADD FILEGROUP xtp CONTAINS MEMORY_OPTIMIZED_DATA;
+EXECUTE (N'ALTER DATABASE {CASE_DB} ADD FILE (NAME = xtp, FILENAME = ''' + @p + N''') TO FILEGROUP xtp;');""")
+    if "Msg " in setup:
+        print(f"SKIP memory-optimized cases: {setup.strip()[:300]}")
+    else:
+        run_case_sql(server, password, """
+CREATE TABLE dbo.m2 (id integer NOT NULL PRIMARY KEY NONCLUSTERED, a integer NOT NULL,
+    INDEX m2_1 NONCLUSTERED (a), INDEX m2_2 NONCLUSTERED (a),
+    INDEX m2_cs CLUSTERED COLUMNSTORE) WITH (MEMORY_OPTIMIZED = ON);
+GO
+CREATE TABLE dbo.disk (id integer NOT NULL PRIMARY KEY, a integer, INDEX d1 (a), INDEX d2 (a));
+INSERT dbo.disk VALUES (1, 1), (2, 2);""")
+        out = cleanup()
+        rows = parse_output(out)
+        check("26i: a memory-optimized table gets no rows and does not stop the run",
+              not find_sql_errors(out) and find_rows(rows, table_name="disk")
+              and not find_rows(rows, table_name="m2"),
+              "; ".join(find_sql_errors(out))[:200])
+        out = cleanup(", @table_name = N'm2'")
+        check("26j: @table_name on a memory-optimized table says it is not analyzed",
+              "Memory-optimized tables are not analyzed" in out)
+
+    new_case_db(server, password)
+    run_case_sql(server, password, """
+CREATE TABLE dbo.w (id integer NOT NULL PRIMARY KEY, a integer NOT NULL, b integer NOT NULL);
+CREATE TABLE dbo.u (id integer NOT NULL PRIMARY KEY, a integer NOT NULL, b integer NOT NULL);
+INSERT dbo.w VALUES (1, 1, 1), (2, 2, 2);
+INSERT dbo.u VALUES (1, 1, 1), (2, 2, 2);
+CREATE UNIQUE INDEX ux_w1 ON dbo.w (a);
+CREATE UNIQUE INDEX ux_w2 ON dbo.w (a);
+ALTER TABLE dbo.u ADD CONSTRAINT uq_u UNIQUE (a);
+CREATE INDEX ix_u ON dbo.u (a) INCLUDE (b);""")
+    setup = run_case_sql(server, password, """
+EXECUTE sys.sp_cdc_enable_db;
+GO
+EXECUTE sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'w',
+    @role_name = NULL, @index_name = N'ux_w2', @supports_net_changes = 1;
+EXECUTE sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'u',
+    @role_name = NULL, @index_name = N'uq_u', @supports_net_changes = 1;
+GO
+SELECT captured = COUNT(*) FROM cdc.change_tables;""")
+    if not re.search(r"(?m)^2\s*$", setup):
+        print(f"SKIP Change Data Capture case: {setup.strip()[:300]}")
+    else:
+        out = cleanup(", @dedupe_only = 1")
+        rows = parse_output(out)
+        bad = [r for r in rows if r.get("index_name") in ("ux_w2", "uq_u")
+               and r.get("script_type", "").startswith("DISABLE")]
+        check("26k: the index Change Data Capture uses is not disabled or dropped",
+              rows and not bad and not find_sql_errors(out),
+              ", ".join(r["index_name"] for r in bad))
+
+    drop_case_db(server, password)
+    return results
+
+
 # Group 22 runs in its own database: it needs a read-only filegroup, and it runs
 # the scripts that the procedure prints.
 SCRIPT_DB = "ic_script_tests_%d" % os.getpid()
@@ -1226,6 +1391,7 @@ def main():
         sys.exit(1)
 
     results = run_tests(rows, findings)
+    results.extend(run_table_cases(server, password))
 
     # Group 19: the hash columns of the procedure's own temp tables are varbinary(32).
     # A column built from HASHBYTES with no CONVERT is varbinary(8000), and creating an
