@@ -517,6 +517,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @database_cursor CURSOR,
         @usage_window_days integer = 0, /* This database's usage window, set per database before Rule 1 */
         @usage_since_server_start bit = 0,
+        @oldest_recorded_use datetime = NULL, /* Oldest last_user_* of the current database */
+        @usage_maybe_emptied bit = 0,
+        @target_executesql nvarchar(400) = N'',
         @skip_unused_rule bit = 0,
         @udf_detection_available bit = 1, /* 0 when the caller cannot SELECT sys.sql_expression_dependencies in the current database */
         @udf_apply nvarchar(max) = N'', /* The UDF-detection OUTER APPLY (or its NULL-returning stand-in) for the current database */
@@ -4756,11 +4759,196 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     IF  @dedupe_only = 0
     AND @skip_unused_rule = 0
     BEGIN
+        /*
+        A new table, or an index built lately, has had too little time to be read.
+        This runs in the target database, because STATS_DATE only sees that one.
+        "Built lately" needs more than the statistics date, which maintenance
+        also moves: either no usage row, or a disabled index beside it with the
+        same first key column, which is what a merge leaves.
+        */
+        IF OBJECT_ID(N'tempdb..#index_ages') IS NOT NULL
+        BEGIN
+            TRUNCATE TABLE #index_ages;
+        END;
+        ELSE
+        BEGIN
+            CREATE TABLE
+                #index_ages
+            (
+                object_id integer NOT NULL,
+                index_id integer NOT NULL,
+                table_age_days integer NOT NULL,
+                built_lately bit NOT NULL,
+                PRIMARY KEY CLUSTERED (object_id, index_id)
+            );
+        END;
+
+        SELECT
+            @sql = CONVERT(nvarchar(max), N'') + N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+        INSERT
+            #index_ages
+        WITH
+            (TABLOCK)
+        (
+            object_id,
+            index_id,
+            table_age_days,
+            built_lately
+        )
+        SELECT
+            i.object_id,
+            i.index_id,
+            table_age_days =
+                DATEDIFF(SECOND, o.create_date, SYSDATETIME()) / 86400,
+            built_lately =
+                CASE
+                    WHEN DATEDIFF(SECOND, STATS_DATE(i.object_id, i.index_id), SYSDATETIME()) / 86400 <= 7
+                    AND
+                    (
+                        NOT EXISTS
+                        (
+                            SELECT
+                                1/0
+                            FROM #usage_stats AS us
+                            WHERE us.object_id = i.object_id
+                            AND   us.index_id = i.index_id
+                        )
+                     OR EXISTS
+                        (
+                            SELECT
+                                1/0
+                            FROM sys.indexes AS di
+                            JOIN sys.index_columns AS dc
+                              ON  dc.object_id = di.object_id
+                              AND dc.index_id = di.index_id
+                              AND dc.key_ordinal = 1
+                            JOIN sys.index_columns AS ic
+                              ON  ic.object_id = dc.object_id
+                              AND ic.column_id = dc.column_id
+                              AND ic.key_ordinal = 1
+                            WHERE di.object_id = i.object_id
+                            AND   di.type = 2
+                            AND   di.is_disabled = 1
+                            AND   ic.index_id = i.index_id
+                        )
+                    )
+                    THEN 1
+                    ELSE 0
+                END
+        FROM sys.indexes AS i
+        JOIN sys.objects AS o
+          ON o.object_id = i.object_id
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_analysis AS ia
+            WHERE ia.database_id = @database_id
+            AND   ia.object_id = i.object_id
+            AND   ia.index_id = i.index_id
+        )
+        OPTION(RECOMPILE);
+
+        SELECT
+            @oldest_recorded_use = MIN(v.last_use)
+        FROM sys.dm_db_index_usage_stats AS us
+        JOIN sys.tables AS t
+          ON t.object_id = us.object_id
+        CROSS APPLY
+        (
+            VALUES
+                (us.last_user_seek),
+                (us.last_user_scan),
+                (us.last_user_lookup),
+                (us.last_user_update)
+        ) AS v (last_use)
+        WHERE us.database_id = @database_id
+        AND   t.is_ms_shipped = 0
+        OPTION(RECOMPILE);',
+            @target_executesql =
+                QUOTENAME(@current_database_name) + N'.sys.sp_executesql',
+            @oldest_recorded_use = NULL;
+
+        IF @debug = 1
+        BEGIN
+            PRINT SUBSTRING(@sql, 1, 4000);
+            PRINT SUBSTRING(@sql, 4001, 4000);
+        END;
+
+        EXECUTE @target_executesql
+            @sql,
+          N'@database_id integer,
+            @oldest_recorded_use datetime OUTPUT',
+            @current_database_id,
+            @oldest_recorded_use OUTPUT;
+
+        /*
+        The numbers can be emptied without moving the usage window. A recent
+        oldest use, or none at all, under a long window says it may have
+        happened. A quiet database looks the same, so this warns and no more.
+        */
+        SELECT
+            @usage_maybe_emptied =
+                CASE
+                    WHEN @usage_window_days > 7
+                    AND
+                    (
+                        @oldest_recorded_use IS NULL
+                     OR DATEDIFF(SECOND, @oldest_recorded_use, SYSDATETIME()) / 86400 <= 7
+                    )
+                    THEN 1
+                    ELSE 0
+                END;
+
+        IF @usage_maybe_emptied = 1
+        BEGIN
+            UPDATE
+                d
+            SET
+                d.usage_since_reason =
+                    d.usage_since_reason +
+                    ISNULL
+                    (
+                        N'. Oldest use recorded is ' + CONVERT(nvarchar(10), @oldest_recorded_use, 23),
+                        N'. No use of a user table is recorded'
+                    ) +
+                    N', so the usage numbers may have been emptied (' +
+                    CASE
+                        WHEN EXISTS
+                             (
+                                 SELECT
+                                     1/0
+                                 FROM sys.databases AS sd
+                                 WHERE sd.database_id = d.database_id
+                                 AND   sd.replica_id IS NOT NULL
+                             )
+                        THEN N'failover, READ_COMMITTED_SNAPSHOT change, READ_ONLY change, snapshot revert, OFFLINE and ONLINE)'
+                        ELSE N'READ_COMMITTED_SNAPSHOT change, READ_ONLY change, snapshot revert, OFFLINE and ONLINE, failover)'
+                    END
+            FROM #databases AS d
+            WHERE d.database_id = @current_database_id
+            OPTION(RECOMPILE);
+        END;
+
         UPDATE
             #index_analysis
         SET
             #index_analysis.consolidation_rule =
                 CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #index_ages AS ag
+                             WHERE ag.object_id = #index_analysis.object_id
+                             AND   ag.index_id = #index_analysis.index_id
+                             AND   ag.table_age_days < 14
+                         )
+                    THEN 'Unused Index (WARNING: Table < 14 days old - usage data may be incomplete)'
+                    WHEN @usage_maybe_emptied = 1
+                    THEN 'Unused Index (WARNING: Usage numbers may have been emptied - usage data may be incomplete)'
                     WHEN @usage_window_days < 14
                     AND  @usage_since_server_start = 1
                     THEN 'Unused Index (WARNING: Server uptime < 14 days - usage data may be incomplete)'
@@ -4786,6 +4974,19 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND #index_analysis.index_id <> 1 /* Don't disable clustered indexes */
         AND #index_analysis.meets_usage_floor = 1 /* Read-only filegroup */
         AND #index_analysis.database_id = @current_database_id
+        AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_ages AS ag
+            WHERE ag.object_id = #index_analysis.object_id
+            AND   ag.index_id = #index_analysis.index_id
+            AND
+            (
+                ag.table_age_days <= 7
+             OR ag.built_lately = 1
+            )
+        )
         OPTION(RECOMPILE);
     END;
 
@@ -7944,13 +8145,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             END + N';',
             /* Additional info about what this script does */
         additional_info =
-            CASE
-                WHEN ia.action = N'MERGE INCLUDES'
-                THEN N'This index will absorb includes from duplicate indexes'
-                WHEN ia.action = N'MAKE UNIQUE'
-                THEN N'This index will replace a unique constraint'
-                ELSE NULL
-            END,
+            ISNULL
+            (
+                CASE
+                    WHEN ia.action = N'MERGE INCLUDES'
+                    THEN N'This index will absorb includes from duplicate indexes'
+                    WHEN ia.action = N'MAKE UNIQUE'
+                    THEN N'This index will replace a unique constraint'
+                    ELSE NULL
+                END + N'. ',
+                N''
+            ) +
+            N'This script empties the usage numbers of the index, so wait before you run sp_IndexCleanup again',
         /* Add superseded_by information if available */
         ia.superseded_by,
         /* Original index definition for validation */
