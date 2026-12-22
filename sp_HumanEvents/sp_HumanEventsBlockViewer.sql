@@ -617,9 +617,11 @@ SELECT
     in force on the day the run happened, so around a daylight saving
     change the watermark was an hour off: an hour of events was skipped
     in the autumn and logged twice in the spring. Rows logged before
-    event_time_utc existed have it NULL; for those the old local time
-    is converted back with today's offset, the same as before, and
-    every row logged from now on carries the exact UTC time.
+    event_time_utc existed have it NULL; for those the UTC time comes
+    from the event XML in the row, and only a row without it has its
+    local time converted back with today's offset.
+    CASE and not ISNULL, so that the XML is only read where it is
+    needed: ISNULL reads it for every row of the table.
     */
     @mdsql = N'
 IF OBJECT_ID(''{table_check_literal}'', ''U'') IS NOT NULL
@@ -630,21 +632,26 @@ BEGIN
             (
                 MAX
                 (
-                    ISNULL
-                    (
-                        event_time_utc,
-                        DATEADD
-                        (
-                            MINUTE,
-                            DATEDIFF
+                    CASE
+                        WHEN event_time_utc IS NOT NULL
+                        THEN event_time_utc
+                        ELSE
+                            ISNULL
                             (
-                                MINUTE,
-                                SYSDATETIME(),
-                                GETUTCDATE()
-                            ),
-                            event_time
-                        )
-                    )
+                                blocked_process_report_xml.value(''(/event/@timestamp)[1]'', ''datetime2''),
+                                DATEADD
+                                (
+                                    MINUTE,
+                                    DATEDIFF
+                                    (
+                                        MINUTE,
+                                        SYSDATETIME(),
+                                        GETUTCDATE()
+                                    ),
+                                    event_time
+                                )
+                            )
+                    END
                 ),
                 @fallback_date
             )
@@ -1654,6 +1661,7 @@ BEGIN
 
     SELECT
         event_time,
+        event_time_utc = event_timestamp,
         human_events_xml
     INTO #blocking_xml_sh
     FROM
@@ -1705,6 +1713,7 @@ BEGIN
 
     SELECT
         bx.event_time,
+        bx.event_time_utc,
         currentdbname = pa.currentdbname,
         spid = pa.spid,
         ecid = pa.ecid,
@@ -1822,6 +1831,7 @@ BEGIN
     /*Blocking queries*/
     SELECT
         bx.event_time,
+        bx.event_time_utc,
         currentdbname = pa.currentdbname,
         spid = pa.spid,
         ecid = pa.ecid,
@@ -1939,6 +1949,7 @@ BEGIN
     /*Put it together*/
     SELECT
         kheb.event_time,
+        kheb.event_time_utc,
         kheb.currentdbname,
         kheb.activity,
         kheb.spid,
@@ -2154,7 +2165,7 @@ BEGIN
     the same.
     */
     ORDER BY
-        b.event_time DESC,
+        b.event_time_utc DESC,
         CASE
             WHEN b.activity = 'blocking'
             THEN -1
@@ -3831,7 +3842,7 @@ FROM
                     b.activity,
                     b.contentious_object
                 ORDER BY
-                    b.event_time DESC
+                    b.event_time_utc DESC
             )
     FROM #blocks AS b
 ) AS b
@@ -3888,7 +3899,7 @@ END;
 /* Add the ORDER BY clause */
 SET @dsql += N'
 ORDER BY
-    b.event_time,
+    b.event_time_utc,
     b.sort_order,
     CASE
         WHEN b.activity = ''blocking''
@@ -4289,20 +4300,39 @@ BEGIN
     limits.
     */
     SELECT
-        @actual_start_date = MIN(x.event_time),
-        @actual_end_date = MAX(x.event_time),
+        @actual_start_date = MIN(CASE WHEN x.first_n = 1 THEN x.event_time END),
+        @actual_end_date = MIN(CASE WHEN x.last_n = 1 THEN x.event_time END),
         @actual_event_count = COUNT_BIG(*)
     FROM
     (
-        SELECT DISTINCT
-            b.event_time,
-            b.monitor_loop,
-            b.blocked_desc
-        FROM #blocks AS b
-        WHERE b.activity = 'blocked'
-        AND   b.event_time IS NOT NULL
-        AND  (b.contentious_object = @object_name
-              OR @object_name IS NULL)
+        /*first and last by UTC, shown as local time*/
+        SELECT
+            d.event_time,
+            first_n =
+                ROW_NUMBER() OVER
+                (
+                    ORDER BY
+                        d.event_time_utc
+                ),
+            last_n =
+                ROW_NUMBER() OVER
+                (
+                    ORDER BY
+                        d.event_time_utc DESC
+                )
+        FROM
+        (
+            SELECT DISTINCT
+                b.event_time,
+                b.event_time_utc,
+                b.monitor_loop,
+                b.blocked_desc
+            FROM #blocks AS b
+            WHERE b.activity = 'blocked'
+            AND   b.event_time IS NOT NULL
+            AND  (b.contentious_object = @object_name
+                  OR @object_name IS NULL)
+        ) AS d
     ) AS x;
 
     SELECT
@@ -5671,12 +5701,12 @@ BEGIN
             N'The database ' +
             ISNULL(b.database_name, N'unknown') +
             N' has had ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.event_time)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.event_time_utc)) +
             N' blocked process report(s) for non-lock waits such as memory grants, parallelism, or other non-lock resources. ' +
             N'The blocked process monitor fires for any task that waits longer than the configured blocked process threshold, not only lock waits, ' +
             N'so these frequently show a session blocking itself and do not indicate lock contention.',
         sort_order =
-            ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.event_time) DESC)
+            ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.event_time_utc) DESC)
     FROM #blocks AS b
     WHERE b.resource_owner_type <> N'LOCK'
     AND   (b.database_name = @database_name
