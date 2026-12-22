@@ -165,6 +165,8 @@ import sys
 import tempfile
 import time
 
+from coverage_cases import run_coverage_tests
+
 
 def _sqlcmd_prefix():
     """The sqlcmd binary plus any connection args, overridable via environment
@@ -3568,6 +3570,14 @@ def main():
             sys.exit(1)
 
         results = run_tests(server, password, uptime_days, window_days)
+
+        # Group P: run the printed scripts and check what is still covered.
+        def assert_coverage(group, name, passed, detail):
+            results.append({"group": group, "name": name,
+                            "passed": passed, "detail": detail})
+
+        run_coverage_tests(sys.modules[__name__], server, password,
+                           assert_coverage)
     finally:
         run_sql_script(server, password, DEDUPE_FIX_CLEANUP_SQL)
         run_sql_script(server, password, CASE_CLEANUP_SQL, database="master")
