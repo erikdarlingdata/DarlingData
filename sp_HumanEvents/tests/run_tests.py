@@ -2851,7 +2851,7 @@ def group_logging_fixes(server, password, R, caps):
     c = "fixdd1062"
     q = "keeper_HumanEvents_query_" + c
     blk = "keeper_HumanEvents_blocking"
-    sessions = (q, q + "b", blk)
+    sessions = (q, q + "b", blk, "keeper_HumanEvents_compiles_Parameterization")
     out_args = ("@output_database_name = N'" + db + "', "
                 "@output_schema_name = N'dbo'")
     collect = "EXECUTE dbo.sp_HumanEvents @event_type = N'query', " + out_args
