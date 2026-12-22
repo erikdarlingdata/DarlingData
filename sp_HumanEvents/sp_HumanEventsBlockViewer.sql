@@ -208,6 +208,7 @@ BEGIN
     RAISERROR('
 Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
 EXECUTE sys.sp_configure ''show advanced options'', 1;
+RECONFIGURE;
 EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
 RECONFIGURE;', 0, 1) WITH NOWAIT;
 
@@ -300,6 +301,7 @@ AND (@target_table IS NULL OR @target_column IS NULL)
 BEGIN
     RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
 EXECUTE sys.sp_configure ''show advanced options'', 1;
+RECONFIGURE;
 EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
 RECONFIGURE;',
     11, 0) WITH NOWAIT;
@@ -321,6 +323,7 @@ AND (@target_table IS NULL OR @target_column IS NULL)
 BEGIN
     RAISERROR(N'For best results, set up the blocked process report like this:
 EXECUTE sys.sp_configure ''show advanced options'', 1;
+RECONFIGURE;
 EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
 RECONFIGURE;',
     10, 0) WITH NOWAIT;
@@ -365,8 +368,10 @@ DECLARE
     @session_id integer,
     @target_session_id integer,
     @file_name nvarchar(4000),
+    @file_name_like nvarchar(4000),
     @is_system_health bit = 0,
     @is_system_health_msg nchar(1),
+    @lock_timeout_changed bit = 0,
     @inputbuf_bom nvarchar(1) =
         CONVERT(nvarchar(1), 0x0a00, 0),
     @start_date_original datetime2 = @start_date,
@@ -1156,6 +1161,17 @@ BEGIN
                 SYSDATETIME()
             );
 
+        /*
+        Blocking older than the retention period is not read again: the
+        cleanup below can empty the table, and the run would then start
+        from the default seven days and log the expired reports again.
+        @start_date is UTC here.
+        */
+        IF @start_date < DATEADD(DAY, -@log_retention_days, SYSUTCDATETIME())
+        BEGIN
+            SET @start_date = DATEADD(DAY, -@log_retention_days, SYSUTCDATETIME());
+        END;
+
         /* Clean up each log table */
         SET @dsql = N'
         DELETE FROM ' + @log_table_blocking + '
@@ -1392,8 +1408,8 @@ BEGIN
             @file_name =
                 CASE
                     WHEN f.file_name LIKE N'%.xel'
-                    THEN REPLACE(f.file_name, N'.xel', N'*.xel')
-                    ELSE f.file_name + N'*.xel'
+                    THEN LEFT(f.file_name, LEN(f.file_name) - 4)
+                    ELSE f.file_name
                 END
         FROM
         (
@@ -1436,8 +1452,8 @@ BEGIN
             @file_name =
                 CASE
                     WHEN f.file_name LIKE N'%.xel'
-                    THEN REPLACE(f.file_name, N'.xel', N'*.xel')
-                    ELSE f.file_name + N'*.xel'
+                    THEN LEFT(f.file_name, LEN(f.file_name) - 4)
+                    ELSE f.file_name
                 END
         FROM
         (
@@ -1455,6 +1471,27 @@ BEGIN
         ) AS f
         OPTION(RECOMPILE);
     END;
+
+    /*
+    Extended Events adds _0_<number>.xel to the file name in the target
+    definition. Matching on that keeps a session from reading the files
+    of one whose name merely starts the same. The NOT LIKE on the read
+    below drops a name that itself starts with _0_, which the wildcard
+    would still match.
+    */
+    SELECT
+        @file_name_like =
+            RIGHT
+            (
+                @file_name,
+                CHARINDEX(N'\', REVERSE(REPLACE(@file_name, N'/', N'\')) + N'\') - 1
+            ),
+        @file_name =
+            @file_name + N'_0_*.xel';
+
+    SELECT
+        @file_name_like =
+            REPLACE(REPLACE(REPLACE(@file_name_like, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]');
 
     IF @debug = 1
     BEGIN
@@ -1477,6 +1514,7 @@ BEGIN
              NULL,
              NULL
          ) AS f
+    WHERE f.file_name NOT LIKE N'%' + @file_name_like + N'[_]0[_]%[^0-9]%.xel'
     OPTION(RECOMPILE);
 END;
 
@@ -1906,60 +1944,9 @@ BEGIN
         kheb.spid,
         kheb.ecid,
         query_text =
-            CASE
-                WHEN kheb.query_text
-                     LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
-                THEN
-                    (
-                        SELECT
-                            [processing-instruction(query)] =
-                                OBJECT_SCHEMA_NAME
-                                (
-                                        SUBSTRING
-                                        (
-                                            kheb.query_text,
-                                            CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
-                                            LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
-                                        )
-                                        ,
-                                        SUBSTRING
-                                        (
-                                            kheb.query_text,
-                                            CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
-                                            CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
-                                        )
-                                ) +
-                                N'.' +
-                                OBJECT_NAME
-                                (
-                                     SUBSTRING
-                                     (
-                                         kheb.query_text,
-                                         CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
-                                         LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
-                                     )
-                                     ,
-                                     SUBSTRING
-                                     (
-                                         kheb.query_text,
-                                         CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
-                                         CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
-                                     )
-                                )
-                        FOR XML
-                            PATH(N''),
-                            TYPE
-                    )
-                ELSE
-                    (
-                        SELECT
-                            [processing-instruction(query)] =
-                                kheb.query_text
-                        FOR XML
-                            PATH(N''),
-                            TYPE
-                    )
-            END,
+            CONVERT(xml, NULL),
+        query_text_pre =
+            kheb.query_text,
         wait_time_ms =
             kheb.wait_time,
         kheb.status,
@@ -2035,6 +2022,114 @@ BEGIN
                OR @database_name IS NULL)
     ) AS kheb
     OPTION(RECOMPILE);
+
+    /*
+    OBJECT_NAME waits behind a schema modification lock, so this gets the
+    same one second cap as the name lookup for #blocks further down.
+    */
+    IF @@LOCK_TIMEOUT = -1
+    BEGIN
+        SET LOCK_TIMEOUT 1000;
+        SET @lock_timeout_changed = 1;
+    END;
+
+    BEGIN TRY
+        UPDATE
+            kheb
+        SET
+            kheb.query_text = qt.query_text
+        FROM #blocks_sh AS kheb
+        CROSS APPLY
+        (
+            SELECT
+                query_text =
+                CASE
+                    WHEN kheb.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+                    THEN
+                        (
+                            SELECT
+                                [processing-instruction(query)] =
+                                    ISNULL
+                                    (
+                                        OBJECT_SCHEMA_NAME
+                                        (
+                                                SUBSTRING
+                                                (
+                                                    kheb.query_text_pre,
+                                                    CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                                    LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                                )
+                                                ,
+                                                SUBSTRING
+                                                (
+                                                    kheb.query_text_pre,
+                                                    CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                                    CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                                )
+                                        ) +
+                                        N'.' +
+                                        OBJECT_NAME
+                                        (
+                                             SUBSTRING
+                                             (
+                                                 kheb.query_text_pre,
+                                                 CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                                 LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                             )
+                                             ,
+                                             SUBSTRING
+                                             (
+                                                 kheb.query_text_pre,
+                                                 CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                                 CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                             )
+                                        ),
+                                        kheb.query_text_pre
+                                    )
+                            FOR XML
+                                PATH(N''),
+                                TYPE
+                        )
+                    ELSE
+                        (
+                            SELECT
+                                [processing-instruction(query)] =
+                                    kheb.query_text_pre
+                            FOR XML
+                                PATH(N''),
+                                TYPE
+                        )
+                END
+        ) AS qt
+        OPTION(RECOMPILE);
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() <> 1222
+        BEGIN
+            THROW;
+        END;
+
+        UPDATE
+            kheb
+        SET
+            kheb.query_text =
+                (
+                    SELECT
+                        [processing-instruction(query)] =
+                            kheb.query_text_pre
+                    FOR XML
+                        PATH(N''),
+                        TYPE
+                )
+        FROM #blocks_sh AS kheb
+        OPTION(RECOMPILE);
+    END CATCH;
+
+    IF @lock_timeout_changed = 1
+    BEGIN
+        SET LOCK_TIMEOUT -1;
+        SET @lock_timeout_changed = 0;
+    END;
 
     IF @debug = 1
     BEGIN
@@ -2999,13 +3094,16 @@ WITH
                 blocked_desc
             )
     FROM #blocking AS b
-    WHERE NOT EXISTS
+    /* a report of a session blocking itself neither starts nor breaks a chain */
+    WHERE b.blocking_desc <> b.blocked_desc
+    AND   NOT EXISTS
     (
         SELECT
             1/0
         FROM #blocking AS b2
         WHERE b2.monitor_loop = b.monitor_loop
         AND   b2.blocked_desc = b.blocking_desc
+        AND   b2.blocking_desc <> b2.blocked_desc
     )
 
     UNION ALL
@@ -3038,6 +3136,7 @@ WITH
     the candidate blocked_desc before we follow it prevents the cycle.
     */
     WHERE h.sort_order NOT LIKE '%' + bg.blocked_desc + '%'
+    AND   bg.blocking_desc <> bg.blocked_desc
 )
 UPDATE
     #blocked
@@ -3227,9 +3326,6 @@ caller already set a lock timeout, which then stays in force. A timeout fails
 the whole set based UPDATE, so the fallback labels each row with the raw
 inputbuf text, which has the database and object ids but not the name.
 */
-DECLARE
-    @lock_timeout_changed bit = 0;
-
 IF @@LOCK_TIMEOUT = -1
 BEGIN
     SET LOCK_TIMEOUT 1000;
@@ -3252,38 +3348,42 @@ BEGIN TRY
                     (
                         SELECT
                             [processing-instruction(query)] =
-                                OBJECT_SCHEMA_NAME
+                                ISNULL
                                 (
-                                        SUBSTRING
-                                        (
-                                            kheb.query_text_pre,
-                                            CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
-                                            LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
-                                        )
-                                        ,
-                                        SUBSTRING
-                                        (
-                                            kheb.query_text_pre,
-                                            CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
-                                            CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
-                                        )
-                                ) +
-                                N'.' +
-                                OBJECT_NAME
-                                (
-                                     SUBSTRING
-                                     (
-                                         kheb.query_text_pre,
-                                         CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
-                                         LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
-                                     )
-                                     ,
-                                     SUBSTRING
-                                     (
-                                         kheb.query_text_pre,
-                                         CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
-                                         CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
-                                     )
+                                    OBJECT_SCHEMA_NAME
+                                    (
+                                            SUBSTRING
+                                            (
+                                                kheb.query_text_pre,
+                                                CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                                LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                            )
+                                            ,
+                                            SUBSTRING
+                                            (
+                                                kheb.query_text_pre,
+                                                CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                                CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                            )
+                                    ) +
+                                    N'.' +
+                                    OBJECT_NAME
+                                    (
+                                         SUBSTRING
+                                         (
+                                             kheb.query_text_pre,
+                                             CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12,
+                                             LEN(kheb.query_text_pre) - (CHARINDEX(N'Object Id = ', kheb.query_text_pre) + 12)
+                                         )
+                                         ,
+                                         SUBSTRING
+                                         (
+                                             kheb.query_text_pre,
+                                             CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14,
+                                             CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)
+                                         )
+                                    ),
+                                    kheb.query_text_pre
                                 )
                         FOR XML
                             PATH(N''),
@@ -3754,7 +3854,9 @@ FROM
                 PARTITION BY
                     b.transaction_id,
                     b.spid,
-                    b.ecid
+                    b.ecid,
+                    b.activity,
+                    b.contentious_object
                 ORDER BY
                     b.event_time DESC
             )
@@ -4975,6 +5077,10 @@ BEGIN
     than being misattributed to an intermediate blocker that was just
     stuck behind someone.
     */
+    /*
+    No COLLATE here, on purpose: these are compared with blocking_desc and
+    blocked_desc, computed columns that have tempdb's collation.
+    */
     CREATE TABLE
         #session_leads
     (
@@ -5006,13 +5112,15 @@ BEGIN
             lead_path =
                 CONVERT(varchar(400), b.blocking_desc)
         FROM #blocking AS b
-        WHERE NOT EXISTS
+        WHERE b.blocking_desc <> b.blocked_desc
+        AND   NOT EXISTS
         (
             SELECT
                 1/0
             FROM #blocking AS b2
             WHERE b2.monitor_loop = b.monitor_loop
             AND   b2.blocked_desc = b.blocking_desc
+            AND   b2.blocking_desc <> b2.blocked_desc
         )
 
         UNION ALL
@@ -5036,6 +5144,7 @@ BEGIN
           ON  next_hop.monitor_loop = w.monitor_loop
           AND next_hop.blocking_desc = w.session_desc
         WHERE w.lead_path NOT LIKE '%' + next_hop.blocked_desc + '%'
+        AND   next_hop.blocking_desc <> next_hop.blocked_desc
     )
     INSERT
         #session_leads WITH (TABLOCK)
@@ -5070,7 +5179,8 @@ BEGIN
         b.blocking_desc,
         b.blocking_desc
     FROM #blocking AS b
-    WHERE NOT EXISTS
+    WHERE b.blocking_desc <> b.blocked_desc
+    AND   NOT EXISTS
     (
         SELECT
             1/0
@@ -5091,8 +5201,8 @@ BEGIN
     CREATE TABLE
         #lead_object_names
     (
-        query_text_pre nvarchar(max) NOT NULL,
-        lead_object_name nvarchar(1000) NULL
+        query_text_pre nvarchar(max) COLLATE DATABASE_DEFAULT NOT NULL,
+        lead_object_name nvarchar(1000) COLLATE DATABASE_DEFAULT NULL
     );
 
     INSERT
@@ -5216,13 +5326,15 @@ BEGIN
         /*
         Genuine lock contention only, the same filter as checks 1 and 2:
         a non-lock report (memory grant, exchange) is not lock wait time
-        and is counted in check_id 10 instead.
+        and is counted in check_id 10 instead. A session's wait on itself
+        is not the wait of a victim.
         */
         WHERE
         (
             b.resource_owner_type = N'LOCK'
          OR b.resource_owner_type IS NULL
         )
+        AND   b.blocking_desc <> b.blocked_desc
         AND
         (
             b.database_name = @database_name
