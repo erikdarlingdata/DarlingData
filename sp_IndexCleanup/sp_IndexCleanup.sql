@@ -7375,9 +7375,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     sm.object_id,
                     hint_text =
                         UPPER(sm.definition COLLATE Latin1_General_100_CI_AS)
+                        COLLATE Latin1_General_BIN2
                 FROM ' + QUOTENAME(@current_database_name) + N'.sys.sql_modules AS sm
-                WHERE sm.definition COLLATE Latin1_General_100_CI_AS LIKE N''%INDEX%''
-                OR    sm.definition COLLATE Latin1_General_100_CI_AS LIKE N''%FORCESEEK%''
             ) AS m
             LEFT JOIN ' + QUOTENAME(@current_database_name) + N'.sys.objects AS o
               ON o.object_id = m.object_id
@@ -7389,11 +7388,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (
                 SELECT
                     compact =
-                        REPLACE(REPLACE(REPLACE(REPLACE(m.hint_text COLLATE Latin1_General_BIN2,
+                        REPLACE(REPLACE(REPLACE(REPLACE(m.hint_text,
                         N'' '', N''''), NCHAR(9), N''''), NCHAR(10), N''''), NCHAR(13), N'''')
             ) AS c
-            WHERE c.compact LIKE N''%INDEX[(=]%''
-            OR    c.compact LIKE N''%FORCESEEK(%''
+            WHERE (m.hint_text LIKE N''%INDEX%'' OR m.hint_text LIKE N''%FORCESEEK%'')
+            AND   (c.compact LIKE N''%INDEX[(=]%'' OR c.compact LIKE N''%FORCESEEK(%'')
             OPTION(RECOMPILE);';
 
             INSERT INTO
