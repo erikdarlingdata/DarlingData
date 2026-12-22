@@ -8,9 +8,9 @@ This procedure identifies and removes duplicate and noisy queries from Query Sto
 
 By default, it targets system queries (`FROM sys.%`), maintenance operations (index rebuilds, statistics updates, DBCC commands, etc.), and removes all copies of duplicated query and plan hashes. You can customize what to target, how to deduplicate, and whether to just report or actually remove.
 
-Queries with forced plans are always protected from removal. On SQL Server 2022 or later, the same protection applies to a query with a forced Query Store hint. Both are checked when the removal list is built and again just before each query is removed, so a plan forced or a hint set during a long removal still protects its query.
+Queries with forced plans, including a plan forced for a secondary replica group, are always protected from removal. On SQL Server 2022 or later, the same protection applies to a query with a Query Store hint, and when a parameter sensitive parent or any of its variants is protected, the whole family is. A protected query never counts as a copy, so a query whose only twin is protected is not a duplicate. During a long removal, SQL Server refuses a query whose plan was forced or whose hint was set after the list was built, and the procedure counts it as skipped. It also checks each variant for a hint on its parent and a forced dispatcher plan.
 
-On SQL Server 2022 or later, a parameter sensitive plan (PSP) parent query cannot be removed while any of its variant queries remain. The procedure removes parents after their variants, and leaves out a parent that has a variant not on the removal list, instead of failing on it.
+On SQL Server 2022 or later, a parameter sensitive plan (PSP) parent query cannot be removed while any of its variant queries remain. The procedure removes parents after their variants, and leaves out a parent that has a variant not on the removal list, instead of failing on it. A parent whose variants are all on the list is added to it, when it matches the text filter and passes the age limit.
 
 ## Parameters
 
@@ -20,7 +20,7 @@ On SQL Server 2022 or later, a parameter sensitive plan (PSP) parent query canno
 | @cleanup_targets | varchar(100) | what to target for cleanup | all or none alone, or a comma-separated list of system, maintenance (or maint), custom | all |
 | @custom_query_filter | nvarchar(1024) | custom LIKE pattern for query text filtering; also applied when @cleanup_targets = all | a valid LIKE pattern | NULL |
 | @dedupe_by | varchar(50) | deduplication strategy | all, query_hash, plan_hash, none | all |
-| @min_age_days | integer | only remove queries whose last execution is older than this many days. The query and its plans are all checked. One that never finished a run has no last execution, so its compile time counts instead | a positive integer | NULL; no age filter |
+| @min_age_days | integer | only remove queries whose last execution is older than this many days. The query and its plans are all checked. One that never finished a run has no last execution, so its compile time counts instead. A value above 36500 counts as 36500. One variant that is too new keeps its whole family. A query that runs again during a removal is skipped | a positive integer | NULL; no age filter |
 | @report_only | bit | report what would be removed without removing (see Report Mode). NULL is treated as 1. Removing queries (`@report_only = 0`) needs `ALTER` permission on the database; without it the procedure stops with one error. See Query Store States | 0 or 1 | 0 |
 | @sort_direction | varchar(10) | removal order by query_id; see Splitting a Long Removal | ASC, DESC | ASC |
 | @compact_tables | bit | afterwards, compact Query Store's internal tables; see Compacting Query Store's Tables. NULL is treated as 0. Compacting also needs `sysadmin`, or `db_owner` or `db_ddladmin` in the database | 0 or 1 | 0 |
@@ -36,8 +36,8 @@ The `@cleanup_targets` parameter controls which queries are identified by text p
 | Value | What It Matches |
 |---|---|
 | `system` | Queries containing `FROM sys.%` |
-| `maintenance` (or `maint`) | Index operations (`ALTER INDEX`, `CREATE INDEX`, `ALTER TABLE`), statistics operations (`UPDATE STATISTICS`, `CREATE STATISTICS`, `SELECT StatMan`), DBCC commands, and parameterized maintenance queries (`@_msparam`) |
-| `custom` | Uses your `@custom_query_filter` LIKE pattern |
+| `maintenance` (or `maint`) | Index operations (`ALTER INDEX`, `CREATE INDEX`, `ALTER TABLE`), statistics operations (`UPDATE STATISTICS`, `CREATE STATISTICS`, `SELECT StatMan`), DBCC commands, and parameterized maintenance queries (`@_msparam`). Apart from `SELECT StatMan`, these look at the first 200 characters of the text, and extra spaces, tabs or line breaks between the words still match |
+| `custom` | Uses your `@custom_query_filter` as a `LIKE` on the query text |
 | `all` | system + maintenance combined; also applies `@custom_query_filter` if provided |
 | `none` | No text filtering; deduplication is purely hash-based across all queries |
 
@@ -64,7 +64,7 @@ With a text filter, deduplication only looks at queries that match the filter, a
 
 `sp_query_store_remove_query` removes one query at a time, and removals serialize on a lock, so a big cleanup can run for hours. Two sessions working one list from opposite ends finish sooner: in testing on a Query Store with about 800,000 queries, two sessions removed about 1.4 times as many queries a second as one. More than two sessions added nothing.
 
-Run the same command in two sessions at the same time, one with `@sort_direction = 'ASC'` and one with `@sort_direction = 'DESC'`. Before each removal, the procedure checks that the query still exists, and it skips any query the other session already removed. Two sessions in the same order gain nothing, because they keep trying to remove the same queries.
+Run the same command in two sessions at the same time, one with `@sort_direction = 'ASC'` and one with `@sort_direction = 'DESC'`. Before each removal, the procedure checks that the query on its list still exists, and it skips any query the other session already removed. Two sessions in the same order gain nothing, because they keep trying to remove the same queries.
 
 ## Query Store States
 
