@@ -1357,6 +1357,169 @@ def run_dedupe_tests(server, password):
     return results
 
 
+# Group 24 runs a copy of the procedure that sees an old server and database.
+# Tables named new_* keep their real age and mid_* are 10 days old. Indexes on
+# oldstats_* tables have old statistics.
+AGED_DB = "ic_aged_tests_%d" % os.getpid()
+
+
+def aged_copy(name, old_numbers=False):
+    """The procedure from the source file under another name, with its ages moved
+    back. old_numbers also moves the oldest recorded use back."""
+    with open(os.path.join(HERE, "..", "sp_IndexCleanup.sql"), encoding="utf-8-sig") as f:
+        text = f.read()
+
+    def replace(old, new, expected):
+        nonlocal text
+        found = text.count(old)
+        if found != expected:
+            raise RuntimeError("Group 24: found %r %d times, expected %d" % (old, found, expected))
+        text = text.replace(old, new)
+
+    alter = "ALTER PROCEDURE\n    dbo.sp_IndexCleanup\n"
+    replace(alter, "CREATE OR ALTER PROCEDURE\n    dbo.%s\n" % name, 1)
+    text = text[text.index("CREATE OR ALTER PROCEDURE\n    dbo.%s\n" % name):]
+    replace("osi.sqlserver_start_time", "DATEADD(DAY, -30, SYSDATETIME())", 2)
+    replace("create_date = sd.create_date,", "create_date = DATEADD(DAY, -30, sd.create_date),", 1)
+    replace("DATEDIFF(SECOND, o.create_date, SYSDATETIME())",
+            "DATEDIFF(SECOND, DATEADD(DAY, CASE WHEN o.name LIKE N''new[_]%'' THEN 0 "
+            "WHEN o.name LIKE N''mid[_]%'' THEN -10 ELSE -30 END, o.create_date), SYSDATETIME())", 1)
+    replace("STATS_DATE(i.object_id, i.index_id)",
+            "DATEADD(DAY, CASE WHEN o.name LIKE N''oldstats[_]%'' THEN -30 ELSE 0 END, "
+            "STATS_DATE(i.object_id, i.index_id))", 1)
+    if old_numbers:
+        replace("MIN(v.last_use)", "DATEADD(DAY, -30, MIN(v.last_use))", 1)
+    return "SET ANSI_NULLS ON;\nSET QUOTED_IDENTIFIER ON;\nGO\n" + text
+
+
+def aged_table(name, *indexes):
+    sql = ["CREATE TABLE dbo.%s (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, "
+           "b integer NOT NULL, c integer NOT NULL);" % name,
+           "INSERT INTO dbo.%s (a, b, c) SELECT TOP (1000) ac.column_id, 1, 1 "
+           "FROM sys.all_columns AS ac;" % name]
+    sql += ["CREATE INDEX %s ON dbo.%s %s;" % (i, name, d) for i, d in indexes]
+    return "\n".join(sql)
+
+
+def aged_read(table, index):
+    return "SELECT n = COUNT_BIG(*) FROM dbo.%s WITH (INDEX(%s)) WHERE a = 1;" % (table, index)
+
+
+def aged_write(table):
+    return "INSERT INTO dbo.%s (a, b, c) VALUES (1, 1, 1);" % table
+
+
+def run_aged_tests(server, password):
+    results = []
+
+    def assert_test(name, condition, detail=""):
+        results.append({"group": "24-Usage-Age", "name": name,
+                        "passed": bool(condition), "detail": detail})
+
+    def sql(text):
+        out = run_text(server, password, "SET QUOTED_IDENTIFIER ON;\nGO\n" + text, AGED_DB)
+        errors = find_sql_errors(out)
+        if errors:
+            raise RuntimeError("Group 24: " + "; ".join(errors[:3]))
+        return out
+
+    def run(proc="ic_aged_proc"):
+        out = sql("EXECUTE dbo.%s @database_name = N'%s';" % (proc, AGED_DB))
+        return parse_output(out), out
+
+    def of(rows, table, kind, index=None):
+        return [r for r in rows if r.get("table_name") == table and r.get("script_type") == kind
+                and (index is None or r.get("index_name") == index)]
+
+    def unused(rows, table):
+        return [r.get("consolidation_rule", "") for r in of(rows, table, "DISABLE SCRIPT")
+                if r.get("consolidation_rule", "").startswith("Unused Index")]
+
+    def database_note(out):
+        return any("may have been emptied" in line and AGED_DB in line for line in out.split("\n"))
+
+    drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER "
+            "WITH ROLLBACK IMMEDIATE; DROP DATABASE {0}; END;").format(AGED_DB)
+    try:
+        run_text(server, password, drop + "\nCREATE DATABASE %s;" % AGED_DB, "master")
+        sql(aged_copy("ic_aged_proc"))
+        sql(aged_copy("ic_aged_oldnumbers", old_numbers=True))
+        sql("\nGO\n".join([
+            aged_table("new_t", ("new_i", "(a)")),
+            aged_table("new_dupe", ("d1", "(a) INCLUDE (b)"), ("d2", "(a) INCLUDE (c)")),
+            aged_table("mid_t", ("mid_i", "(a)")),
+            aged_table("late_t", ("late_i", "(a)")),
+            aged_table("oldstats_t", ("old_i", "(a)")),
+            aged_table("stats_t", ("stats_i", "(a)")),
+            aged_table("merge_t", ("m1", "(a) INCLUDE (b)"), ("m2", "(a) INCLUDE (c)")),
+        ]))
+        sql("\n".join([aged_write("mid_t"), aged_write("stats_t"),
+                       "UPDATE STATISTICS dbo.stats_t stats_i;",
+                       aged_read("merge_t", "m1"), aged_read("merge_t", "m2")]))
+
+        rows, out = run()
+        assert_test("24a: an index on a new table is not called unused",
+                    not unused(rows, "new_t"), str(unused(rows, "new_t")))
+        assert_test("24b: duplicate indexes on a new table are still merged",
+                    of(rows, "new_dupe", "MERGE SCRIPT") and of(rows, "new_dupe", "DISABLE SCRIPT"))
+        assert_test("24c: a table of 10 days carries the table age warning",
+                    any("Table < 14 days" in r for r in unused(rows, "mid_t")), str(unused(rows, "mid_t")))
+        assert_test("24d: an index built lately with no usage row is not called unused",
+                    not unused(rows, "late_t"), str(unused(rows, "late_t")))
+        assert_test("24e: a recent oldest use puts a warning on the DATABASE row", database_note(out))
+
+        merge = of(rows, "merge_t", "MERGE SCRIPT")
+        disable = of(rows, "merge_t", "DISABLE SCRIPT")
+        assert_test("24f: the MERGE script row says that it empties the usage numbers",
+                    merge and "empties the usage numbers" in merge[0].get("additional_info", ""))
+        assert_test("24g: the first run merges and disables",
+                    len(merge) == 1 and len(disable) == 1,
+                    "%d merge, %d disable" % (len(merge), len(disable)))
+
+        rows_old, out_old = run("ic_aged_oldnumbers")
+        assert_test("24h: an old unused index gets its DISABLE with no warning",
+                    unused(rows_old, "oldstats_t") == ["Unused Index"], str(unused(rows_old, "oldstats_t")))
+        assert_test("24i: new statistics alone do not skip an old unused index",
+                    unused(rows_old, "stats_t") == ["Unused Index"], str(unused(rows_old, "stats_t")))
+        assert_test("24j: old usage numbers put no warning on the DATABASE row",
+                    not database_note(out_old))
+
+        if len(merge) == 1 and len(disable) == 1:
+            sql(merge[0]["script"] + "\n" + disable[0]["script"])
+            merged = merge[0]["index_name"]
+            rows, out = run()
+            found = [r for r in of(rows, "merge_t", "DISABLE SCRIPT", merged)]
+            assert_test("24k: the merged index is not called unused on the second run",
+                        not found, "%d disable" % len(found))
+            sql(aged_write("merge_t"))
+            rows, out = run()
+            found = [r for r in of(rows, "merge_t", "DISABLE SCRIPT", merged)]
+            assert_test("24l: nor after writes give it a usage row", not found, "%d disable" % len(found))
+
+        # Each of these empties the usage numbers of a database whose window stays long
+        for test, change, after, expected in (
+                ("24m: READ_COMMITTED_SNAPSHOT on",
+                 "ALTER DATABASE {0} SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;",
+                 "", "No use of a user table"),
+                ("24n: READ_ONLY then READ_WRITE",
+                 "ALTER DATABASE {0} SET READ_ONLY WITH ROLLBACK IMMEDIATE;\n"
+                 "ALTER DATABASE {0} SET READ_WRITE WITH ROLLBACK IMMEDIATE;",
+                 aged_write("stats_t"), "Oldest use recorded is")):
+            sql(aged_read("oldstats_t", "old_i"))
+            run_text(server, password, change.format(AGED_DB), "master")
+            if after:
+                sql(after)
+            rows, out = run()
+            assert_test(test + " warns on the Unused Index row",
+                        any("may have been emptied" in r for r in unused(rows, "oldstats_t")),
+                        str(unused(rows, "oldstats_t")))
+            assert_test(test + " warns on the DATABASE row",
+                        database_note(out) and expected in out)
+    finally:
+        run_text(server, password, drop, "master")
+    return results
+
+
 def main():
     server = "SQL2022"
     password = "L!nt0044"
@@ -1447,6 +1610,7 @@ def main():
 
     results += run_script_tests(server, password)
     results += run_dedupe_tests(server, password)
+    results += run_aged_tests(server, password)
 
     # Report
     passed = sum(1 for r in results if r["passed"])
