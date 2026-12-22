@@ -666,6 +666,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (database_id, schema_id, object_id, index_id)
     );
 
+    /* Rows per table, heaps and clustered columnstore included, for the row counts */
+    CREATE TABLE
+        #table_rows
+    (
+        object_id integer NOT NULL,
+        table_rows bigint NOT NULL
+    );
+
     CREATE TABLE
         #partition_stats
     (
@@ -1556,7 +1564,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N'The following databases appear in both @include_databases and @exclude_databases, which creates ambiguity: ' +
                 @conflict_list + N'. Please remove these databases from one of the lists.';
 
-            RAISERROR(@error_msg, 16, 1);
+            RAISERROR(N'%s', 16, 1, @error_msg);
             RETURN;
         END;
     END;
@@ -1727,7 +1735,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                              N'. Run, against that database: CREATE USER [<login>] FOR LOGIN [<login>]; GRANT VIEW DATABASE STATE; GRANT VIEW DEFINITION;'
                     END;
 
-                RAISERROR(@error_msg, 16, 1);
+                RAISERROR(N'%s', 16, 1, @error_msg);
                 RETURN;
             END;
 
@@ -1894,7 +1902,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     @error_msg +
                     N'. Run, against each: CREATE USER [<login>] FOR LOGIN [<login>]; GRANT VIEW DATABASE STATE; GRANT VIEW DEFINITION;';
 
-                RAISERROR(@error_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @error_msg) WITH NOWAIT;
 
                 /* Reset for subsequent uses below. */
                 SET @error_msg = N'';
@@ -1938,7 +1946,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     @error_msg +
                     N'.';
 
-                RAISERROR(@error_msg, 10, 1) WITH NOWAIT;
+                RAISERROR(N'%s', 10, 1, @error_msg) WITH NOWAIT;
 
                 /* Reset for subsequent uses below. */
                 SET @error_msg = N'';
@@ -2405,6 +2413,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             #operational_stats;
         TRUNCATE TABLE
             #partition_stats;
+        TRUNCATE TABLE
+            #table_rows;
         TRUNCATE TABLE
             #partition_rollup;
         TRUNCATE TABLE
@@ -3906,6 +3916,50 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END;
 
     /*
+    Count each table's rows from its heap or clustered index. #partition_stats
+    only holds rowstore indexes, so it has no count for a heap or for a table
+    with a clustered columnstore index.
+    */
+    SELECT
+        @sql = N'
+    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+    SELECT
+        ps.object_id,
+        table_rows =
+            SUM(ps.row_count)
+    FROM ' + QUOTENAME(@current_database_name) + N'.sys.dm_db_partition_stats AS ps
+    WHERE ps.index_id IN (0, 1)
+    AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #filtered_objects AS fo
+        WHERE fo.database_id = @database_id
+        AND   fo.object_id = ps.object_id
+    )
+    GROUP BY
+        ps.object_id
+    OPTION(RECOMPILE);
+    ';
+
+    IF @debug = 1
+    BEGIN
+        PRINT SUBSTRING(@sql, 1, 4000);
+    END;
+
+    INSERT INTO
+        #table_rows WITH(TABLOCK)
+    (
+        object_id,
+        table_rows
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@database_id integer',
+        @current_database_id;
+
+    /*
     Build the WITH (...) options of each index as it was, for the
     original_index_definition column: its own fill factor and pad_index
     setting, and its data compression. An index whose partitions differ in
@@ -4672,32 +4726,69 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia1.consolidation_rule = N'Exact Duplicate',
         ia1.target_index_name =
             CASE
-                WHEN ia1.index_priority > ia2.index_priority
+                WHEN ia1.index_name = winner.index_name
                 THEN NULL  /* This index is the keeper */
-                WHEN ia1.index_priority = ia2.index_priority
-                AND  ia1.index_name < ia2.index_name
-                THEN NULL  /* When tied, use alphabetical ordering for consistency */
-                ELSE ia2.index_name  /* Other index is the keeper */
+                ELSE winner.index_name  /* The keeper replaces this index */
             END,
         ia1.action =
             CASE
-                WHEN ia1.index_priority > ia2.index_priority
+                WHEN ia1.index_name = winner.index_name
                 THEN N'KEEP'  /* This index is the keeper */
-                WHEN ia1.index_priority = ia2.index_priority
-                AND  ia1.index_name < ia2.index_name
-                THEN N'KEEP'  /* When tied, use alphabetical ordering for consistency */
                 ELSE N'DISABLE'  /* Other index gets disabled */
             END
     FROM #index_analysis AS ia1
-    JOIN #index_analysis AS ia2
-      ON  ia1.scope_hash = ia2.scope_hash  /* Same database and object */
-      AND ia1.index_name <> ia2.index_name
-      AND ia1.exact_match_hash = ia2.exact_match_hash  /* Exact match: keys + includes + filter */
-    WHERE ia1.consolidation_rule IS NULL  /* Not already processed */
-    AND   ia2.consolidation_rule IS NULL  /* Not already processed */
-    /* Both sides must have cleared @min_reads / @min_writes on their own */
+    CROSS APPLY
+    (
+        /*
+        The one index of the group that stays: the highest priority, then the
+        first name. Every other member points at it, however many there are.
+        Comparing with one partner at a time let a third duplicate survive, or
+        name an index that was also being disabled.
+        */
+        SELECT TOP (1)
+            ia2.index_name,
+            group_size =
+                COUNT_BIG(*) OVER ()
+        FROM #index_analysis AS ia2
+        WHERE ia2.scope_hash = ia1.scope_hash  /* Same database and object */
+        AND   ia2.exact_match_hash = ia1.exact_match_hash  /* Exact match: keys + includes + filter */
+        AND   ia2.consolidation_rule IS NULL  /* Not already processed */
+        AND   ia2.meets_usage_floor = 1
+        AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id2_uc
+            WHERE id2_uc.index_hash = ia2.index_hash
+            AND   id2_uc.is_unique_constraint = 1
+        )
+        AND EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id2
+            WHERE id2.index_hash = ia2.index_hash
+            AND   id2.is_eligible_for_dedupe = 1
+        )
+        AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id1
+            JOIN #index_details AS id2
+              ON id2.column_position_hash = id1.column_position_hash  /* Same table + column + position */
+            WHERE id1.index_hash = ia1.index_hash  /* Specific index from ia1 */
+            AND   id2.index_hash = ia2.index_hash  /* Specific index from ia2 */
+            AND   id1.is_descending_key <> id2.is_descending_key  /* Different sort direction */
+        )
+        ORDER BY
+            ia2.index_priority DESC,
+            ia2.index_name
+    ) AS winner
+    WHERE winner.group_size > 1
+    AND   ia1.consolidation_rule IS NULL  /* Not already processed */
+    /* Must have cleared @min_reads / @min_writes on its own */
     AND   ia1.meets_usage_floor = 1
-    AND   ia2.meets_usage_floor = 1
     /* Exclude unique constraints - we'll handle those separately in Rule 7 */
     AND NOT EXISTS
     (
@@ -4707,14 +4798,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WHERE id1_uc.index_hash = ia1.index_hash
         AND   id1_uc.is_unique_constraint = 1
     )
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id2_uc
-        WHERE id2_uc.index_hash = ia2.index_hash
-        AND   id2_uc.is_unique_constraint = 1
-    )
     AND EXISTS
     (
         SELECT
@@ -4722,26 +4805,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM #index_details AS id1
         WHERE id1.index_hash = ia1.index_hash
         AND   id1.is_eligible_for_dedupe = 1
-    )
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id2
-        WHERE id2.index_hash = ia2.index_hash
-        AND   id2.is_eligible_for_dedupe = 1
-    )
-    AND NOT EXISTS
-    (
-         SELECT
-             1/0
-         FROM #index_details AS id1
-         JOIN #index_details AS id2
-           ON id2.column_position_hash = id1.column_position_hash  /* Same table + column + position */
-         WHERE id1.index_hash = ia1.index_hash  /* Specific index from ia1 */
-           AND id2.index_hash = ia2.index_hash  /* Specific index from ia2 */
-           AND id1.is_descending_key <> id2.is_descending_key
-           /* Different sort direction */
     )
     AND   ia1.database_id = @current_database_id
     OPTION(RECOMPILE);
@@ -5324,42 +5387,56 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND   id2.index_hash <> ia1.index_hash
         AND NOT EXISTS
         (
-            /* Verify key columns match between index and unique constraint.
+            /* Verify key columns match between index and unique constraint,
+               in order and sort direction, as Rule 7.5 does: a unique index on
+               the same columns in another order replaces nothing.
                Both directions of EXCEPT must be empty so the two key-column
-               sets are identical — otherwise an index with extra key columns
+               lists are identical — otherwise an index with extra key columns
                (e.g. NC (A,B,C) vs UC (A,B)) would be treated as equivalent
                and the wider index would get promoted as a MAKE UNIQUE
                replacement that cannot actually back the same FK references.
             */
             SELECT
-                id2_inner.column_name COLLATE Latin1_General_BIN2
+                id2_inner.column_name COLLATE Latin1_General_BIN2,
+                id2_inner.key_ordinal,
+                id2_inner.is_descending_key
             FROM #index_details AS id2_inner
             WHERE id2_inner.index_hash = id2.index_hash
             AND   id2_inner.is_included_column = 0
+            AND   id2_inner.key_ordinal > 0
 
             EXCEPT
 
             SELECT
-                id1_inner.column_name COLLATE Latin1_General_BIN2
+                id1_inner.column_name COLLATE Latin1_General_BIN2,
+                id1_inner.key_ordinal,
+                id1_inner.is_descending_key
             FROM #index_details AS id1_inner
             WHERE id1_inner.index_hash = ia1.index_hash
             AND   id1_inner.is_included_column = 0
+            AND   id1_inner.key_ordinal > 0
         )
         AND NOT EXISTS
         (
             SELECT
-                id1_inner.column_name COLLATE Latin1_General_BIN2
+                id1_inner.column_name COLLATE Latin1_General_BIN2,
+                id1_inner.key_ordinal,
+                id1_inner.is_descending_key
             FROM #index_details AS id1_inner
             WHERE id1_inner.index_hash = ia1.index_hash
             AND   id1_inner.is_included_column = 0
+            AND   id1_inner.key_ordinal > 0
 
             EXCEPT
 
             SELECT
-                id2_inner.column_name COLLATE Latin1_General_BIN2
+                id2_inner.column_name COLLATE Latin1_General_BIN2,
+                id2_inner.key_ordinal,
+                id2_inner.is_descending_key
             FROM #index_details AS id2_inner
             WHERE id2_inner.index_hash = id2.index_hash
             AND   id2_inner.is_included_column = 0
+            AND   id2_inner.key_ordinal > 0
         )
     )
     AND   ia1.database_id = @current_database_id
@@ -5381,32 +5458,65 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     SET
         ia_uc.consolidation_rule = N'Unique Constraint Replacement',
         ia_uc.action = N'DISABLE', /* Mark unique constraint for disabling */
-        ia_uc.target_index_name = ia_nc.index_name /* Point to the nonclustered index that will replace it */
+        ia_uc.target_index_name = replacement.index_name /* Point to the nonclustered index that will replace it */
     FROM #index_analysis AS ia_uc /* Unique constraint */
     JOIN #index_details AS id_uc /* Join to get unique constraint details */
       ON  id_uc.index_hash = ia_uc.index_hash
       AND id_uc.is_unique_constraint = 1 /* This is a unique constraint */
-    JOIN #index_analysis AS ia_nc /* Join to find nonclustered index */
-      ON  ia_nc.scope_hash = ia_uc.scope_hash  /* Same database and object */
-      AND ia_nc.index_name <> ia_uc.index_name /* Different index */
-      AND ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia_nc.key_columns  /* Verify key columns EXACT match */
-      /* A filtered index only enforces uniqueness inside its predicate;
-         it can never replace a full-table unique constraint. */
-      AND ia_nc.filter_definition IS NULL
-      /* Same Msg 1908 guard as Rule 7: a partitioned index whose
-         partition column is not in its key cannot be made unique. */
-      AND NOT EXISTS
-      (
-          SELECT
-              1/0
-          FROM #partition_stats AS ps_uq
-          WHERE ps_uq.index_hash = ia_nc.index_hash
-          AND   ps_uq.partition_columns IS NOT NULL
-          AND   CHARINDEX(ps_uq.partition_columns, ia_nc.key_columns) = 0
-      )
+    CROSS APPLY
+    (
+        /*
+        One replacement, picked in a fixed order: the index that already takes
+        a subset's includes (Key Superset), then unique, then priority, then
+        name. A plain join took whichever row it read first, which could follow
+        the order the indexes were created in.
+        */
+        SELECT TOP (1)
+            ia_nc.index_name
+        FROM #index_analysis AS ia_nc /* Find nonclustered index */
+        WHERE ia_nc.scope_hash = ia_uc.scope_hash  /* Same database and object */
+        AND   ia_nc.index_name <> ia_uc.index_name /* Different index */
+        AND   ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia_nc.key_columns  /* Verify key columns EXACT match */
+        /* A filtered index only enforces uniqueness inside its predicate;
+           it can never replace a full-table unique constraint. */
+        AND   ia_nc.filter_definition IS NULL
+        /* Same Msg 1908 guard as Rule 7: a partitioned index whose
+           partition column is not in its key cannot be made unique. */
+        AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #partition_stats AS ps_uq
+            WHERE ps_uq.index_hash = ia_nc.index_hash
+            AND   ps_uq.partition_columns IS NOT NULL
+            AND   CHARINDEX(ps_uq.partition_columns, ia_nc.key_columns) = 0
+        )
+        AND   ia_nc.meets_usage_floor = 1
+        /* ia_nc must be a true nonclustered index, not another unique constraint.
+           Without this, two UCs with identical keys both match each other and
+           both get action = DISABLE pointing at the other, with neither getting
+           MAKE UNIQUE in the next step — so every UC in the group ends up
+           dropped. UC-vs-UC duplicates are handled in Rule 7.5b below. */
+        AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id_nc
+            WHERE id_nc.index_hash = ia_nc.index_hash
+            AND   id_nc.is_unique_constraint = 1
+        )
+        ORDER BY
+            CASE
+                WHEN ia_nc.consolidation_rule = N'Key Superset'
+                THEN 0
+                ELSE 1
+            END,
+            ia_nc.is_unique DESC,
+            ia_nc.index_priority DESC,
+            ia_nc.index_name
+    ) AS replacement
     /* Both sides must have cleared @min_reads / @min_writes on their own */
     WHERE ia_uc.meets_usage_floor = 1
-    AND   ia_nc.meets_usage_floor = 1
     AND NOT EXISTS
     (
         /* Don't propose replacing a unique constraint that backs an inbound
@@ -5421,19 +5531,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WHERE id_fk.index_hash = ia_uc.index_hash
         AND   id_fk.is_foreign_key_reference = 1
         AND   id_fk.is_included_column = 0
-    )
-    /* ia_nc must be a true nonclustered index, not another unique constraint.
-       Without this, two UCs with identical keys both match each other and
-       both get action = DISABLE pointing at the other, with neither getting
-       MAKE UNIQUE in the next step — so every UC in the group ends up
-       dropped. UC-vs-UC duplicates are handled in Rule 7.5b below. */
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_nc
-        WHERE id_nc.index_hash = ia_nc.index_hash
-        AND   id_nc.is_unique_constraint = 1
     )
     AND   ia_uc.database_id = @current_database_id
     OPTION(RECOMPILE);
@@ -5482,7 +5579,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     )
     /* Two conditions for matching:
        1. Index key columns exactly match a unique constraint's key columns
-       2. A unique constraint is already marked for DISABLE and has this index as target */
+       2. A unique constraint is already marked for DISABLE and has this index as target
+       An index that replaces no constraint keeps what an earlier rule gave it,
+       such as the MERGE INCLUDES that takes a subset's includes. */
     AND EXISTS
     (
         /* Find unique constraint with matching keys that should be disabled */
@@ -5499,12 +5598,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND   ia_uc.meets_usage_floor = 1
         /* Check that both indexes have EXACTLY the same key columns */
         AND   ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia_nc.key_columns
+        /* And that the constraint is being replaced, by this index */
+        AND   ia_uc.action = N'DISABLE'
+        AND   ia_uc.target_index_name = ia_nc.index_name
     )
     AND   ia_nc.database_id = @current_database_id
     OPTION(RECOMPILE);
 
     /* CRITICAL: Ensure that only the unique constraints that exactly match get this treatment */
-    /* And remove any incorrect MAKE UNIQUE actions */
+    /* And remove the marks Rule 7 left on indexes that replace no constraint */
     UPDATE
         ia
     SET
@@ -5512,7 +5614,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         consolidation_rule = NULL,
         target_index_name = NULL
     FROM #index_analysis AS ia
-    WHERE ia.action = N'MAKE UNIQUE'
+    WHERE ia.consolidation_rule = N'Unique Constraint Replacement'
+    AND   ia.action IN (N'MAKE UNIQUE', N'KEEP')
+    /* A constraint's own KEEP stays: Rule 7.5b reads it */
+    AND NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #index_details AS id_own
+        WHERE id_own.index_hash = ia.index_hash
+        AND   id_own.is_unique_constraint = 1
+    )
     AND NOT EXISTS
     (
         /* Check if there's a unique constraint with matching keys that points to this index */
@@ -5684,8 +5796,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       AND ia_winner.index_name <> ia_dup.index_name
       AND ia_winner.action = N'MAKE UNIQUE'
       AND ia_winner.consolidation_rule = N'Unique Constraint Replacement'
-    WHERE ia_dup.consolidation_rule IS NULL
-    AND   ia_dup.action IS NULL
+    WHERE
+    (
+        (
+              ia_dup.consolidation_rule IS NULL
+          AND ia_dup.action IS NULL
+        )
+        /*
+        Rule 7.5 promotes only the replacement, so the other indexes on these
+        keys still hold what an earlier rule gave them
+        */
+        OR ia_dup.consolidation_rule IN
+           (
+               N'Key Duplicate',
+               N'Exact Duplicate',
+               N'Key Superset'
+           )
+    )
     /* Both sides must have cleared @min_reads / @min_writes on their own */
     AND   ia_dup.meets_usage_floor = 1
     AND   ia_winner.meets_usage_floor = 1
@@ -5730,6 +5857,39 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     */
     AND   ia_dup.database_id = @current_database_id
     OPTION(RECOMPILE);
+
+    /*
+    No loser may name an index this run disables. Rule 7.6 can disable an index
+    that Key Subset or Key Duplicate losers point at, so move each of them to
+    that index's own target, until nothing moves. This has to happen before the
+    includes are merged: the merge finds a winner's losers by target_index_name,
+    so a subset left behind would have its includes in no index.
+    */
+    DECLARE @targets_moved bigint = 1;
+
+    WHILE @targets_moved > 0
+    BEGIN
+        UPDATE
+            ia
+        SET
+            ia.target_index_name = ia_target.target_index_name
+        FROM #index_analysis AS ia
+        JOIN #index_analysis AS ia_target
+          ON  ia_target.scope_hash = ia.scope_hash
+          AND ia_target.index_name = ia.target_index_name
+        WHERE ia.action = N'DISABLE'
+        AND   ia.consolidation_rule IN
+              (
+                  N'Key Subset',
+                  N'Key Duplicate'
+              )
+        AND   ia_target.action = N'DISABLE'
+        AND   ia_target.target_index_name <> ia.index_name
+        AND   ia.database_id = @current_database_id
+        OPTION(RECOMPILE);
+
+        SET @targets_moved = ROWCOUNT_BIG();
+    END;
 
     /* Merge includes from the disabled Key Duplicates into the MAKE UNIQUE index */
     UPDATE
@@ -8151,7 +8311,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       ON ia.index_hash = ce.index_hash
     WHERE
         /* Indexes that are not being disabled or merged */
-        (ia.action IS NULL OR ia.action = N'KEEP')
+        (ia.action IS NULL OR ia.action IN (N'KEEP', N'REVIEW'))
         /* Only indexes eligible for compression */
     AND  ce.can_compress = 1
     AND  ia.database_id = @current_database_id
@@ -8350,7 +8510,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         /* Only partitions still uncompressed, the same test #filtered_objects makes for a whole index */
     AND  ps.data_compression_desc = N'NONE'
         /* Indexes that are not being disabled or merged */
-    AND  (ia.action IS NULL OR ia.action = N'KEEP')
+    AND  (ia.action IS NULL OR ia.action IN (N'KEEP', N'REVIEW'))
         /* Only indexes eligible for compression */
     AND   ce.can_compress = 1
     AND   ia.database_id = @current_database_id
@@ -9166,12 +9326,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     (
         /* Clustered/heap row count per table, summed across partitions */
         SELECT
-            ps.object_id,
-            table_rows = SUM(ps.total_rows)
-        FROM #partition_stats AS ps
-        WHERE ps.index_id IN (0, 1)
-        GROUP BY
-            ps.object_id
+            tr.object_id,
+            tr.table_rows
+        FROM #table_rows AS tr
     )
     INSERT INTO
         #index_reporting_stats
@@ -9276,7 +9433,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             SUM
             (
                 CASE
-                    WHEN (ai.action IS NULL OR ai.action = N'KEEP')
+                    WHEN (ai.action IS NULL OR ai.action IN (N'KEEP', N'REVIEW'))
                     AND   ai.can_compress = 1
                     THEN ai.index_size_gb * 0.20
                     ELSE 0
@@ -9286,7 +9443,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             SUM
             (
                 CASE
-                    WHEN (ai.action IS NULL OR ai.action = N'KEEP')
+                    WHEN (ai.action IS NULL OR ai.action IN (N'KEEP', N'REVIEW'))
                     AND   ai.can_compress = 1
                     THEN ai.index_size_gb * 0.60
                     ELSE 0
@@ -9298,7 +9455,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 CASE
                     WHEN ai.action = N'DISABLE'
                     THEN ai.index_size_gb
-                    WHEN (ai.action IS NULL OR ai.action = N'KEEP')
+                    WHEN (ai.action IS NULL OR ai.action IN (N'KEEP', N'REVIEW'))
                     AND   ai.can_compress = 1
                     THEN ai.index_size_gb * 0.20
                     ELSE 0
@@ -9310,7 +9467,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 CASE
                     WHEN ai.action = N'DISABLE'
                     THEN ai.index_size_gb
-                    WHEN (ai.action IS NULL OR ai.action = N'KEEP')
+                    WHEN (ai.action IS NULL OR ai.action IN (N'KEEP', N'REVIEW'))
                     AND   ai.can_compress = 1
                     THEN ai.index_size_gb * 0.60
                     ELSE 0
