@@ -137,7 +137,7 @@ One logging run per output database and schema is enough: it logs every `keeper_
 
 A logging run never ends, so it refuses to start inside a transaction.
 
-`@delete_retention_days` only reaches the tables of sessions that exist. The table of a dropped session keeps its rows. `@cleanup = 1` leaves the .xel files of `event_file` sessions on disk, and a new session with the same name logs their events again. `@custom_name` can't be `parameterization`.
+`@delete_retention_days` only reaches the tables of sessions that exist. The table of a dropped session keeps its rows. `@cleanup = 1` leaves the .xel files of `event_file` sessions on disk, and a new session with the same name logs their events again. If a run is writing to a table at the moment that `@cleanup = 1` drops it, the run ends with error 208. Start it again. `@custom_name` can't be `parameterization`.
 
 A blocking sample returns one row for each transaction, blocking pair, side (blocked or blocking) and lock resource, with the newest report of that wait.
 

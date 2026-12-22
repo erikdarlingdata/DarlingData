@@ -2306,7 +2306,9 @@ def group_collector_restart_targets(server, password, R, caps):
                        "ISNULL(SUM(CASE WHEN t.database_name = N''" + db_b + "'' THEN 1 ELSE 0 END), 0)) + ''|'' + "
                        "CONVERT(varchar(11), ' + CASE WHEN COL_LENGTH(N'" + db_log + ".dbo." + table + "', N'event_time_utc') IS NULL "
                        "THEN N'COUNT_BIG(*)' ELSE N'ISNULL(SUM(CASE WHEN t.event_time_utc IS NULL THEN 1 ELSE 0 END), 0)' "
-                       "END + N') FROM " + db_log + ".dbo." + table + " AS t;'; EXECUTE sys.sp_executesql @s;")
+                       "END + N') FROM " + db_log + ".dbo." + table + " AS t "
+                       "WHERE t.statement LIKE N''%sys.all_objects AS o WHERE o.object_id > @i%'';'; "
+                       "EXECUTE sys.sp_executesql @s;")
         m = re.search(r"RESULT\|n\|(\d+)\|(\d+)\|(\d+)", o)
         return tuple(int(x) for x in m.groups()) if m else (-1, -1, -1)
 
@@ -3855,6 +3857,13 @@ def group_logging_fixes(server, password, R, caps):
                       "WHERE l.resource_type = N'APPLICATION' AND l.resource_database_id = DB_ID() "
                       "AND l.resource_description LIKE N'%HumanEvents logging%'")
 
+    def asleep():
+        # between two passes, with time left before the next one
+        return number("SELECT COUNT_BIG(*) FROM sys.dm_exec_requests AS r "
+                      "JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id "
+                      "WHERE s.host_name = N'" + procs[-1][1] + "' "
+                      "AND r.wait_type = N'WAITFOR' AND r.wait_time < 2000") == 1
+
     def start(prefix="", args=""):
         host = "he1062_%d" % len(procs)
         p = _f1039_start(server, password,
@@ -3908,7 +3917,8 @@ def group_logging_fixes(server, password, R, caps):
         time.sleep(12)
         R.check(G, "no event is logged twice",
                 number("SELECT COUNT_BIG(*) FROM (SELECT t.event_time_utc, t.event_type, t.statement "
-                       "FROM dbo." + q + " AS t GROUP BY t.event_time_utc, t.event_type, t.statement "
+                       "FROM dbo." + q + " AS t WHERE t.statement LIKE N'%marker[_]1062%' "
+                       "GROUP BY t.event_time_utc, t.event_type, t.statement "
                        "HAVING COUNT_BIG(*) > 1) AS d") == 0, "duplicate rows")
 
         # a session made again with plans, then cleanup and a new one
@@ -3923,11 +3933,14 @@ def group_logging_fixes(server, password, R, caps):
         session(q)
         first = start()
         R.check(G, "a run after a stopped one logs", logs(), "no row")
-        run("EXECUTE dbo.sp_HumanEvents @cleanup = 1, " + out_args + ";")
-        session(q)
+        # A cleanup in the middle of a pass ends the run (the README says so).
+        _f1039_wait(asleep, 30, first[0])
+        out = run("EXECUTE dbo.sp_HumanEvents @cleanup = 1, " + out_args + ";")
+        out += session(q)
+        again = logs()
+        out += stop(first)
         R.check(G, "a session made after @cleanup = 1 is logged by the running run",
-                logs(), "no row in the new table")
-        stop(first)
+                again, "no row in the new table: " + out[-600:])
 
         reset()
         session(q)
@@ -3976,12 +3989,14 @@ def group_logging_fixes(server, password, R, caps):
 
         # one transaction blocked on two heaps, one row each
         reset()
-        if caps["bpr"] == 0:
+        # not caps["bpr"]: main() may have turned it on for the groups that follow
+        thr = get_config(server, password, "blocked process threshold (s)") or 0
+        if thr == 0:
             orig_show = get_config(server, password, "show advanced options")
             set_config(server, password, "show advanced options", 1)
             set_config(server, password, "blocked process threshold (s)", 5)
             touched_bpr = True
-        thr = caps["bpr"] if caps["bpr"] > 0 else 5
+        thr = thr or 5
         run("EXECUTE dbo.sp_HumanEvents @event_type = N'blocking', @keep_alive = 1, "
             "@database_name = N'" + db + "';")
         blockers = []

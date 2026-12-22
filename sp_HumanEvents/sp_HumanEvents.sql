@@ -2235,7 +2235,16 @@ BEGIN
 
     /* This starts the event session */
     IF @debug = 1 BEGIN RAISERROR(@start_sql, 0, 1) WITH NOWAIT; END;
-    EXECUTE (@start_sql);
+    BEGIN TRY
+        EXECUTE (@start_sql);
+    END TRY
+    BEGIN CATCH
+        /* 25705: a logging run saw the new session and started it first */
+        IF ERROR_NUMBER() <> 25705
+        BEGIN
+            THROW;
+        END;
+    END CATCH;
 END;
 
 /* bail out here if we want to keep the session and not log to tables*/
@@ -5038,8 +5047,20 @@ BEGIN
            RAISERROR(N'Starting keeper_HumanEvents... inactive sessions', 0, 1) WITH NOWAIT;
         END;
 
-        EXECUTE sys.sp_executesql
-            @the_sleeper_must_awaken;
+        BEGIN TRY
+            EXECUTE sys.sp_executesql
+                @the_sleeper_must_awaken;
+        END TRY
+        BEGIN CATCH
+            /*
+            Another call started (25705) or dropped (15151) the session after
+            the check above. The next pass looks again.
+            */
+            IF ERROR_NUMBER() NOT IN (15151, 25705)
+            BEGIN
+                THROW;
+            END;
+        END CATCH;
     END;
 
     /*
@@ -5062,7 +5083,8 @@ BEGIN
         JOIN sys.dm_xe_sessions AS r
           ON r.name = REPLACE(hew.output_table, N'_parameterization', N'') COLLATE DATABASE_DEFAULT
         /* the DMV moves create_time by milliseconds between reads */
-        WHERE ABS(DATEDIFF(SECOND, hew.session_started, r.create_time)) > 1;
+        WHERE r.create_time > DATEADD(MILLISECOND, 500, hew.session_started)
+        OR    r.create_time < DATEADD(MILLISECOND, -500, hew.session_started);
 
         INSERT
             #human_events_worker
@@ -5116,7 +5138,8 @@ BEGIN
         JOIN sys.dm_xe_database_sessions AS r
           ON r.name = REPLACE(hew.output_table, N'_parameterization', N'') COLLATE DATABASE_DEFAULT
         /* the DMV moves create_time by milliseconds between reads */
-        WHERE ABS(DATEDIFF(SECOND, hew.session_started, r.create_time)) > 1;
+        WHERE r.create_time > DATEADD(MILLISECOND, 500, hew.session_started)
+        OR    r.create_time < DATEADD(MILLISECOND, -500, hew.session_started);
 
         INSERT
             #human_events_worker
