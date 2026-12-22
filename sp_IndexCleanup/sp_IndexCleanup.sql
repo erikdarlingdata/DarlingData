@@ -74,6 +74,8 @@ WITH RECOMPILE
 AS
 BEGIN
 SET NOCOUNT ON;
+/* A caller's SET ROWCOUNT would cut the inserts into the working tables; this reverts on return */
+SET ROWCOUNT 0;
 BEGIN TRY
     SELECT
         @version = '3.0',
@@ -171,8 +173,8 @@ BEGIN TRY
                     WHEN N'@database_name' THEN 'the name of the database you wish to analyze'
                     WHEN N'@schema_name' THEN 'limits analysis to tables in the specified schema when used without @table_name'
                     WHEN N'@table_name' THEN 'the table or view name to filter indexes by, requires @schema_name if not dbo'
-                    WHEN N'@min_reads' THEN 'minimum reads for an index to be deduped; applied per table AND per index, and an index clears by meeting this or @min_writes. Does not affect unused-index detection or compression'
-                    WHEN N'@min_writes' THEN 'minimum writes for an index to be deduped; applied per table AND per index, and an index clears by meeting this or @min_reads. Does not affect unused-index detection or compression'
+                    WHEN N'@min_reads' THEN 'minimum reads for an index to be deduped; applied per index, and an index clears by meeting this or @min_writes. Does not affect unused-index detection or compression'
+                    WHEN N'@min_writes' THEN 'minimum writes for an index to be deduped; applied per index, and an index clears by meeting this or @min_reads. Does not affect unused-index detection or compression'
                     WHEN N'@min_size_gb' THEN 'minimum size in GB for a table to be analyzed; the size is the whole table, all of its indexes together'
                     WHEN N'@min_rows' THEN 'minimum number of rows for a table to be analyzed'
                     WHEN N'@dedupe_only' THEN 'only perform index deduplication, do not mark unused indexes for removal'
@@ -295,6 +297,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @object_id integer = NULL,
         @memory_optimized_table bit = 0,
         @full_object_name nvarchar(768) = NULL,
+        @permission_sql nvarchar(max) = N'',
+        @permission_proc nvarchar(400) = N'',
+        @foreign_keys_may_be_hidden bit = 0, /* Set per database */
         @uptime_warning bit = 0, /* Will set after @uptime_days is calculated */
         /*print variables*/
         @online bit =
@@ -1196,7 +1201,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         server_uptime_days integer NULL,
         uptime_warning bit NULL,
         usage_since datetime2(0) NULL, /* DATABASE rows only */
-        usage_since_reason nvarchar(500) NULL, /* DATABASE rows only */
+        usage_since_reason nvarchar(1000) NULL, /* DATABASE rows only */
         tables_analyzed integer NULL,
         index_count integer NULL,
         total_size_gb decimal(38, 4) NULL,
@@ -1402,7 +1407,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
         SELECT DISTINCT
             database_name =
-                LTRIM(RTRIM(c.value(N'(./text())[1]', N'sysname')))
+                CONVERT
+                (
+                    sysname,
+                    CASE
+                        WHEN LEFT(n.name, 1) = N'['
+                        AND  RIGHT(n.name, 1) = N']'
+                        THEN REPLACE(SUBSTRING(n.name, 2, LEN(n.name) - 2), N']]', N']')
+                        ELSE n.name
+                    END
+                )
         FROM
         (
             SELECT
@@ -1431,7 +1445,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                 (
                                     REPLACE
                                     (
-                                        @include_databases,
+                                        /* A list can arrive with line breaks and tabs in it */
+                                        REPLACE(REPLACE(REPLACE(@include_databases, NCHAR(13), N''), NCHAR(10), N''), NCHAR(9), N''),
                                         N'&',
                                         N'&amp;'
                                     ),
@@ -1448,7 +1463,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     )
         ) AS a
         CROSS APPLY x.nodes(N'//i') AS t(c)
-        WHERE LTRIM(RTRIM(c.value(N'(./text())[1]', N'sysname'))) <> N''
+        CROSS APPLY
+        (
+            SELECT
+                name = LTRIM(RTRIM(c.value(N'(./text())[1]', N'nvarchar(4000)')))
+        ) AS n
+        WHERE n.name <> N''
         OPTION(RECOMPILE);
 
         IF @debug = 1
@@ -1474,7 +1494,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
         SELECT DISTINCT
             database_name =
-                LTRIM(RTRIM(c.value(N'(./text())[1]', N'sysname')))
+                CONVERT
+                (
+                    sysname,
+                    CASE
+                        WHEN LEFT(n.name, 1) = N'['
+                        AND  RIGHT(n.name, 1) = N']'
+                        THEN REPLACE(SUBSTRING(n.name, 2, LEN(n.name) - 2), N']]', N']')
+                        ELSE n.name
+                    END
+                )
         FROM
         (
             SELECT
@@ -1503,7 +1532,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                 (
                                     REPLACE
                                     (
-                                        @exclude_databases,
+                                        /* A list can arrive with line breaks and tabs in it */
+                                        REPLACE(REPLACE(REPLACE(@exclude_databases, NCHAR(13), N''), NCHAR(10), N''), NCHAR(9), N''),
                                         N'&',
                                         N'&amp;'
                                     ),
@@ -1520,8 +1550,39 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     )
         ) AS a
         CROSS APPLY x.nodes(N'//i') AS t(c)
-        WHERE LTRIM(RTRIM(c.value(N'(./text())[1]', N'sysname'))) <> N''
+        CROSS APPLY
+        (
+            SELECT
+                name = LTRIM(RTRIM(c.value(N'(./text())[1]', N'nvarchar(4000)')))
+        ) AS n
+        WHERE n.name <> N''
         OPTION(RECOMPILE);
+
+        /* A name that matches nothing excludes nothing, so say so */
+        SET @error_msg = NULL;
+
+        SELECT
+            @error_msg =
+                ISNULL(@error_msg + N', ', N'') +
+                ed.database_name
+        FROM #exclude_databases AS ed
+        WHERE NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM sys.databases AS d
+                  WHERE d.name = ed.database_name
+              )
+        ORDER BY
+            ed.database_name
+        OPTION(RECOMPILE);
+
+        IF @error_msg IS NOT NULL
+        BEGIN
+            RAISERROR(N'These names in @exclude_databases match no database on this server: %s', 10, 1, @error_msg) WITH NOWAIT;
+        END;
+
+        SET @error_msg = N'';
 
         IF @debug = 1
         BEGIN
@@ -1949,6 +2010,41 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 /* Reset for subsequent uses below. */
                 SET @error_msg = N'';
             END;
+        END;
+    END;
+
+    /* A named database that exists but cannot be processed says why */
+    IF  @get_all_databases = 0
+    AND @database_name IS NOT NULL
+    AND NOT EXISTS (SELECT 1/0 FROM #databases AS d)
+    BEGIN
+        SET @error_msg = NULL;
+
+        SELECT
+            @error_msg =
+                CASE
+                    WHEN d.state <> 0
+                    THEN N'Database not online'
+                    WHEN d.is_in_standby = 1
+                    THEN N'Database is in standby'
+                    WHEN d.is_read_only = 1
+                    THEN N'Database is read-only'
+                END
+        FROM sys.databases AS d
+        WHERE d.name = @database_name
+        OPTION(RECOMPILE);
+
+        IF @error_msg IS NOT NULL
+        BEGIN
+            SET @error_msg =
+                N'Cannot process database ' +
+                QUOTENAME(@database_name) +
+                N': ' +
+                @error_msg +
+                N'.';
+
+            RAISERROR(N'%s', 16, 1, @error_msg);
+            RETURN;
         END;
     END;
 
@@ -2456,7 +2552,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
              BEGIN
                  RAISERROR('The object %s doesn''t seem to exist', 10, 1, @full_object_name) WITH NOWAIT;
 
-                 IF @get_all_databases = 0
+                 /* @scripts_only = 1 always returns its one result set */
+                 IF  @get_all_databases = 0
+                 AND @scripts_only = 0
                  BEGIN
                      RETURN;
                  END;
@@ -2623,55 +2721,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 SUM(ps.row_count) >= @min_rows
         )';
 
-    /*
-    Only filter on index usage when the caller actually asked for a read or write
-    minimum. sys.dm_db_index_usage_stats has no row for an index that hasn't been
-    touched since usage stats were last reset, and on Azure SQL DB / Hyperscale
-    those stats reset on every failover and scaling operation. Appending this
-    EXISTS unconditionally drops every index whenever the DMV is empty, which
-    silently empties #filtered_objects and makes the procedure exit with no result
-    set and no error. With the defaults (@min_reads = 0, @min_writes = 0) we want
-    to analyze every index, including never-used ones (the whole point of the tool).
-    @min_reads and @min_writes are validated to non-NULL, non-negative above.
-    */
-    /*
-    Each term is gated on its own threshold being set. Without that gate,
-    a caller who set only @min_reads still got SUM(user_updates) >= 0 as
-    the other half of the OR - always true - so the whole filter did
-    nothing. The OR itself is intended: an index counts as used if it
-    clears EITHER floor.
-    */
-    IF  @min_reads > 0
-    OR  @min_writes > 0
-    BEGIN
-        IF @debug = 1
-        BEGIN
-            RAISERROR('adding index usage reads/writes filter', 0, 0) WITH NOWAIT;
-        END;
-
-        SET @sql += N'
-        AND EXISTS
-        (
-            SELECT
-                1/0
-            FROM ' + QUOTENAME(@current_database_name) + N'.sys.dm_db_index_usage_stats AS ius
-            WHERE ius.object_id = i.object_id
-            AND   ius.database_id = @database_id
-            GROUP BY
-                ius.object_id
-            HAVING
-                (
-                    @min_reads > 0
-                    AND SUM(ius.user_seeks + ius.user_scans + ius.user_lookups) >= @min_reads
-                )
-            OR
-                (
-                    @min_writes > 0
-                    AND SUM(ius.user_updates) >= @min_writes
-                )
-        )';
-    END;
-
     SET @sql += N'
         OPTION(RECOMPILE);
     ';
@@ -2701,16 +2750,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @sql,
       N'@database_id integer,
         @database_name sysname,
-        @min_reads bigint,
-        @min_writes bigint,
         @min_size_gb decimal(10,2),
         @min_rows bigint,
         @object_id integer,
         @schema_name sysname',
         @current_database_id,
         @current_database_name,
-        @min_reads,
-        @min_writes,
         @min_size_gb,
         @min_rows,
         @object_id,
@@ -2900,22 +2945,54 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     where it is missing, skip only the UDF detection: contains_udf and udf_names stay
     NULL (NULL means "not checked", not "no UDF") and everything else is still analyzed.
     */
+    /*
+    Both checks run inside the target database: HAS_PERMS_BY_NAME from another
+    database answers 0 for some logins that do have the permission.
+
+    sys.foreign_keys only shows keys on tables the login has a permission on.
+    VIEW DEFINITION or SELECT on the whole database covers every table, unless
+    something is denied.
+    */
+    SELECT
+        @permission_sql = N'
     SELECT
         @udf_detection_available =
-            CONVERT
-            (
-                bit,
-                ISNULL
-                (
-                    HAS_PERMS_BY_NAME
-                    (
-                        QUOTENAME(@current_database_name) + N'.sys.sql_expression_dependencies',
-                        N'OBJECT',
-                        N'SELECT'
-                    ),
-                    0
-                )
-            );
+            ISNULL(HAS_PERMS_BY_NAME(N''sys.sql_expression_dependencies'', N''OBJECT'', N''SELECT''), 0),
+        @foreign_keys_may_be_hidden =
+            CASE
+                WHEN IS_SRVROLEMEMBER(N''sysadmin'') = 1
+                THEN 0
+                WHEN IS_MEMBER(N''db_denydatareader'') = 1
+                OR   EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM sys.database_permissions AS dp
+                         WHERE dp.state = ''D''
+                         AND   dp.type IN (''SL'', ''VW'')
+                         AND   dp.minor_id = 0
+                         AND   dp.class IN (0, 1, 3)
+                         AND   IS_MEMBER(USER_NAME(dp.grantee_principal_id)) = 1
+                     )
+                THEN 1
+                WHEN HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N''DATABASE'', N''VIEW DEFINITION'') = 1
+                OR   HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N''DATABASE'', N''SELECT'') = 1
+                THEN 0
+                ELSE 1
+            END;',
+        @permission_proc = QUOTENAME(@current_database_name) + N'.sys.sp_executesql';
+
+    EXECUTE @permission_proc
+        @permission_sql,
+      N'@udf_detection_available bit OUTPUT,
+        @foreign_keys_may_be_hidden bit OUTPUT',
+        @udf_detection_available = @udf_detection_available OUTPUT,
+        @foreign_keys_may_be_hidden = @foreign_keys_may_be_hidden OUTPUT;
+
+    IF @foreign_keys_may_be_hidden = 1
+    BEGIN
+        RAISERROR('%s: foreign keys may be hidden from this login. Check them before you run a DISABLE script. VIEW DEFINITION on the database shows all of them.', 10, 1, @current_database_name) WITH NOWAIT;
+    END;
 
     IF @udf_detection_available = 0
     BEGIN
@@ -4984,14 +5061,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END;
 
     /*
-    Apply @min_reads / @min_writes per index, not just per object.
-
-    The filter that built #filtered_objects only asks whether a TABLE clears the
-    floors: it groups sys.dm_db_index_usage_stats by object_id, summing usage
-    across every index on the object. A table busy enough to qualify dragged in
-    all of its indexes with it, including ones nowhere near the floor the caller
-    asked for, which is not what '@min_reads: only look at indexes with a
-    minimum number of reads' promises.
+    Apply @min_reads / @min_writes, per index. There is no filter on the table:
+    that would also drop unused-index detection and compression for it.
 
     This marks rather than deletes, and it sits between Rule 1 and the dedupe
     rules. Both of those are deliberate:
@@ -5007,8 +5078,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         which is a strict subset of everything a reads floor removes, so
         @min_reads alone would silently switch unused-index detection off.
 
-    An index clears the screen if it meets EITHER floor, matching the object
-    filter's OR, with each term gated on its own threshold being set so that
+    An index clears the screen if it meets EITHER floor, with each term gated on its own threshold being set so that
     passing only @min_reads doesn't leave user_updates >= 0 as an always-true
     escape hatch on the write side.
     */
@@ -8770,7 +8840,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         irs
     SET
         irs.usage_since = d.usage_since,
-        irs.usage_since_reason = d.usage_since_reason
+        irs.usage_since_reason =
+            d.usage_since_reason +
+            CASE
+                WHEN @foreign_keys_may_be_hidden = 1
+                THEN N'. Foreign keys may be hidden from this login: check them before you run a DISABLE script'
+                ELSE N''
+            END
     FROM #index_reporting_stats AS irs
     JOIN #databases AS d
       ON d.database_name = irs.database_name
@@ -9857,11 +9933,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 END TRY
 BEGIN CATCH
-    IF @@TRANCOUNT > 0
-    BEGIN
-        ROLLBACK;
-    END;
-
+    /* No ROLLBACK: the procedure starts no transaction, so any open one is the caller's */
     THROW;
 END CATCH;
 END; /*Final End*/
