@@ -80,13 +80,13 @@ MUTATIONS = [
      "statement apostrophes not doubled -> broken outer N'...' literal"),
 
     ("M6_qmark_becomes_null",
-     r"(parameter_compiled_value =\s*)N'\?'(\s*FROM\s*\(\s*SELECT\s*pi\.plan_id)",
+     r"(parameter_compiled_value =\s*)N'\?'(\s*FROM #query_store_plan AS qsp)",
      r"\1N'NULL'\2",
      "missing params default to NULL and silently execute instead of ?"),
 
     ("M3_scaled_type_split",
-     r"(REPLACE\(REPLACE\(pd\.declaration, N', @', N',@'\)), N',@', NCHAR\(1\) \+ N'@'\)",
-     r"\1, N',', NCHAR(1))",
+     r"IF  @declaration_depth = 1(\s*AND @declaration_character IN \(N',', N'\)'\))",
+     r"IF  (@declaration_depth = 1 OR @declaration_character = N',')\1",
      "fill-in path splits scaled types like numeric(10,2) on the internal comma"),
 ]
 

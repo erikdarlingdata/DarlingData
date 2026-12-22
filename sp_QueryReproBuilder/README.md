@@ -34,8 +34,10 @@ You can filter queries by plan_id or query_id, and optionally specify a date ran
 | @ignore_sql_handles    | nvarchar(4000)     | a list of sql handles to ignore                                       | a string; comma separated for multiple handles     | NULL                             |
 | @procedure_schema      | sysname            | the schema of the procedure you're searching for                      | a valid schema in your database                    | NULL; dbo if NULL and procedure name is not NULL |
 | @procedure_name        | sysname            | the name of the programmable object you're searching for              | a valid programmable object in your database       | NULL                             |
-| @query_text_search     | nvarchar(4000)     | query text to search for                                              | a string; leading and trailing wildcards will be added if missing | NULL                             |
-| @query_text_search_not | nvarchar(4000)     | query text to exclude                                                 | a string; leading and trailing wildcards will be added if missing | NULL                             |
+| @query_text_search     | nvarchar(4000)     | query text to search for; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless @escape_brackets = 1                            | a string; leading and trailing wildcards will be added if missing | NULL                             |
+| @query_text_search_not | nvarchar(4000)     | query text to exclude; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless @escape_brackets = 1                               | a string; leading and trailing wildcards will be added if missing | NULL                             |
+| @escape_brackets | bit | set to 1 to treat [, ], and _ as literal characters in @query_text_search and @query_text_search_not | 0 or 1 | 0 |
+| @escape_character | nchar(1) | the escape character for @escape_brackets | one character; SQL standard is backslash | \ |
 | @top                   | bigint             | the number of plans you want to pull back, most recently executed first | a positive integer between 1 and 9,223,372,036,854,775,807 | 10, or every matching plan when an @include_ list or @procedure_name is given |
 | @include_maintenance   | bit                | set this bit to 1 to keep index and statistics maintenance plans (index builds, statistics updates, StatMan, DBCC) in the result set | 0 or 1 | 0 |
 | @query_plan_xml | xml                | a single query plan XML to process directly, bypassing Query Store    | a valid ShowPlanXML document; when supplied, all Query Store filters are ignored | NULL                             |
@@ -159,6 +161,13 @@ Warnings are displayed in the executable_query script header and indicate potent
 * For queries using OPTION(RECOMPILE), parameter values are embedded in the plan as constants. These are extracted separately and displayed in the **embedded_constants** column.
 * Plans too large to cast to XML will have parameters extracted using string parsing on the ParameterList fragment.
 * With `@query_plan_xml`, the repro is the first statement that has a query plan, so the `CREATE PROCEDURE` header and `SET` statements at the top of a cached procedure plan are skipped. The `SET` options come from the plan. A plan does not carry the language, date format, or first day of the week, so the repro leaves those out.
+
+## Plans passed in @query_plan_xml
+
+- The script is built for the first statement with its own query plan that is not an IF or WHILE condition or a cursor, with that statement's parameters.
+- A parameter with no compiled value gets its runtime value when the plan has one (actual plans), with a warning. With neither, it is ?.
+- A plan holds only the first 3,999 characters of a statement. A warning says so when the text is that long.
+- A BEGIN that opens a block, BEGIN TRY, or BEGIN CATCH before the statement is left out of the script.
 
 ## Resources
 * [Blog post](https://www.erikdarling.com/sp_queryreprobuilder/)
