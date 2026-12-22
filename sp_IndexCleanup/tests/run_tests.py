@@ -1230,7 +1230,7 @@ CREATE INDEX z_ab ON dbo.d_near_keys (a, b);""", {"a_acd", "z_ab"}),
                + "CREATE INDEX long_32 ON dbo.d_long (%s);\n" % ", ".join(LONG_COLUMNS)
                + "CREATE INDEX long_31 ON dbo.d_long (%s) INCLUDE (v);" % ", ".join(LONG_COLUMNS[:31]),
                {"long_32"}),
-    # No constraint here: the used aligned index stays, not the unused nonaligned one
+    # Partitioned differently, so not duplicates: both stay
     "d_aligned": ("""CREATE PARTITION FUNCTION pf_d (integer) AS RANGE RIGHT FOR VALUES (10);
 CREATE PARTITION SCHEME ps_d AS PARTITION pf_d ALL TO ([PRIMARY]);
 CREATE TABLE dbo.d_aligned (a integer NOT NULL, d integer NOT NULL, x integer NULL) ON ps_d (d);
@@ -1240,7 +1240,7 @@ CREATE INDEX z_nonaligned ON dbo.d_aligned (a) ON [PRIMARY];
 GO
 DECLARE @x integer;
 SELECT @x = d.x FROM dbo.d_aligned AS d WITH (INDEX (a_aligned), FORCESEEK) WHERE d.a = 5 AND d.d = 5;""",
-                  {"a_aligned"}),
+                  {"a_aligned", "z_nonaligned"}),
     # Enough exact duplicates with long names to pass 4,000 characters
     "d_names": ("CREATE TABLE dbo.d_names (a integer NOT NULL, x integer NULL);\n"
                 + "\n".join("CREATE INDEX ix%03d_%s ON dbo.d_names (a) INCLUDE (x);"
