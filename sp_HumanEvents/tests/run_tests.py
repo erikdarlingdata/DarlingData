@@ -58,6 +58,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -1969,6 +1970,130 @@ def group_blockviewer_results(server, password, R, caps):
         R.check(group, "cleanup: scratch databases and test sessions dropped",
                 mm is not None and mm.group(1) == "0",
                 "residual objects = %s" % (mm.group(1) if mm else "?"))
+
+
+def group_blockviewer_dst(server, password, R, caps):
+    """sp_HumanEventsBlockViewer in the repeated autumn hour (#1057). The
+    installed copy is made to use US Eastern time, so the local times repeat
+    on any server, whatever its own time zone or version."""
+    db = "sp_HumanEvents_test_bvz"
+    group = "BlockViewerDst"
+    zone = "N'Eastern Standard Time'"
+    drop_db = ("IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+               "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+               "DROP DATABASE [" + db + "]; END; ")
+
+    def execute(sql, database=db):
+        o, e = _sqlcmd(server, password, sql, database=database, subprocess_timeout=120)
+        return o + "\n" + e
+
+    def run_viewer(table, extra=""):
+        return execute(
+            "SET NOCOUNT ON; EXECUTE " + db + ".dbo.sp_HumanEventsBlockViewer "
+            "@target_type = N'table', @target_database = N'" + db + "', "
+            "@target_schema = N'dbo', @target_table = N'" + table + "', @target_column = N'x', "
+            "@start_date = '20261101', @end_date = '20261102', @skip_execution_plans = 1" + extra + ";")
+
+    def event(utc, wait_ms, xid):
+        ev = _bv_event(0, wait_ms, xid, xid, 60 + xid % 10, "{t1}", "select 1;", 55, "sleeping",
+                       "", "", "select 0;")
+        return re.sub(r'timestamp="[^"]+"', 'timestamp="2026-11-01T%s.000Z"' % utc, ev)
+
+    def load(table, events):
+        execute(_bv_load_sql(table, events))
+
+    def waits(o):
+        """Wait times of the blocked detail rows, in output order."""
+        found = []
+        for chunk in re.split(r"(?m)^(?=blocked_process_report |findings )", o):
+            if chunk.startswith("blocked_process_report ") and "is blocked by" in chunk:
+                found += [int(w) for w in re.findall(r"\s(7000|67000)\s", chunk)[:1]]
+        return found
+
+    log_table = "dbo.HumanEventsBlockViewer_BlockedProcessReport"
+    log_args = (", @log_to_table = 1, @log_database_name = N'" + db + "', "
+                "@log_schema_name = N'dbo', @log_retention_days = 0")
+
+    def logged():
+        o = execute("SET NOCOUNT ON; SELECT line = 'RESULT|v|' + CONCAT(COUNT_BIG(*), '/', "
+                    "MAX(l.wait_time_ms), '/', CONVERT(varchar(19), MAX(l.event_time_utc), 126)) "
+                    "FROM " + log_table + " AS l;")
+        mm = re.search(r"RESULT\|v\|(\S+)", o)
+        return mm.group(1) if mm else "?"
+
+    out = execute("SET NOCOUNT ON; " + drop_db + "CREATE DATABASE [" + db + "];", "master")
+    R.check(group, "setup: scratch database created", not find_sql_errors(out), out[:300])
+    if find_sql_errors(out):
+        return
+    install = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                           "sp_HumanEventsBlockViewer.sql")
+    fd, patched = tempfile.mkstemp(suffix=".sql")
+    os.close(fd)
+    try:
+        with open(install, encoding="utf-8-sig") as f:
+            text = f.read()
+        text, n1 = re.subn(r"@server_time_zone sysname = NULL,",
+                           "@server_time_zone sysname = " + zone + ",", text)
+        text, n2 = re.subn(r"CURRENT_TIMEZONE_ID\(\);", zone.replace("'", "''") + ";", text)
+        R.check(group, "setup: the time zone can be fixed in the installed copy",
+                (n1, n2) == (1, 1), "replaced %d and %d" % (n1, n2))
+        with open(patched, "w", encoding="utf-8-sig") as f:
+            f.write(text)
+        r = subprocess.run(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", patched],
+            capture_output=True, timeout=300)
+        R.check(group, "setup: procedure installed", r.returncode == 0,
+                r.stdout.decode("utf-8", errors="replace")[:300])
+        execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL);")
+
+        # one transaction reported twice: the older report is first in each table
+        cases = (
+            ("an hour repeated", "05:59:30", "06:00:30"),
+            ("same local time", "05:30:00", "06:30:00"),
+        )
+        for label, early, late in cases:
+            load("first_only", [event(early, 7000, 9001)])
+            load("both", [event(early, 7000, 9001), event(late, 67000, 9001)])
+            o = run_viewer("both")
+            R.check(group, label + ": details show the newest report", waits(o) == [67000],
+                    "waits=%s errors=%s" % (waits(o), find_sql_errors(o)))
+            R.check(group, label + ": both reports are counted", "(2 total events" in o,
+                    "no '(2 total events' in the header")
+
+            execute("SET NOCOUNT ON; DROP TABLE IF EXISTS " + log_table + ";")
+            run_viewer("first_only", log_args)
+            n1 = logged()
+            run_viewer("both", log_args)
+            n2 = logged()
+            run_viewer("both", log_args)
+            n3 = logged()
+            want = "4/67000/2026-11-01T%s" % late
+            R.check(group, label + ": logging takes the first report",
+                    n1 == "2/7000/2026-11-01T%s" % early, "rows/wait/utc=%s" % n1)
+            R.check(group, label + ": logging adds the newer report", n2 == want, "rows/wait/utc=%s" % n2)
+            R.check(group, label + ": a third run adds no rows", n3 == want, "rows/wait/utc=%s" % n3)
+
+            # rows from a version without event_time_utc have it NULL
+            execute("SET NOCOUNT ON; DROP TABLE IF EXISTS " + log_table + ";")
+            run_viewer("first_only", log_args)
+            execute("SET NOCOUNT ON; UPDATE " + log_table + " SET event_time_utc = NULL;")
+            run_viewer("both", log_args)
+            run_viewer("both", log_args)
+            n4 = logged()
+            R.check(group, label + ": old log rows keep working", n4 == want, "rows/wait/utc=%s" % n4)
+
+        # two transactions come out in the order they happened
+        load("two", [event("05:59:30", 7000, 9001), event("06:00:30", 67000, 9002)])
+        o = run_viewer("two")
+        R.check(group, "details are in time order across the repeated hour", waits(o) == [7000, 67000],
+                "waits=%s" % waits(o))
+        R.check(group, "header: first and last report, as local time",
+                re.search(r"from 2026-11-01T01:59:30(\.0+)? to 2026-11-01T01:00:30", o) is not None,
+                "header=%s" % re.findall(r"blocking events from .{0,70}", o))
+    finally:
+        os.remove(patched)
+        execute("SET NOCOUNT ON; " + drop_db, "master")
 
 
 # ---------------------------------------------------------------- main
@@ -4107,6 +4232,7 @@ def main():
         group_blockviewer_analysis(args.server, args.password, R, caps)
         group_blockviewer_logging(args.server, args.password, R, caps)
         group_blockviewer_results(args.server, args.password, R, caps)
+        group_blockviewer_dst(args.server, args.password, R, caps)
     finally:
         # ----- session hygiene: measure leaks, then sweep ----------------
         after_tests = list_he_sessions(args.server, args.password)
