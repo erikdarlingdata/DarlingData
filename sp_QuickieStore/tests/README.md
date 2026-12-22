@@ -31,7 +31,8 @@ The harness needs go-sqlcmd: it passes `-W` together with `-y`, which the older 
 `sqlcmd` rejects.
 
 To run only the multi-database group, add `--only multidb`. To run only the
-plan findings group, add `--only plan_parsing`.
+plan findings group, add `--only plan_parsing`. To run only the
+parameter, date and Query Store state group, add `--only setup`.
 
 ## What it actually covers
 
