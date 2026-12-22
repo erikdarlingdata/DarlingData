@@ -33,8 +33,20 @@ The harness needs go-sqlcmd: it passes `-W` together with `-y`, which the older 
 To run only the multi-database group, add `--only multidb`. To run only the
 plan findings group, add `--only plan_parsing`. To run only the
 parameter, date and Query Store state group, add `--only setup`.
+To run only the wait, plan forcing, hint and online index group, add
+`--only waits_forcing`.
 
 ## What it actually covers
+
+- **WaitsForcing**, in a database of its own. Lock wait totals match the wait
+  stats view when one interval has a runtime stats row on disk and one in
+  memory. In regression mode with a wait sort order, a period without the wait
+  is 0 and more plans with a growing total count as a regression. The
+  `toggle_forcing` script runs and forces the plan.
+  `@only_queries_with_hints = 1` returns the variants of a hinted query (2022
+  and later). Online index builds use no places in `@top`, and
+  `@include_maintenance = 1` shows them. The wait checks need 2017 or later,
+  and the group waits for a few one minute Query Store intervals.
 
 The matrix is the point. Every axis below rewrites the generated statement, and
 each run *executes* what it built:

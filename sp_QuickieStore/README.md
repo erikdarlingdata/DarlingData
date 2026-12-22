@@ -173,6 +173,14 @@ EXECUTE dbo.sp_QuickieStore
     @regression_baseline_end_date = '2025-01-08',
     @regression_direction = 'regressed';
 
+-- Regressions in a wait. The change compares each query hash's total of the
+-- wait in the two periods, added up over its plans, and a period with none
+-- counts as 0. A relative change from 0 is NULL
+EXECUTE dbo.sp_QuickieStore
+    @sort_order = 'lock waits',
+    @regression_baseline_start_date = '2025-01-01',
+    @regression_baseline_end_date = '2025-01-08';
+
 -- Find the vital few queries consuming disproportionate resources
 -- The summary counts the rows in the detail result. A metric with a total of 0
 -- does not count in the score (tempdb is NULL before SQL Server 2017).
