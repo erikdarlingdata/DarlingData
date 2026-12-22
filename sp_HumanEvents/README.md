@@ -143,6 +143,18 @@ A ring_buffer keeper session keeps at most 1,000 events, so it can lose events u
 
 A one-shot sample with the ring_buffer target is limited by `@max_memory_kb`, not by a number of events. SQL Server returns about 4 MB of the buffer as XML, oldest events first, and the procedure warns when events are missing from the results. Use `@target_output = 'event_file'` or a shorter sample then.
 
+### Logging views
+
+Logging also creates views over the log tables, in the output database and schema. Each keeper session has its own table, but there is one set of views, so each view reads one table:
+
+* A view that already reads a table stays on that table while the table exists, also after a restart.
+* Otherwise it reads the session without a `@custom_name` if there is one, and the first session by name if not.
+* `HumanEvents_Queries` reads a session that collects plans, and `HumanEvents_Queries_np` one that does not (created with `@skip_plans = 1`). The rules above apply to each of these two groups.
+
+When an event type has more than one session, the collector prints which table the views read as it makes them. To move the views to another session, drop them and restart logging. Query the other sessions' tables directly.
+
+The `logical_reads` and `physical_reads` columns of the queries log table, and the reads columns of both queries views (`total_logical_reads`, `avg_logical_reads`, `total_physical_reads`, `avg_physical_reads`), are megabytes, not pages. The writes columns are megabytes too.
+
 ## Resources
 * [YouTube playlist](https://www.youtube.com/playlist?list=PLt4QZ-7lfQifgpvqsa21WLt-u2tZlyoC_)
 * [Blog post](https://www.erikdarling.com/sp_humanevents/)
