@@ -15,7 +15,7 @@
 ## Requirements
 
 - SQL Server 2016 SP2 or newer
-- VIEW SERVER STATE permissions for full functionality
+- VIEW SERVER STATE permissions for full functionality. A login without it still gets both result sets, with "Information unavailable" rows for what it cannot read
 - Database access permissions for database-level checks
 
 ## Parameters
@@ -114,7 +114,7 @@ without being raised as findings.
 | 2004 | Uneven TempDB Data File Sizes | Low (40) | Data files vary in size by more than 10% |
 | 2005 | Mixed TempDB Autogrowth Settings | Low (40) | Inconsistent growth settings across files |
 | 2006 | Percentage Auto-Growth Setting in TempDB | Low (40) | Percentage-based growth in TempDB files |
-| 2010 | TempDB Allocation Contention Detected | Medium (30) | Cumulative PAGELATCH waits since startup are 1% or more of uptime, with fewer than 8 data files and no more files than logical processors |
+| 2010 | Possible TempDB Allocation Contention | Medium (30) | Cumulative PAGELATCH waits since startup are 1% or more of uptime, with fewer than 8 data files and no more files than logical processors. The wait stats are server-wide, so the waits can be in any database |
 
 ### Storage Performance
 
@@ -122,7 +122,7 @@ without being raised as findings.
 |-------|---------|----------|-------------|
 | 3001 | Slow Read Latency | High (20) / Medium (30) | Medium above @slow_read_ms (20 ms default), High above 5x that (100 ms default) |
 | 3002 | Slow Write Latency | High (20) / Medium (30) | Medium above @slow_write_ms (20 ms default), High above 5x that (100 ms default) |
-| 3003 | Multiple Slow Files on Storage Location | High (20) | More than one slow file sharing a drive or volume |
+| 3003 | Multiple Slow Files on Storage Location | High (20) | More than one slow file sharing a drive or volume (on Linux, a directory) |
 
 Checks 3001, 3002 and 3003 only count files with more than 1,000 reads or writes.
 A barely-used file cannot trip them on a handful of slow samples. Check 3003
@@ -174,14 +174,19 @@ trace at all.
 
 Check 6001 does not emit a generic "high wait" finding. It names each finding by
 what the wait means for the server: `Storage-Related Waits`, `Memory-Related Waits`,
-`Lock / Blocking Waits`, `TempDB Contention Waits`, `Transaction Log Waits`,
+`Lock / Blocking Waits`, `Page Latch Waits`, `Transaction Log Waits`,
 `CPU / Scheduling Waits`, `Parallelism Waits`, `Query Execution Waits`,
 `Network / Client Waits`, `Availability Group Waits`, `Azure SQL Throttling Waits`,
 `Index Maintenance Waits`, `Statistics Update Waits`, or `Other Significant Waits`.
 The specific wait type and its plain-English meaning go in `object_name`.
 
+Server-wide wait stats do not say which database `Page Latch Waits` are in. They
+can be allocation pages in tempdb, or hot pages in a user database such as inserts
+at the end of an index. The resource of a current wait shows which one: it starts
+with `2:` for tempdb.
+
 Severity is calibrated by category rather than applied flat. Resource-pressure
-waits (locking, memory, storage, tempdb, transaction log, CPU) reach High at
+waits (locking, memory, storage, page latch, transaction log, CPU) reach High at
 `@wait_high_pct` of uptime. They also reach High at an average wait of 1 second
 with at least 60 seconds of total wait time. They reach Medium at
 `@wait_medium_pct`, or at an average wait of 250 ms with at least 60 seconds of
@@ -202,7 +207,7 @@ Parallelism waits are usually a cost threshold or MAXDOP symptom, so they need
 | 7009 | Accelerated Database Recovery Not Enabled With Snapshot Isolation | Low (40) | Recommendation for SI/RCSI databases; SQL Server 2019+ only |
 | 7010 | Ledger Feature Enabled | Informational (50) | Awareness of overhead |
 | 7011 | Query Store State Mismatch | Medium (30) | Query Store is not in the state it was asked to be in |
-| 7012 | Query Store Suboptimal Configuration | Low (40) | Tuning recommendation |
+| 7012 | Query Store Suboptimal Configuration | Low (40) | Tuning recommendation. A stale query threshold of 0 days (time-based cleanup off) or 0 max plans per query (no limit) is not reported |
 | 7020 | Non-Default Database Scoped Configuration | Informational (50) | Awareness |
 
 ### Database File Settings
