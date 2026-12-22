@@ -1676,6 +1676,28 @@ def group_blockviewer_results(server, password, R, caps):
                 any(a == "blocking" and re.search(r"<\?query\s+dbo\.bv_named", c) for a, s, c in rows),
                 "rows=%s" % [c[:300] for _, _, c in rows])
 
+        # --- the plan rows keep query text that holds the end of an XML instruction
+        plan_text = "select bv_plan_text = count_big(*) from dbo.t1 as t where t.id < 5 and '<?a?>' <> '';"
+        execute("SET NOCOUNT ON; DECLARE @s nvarchar(max) = N'" + _esc(plan_text) + "'; "
+                "EXECUTE (@s); EXECUTE (@s);", db)
+        o = execute("SET NOCOUNT ON; SELECT line = 'RESULT|h|' + CONVERT(varchar(130), qs.sql_handle, 1) + '|' + "
+                    "CONVERT(varchar(11), qs.statement_start_offset) + '|' + "
+                    "CONVERT(varchar(11), qs.statement_end_offset) "
+                    "FROM sys.dm_exec_query_stats AS qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st "
+                    "WHERE st.text = N'" + _esc(plan_text) + "';", db)
+        mm = re.search(r"RESULT\|h\|(0x\w+)\|(-?\d+)\|(-?\d+)", o)
+        R.check(group, "plan text: the statement is in the plan cache", mm is not None, "no sql_handle")
+        if mm:
+            frame = '<frame line="1" sqlhandle="%s" stmtstart="%s" stmtend="%s"/>' % mm.groups()
+            shown = plan_text.replace("<", "&lt;").replace(">", "&gt;")
+            load("plan_text", [_bv_event(30, 20000, 1, 8251, 60, "{t1}", "select 60;", 55, "running", "",
+                                         frame, shown)])
+            o = run_viewer("plan_text")
+            at = o.find("available_plans")
+            R.check(group, "plan text: the plan row shows the query text",
+                    at >= 0 and "bv_plan_text" in o[at:at + 400],
+                    "row=%s" % (o[at:at + 300] if at >= 0 else "none"))
+
         # --- logging does not reach back past the retention period
         ev = [
             _bv_event(5 * 24 * 60, 20000, 1, 8301, 60, "{t1}", "select 1;", 55, "sleeping", "", "", "select 0;"),
@@ -1724,8 +1746,13 @@ def group_blockviewer_results(server, password, R, caps):
                 "SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo." + table + " SET id = id; "
                 "WAITFOR DELAY '00:00:14'; ROLLBACK TRANSACTION;", db)
             holds.append(hold)
-            time.sleep(2)
-            execute("SET NOCOUNT ON; UPDATE dbo." + table + " SET id = id;", db)
+            # the second update only waits when the first one has its lock
+            execute("SET NOCOUNT ON; DECLARE @i integer = 0; WHILE @i < 100 AND NOT EXISTS "
+                    "(SELECT 1/0 FROM sys.dm_tran_locks AS l WHERE l.resource_type = N'OBJECT' "
+                    "AND l.resource_database_id = DB_ID() AND l.request_mode IN (N'IX', N'X') "
+                    "AND l.resource_associated_entity_id = OBJECT_ID(N'dbo." + table + "')) "
+                    "BEGIN WAITFOR DELAY '00:00:00.100'; SET @i += 1; END; "
+                    "UPDATE dbo." + table + " SET id = id;", db)
             hold.communicate(timeout=60)
 
         state(sess_names[1:], "START")
@@ -1733,13 +1760,16 @@ def group_blockviewer_results(server, password, R, caps):
         state(sess_names[1:], "STOP")
         state(sess_names[:1], "START")
         block("t1")
-        # the session has to be running for the procedure to find it
-        time.sleep(3)
-
-        o = execute("SET NOCOUNT ON; EXECUTE master.dbo.sp_HumanEventsBlockViewer "
-                    "@session_name = N'" + sess + "', @target_type = N'event_file', "
-                    "@database_name = N'" + db + "', @skip_execution_plans = 1;")
-        objs = sorted(set(re.findall(r"dbo\.t[12]\b", "".join(c for _, _, c in details(o)))))
+        # the session has to be running for the procedure to find it, and the
+        # event reaches the file a moment after the report
+        for _ in range(5):
+            time.sleep(3)
+            o = execute("SET NOCOUNT ON; EXECUTE master.dbo.sp_HumanEventsBlockViewer "
+                        "@session_name = N'" + sess + "', @target_type = N'event_file', "
+                        "@database_name = N'" + db + "', @skip_execution_plans = 1;")
+            objs = sorted(set(re.findall(r"dbo\.t[12]\b", "".join(c for _, _, c in details(o)))))
+            if objs:
+                break
         R.check(group, "file pattern: only the session's own blocking is read", objs == ["dbo.t1"],
                 "objects=%s errors=%s" % (objs, find_sql_errors(o)))
     finally:

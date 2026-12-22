@@ -2210,7 +2210,7 @@ BEGIN
                 'available_plans',
             b.currentdbname,
             query_text =
-                TRY_CAST(b.query_text AS nvarchar(max)),
+                b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
             sql_handle =
                 CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
             stmtstart =
@@ -2229,7 +2229,7 @@ BEGIN
                 'available_plans',
             b.currentdbname,
             query_text =
-                TRY_CAST(b.query_text AS nvarchar(max)),
+                b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
             sql_handle =
                 CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
             stmtstart =
@@ -2343,7 +2343,14 @@ BEGIN
         ap.available_plans,
         ap.currentdbname,
         query_text =
-            TRY_CAST(ap.query_text AS xml),
+            (
+                SELECT
+                    [processing-instruction(query)] =
+                        ap.query_text
+                FOR XML
+                    PATH(N''),
+                    TYPE
+            ),
         ap.query_plan,
         ap.creation_time,
         ap.last_execution_time,
@@ -4032,7 +4039,7 @@ BEGIN
             b.currentdbid,
             b.contentious_object,
             query_text =
-                TRY_CAST(b.query_text AS nvarchar(max)),
+                b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
             sql_handle =
                 CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
             stmtstart =
@@ -4069,7 +4076,7 @@ BEGIN
             b.currentdbid,
             b.contentious_object,
             query_text =
-                TRY_CAST(b.query_text AS nvarchar(max)),
+                b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
             sql_handle =
                 CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
             stmtstart =
@@ -4192,7 +4199,14 @@ BEGIN
         ap.database_name,
         ap.currentdbname,
         query_text =
-            TRY_CAST(ap.query_text AS xml),
+            (
+                SELECT
+                    [processing-instruction(query)] =
+                        ap.query_text
+                FOR XML
+                    PATH(N''),
+                    TYPE
+            ),
         ap.query_plan,
         ap.creation_time,
         ap.last_execution_time,
