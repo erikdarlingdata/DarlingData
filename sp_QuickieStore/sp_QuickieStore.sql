@@ -4498,6 +4498,15 @@ BEGIN
 We set both _date_original variables earlier.
 Offsets work the same way as for @start_date and @end_date.
 */
+    /* An end date that was not given is filled in below, and is not checked */
+    DECLARE
+        @regression_baseline_end_date_given bit =
+            CASE
+                WHEN @regression_baseline_end_date IS NULL
+                THEN 0
+                ELSE 1
+            END;
+
     SELECT
         @regression_baseline_start_date =
             CASE
@@ -4564,7 +4573,8 @@ Offsets work the same way as for @start_date and @end_date.
     The dates are compared in UTC: two different offsets, or one date
     with an offset and one without, order differently as given
     */
-    IF @regression_baseline_start_date >= @regression_baseline_end_date
+    IF  @regression_baseline_end_date_given = 1
+    AND @regression_baseline_start_date >= @regression_baseline_end_date
     BEGIN
         RAISERROR('@regression_baseline_start_date has been set greater than or equal to @regression_baseline_end_date.
 This does not make sense. Check that the values of both parameters are as you intended them to be.', 11, 1) WITH NOWAIT;
@@ -20196,11 +20206,11 @@ BEGIN
         pp.pred_text =
             pp.pred_xml.value(N'(*/ScalarOperator/@ScalarString)[1]', N'nvarchar(4000)'),
         pp.pred_intrinsic =
-            pp.pred_xml.exist(N'Predicate//Intrinsic[lower-case(@FunctionName) != "like"][lower-case(@FunctionName) != "probe"][.//ColumnReference[@Table = sql:column("so.obj_table")][string((@Alias)[1]) = sql:column("so.obj_alias")][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+            pp.pred_xml.exist(N'Predicate//Intrinsic[lower-case(@FunctionName) != "like"][lower-case(@FunctionName) != "probe"][.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
         pp.pred_convert =
-            pp.pred_xml.exist(N'Predicate//Convert[@Implicit = "1"][.//ColumnReference[@Table = sql:column("so.obj_table")][string((@Alias)[1]) = sql:column("so.obj_alias")][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+            pp.pred_xml.exist(N'Predicate//Convert[@Implicit = "1"][.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
         pp.pred_if =
-            pp.pred_xml.exist(N'Predicate//IF[.//ColumnReference[@Table = sql:column("so.obj_table")][string((@Alias)[1]) = sql:column("so.obj_alias")][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+            pp.pred_xml.exist(N'Predicate//IF[.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
         pp.pred_like_lead =
             pp.pred_xml.exist(N'Predicate//Intrinsic[@FunctionName = "like"][ScalarOperator[2]/Const[substring(@ConstValue, 1, 3) = "N''%" or substring(@ConstValue, 1, 2) = "''%"]]'),
         pp.pred_base_col =
@@ -20220,6 +20230,13 @@ BEGIN
             obj_database = ISNULL(po.obj_database, N''),
             obj_schema = ISNULL(po.obj_schema, N''),
             obj_table = ISNULL(po.obj_table, N''),
+            /* A column of a table variable names it without the brackets the object has */
+            obj_table_variable =
+                CASE
+                    WHEN po.obj_table LIKE N'[[]@%'
+                    THEN SUBSTRING(po.obj_table, 2, LEN(po.obj_table) - 2)
+                    ELSE N''
+                END,
             obj_alias = ISNULL(po.obj_alias, N'')
     ) AS so
     OPTION(RECOMPILE);

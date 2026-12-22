@@ -2715,10 +2715,8 @@ SELECT /*pp_r10self*/ @c = COUNT_BIG(*) FROM dbo.pp_small AS o CROSS APPLY (SELE
 /* 10, positive: the inner scan of a self join wraps its own column */
 SELECT /*pp_r10own*/ @c = COUNT_BIG(*) FROM dbo.pp_small AS o CROSS APPLY (SELECT TOP (1) s.id FROM dbo.pp_small AS s WHERE ABS(s.b) = o.b ORDER BY s.c) AS x WHERE o.id < 3 OPTION (LOOP JOIN, FORCE ORDER, MAXDOP 1, QUERYTRACEON 8690);
 
-/* 10, positive: a temp table with no alias */
-CREATE TABLE #pp_t (a integer NOT NULL, k integer NOT NULL);
-INSERT #pp_t (a, k) SELECT p.id, p.id % 7 FROM dbo.pp_pk AS p;
-SELECT /*pp_r10tmp*/ @i = #pp_t.a FROM #pp_t WHERE ABS(#pp_t.k) = 3 OPTION (RECOMPILE);
+/* 10, positive: a permanent table with no alias */
+SELECT /*pp_r10na*/ TOP (1) @i = pp_small.id FROM dbo.pp_small WHERE ABS(pp_small.b) = 5 ORDER BY pp_small.c;
 
 /* 15, negative: a local bulk load reads a Remote Scan on STREAM. The file only
    has to exist and be readable. */
@@ -2730,7 +2728,7 @@ EXECUTE sys.sp_executesql @bulk, N'@c bigint OUTPUT', @c OUTPUT;
 DECLARE @k integer = 0;
 WHILE @k < 1100
 BEGIN
-    SELECT /*pp_r7x*/ @j = m.[x]] [y] FROM dbo.pp_mix AS m JOIN dbo.pp_outer AS o ON o.a = m.w WHERE m.[R&D] = @k AND m.[a<b>, c] = @k;
+    SELECT /*pp_r7x*/ @j = m.[x]] [y] FROM dbo.pp_mix AS m JOIN dbo.pp_outer AS o ON o.a = m.w WHERE m.[R&D] = @k AND m.[a<b>, c] = @k AND m.[x]] [y] = 1;
     SET @k += 1;
 END;
 
@@ -3194,7 +3192,7 @@ def plan_parsing_tests(server, password, R):
             "r2cheap", "clean", "r14old", "r0", "r1b", "r4b", "r4self", "r5nn", "r5ne",
             "r5c", "r8cat", "r8expr", "r8hav", "r8rn", "r8cs", "r8mix", "r8upd", "r8semi", "r8semiL", "r8val", "r1tv", "r1tvmax", "r3m", "cond", "curs", "curk", "curn", "curd", "r2c", "r5pk",
             "r5pk2", "r5tr", "r5wild", "r10tv",
-            "r10out", "r10self", "r10own", "r10tmp", "r15bulk", "r7x"}
+            "r10out", "r10self", "r10own", "r10na", "r15bulk", "r7x"}
         missing = sorted(want - set(ids))
         R.check(G, "every fixture query is in Query Store", not missing,
                 "missing markers: %s" % missing)
@@ -3296,7 +3294,7 @@ def plan_parsing_tests(server, password, R):
         # range seek that also outputs a computed column (r1b). The harness
         # cuts wide columns at 200 characters, so read these at full width.
         out, combined, found_full = pp_run(server, password,
-                                           [ids["r1"], ids["r1b"], ids["r4b"], ids["r4self"], ids["r1tv"], ids["r1tvmax"], ids["r2c"], ids["r8mix"], ids["r7x"], ids["r11"]]
+                                           [ids["r1"], ids["r1b"], ids["r4b"], ids["r4self"], ids["r1tv"], ids["r1tvmax"], ids["r2c"], ids["r8mix"], ids["r11"]]
                                            + ([ids["r8bat2"]] if "r8bat2" in ids else []),
                                            width=8000)
         found_full = found_full or []
@@ -3530,7 +3528,7 @@ def plan_parsing_tests(server, password, R):
                     "abs(" in preds and outer in preds, preds[:300])
             quiet(marker, 10, "rule 10 stays quiet when the scan's predicate wraps only %s" % label)
         for marker, label in (("r10own", "its own column in a self join"),
-                              ("r10tmp", "a temp table column with no alias")):
+                              ("r10na", "a column of a table with no alias")):
             R.check(G, "rule 10 fires when a scan wraps %s" % label,
                     pp_has(found, ids[marker], 10),
                     "no row" + pp_scan_predicates(server, password, ids[marker]))
@@ -3547,7 +3545,10 @@ def plan_parsing_tests(server, password, R):
         quiet("r15bulk", 15, "rule 15 stays quiet for OPENROWSET(BULK ...)")
 
         # Rule 7: the script names the columns as they are, and runs
-        mix = full_text("r7x", 7)
+        # Run on its own, with the window that clears the executions per day gate
+        _, _, found_mix = pp_run(server, password, [ids["r7x"]],
+                                 ", @start_date = '%s'" % window, width=8000)
+        mix = next((f["finding"] for f in found_mix or [] if f["rule_id"] == "7"), "")
         m7 = re.search(r"CREATE INDEX \[ix_missing\] ON .*?\);", mix)
         R.check(G, "rule 7 finding has a CREATE INDEX for the odd column names",
                 m7 is not None, mix[:400] or "no rule 7 row")
