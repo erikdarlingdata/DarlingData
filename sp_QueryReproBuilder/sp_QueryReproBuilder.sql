@@ -5914,7 +5914,9 @@ OPTION(RECOMPILE);
 /*
 In a plain list only a type, as in decimal(18,2), opens a second
 parenthesis, so the list ends at the first ")" with no "(" since the ")"
-before it. Each pass moves the other texts on by one ")"
+before it. Each pass moves the other texts on by one ")". A list with no end
+has a next_close of 0. The NULLIFs keep that out of the SUBSTRING lengths,
+which can be worked out before the test for it
 */
 WHILE @@ROWCOUNT > 0
 BEGIN
@@ -5929,7 +5931,7 @@ BEGIN
     AND   CHARINDEX
           (
               N'(',
-              SUBSTRING(pl.query_sql_text, pl.previous_close + 1, pl.next_close - pl.previous_close - 1)
+              SUBSTRING(pl.query_sql_text, pl.previous_close + 1, NULLIF(pl.next_close, 0) - pl.previous_close - 1)
           ) > 0
     OPTION(RECOMPILE);
 END;
@@ -5953,7 +5955,7 @@ CROSS APPLY
 (
     SELECT
         list =
-            SUBSTRING(pl.query_sql_text, 2, pl.next_close - 2)
+            SUBSTRING(pl.query_sql_text, 2, NULLIF(pl.next_close, 0) - 2)
 ) AS l
 WHERE pl.next_close > 0
 AND   PATINDEX

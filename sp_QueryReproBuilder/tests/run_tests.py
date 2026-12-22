@@ -879,6 +879,10 @@ def check_case(case, gen, ex):
            "warning text absent from repro")
         for v in checks.get("decls_contain", []):
             ck(v in repro, "decls contain: %s" % v, "not found in repro")
+        for v in checks.get("values_present", []):
+            ck(v in repro, "value present: %s" % v, "not found in repro")
+        for v in checks.get("values_absent", []):
+            ck(v not in repro, "value absent: %s" % v, "found in repro")
         # documented behavior: it must NOT silently pass with a wrong value.
         ck(ex is not None and ex["exec_result"] != "PASS",
            "repro fails loud (not a silent wrong result)",
