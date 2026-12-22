@@ -308,10 +308,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ELSE 'false'
             END,
         /*
-        SQL Server 2016 cannot rebuild a rowstore index online on a table that
-        has a clustered columnstore index (Msg 35352). 2017 and later can. Azure
+        SQL Server 2016 and 2017 cannot rebuild a rowstore index online on a table that
+        has a clustered columnstore index (Msg 35352). 2019 and later can. Azure
         SQL DB and Managed Instance report a 12.x version, so only a boxed
-        server at major version 13 is held back.
+        server at major version 13 or 14 is held back.
         */
         @cci_blocks_online_rebuild bit =
             CASE
@@ -334,7 +334,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                 1,
                                 2
                             )
-                        ) = 13
+                        ) IN (13, 14)
                 THEN 1
                 ELSE 0
             END,
@@ -8283,7 +8283,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             N' WITH (FILLFACTOR = 100, SORT_IN_TEMPDB = ON, ONLINE = ' +
             CASE
                 WHEN @online = 1
-                /* SQL Server 2016 refuses this on a clustered columnstore table (Msg 35352) */
+                /* SQL Server 2016 and 2017 refuse this on a clustered columnstore table (Msg 35352) */
                 AND  NOT EXISTS
                 (
                     SELECT
@@ -8502,7 +8502,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             N' WITH (SORT_IN_TEMPDB = ON, ONLINE = ' +
             CASE
                 WHEN @online = 1
-                /* SQL Server 2016 refuses this on a clustered columnstore table (Msg 35352) */
+                /* SQL Server 2016 and 2017 refuse this on a clustered columnstore table (Msg 35352) */
                 AND  NOT EXISTS
                 (
                     SELECT
@@ -8874,7 +8874,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N' WITH (FILLFACTOR = 100, SORT_IN_TEMPDB = ON, ONLINE = ' +
                     CASE
                         WHEN @online = 1
-                        /* SQL Server 2016 refuses this on a clustered columnstore table (Msg 35352) */
+                        /* SQL Server 2016 and 2017 refuse this on a clustered columnstore table (Msg 35352) */
                         AND  NOT EXISTS
                         (
                             SELECT

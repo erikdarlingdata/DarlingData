@@ -349,12 +349,12 @@ def run_coverage_tests(helpers, server, password, assert_test):
                     and reported[0][1] == "Same Keys Different Order",
                     str(reported))
 
-        # SQL Server 2016 cannot rebuild an index online on a clustered
+        # SQL Server 2016 and 2017 cannot rebuild an index online on a clustered
         # columnstore table. Every other online-capable server still does.
         edition, major = marked(helpers.run_sql_script(
             server, password, SERVER_SQL, database=DATABASE)[0], "SERVER")[0]
         online = "ON" if edition in ("3", "5", "8") else "OFF"
-        cci_online = "OFF" if major == "13" and edition not in ("5", "8") else online
+        cci_online = "OFF" if major in ("13", "14") and edition not in ("5", "8") else online
         for name, expected in (("p_cci", cci_online),
                                ("p_cci_part", cci_online),
                                ("p_heap", online)):
