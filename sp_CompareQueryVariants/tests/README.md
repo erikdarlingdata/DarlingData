@@ -52,6 +52,9 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | `numeric` against `decimal`, described, from `@result_columns` and inside `sql_variant` | the same precision and scale is `yes`; another scale is not |
 | `json` and `vector` rewrites (SQL Server 2025, skipped elsewhere) | equal values are `yes`, different ones `NO`, vectors that differ past 8 digits included; `control_caught` is `yes` |
 | `json` without `@result_columns` | the procedure stops and says to pass the column as `json` (the harness's `sqlcmd` is not told about the type) |
+| short string columns (`varchar`, `char`, `nvarchar`, `nchar`, `sysname`) | case, accent, trailing space, and NULL against the empty string are each `NO` |
+| full-length and over-4000 string columns | a change to only the last character is `NO` |
+| UTF-8 `varchar` full of 4-byte characters (SQL Server 2019 and later, skipped elsewhere) | equal is `yes`, another last character `NO` |
 | `@help = 1` and the version outputs | help works and describes the result columns, `@version` comes back |
 | no cache clearing | the procedure source has no `DBCC DROPCLEANBUFFERS`, `FREEPROCCACHE` and the like |
 
