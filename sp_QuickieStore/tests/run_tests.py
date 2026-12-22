@@ -4392,7 +4392,7 @@ ALTER DATABASE CURRENT SET QUERY_STORE = ON
      QUERY_CAPTURE_MODE = ALL);
 """
 
-# One query that leads every metric that is not 0, and several small ones.
+# One heavy query, and several small ones.
 SM_SELECTS_SQL = """
 SET NOCOUNT ON;
 DECLARE @i integer = 0;
@@ -4492,10 +4492,12 @@ def special_modes_tests(server, password, R):
         return
     summary = summary[0]
 
-    # A metric with a total of 0 does not count in the score.
+    # A metric with a total of 0 does not count in the score. It used to count
+    # as a percentile of 0, which kept this query at 0.75 or less. It is not
+    # always 1.00: Query Store can hold one more query that leads one metric.
     heavy = [r for r in detail if "b.i <= a.i" in r["query_sql_text"]]
-    R.check(G, "the query that leads every metric that is not 0 scores 1.00",
-            len(heavy) == 1 and heavy[0]["impact_score"] == "1.00",
+    R.check(G, "metrics with a total of 0 do not lower the score of the heavy query",
+            len(heavy) == 1 and float(heavy[0]["impact_score"]) >= 0.90,
             str([(r["impact_score"], r["high_signals"], r["writes_share"],
                   r["memory_share"]) for r in heavy]))
     want = "0.000000" if has_tempdb else "NULL"
