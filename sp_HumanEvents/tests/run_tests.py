@@ -2840,6 +2840,236 @@ def group_logging_views(server, password, R, caps):
 QS_PROC_DB = "master"
 
 
+def group_logging_fixes(server, password, R, caps):
+    """Cases for issue #1062: one logging run per output database and schema,
+    the lock's release, a session made again while a run goes on, implicit and
+    open transactions, a ring buffer that overflowed before the first pass,
+    two refused or capped parameters, the name of a session left behind, and
+    two row waits of one blocked transaction."""
+    G = "LoggingFixes"
+    db = "fix_dd_1062_test"
+    c = "fixdd1062"
+    q = "keeper_HumanEvents_query_" + c
+    blk = "keeper_HumanEvents_blocking"
+    sessions = (q, q + "b", blk)
+    out_args = ("@output_database_name = N'" + db + "', "
+                "@output_schema_name = N'dbo'")
+    collect = "EXECUTE dbo.sp_HumanEvents @event_type = N'query', " + out_args
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END;")
+    procs = []
+
+    def run(sql, database="master"):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql,
+                           database=database)
+        return out + "\n" + err
+
+    def value(sql):
+        return _f1039_objects(server, password, db, "SET DEADLOCK_PRIORITY LOW; " + sql)
+
+    def number(sql):
+        v = value("SELECT 'RESULT|v|' + CONVERT(varchar(20), (" + sql + "));")
+        return int(v) if v and v.isdigit() else -1
+
+    def rows(table, where="1 = 1"):
+        if number("SELECT COUNT_BIG(*) FROM sys.tables WHERE name = N'" + table + "'") != 1:
+            return 0
+        return number("SELECT COUNT_BIG(*) FROM dbo." + table + " AS t WITH (NOLOCK) WHERE " + where)
+
+    def session(name, skip_plans=1):
+        return run("EXECUTE dbo.sp_HumanEvents @event_type = N'query', @keep_alive = 1, "
+                   "@query_duration_ms = 0, @skip_plans = " + str(skip_plans) + ", "
+                   "@database_name = N'" + db + "', @custom_name = N'" + name.split("_")[3] + "';")
+
+    def drop(*names):
+        run(" ".join(
+            "IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'" + n + "') "
+            "DROP EVENT SESSION " + n + " ON SERVER;" for n in names))
+
+    def work(times=1):
+        run("DECLARE @i integer = 0, @x bigint; WHILE @i < %d BEGIN "
+            "SELECT @x = COUNT_BIG(*) FROM dbo.marker_1062 AS m; SET @i += 1; END;" % times, db)
+
+    def logged(table=q):
+        return rows(table, "t.sql_text LIKE N'%marker[_]1062%' OR t.statement LIKE N'%marker[_]1062%'")
+
+    def logs(table=q):
+        before = logged(table)
+        work()
+        return _f1039_wait(lambda: logged(table) > before, 60)
+
+    def locked():
+        return number("SELECT COUNT_BIG(*) FROM sys.dm_tran_locks AS l "
+                      "WHERE l.resource_type = N'APPLICATION' AND l.resource_database_id = DB_ID() "
+                      "AND l.resource_description LIKE N'%HumanEvents logging%'")
+
+    def start(prefix="", args=""):
+        host = "he1062_%d" % len(procs)
+        p = _f1039_start(server, password,
+                         "SET NOCOUNT ON; " + prefix + collect + args + ";", host)
+        procs.append((p, host))
+        _f1039_wait(lambda: locked() == 1, 60, p)
+        return p, host
+
+    def stop(started):
+        out = _f1039_stop(server, password, *started[:1], started[1])
+        _f1039_wait(lambda: locked() == 0, 30)
+        return out
+
+    def reset():
+        for p, host in procs:
+            _f1039_stop(server, password, p, host)
+        del procs[:]
+        drop(*sessions)
+        run("IF DB_ID('" + db + "') IS NOT NULL EXECUTE(N'USE [" + db + "]; "
+            "DROP VIEW IF EXISTS dbo.HumanEvents_Queries, dbo.HumanEvents_Queries_np, dbo." + q + ", "
+            "dbo.HumanEvents_Blocking; "
+            "DROP TABLE IF EXISTS dbo." + q + ", dbo." + q + "b, dbo." + blk + ";');")
+
+    touched_bpr = False
+    orig_show = None
+    try:
+        out = run(drop_db + " CREATE DATABASE [" + db + "];")
+        out += run("CREATE TABLE dbo.marker_1062 (i integer); "
+                   "CREATE TABLE dbo.heap_a (id integer NOT NULL, v integer NOT NULL); "
+                   "CREATE TABLE dbo.heap_b (id integer NOT NULL, v integer NOT NULL); "
+                   "INSERT dbo.heap_a VALUES (1, 0); INSERT dbo.heap_b VALUES (1, 0);", db)
+        R.check(G, "setup: database", not find_sql_errors(out), out[-400:])
+        reset()
+
+        # refused parameters
+        out = run("EXECUTE dbo.sp_HumanEvents @event_type = N'compiles', @keep_alive = 1, "
+                  "@custom_name = N'Parameterization';")
+        R.check(G, "@custom_name = parameterization is refused",
+                "can't be parameterization" in out, out[-400:])
+
+        # a second run, a stopped run, and a run after an error
+        session(q)
+        first = start()
+        R.check(G, "the first run logs", logs(), "no row in " + q)
+        out = run(collect + ", @keep_alive = 1, @query_duration_ms = 0, @skip_plans = 1, "
+                  "@database_name = N'" + db + "', @custom_name = N'" + c + "b';")
+        R.check(G, "a second run returns", "Another run of sp_HumanEvents" in out
+                and "[subprocess timeout]" not in out, out[-600:])
+        R.check(G, "the first run picks up the second session", logs(q + "b"), "no row")
+        work()
+        time.sleep(12)
+        R.check(G, "no event is logged twice",
+                number("SELECT COUNT_BIG(*) FROM (SELECT t.event_time_utc, t.event_type, t.statement "
+                       "FROM dbo." + q + " AS t GROUP BY t.event_time_utc, t.event_type, t.statement "
+                       "HAVING COUNT_BIG(*) > 1) AS d") == 0, "duplicate rows")
+
+        # a session made again with plans, then cleanup and a new one
+        session(q, 0)
+        R.check(G, "a session made again with plans gets its view",
+                _f1039_wait(lambda: number("SELECT COUNT_BIG(*) FROM sys.views "
+                                           "WHERE name = N'HumanEvents_Queries'") == 1, 60),
+                "no HumanEvents_Queries")
+        stop(first)
+        R.check(G, "a stopped run frees the lock", locked() == 0, "still held")
+        reset()
+        session(q)
+        first = start()
+        R.check(G, "a run after a stopped one logs", logs(), "no row")
+        run("EXECUTE dbo.sp_HumanEvents @cleanup = 1, " + out_args + ";")
+        session(q)
+        R.check(G, "a session made after @cleanup = 1 is logged by the running run",
+                logs(), "no row in the new table")
+        stop(first)
+
+        reset()
+        session(q)
+        out = run("EXECUTE (N'USE [" + db + "]; EXECUTE (N''CREATE VIEW dbo." + q +
+                  " AS SELECT x = 1;'');');")
+        out = run(collect + ", @keep_alive = 1, @custom_name = N'" + c + "b'; "
+                  "SELECT 'RESULT|v|' + CONVERT(varchar(10), 1);")
+        R.check(G, "a failed logging call names the session it leaves",
+                "Session " + q + "b was created by this call" in out, out[-600:])
+        out = run(collect + "; ")
+        R.check(G, "a run that fails frees the lock",
+                "is not a table" in out and locked() == 0, out[-400:])
+        # the same connection stays open after the error
+        p = _f1039_start(server, password,
+                         "SET NOCOUNT ON; " + collect + "; \nGO\nWAITFOR DELAY '00:00:30';",
+                         "he1062_err")
+        procs.append((p, "he1062_err"))
+        _f1039_wait(lambda: number("SELECT COUNT_BIG(*) FROM sys.dm_exec_sessions "
+                                   "WHERE host_name = N'he1062_err'") == 1, 30, p)
+        time.sleep(3)
+        R.check(G, "the lock is free while the failed connection stays open",
+                locked() == 0, "held")
+
+        # implicit transactions, retention, and an open transaction
+        reset()
+        session(q)
+        first = start("SET IMPLICIT_TRANSACTIONS ON; ", ", @delete_retention_days = 1000000")
+        R.check(G, "a run with implicit transactions and a huge retention logs", logs(), "no row")
+        out = stop(first)
+        R.check(G, "its rows stay after it is stopped, without Msg 517",
+                logged() > 0 and "Msg 517" not in out, out[-400:])
+        out = run("BEGIN TRANSACTION; " + collect + "; "
+                  "SELECT 'RESULT|v|' + CONVERT(varchar(10), @@TRANCOUNT); ROLLBACK;")
+        R.check(G, "a logging run inside a transaction is refused and the transaction stays",
+                "inside a transaction" in out and "RESULT|v|1" in out, out[-500:])
+
+        # the ring buffer overflows before the first pass
+        reset()
+        session(q)
+        work(1500)
+        first = start()
+        _f1039_wait(lambda: logged() > 0, 60, first[0])
+        out = stop(first)
+        R.check(G, "events lost before the first one is logged are warned about",
+                "lost events before they could be logged" in out, out[-600:])
+
+        # one transaction blocked on two heaps, one row each
+        reset()
+        if caps["bpr"] == 0:
+            orig_show = get_config(server, password, "show advanced options")
+            set_config(server, password, "show advanced options", 1)
+            set_config(server, password, "blocked process threshold (s)", 5)
+            touched_bpr = True
+        thr = caps["bpr"] if caps["bpr"] > 0 else 5
+        run("EXECUTE dbo.sp_HumanEvents @event_type = N'blocking', @keep_alive = 1, "
+            "@database_name = N'" + db + "';")
+        blockers = []
+        for table, hold in (("heap_a", int(thr * 3.4)), ("heap_b", thr * 7)):
+            blockers.append(_sqlcmd_popen(
+                server, password,
+                "BEGIN TRANSACTION; UPDATE dbo." + table + " SET v = v + 1; "
+                "WAITFOR DELAY '00:%02d:%02d'; COMMIT TRANSACTION;" % (hold // 60, hold % 60), db))
+        time.sleep(2)
+        blockers.append(_sqlcmd_popen(
+            server, password,
+            "BEGIN TRANSACTION; UPDATE dbo.heap_a SET v = v + 10; "
+            "UPDATE dbo.heap_b SET v = v + 10; COMMIT TRANSACTION;", db))
+        for p in blockers:
+            p.communicate(timeout=thr * 12 + 30)
+        first = start()
+        _f1039_wait(lambda: rows(blk, "t.activity = N'blocked'") >= 2, 60, first[0])
+        time.sleep(8)
+        R.check(G, "two row waits of one transaction are two rows",
+                rows(blk, "t.activity = N'blocked'") == 2
+                and number("SELECT COUNT_BIG(DISTINCT t.wait_resource) FROM dbo." + blk +
+                           " AS t WHERE t.activity = N'blocked'") == 2,
+                "blocked rows: %d" % rows(blk, "t.activity = N'blocked'"))
+        stop(first)
+        first = start()
+        time.sleep(12)
+        R.check(G, "a second run adds no duplicate blocking rows",
+                rows(blk, "t.activity = N'blocked'") == 2,
+                "blocked rows: %d" % rows(blk, "t.activity = N'blocked'"))
+        stop(first)
+    finally:
+        reset()
+        if touched_bpr:
+            set_config(server, password, "blocked process threshold (s)", 0)
+            set_config(server, password, "show advanced options", orig_show)
+        run(drop_db)
+
+
 def _qs_parse(text):
     """The query rows and the prepared-statement RPC rows of one sample, which
     sqlcmd prints with ^ between the columns."""
@@ -3171,6 +3401,7 @@ def main():
         group_collector_restart_targets(args.server, args.password, R, caps)
         group_samples_and_logging(args.server, args.password, R, caps)
         group_logging_views(args.server, args.password, R, caps)
+        group_logging_fixes(args.server, args.password, R, caps)
         group_query_samples(args.server, args.password, R, caps)
         group_blockviewer_analysis(args.server, args.password, R, caps)
         group_blockviewer_logging(args.server, args.password, R, caps)
