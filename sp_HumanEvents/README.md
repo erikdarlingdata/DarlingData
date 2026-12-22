@@ -85,7 +85,7 @@ Add your own login options, such as -E for Windows authentication. The -C option
 | @output_schema_name    | sysname        | the schema you want to log data to                                                           | a valid schema                                                                                                      | dbo                                             |
 | @delete_retention_days | integer        | how many days of logged data you want to keep                                                | a POSITIVE integer                                                                                                  | 3 (days)                                        |
 | @cleanup               | bit            | deletes all sessions, tables, and views. requires output database and schema.                | 1 or 0                                                                                                              | 0                                               |
-| @max_memory_kb         | bigint         | set a max ring buffer size to log data to                                                    | an integer                                                                                                          | 102400                                          |
+| @max_memory_kb         | bigint         | set a max ring buffer size to log data to. on Amazon RDS, at most 4096                       | an integer                                                                                                          | 102400                                          |
 | @version               | varchar        | to make sure you have the most recent bits                                                   | none, output                                                                                                        | none, output                                    |
 | @version_date          | datetime       | to make sure you have the most recent bits                                                   | none, output                                                                                                        | none, output                                    |
 | @debug                 | bit            | use to print out dynamic SQL                                                                 | 1 or 0                                                                                                              | 0                                               |
@@ -157,6 +157,19 @@ A ring_buffer keeper session keeps at most 1,000 events, so it can lose events u
 A one-shot sample with the ring_buffer target is limited by `@max_memory_kb`, not by a number of events. SQL Server returns about 4 MB of the buffer as XML, oldest events first, and the procedure warns when events are missing from the results. Use `@target_output = 'event_file'` or a shorter sample then.
 
 A one-shot sample with the event_file target deletes its .xel files when it is done. Deleting them needs sysadmin, so for other logins the procedure says which files it left.
+
+### Amazon RDS for SQL Server
+
+The procedure knows that it is on RDS when the server has an `rdsadmin` database.
+
+* RDS limits memory. The ring buffer and the session use at most 4096 KB, even when `@max_memory_kb` is larger. A smaller value still counts.
+* The session uses `MEMORY_PARTITION_MODE = NONE`, the only mode that RDS allows. Query plans of about 2 MB and up can be lost.
+* A 4 MB ring buffer fills up fast. Use `@target_output = 'event_file'` on busy servers.
+* event_file files go in the folder of the error log, 100 MB each, five at most per session.
+* No login on RDS can delete them. RDS removes them after a few days (`xe_file_retention`, at most 7).
+* The login needs `ALTER ANY EVENT SESSION` and `VIEW SERVER STATE`.
+* Extended Events on RDS need Enterprise, Standard or Developer edition.
+* After a Multi-AZ failover, create or start your keeper sessions again by hand.
 
 ### Query results
 

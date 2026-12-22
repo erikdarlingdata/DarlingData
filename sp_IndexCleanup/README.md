@@ -103,18 +103,28 @@ EXECUTE dbo.sp_IndexCleanup
 - Uptime and usage windows are counted in whole 24-hour days, rounded down.
 - If the usage window of a database is 7 days or less, Rule 1 (unused indexes) is skipped for that database only. Its `DATABASE` row says so.
 - Rule 1 is also skipped for a database that has AUTO_CLOSE on, because SQL Server empties the usage stats each time that database closes. It is also skipped for a database on an availability group replica that is not the primary. The usage stats on that replica only cover reads on that replica. The `DATABASE` row gives the reason.
-- SQL Server also empties the usage stats when a database goes OFFLINE and then ONLINE. The procedure cannot detect this, because `sys.databases` does not record it. After you bring a database back online, wait before you trust the Unused Index rows for that database.
+- SQL Server can also empty the usage stats without moving the window. This happens on an availability group failover, a `READ_COMMITTED_SNAPSHOT` change, a `READ_ONLY` change, a revert to a database snapshot, and OFFLINE and then ONLINE. The procedure cannot detect these, because `sys.databases` does not record them. It looks at the oldest use recorded for the user tables of the database. If that use is 7 days old or less while the window is longer, or if no use is recorded, the Unused Index rows and the `DATABASE` row carry a warning. A quiet database can get this warning with nothing wrong.
 - If the server started 7 days ago or less, `@dedupe_only` is turned on automatically for every database. This prevents removing unused indexes with insufficient usage data.
 - Unused Index rows carry a warning while server uptime or the database usage window is under 14 days. Index usage stats are not representative over a short window.
+- A table or view that was created 7 days ago or less gets no Unused Index rows. From 7 to 14 days its rows carry a warning.
+- An index that was built in the last 7 days also gets no Unused Index row, if it has no usage row, or if the table has a disabled nonclustered index with the same first key column. The statistics date shows when it was built. A statistics update moves that date too, so the date alone never skips an index.
+- These skipped indexes still take part in the duplicate and subset rules.
+- A row carries one warning. The order is: table age, emptied usage stats, server uptime or usage window.
+- A MERGE script rebuilds the index, and that empties its usage numbers. Wait before you run the procedure again.
 - `daily_write_ops_saved`, `daily_lock_waits_saved` and `daily_latch_waits_saved` on TABLE rows divide by the usage window of the database, not by server uptime. A window under one day divides by 1, so those columns show the count so far.
 - On an availability group primary with readable secondaries, the `DATABASE` row notes that reads on the secondaries are not counted.
 - Online index operations need Enterprise, Azure SQL DB or Managed Instance. Compression needs those, or Standard edition on SQL Server 2016 or later. SQL Server 2016 and 2017 cannot rebuild an index online on a table with a clustered columnstore index, so the scripts write `ONLINE = OFF` for those tables there.
+- The merge, compression, rebuild and filtered index scripts start with `SET QUOTED_IDENTIFIER ON;`. Without it they fail on some tables, for example those with filtered indexes, and SQL Agent has it off.
+- If a MERGE script fails, do not run the DISABLE and DROP CONSTRAINT scripts that name its index as their target. The columns or the uniqueness of the index that they remove would be lost.
+- A row that is page compressed can hold less than 8060 bytes. An index whose fixed-length columns are too wide for it gets no compression script, and a MERGE script for it leaves compression out. If the merged row would not fit even without compression, or the index is already compressed, the indexes are not merged.
+- An index with a partition on a read-only filegroup is never merged or disabled. Only its partitions on writable filegroups get compression scripts.
 - It is recommended to have a recent backup before making any index changes
 - The merge, compression and rebuild scripts set `FILLFACTOR = 100` on purpose, whatever the index's own fill factor was. The `original_index_definition` column shows the index's own options (data compression, fill factor and `PAD_INDEX`).
 - The multi-database processing feature (@get_all_databases) analyzes each database sequentially for better performance and resource management
 - @get_all_databases is not supported on Azure SQL Database. The procedure raises an error there, so pass @database_name instead
 - With @get_all_databases, the system databases (master, model, msdb, tempdb) and rdsadmin are excluded. A system database that you name in @database_name is analyzed.
 - System-versioned temporal tables are analyzed. Their history tables are not.
+- Memory-optimized tables are never analyzed. With `@table_name` set to one, the output says so.
 - Indexes on graph tables that use a graph column (`$node_id`, `$from_id` or `$to_id`) are never merged or disabled as duplicates. SQL Server does not let a script name those columns. They can still be reported as unused.
 - The key index of a full-text index is never merged or disabled as a duplicate. The full-text index depends on it.
 - When using @get_all_databases, results for all databases are combined in a single result set
