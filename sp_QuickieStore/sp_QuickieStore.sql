@@ -2411,7 +2411,7 @@ VALUES
     (30, 'metadata', 'force_reason', 'last_force_failure_reason_desc', 'qsp.last_force_failure_reason_desc', 0, NULL, NULL, 0, NULL),
     /* SQL 2022 specific columns */
     (40, 'sql_2022', 'feedback', 'has_query_feedback', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_plan_feedback AS qspf WHERE qspf.plan_id = qsp.plan_id AND qspf.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
-    (50, 'sql_2022', 'hints', 'has_query_store_hints', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_query_hints AS qsqh WHERE qsqh.query_id = qsp.query_id AND qsqh.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
+    (50, 'sql_2022', 'hints', 'has_query_store_hints', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_query_hints AS qsqh WHERE qsqh.query_id = qsp.query_id AND qsqh.database_id = qsp.database_id) OR EXISTS (SELECT 1/0 FROM #query_store_query_variant AS qsqv JOIN #query_store_query_hints AS qsqh ON qsqh.query_id = qsqv.parent_query_id AND qsqh.database_id = qsqv.database_id WHERE qsqv.query_variant_query_id = qsp.query_id AND qsqv.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
     (55, 'sql_2022', 'hints', 'set_query_store_hints', '''EXECUTE ''+ QUOTENAME(DB_NAME(qsp.database_id)) + ''.sys.sp_query_store_set_hints @query_id = '' + CONVERT(nvarchar(20), qsq.query_id) + '', @query_hints = N''''OPTION(older_hints_go_here, USE HINT(''''''''newer_hints_go_here''''''''))'''';''', 1, 'sql_2022_views', 1, 1, NULL),
     (60, 'sql_2022', 'variants', 'has_plan_variants', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_query_variant AS qsqv WHERE qsqv.query_variant_query_id = qsp.query_id AND qsqv.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
     (70, 'sql_2022', 'replay', 'has_compile_replay_script', 'qsp.has_compile_replay_script', 1, 'sql_2022_views', 1, 0, NULL),
@@ -2581,7 +2581,23 @@ BEGIN
         @ColumnDefinitions (column_id, metric_group, metric_type, column_name, column_source, is_conditional, condition_param, condition_value, expert_only, format_pattern)
     VALUES
         /* 240, so just before avg_query_duration_ms. */
-        (240, 'sort_order', 'wait_time', 'total_wait_time_from_sort_order_ms', 'waits.total_query_wait_time_ms', 0, NULL, NULL, 0, 'N0');
+        (
+            240,
+            'sort_order',
+            'wait_time',
+            'total_wait_time_from_sort_order_ms',
+            /* In regression mode, a plan can have no row for the wait in a period */
+            CASE
+                WHEN @regression_mode = 1
+                THEN 'ISNULL(waits.total_query_wait_time_ms, 0)'
+                ELSE 'waits.total_query_wait_time_ms'
+            END,
+            0,
+            NULL,
+            NULL,
+            0,
+            'N0'
+        );
 END;
 
 /* ROW_NUMBER window function for sorting. plan_id repeats across databases, so partition by both */
@@ -11706,6 +11722,16 @@ BEGIN
                   1/0
               FROM ' + @database_name_quoted + N'.sys.query_store_query_hints AS qsqh
               WHERE qsqh.query_id = qsp.query_id
+          )
+    /* A hint on a parent query applies to its variants, which have the runtime stats */
+    OR    EXISTS
+          (
+              SELECT
+                  1/0
+              FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+              JOIN ' + @database_name_quoted + N'.sys.query_store_query_hints AS qsqh
+                ON qsqh.query_id = qsqv.parent_query_id
+              WHERE qsqv.query_variant_query_id = qsp.query_id
           )';
 
         SELECT
@@ -12496,30 +12522,47 @@ SELECT
     @sql += N'
 SELECT DISTINCT
    qsp.plan_id
-FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
 JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-  ON qsq.query_text_id = qsqt.query_text_id
-JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-  ON qsp.query_id = qsq.query_id
-CROSS APPLY
+  ON qsq.query_id = qsp.query_id
+/*
+The text patterns are matched in here so that each text is tested once,
+before the join, and not once for each of its plans.
+*/
+LEFT JOIN
 (
     SELECT
-        query_sql_text_start =
-            UPPER(CONVERT(nvarchar(40), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2
-) AS u
-WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
-OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
-OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
-OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS%''
-OR    u.query_sql_text_start LIKE N''DBCC%''
-OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
-OR    u.query_sql_text_start LIKE N''WAITFOR%''
-OR
-(
-      u.query_sql_text_start LIKE N''CREATE%''
-  AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''CREATE%INDEX%''
-)
-OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
+        qsqt.query_text_id
+    FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+    CROSS APPLY
+    (
+        SELECT
+            query_sql_text_start =
+                UPPER(CONVERT(nvarchar(40), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2
+    ) AS u
+    WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
+    OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
+    OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
+    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS%''
+    OR    u.query_sql_text_start LIKE N''DBCC%''
+    OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
+    OR    u.query_sql_text_start LIKE N''WAITFOR%''
+    OR
+    (
+          u.query_sql_text_start LIKE N''CREATE%''
+      AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''CREATE%INDEX%''
+    )
+    /* The statistics part of an index build has a parameter list in front of CREATE */
+    OR
+    (
+          u.query_sql_text_start LIKE N''(@SAMPLEPERCENT %''
+      AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''(@SAMPLEPERCENT %)CREATE%INDEX%''
+    )
+    OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
+) AS maintenance_texts
+  ON maintenance_texts.query_text_id = qsq.query_text_id
+WHERE qsp.is_online_index_plan = 1
+OR    maintenance_texts.query_text_id IS NOT NULL
 OPTION(RECOMPILE);' + @nc10;
 
 IF @debug = 1
@@ -13309,52 +13352,81 @@ BEGIN
         @sql += N'
     SELECT TOP (@top)
         @database_id,
-        qsrs.plan_id,
+        qsws.plan_id,
         from_regression_baseline =
-            CASE
-                WHEN qsrs.last_execution_time >= @start_date
-                AND  qsrs.last_execution_time < @end_date
-                THEN ''No''
-                ELSE ''Yes''
-            END,
+            ' +
+    CASE
+        WHEN @regression_mode = 1
+        THEN N'periods.from_regression_baseline'
+        ELSE N'''No'''
+    END + N',
         total_query_wait_time_ms =
             SUM(qsws.total_query_wait_time_ms)
-    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    FROM ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws' +
+    CASE
+        WHEN @regression_mode = 1
+        THEN N'
+    CROSS APPLY
+    (
+        VALUES
+            (''No''),
+            (''Yes'')
+    ) AS periods (from_regression_baseline)'
+        ELSE N''
+    END;
+
     /*
-    Joining on plan_id alone would sum waits across all of
-    Query Store history, multiplied by the number of in-window
-    runtime stats rows. Interval and execution type scope the
-    waits to the rows the WHERE clause qualifies.
+    Query Store can hold two runtime stats rows for one plan, interval,
+    and execution type, one from disk and one from memory. Testing them
+    with EXISTS reads each wait stats row once, where a join repeats it.
     */
-    JOIN ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
-      ON  qsrs.plan_id = qsws.plan_id
-      AND qsrs.runtime_stats_interval_id = qsws.runtime_stats_interval_id
-      AND qsrs.execution_type = qsws.execution_type
-    WHERE 1 = 1
-    '
-   + CASE WHEN @regression_mode = 1
-      THEN N' AND ( ( 1 = 1
-      ' + @regression_where_clause
-      + N' )
-OR
-      ( 1 = 1
-      '
-      + @where_clause
-      + N' ) ) '
-      ELSE @where_clause
-      END
-      + N'
-    GROUP
-        BY qsrs.plan_id,
-        CASE
-            WHEN qsrs.last_execution_time >= @start_date
-            AND  qsrs.last_execution_time < @end_date
-            THEN ''No''
-            ELSE ''Yes''
-        END
+    SELECT
+        @sql += N'
+    WHERE ';
+
+    SELECT
+        @sql += N'EXISTS
+    (
+        SELECT
+            1/0
+        FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+        WHERE qsrs.plan_id = qsws.plan_id
+        AND   qsrs.runtime_stats_interval_id = qsws.runtime_stats_interval_id
+        AND   qsrs.execution_type = qsws.execution_type
+        ';
+
+    SELECT
+        @sql +=
+            CASE
+                WHEN @regression_mode = 1
+                THEN N'AND ( ( 1 = 1
+        ' + @regression_where_clause + N' )
+        OR
+        ( 1 = 1
+        ' + @where_clause + N' ) )
+        AND   CASE
+                  WHEN qsrs.last_execution_time >= @start_date
+                  AND  qsrs.last_execution_time < @end_date
+                  THEN ''No''
+                  ELSE ''Yes''
+              END = periods.from_regression_baseline'
+                ELSE @where_clause
+            END;
+
+    SELECT
+        @sql += N'
+    )
+    GROUP BY
+        qsws.plan_id' +
+    CASE
+        WHEN @regression_mode = 1
+        THEN N',
+        periods.from_regression_baseline'
+        ELSE N''
+    END + N'
     ORDER BY
         SUM(qsws.total_query_wait_time_ms) DESC,
-        qsrs.plan_id
+        qsws.plan_id
     OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
 
     IF @regression_mode = 1
@@ -13445,29 +13517,38 @@ BEGIN
         @sql += N'
     SELECT TOP (@top)
         @database_id,
-        qsrs.plan_id,
+        qsws.plan_id,
         from_regression_baseline =
-            CASE
-                WHEN qsrs.last_execution_time >= @start_date
-                AND   qsrs.last_execution_time < @end_date
-                THEN ''No''
-                ELSE ''Yes''
-            END,
+            ' +
+    CASE
+        WHEN @regression_mode = 1
+        THEN N'periods.from_regression_baseline'
+        ELSE N'''No'''
+    END + N',
         total_query_wait_time_ms =
             SUM(qsws.total_query_wait_time_ms)
-    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    FROM ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws' +
+    CASE
+        WHEN @regression_mode = 1
+        THEN N'
+    CROSS APPLY
+    (
+        VALUES
+            (''No''),
+            (''Yes'')
+    ) AS periods (from_regression_baseline)'
+        ELSE N''
+    END;
+
     /*
-    Joining on plan_id alone would sum waits across all of
-    Query Store history rather than the requested time window.
-    The sum covers every interval in the window, the same as
-    the total waits sort. A max would be one interval.
+    Query Store can hold two runtime stats rows for one plan, interval,
+    and execution type, one from disk and one from memory. Testing them
+    with EXISTS reads each wait stats row once, where a join repeats it.
     */
-    JOIN ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
-      ON  qsrs.plan_id = qsws.plan_id
-      AND qsrs.runtime_stats_interval_id = qsws.runtime_stats_interval_id
-      AND qsrs.execution_type = qsws.execution_type
-    WHERE 1 = 1
-    AND qsws.wait_category = '  +
+    SELECT
+        @sql += N'
+    WHERE ' +
+    N'qsws.wait_category = ' +
     CASE @sort_order
          WHEN 'cpu waits' THEN N'1'
          WHEN 'lock waits' THEN N'3'
@@ -13484,36 +13565,52 @@ BEGIN
          WHEN 'parallel waits' THEN N'16'
          WHEN 'parallelism waits' THEN N'16'
          WHEN 'memory waits' THEN N'17'
-    END
-      /*
-      The outer parentheses keep the wait_category filter above
-      on both time periods; AND binds tighter than OR
-      */
-      + N'
-      '
-      + CASE WHEN @regression_mode = 1
-         THEN N' AND ( ( 1 = 1
-         ' + @regression_where_clause
-         + N' )
-   OR
-         ( 1 = 1
-         '
-         + @where_clause
-         + N' ) ) '
-         ELSE @where_clause
-         END
-      + N'
-    GROUP
-        BY qsrs.plan_id,
-        CASE
-            WHEN qsrs.last_execution_time >= @start_date
-            AND  qsrs.last_execution_time < @end_date
-            THEN ''No''
-            ELSE ''Yes''
-        END
+    END + N'
+    AND   ';
+
+    SELECT
+        @sql += N'EXISTS
+    (
+        SELECT
+            1/0
+        FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+        WHERE qsrs.plan_id = qsws.plan_id
+        AND   qsrs.runtime_stats_interval_id = qsws.runtime_stats_interval_id
+        AND   qsrs.execution_type = qsws.execution_type
+        ';
+
+    SELECT
+        @sql +=
+            CASE
+                WHEN @regression_mode = 1
+                THEN N'AND ( ( 1 = 1
+        ' + @regression_where_clause + N' )
+        OR
+        ( 1 = 1
+        ' + @where_clause + N' ) )
+        AND   CASE
+                  WHEN qsrs.last_execution_time >= @start_date
+                  AND  qsrs.last_execution_time < @end_date
+                  THEN ''No''
+                  ELSE ''Yes''
+              END = periods.from_regression_baseline'
+                ELSE @where_clause
+            END;
+
+    SELECT
+        @sql += N'
+    )
+    GROUP BY
+        qsws.plan_id' +
+    CASE
+        WHEN @regression_mode = 1
+        THEN N',
+        periods.from_regression_baseline'
+        ELSE N''
+    END + N'
     ORDER BY
         SUM(qsws.total_query_wait_time_ms) DESC,
-        qsrs.plan_id
+        qsws.plan_id
     OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
 
     IF @regression_mode = 1
@@ -13644,28 +13741,57 @@ BEGIN
                      WHEN 'total tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions)'
                      WHEN 'total rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions)'
                      /*
-                     Waits: waits.total_query_wait_time_ms is each plan's wait total over the
-                     whole period, summed across its intervals, and the join repeats it on
-                     every runtime stats row of the plan. So this is a mean of period totals,
-                     not of per-interval waits, and like the "total ..." sorts it grows with
-                     the length of the period. The fallback path mirrors cpu.
+                     Waits: each plan's total over the period, added up for
+                     the query hash. NULL when no plan has a row for the wait.
                      */
-                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'AVG(CONVERT(float, waits.total_query_wait_time_ms))' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
+                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'SUM(waits.total_query_wait_time_ms)' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
                 END
                 + N'
             )
     FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
     JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-      ON qsq.query_id = qsp.query_id
+      ON qsq.query_id = qsp.query_id';
+
+    /*
+    A wait metric is added up once per plan, so runtime stats are only
+    tested. The other metrics are built from the runtime stats rows.
+    */
+    SELECT
+        @sql +=
+            CASE
+                WHEN @sort_order_is_a_wait = 1
+                THEN N''
+                ELSE N'
     JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-      ON qsp.plan_id = qsrs.plan_id
+      ON qsp.plan_id = qsrs.plan_id'
+            END;
+
+    SELECT
+        @sql += N'
     LEFT JOIN #plan_ids_with_total_waits AS waits
       ON  qsp.plan_id = waits.plan_id
       AND waits.database_id = @database_id
       AND waits.from_regression_baseline = ''Yes''
     WHERE 1 = 1
-    ' + @regression_where_clause
-      + N'
+    ';
+
+    SELECT
+        @sql +=
+            CASE
+                WHEN @sort_order_is_a_wait = 1
+                THEN N'AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+        WHERE qsrs.plan_id = qsp.plan_id
+        ' + @regression_where_clause + N'
+    )'
+                ELSE @regression_where_clause
+            END;
+
+    SELECT
+        @sql += N'
     GROUP
         BY qsq.query_hash
     OPTION(RECOMPILE);' + @nc10;
@@ -13768,15 +13894,30 @@ BEGIN
                      WHEN 'total log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions)'
                      WHEN 'total tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions)'
                      WHEN 'total rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions)'
-                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'AVG(CONVERT(float, waits.total_query_wait_time_ms))' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
+                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'SUM(waits.total_query_wait_time_ms)' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
                 END
                 + N'
             )
     FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
     JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-      ON qsq.query_id = qsp.query_id
+      ON qsq.query_id = qsp.query_id';
+
+    /*
+    A wait metric is added up once per plan, so runtime stats are only
+    tested. The other metrics are built from the runtime stats rows.
+    */
+    SELECT
+        @sql +=
+            CASE
+                WHEN @sort_order_is_a_wait = 1
+                THEN N''
+                ELSE N'
     JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-      ON qsp.plan_id = qsrs.plan_id
+      ON qsp.plan_id = qsrs.plan_id'
+            END;
+
+    SELECT
+        @sql += N'
     LEFT JOIN #plan_ids_with_total_waits AS waits
       ON  qsp.plan_id = waits.plan_id
       AND waits.database_id = @database_id
@@ -13789,8 +13930,25 @@ BEGIN
         FROM #regression_baseline_runtime_stats AS base
         WHERE base.query_hash = qsq.query_hash
     )
-    ' + @where_clause
-      + N'
+    ';
+
+    SELECT
+        @sql +=
+            CASE
+                WHEN @sort_order_is_a_wait = 1
+                THEN N'AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+        WHERE qsrs.plan_id = qsp.plan_id
+        ' + @where_clause + N'
+    )'
+                ELSE @where_clause
+            END;
+
+    SELECT
+        @sql += N'
     GROUP
         BY qsq.query_hash
     OPTION(RECOMPILE);' + @nc10;
@@ -13926,13 +14084,31 @@ BEGIN
                 change_since_regression_time_period =
                 '
                 + CASE @regression_comparator
-                      WHEN 'relative' THEN N'((current_stats.current_metric_average / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)'
-                      WHEN 'absolute' THEN N'(current_stats.current_metric_average - baseline.regression_metric_average)'
+                      WHEN 'relative'
+                      THEN CASE
+                               WHEN @sort_order_is_a_wait = 1
+                               THEN N'((ISNULL(current_stats.current_metric_average, 0.0) / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)'
+                               ELSE N'((current_stats.current_metric_average / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)'
+                           END
+                      WHEN 'absolute'
+                      THEN CASE
+                               WHEN @sort_order_is_a_wait = 1
+                               THEN N'(ISNULL(current_stats.current_metric_average, 0.0) - ISNULL(baseline.regression_metric_average, 0.0))'
+                               ELSE N'(current_stats.current_metric_average - baseline.regression_metric_average)'
+                           END
                   END
                 + N'
             FROM #regression_current_runtime_stats AS current_stats
             JOIN #regression_baseline_runtime_stats AS baseline
-              ON current_stats.query_hash = baseline.query_hash
+              ON current_stats.query_hash = baseline.query_hash' +
+                /* A hash with the wait in neither period has no change to rank */
+                CASE
+                    WHEN @sort_order_is_a_wait = 1
+                    THEN N'
+            WHERE current_stats.current_metric_average IS NOT NULL
+            OR    baseline.regression_metric_average IS NOT NULL'
+                    ELSE N''
+                END + N'
         ) AS compared_stats
         ORDER BY
             '
@@ -14780,7 +14956,7 @@ SELECT
             WHEN 1
             THEN ''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + '.sys.sp_query_store_unforce_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '';''
             WHEN 0
-            THEN ''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + '.sys.sp_query_store_force_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '', @disable_optimized_plan_forcing = ? ;''
+            THEN ''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + '.sys.sp_query_store_force_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '';''
         END,
     qsp.is_natively_compiled,
     qsp.force_failure_count,
@@ -14855,7 +15031,6 @@ FROM
 ) AS qsrs
 JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
   ON qsp.plan_id = qsrs.plan_id
-WHERE qsp.is_online_index_plan = 0
 OPTION(RECOMPILE, HASH JOIN);' + @nc10;
 
 IF @debug = 1
@@ -16600,6 +16775,15 @@ WHERE EXISTS
           WHERE qsqh.query_id = qsp.query_id
           AND   qsp.database_id = @database_id
       )
+OR    EXISTS
+      (
+          /* Hints on the parents of the variants in the results */
+          SELECT
+              1/0
+          FROM #query_store_query_variant AS qsqv
+          WHERE qsqv.parent_query_id = qsqh.query_id
+          AND   qsqv.database_id = @database_id
+      )
 OPTION(RECOMPILE);' + @nc10;
 
     IF @debug = 1
@@ -17155,8 +17339,14 @@ FROM
     IF @sort_order_is_a_wait = 1
     BEGIN
         SELECT
-            @sql += N'
-        JOIN #plan_ids_with_total_waits AS waits
+            @sql +=
+                CASE
+                    WHEN @regression_mode = 1
+                    THEN N'
+        LEFT JOIN #plan_ids_with_total_waits AS waits'
+                    ELSE N'
+        JOIN #plan_ids_with_total_waits AS waits'
+                END + N'
           ON  qsrs.plan_id = waits.plan_id
           AND qsrs.database_id = waits.database_id';
 
