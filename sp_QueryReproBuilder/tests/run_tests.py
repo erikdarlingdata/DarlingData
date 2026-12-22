@@ -537,8 +537,8 @@ def build_cases():
     add("cond:params_of_the_statement",
         make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
                   params=[("@p", "int", "(1)")], stmt_pre=cond),
-        {"must_exec": True, "decls_contain": ["@p int"], "stmt_contains": "multiple statements"
-         if False else "statements that have a query plan"})
+        {"must_exec": True, "decls_contain": ["@p int"], 
+         "stmt_contains": "statements that have a query plan"})
 
     for tag, decl in (
         ("decimal_output", "@p decimal(18,2) output,@id int"),
@@ -1955,6 +1955,8 @@ def run_wait_window_cases(server, password, state):
 #   enddate: with only @end_date given, the search covers the seven days before
 #     it. It used to start at the default start date, so an @end_date older
 #     than that moved the window to the default start plus seven days.
+#     Dates at either end of the datetimeoffset range are checked too: adding
+#     or taking away days or the UTC difference there overflowed.
 LV_DB = "qrb_lv_db"
 LV_MARKER = "qrb_lv_marker"
 
@@ -2078,6 +2080,24 @@ EXECUTE dbo.sp_QueryReproBuilder
 # The result row's tail: execution types, first and last execution time,
 # waits, count, executions per second, then average, minimum, maximum, total
 # and last duration.
+# Each date list, and whether the plan that just ran is inside the window.
+LV_LIMITS = [
+    ("@start_date = '99991231'", False),
+    ("@start_date = '99991231 23:00'", False),
+    ("@end_date = '99991231'", False),
+    ("@end_date = '99991231 23:59:59.9999999'", False),
+    ("@end_date = '00010101'", False),
+    ("@start_date = '20000101', @end_date = '99991231'", True),
+    ("@start_date = '00010101', @end_date = '99991231 23:59:59.9999999'", True),
+]
+LV_LIMIT_RUN = """\
+SET NOCOUNT ON;
+EXECUTE dbo.sp_QueryReproBuilder
+    @database_name = N'qrb_lv_db',
+    @query_text_search = N'qrb_lv_marker',
+    {dates};
+"""
+
 LV_ROW = re.compile(
     r"\|((?:Regular|Aborted|Exception)(?:, (?:Regular|Aborted|Exception))*)"
     r"\|([^|]*)\|([^|]*)\|([^|]*)\|(\d+)\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)"
@@ -2131,7 +2151,8 @@ def lv_blocked(server, password, hold, timeout):
 
 def run_lastvalue_cases(server, password, only=None, verbose=False):
     """Returns (results, setup error or None)."""
-    names = ["lastvalues:aborted_then_regular", "enddate:window_from_end"]
+    names = ["lastvalues:aborted_then_regular", "enddate:window_from_end",
+             "enddate:range_limits"]
     if only and not any(only in n for n in names):
         return [], None
     out = _run_inline(server, password, LV_SETUP, "lv_setup")
@@ -2203,6 +2224,19 @@ def run_lastvalue_cases(server, password, only=None, verbose=False):
                  "an @end_date 30 days ahead covers only the seven days before it",
                  "plan found: %s" % (far_out[-200:].replace("\n", " "),)),
             ])
+
+        if not only or only in names[2]:
+            checks = []
+            for dates, inside_window in LV_LIMITS:
+                out = _run_pipe(server, password, LV_LIMIT_RUN.format(dates=dates),
+                                "lv_limit")
+                errs = find_sql_errors(out)
+                checks.append((
+                    not errs and (LV_ROW.search(out) is not None) == inside_window,
+                    "%s runs and %s the plan" % (
+                        dates, "finds" if inside_window else "does not find"),
+                    str(errs[:2] or out[-200:].replace("\n", " "))))
+            finish(names[2], checks)
         return results, None
     finally:
         _run_inline(server, password, LV_TEARDOWN, "lv_teardown")

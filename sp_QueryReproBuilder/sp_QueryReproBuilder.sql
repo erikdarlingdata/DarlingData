@@ -69,8 +69,8 @@ ALTER PROCEDURE
     @ignore_sql_handles nvarchar(4000) = NULL, /*a list of sql handles to ignore*/
     @procedure_schema sysname = NULL, /*the schema of the procedure you're searching for*/
     @procedure_name sysname = NULL, /*the name of the programmable object you're searching for*/
-    @query_text_search nvarchar(4000) = NULL, /*query text to search for; matched with LIKE, so _ % [ ] are wildcards unless @escape_brackets = 1*/
-    @query_text_search_not nvarchar(4000) = NULL, /*query text to exclude; matched with LIKE, so _ % [ ] are wildcards unless @escape_brackets = 1*/
+    @query_text_search nvarchar(4000) = NULL, /*query text to search for; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless @escape_brackets = 1*/
+    @query_text_search_not nvarchar(4000) = NULL, /*query text to exclude; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless @escape_brackets = 1*/
     @escape_brackets bit = 0, /*set to 1 to treat [, ], and _ as literal characters in the query text searches*/
     @escape_character nchar(1) = N'\', /*the escape character used when @escape_brackets = 1*/
     @top bigint = NULL, /*the number of plans you want to pull back, most recently executed first; NULL means 10, or every matching plan when an @include_ list or @procedure_name is given*/
@@ -133,8 +133,8 @@ BEGIN
                 WHEN N'@ignore_sql_handles' THEN 'a list of sql handles to ignore'
                 WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for'
                 WHEN N'@procedure_name' THEN 'the name of the programmable object you''re searching for'
-                WHEN N'@query_text_search' THEN 'query text to search for; matched with LIKE, so _ % [ ] are treated as wildcards unless you set @escape_brackets = 1'
-                WHEN N'@query_text_search_not' THEN 'query text to exclude; matched with LIKE, so _ % [ ] are treated as wildcards unless you set @escape_brackets = 1'
+                WHEN N'@query_text_search' THEN 'query text to search for; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless you set @escape_brackets = 1'
+                WHEN N'@query_text_search_not' THEN 'query text to exclude; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless you set @escape_brackets = 1'
                 WHEN N'@escape_brackets' THEN 'set this bit to 1 to treat [, ], and _ as literals (not LIKE wildcards) in @query_text_search and @query_text_search_not'
                 WHEN N'@escape_character' THEN 'the escape character for @escape_brackets, defaults to the SQL standard backslash'
                 WHEN N'@top' THEN 'the number of plans you want to pull back, most recently executed first'
@@ -516,7 +516,8 @@ length as the default window, as in sp_QuickieStore. Leaving @start_date
 at its default put it after an older @end_date, and the window was then
 quietly moved to seven days after the default start. @start_date keeps
 the offset of @end_date, so both are read the same way in the UTC
-conversion below.
+conversion below. In the first days of the datetimeoffset range there are
+not seven days to take away, so none are (Msg 517).
 */
 IF
 (
@@ -529,7 +530,7 @@ BEGIN
             DATEADD
             (
                 DAY,
-                -7,
+                CASE WHEN @end_date >= '00010109' THEN -7 ELSE 0 END,
                 @end_date
             );
 END;
@@ -637,7 +638,8 @@ difference. A value with an offset other than +00:00 is already an exact
 point in time, and moving it again shifted the window by the server's UTC
 difference a second time. Those are only switched to +00:00. An explicit
 +00:00 cannot be told apart from no offset, so it is still taken as local
-time.
+time. A time on the first or last day of the datetimeoffset range is not
+moved: the UTC difference could push it out of the range.
 */
 SELECT
     @start_date =
@@ -658,6 +660,9 @@ SELECT
             WHEN @start_date IS NOT NULL
             AND  DATEPART(TZOFFSET, @start_date) <> 0
             THEN SWITCHOFFSET(@start_date_original, N'+00:00')
+            WHEN @start_date < '00010102'
+            OR   @start_date >= '99991231'
+            THEN @start_date_original
             WHEN @start_date IS NOT NULL
             AND  @server_time_zone IS NOT NULL
             THEN
@@ -702,6 +707,9 @@ SELECT
             WHEN @end_date IS NOT NULL
             AND  DATEPART(TZOFFSET, @end_date) <> 0
             THEN SWITCHOFFSET(@end_date_original, N'+00:00')
+            WHEN @end_date < '00010102'
+            OR   @end_date >= '99991231'
+            THEN @end_date_original
             WHEN @end_date IS NOT NULL
             AND  @server_time_zone IS NOT NULL
             THEN
@@ -729,12 +737,13 @@ Validate date range
 */
 IF @start_date >= @end_date
 BEGIN
+    /*No days are added where seven would pass the end of the range*/
     SELECT
         @end_date =
             DATEADD
             (
                 DAY,
-                7,
+                CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date
             ),
         /*
@@ -746,7 +755,7 @@ BEGIN
             DATEADD
             (
                 DAY,
-                7,
+                CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date_original
             );
 END;
