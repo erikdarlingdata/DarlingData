@@ -1247,31 +1247,39 @@ END;
 
 /*
 A background task raises the blocked process report, not the blocked
-or blocking session, so a session_id or username filter would drop
-every report. The blocking session leaves those filters off, so say so.
+or blocking session, so a session_id, username, app name or host name
+filter would drop every report. The blocking session leaves those
+filters off, so say so.
 */
 IF  @event_type LIKE N'%lock%'
 AND
 (
        @session_id <> N''
     OR @username <> N''
+    OR @client_app_name <> N''
+    OR @client_hostname <> N''
 )
 BEGIN
-    RAISERROR(N'@session_id and @username do not apply to blocking, because a background task raises the blocked process report. sp_HumanEvents collects blocking from every session and user.', 0, 1) WITH NOWAIT;
+    RAISERROR(N'@session_id, @username, @client_app_name and @client_hostname do not apply to blocking, because a background task raises the blocked process report. sp_HumanEvents collects blocking from every session, user, app and host.', 0, 1) WITH NOWAIT;
 END;
 
 /*
-The blocking session filters @object_name on the report's object_id.
-SQL Server fills that in with the table's object_id only for OBJECT
-(table-level) lock waits. KEY waits carry an internal allocation id and
-PAGE and RID waits carry 0, so row and page blocking on the table is
-filtered out before it is collected. Say so instead of returning an
-empty result that looks like no blocking happened.
+The report's object_id is the table's object_id only for OBJECT
+(table-level) lock waits. A sample collects every report and matches
+@object_name after it resolves the lock. A logging session can only
+filter on the report's object_id, so it collects OBJECT waits alone.
 */
 IF  @event_type LIKE N'%lock%'
 AND @object_name <> N''
 BEGIN
-    RAISERROR(N'Warning: with @object_name, blocking is only captured for table-level (OBJECT) lock waits on %s. Reports for key, page and row lock waits do not carry the table''s object_id, so they are not collected. To see that blocking, leave @object_name empty and look at wait_resource.', 10, 1, @fully_formed_babby) WITH NOWAIT;
+    IF @keep_alive = 1
+    BEGIN
+        RAISERROR(N'Warning: with @object_name, blocking is only captured for table-level (OBJECT) lock waits on %s. Reports for key, page and row lock waits do not carry the table''s object_id, so they are not collected. To see that blocking, leave @object_name empty and look at wait_resource.', 10, 1, @fully_formed_babby) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'With @object_name, blocking on %s is matched for table and key lock waits. Page and row id (heap) lock waits are not matched to a table, so they are left out.', 10, 1, @fully_formed_babby) WITH NOWAIT;
+    END;
 END;
 
 /* validatabase name */
@@ -1782,7 +1790,11 @@ SET @session_filter_blocking +=
     (
         ISNULL(@blocking_duration_ms_filter, N'') +
         ISNULL(@database_name_filter, N'') +
-        ISNULL(@object_name_filter, N'')
+        CASE
+            WHEN @keep_alive = 1
+            THEN ISNULL(@object_name_filter, N'')
+            ELSE N''
+        END
     );
 
 /* The parameterization event is pretty limited in weird ways */
@@ -3392,7 +3404,10 @@ BEGIN
         transaction_name = pa.transaction_name,
         last_transaction_started = pa.last_transaction_started,
         last_transaction_completed = CONVERT(datetime2, NULL),
+        last_batch_started = pa.last_batch_started,
+        last_batch_completed = pa.last_batch_completed,
         wait_resource = pa.wait_resource,
+        lock_resource = bd.value('(process/@waitresource)[1]', 'nvarchar(1024)'),
         lock_mode = pa.lock_mode,
         status = pa.status,
         priority = pa.priority,
@@ -3407,7 +3422,7 @@ BEGIN
         currentdbname = pa.currentdbname,
         currentdbid = pa.currentdbid,
         blocking_level = 0,
-        sort_order = CONVERT(varchar(400), ''),
+        sort_order = CONVERT(varchar(max), ''),
         activity = CASE WHEN oa.c.exist('//blocked-process-report/blocked-process') = 1 THEN 'blocked' END,
         blocked_process_report = oa.c.query('.')
     INTO #blocked
@@ -3468,6 +3483,8 @@ BEGIN
             wait_time = CONVERT(bigint, p.waittime),
             transaction_name = CONVERT(sysname, p.transactionname),
             last_transaction_started = CONVERT(datetime2, p.lasttranstarted),
+            last_batch_started = CONVERT(datetime2, p.lastbatchstarted),
+            last_batch_completed = CONVERT(datetime2, p.lastbatchcompleted),
             wait_resource = CONVERT(nvarchar(100), p.waitresource),
             lock_mode = CONVERT(nvarchar(10), p.lockMode),
             status = CONVERT(nvarchar(10), p.status),
@@ -3499,6 +3516,8 @@ BEGIN
                 waittime,
                 transactionname,
                 lasttranstarted,
+                lastbatchstarted,
+                lastbatchcompleted,
                 waitresource,
                 lockMode,
                 status,
@@ -3599,9 +3618,13 @@ BEGIN
         query_text_pre = bg.value('(process/inputbuf/text())[1]', 'nvarchar(max)'),
         wait_time = pa.wait_time,
         transaction_name = pa.transaction_name,
-        last_transaction_started = pa.last_transaction_started,
-        last_transaction_completed = pa.last_transaction_completed,
+        /* the report has no transaction times for the blocking process */
+        last_transaction_started = CONVERT(datetime2, NULL),
+        last_transaction_completed = CONVERT(datetime2, NULL),
+        last_batch_started = pa.last_batch_started,
+        last_batch_completed = pa.last_batch_completed,
         wait_resource = pa.wait_resource,
+        lock_resource = bd.value('(process/@waitresource)[1]', 'nvarchar(1024)'),
         lock_mode = pa.lock_mode,
         status = pa.status,
         priority = pa.priority,
@@ -3616,7 +3639,7 @@ BEGIN
         currentdbname = pa.currentdbname,
         currentdbid = pa.currentdbid,
         blocking_level = 0,
-        sort_order = CONVERT(varchar(400), ''),
+        sort_order = CONVERT(varchar(max), ''),
         activity = CASE WHEN oa.c.exist('//blocked-process-report/blocking-process') = 1 THEN 'blocking' END,
         blocked_process_report = oa.c.query('.')
     INTO #blocking
@@ -3676,8 +3699,8 @@ BEGIN
             blocking_ecid = CONVERT(integer, p.ecid),
             wait_time = CONVERT(bigint, p.waittime),
             transaction_name = CONVERT(sysname, p.transactionname),
-            last_transaction_started = CONVERT(datetime2, p.lastbatchstarted),
-            last_transaction_completed = CONVERT(datetime2, p.lastbatchcompleted),
+            last_batch_started = CONVERT(datetime2, p.lastbatchstarted),
+            last_batch_completed = CONVERT(datetime2, p.lastbatchcompleted),
             wait_resource = CONVERT(nvarchar(100), p.waitresource),
             lock_mode = CONVERT(nvarchar(10), p.lockMode),
             status = CONVERT(nvarchar(10), p.status),
@@ -3783,7 +3806,7 @@ BEGIN
             sort_order =
                 CONVERT
                 (
-                    varchar(400),
+                    varchar(max),
                     b.blocking_desc +
                     ' <-- ' +
                     b.blocked_desc
@@ -3808,7 +3831,7 @@ BEGIN
             sort_order =
                 CONVERT
                 (
-                    varchar(400),
+                    varchar(max),
                     h.sort_order +
                     ' ' +
                     bg.blocking_desc +
@@ -3860,6 +3883,128 @@ BEGIN
       AND bd.blocked_desc = bg.blocked_desc
     OPTION(RECOMPILE);
 
+    /*
+    The report's object_id is the object only for OBJECT: waits. A KEY:
+    wait carries a hobt id in its resource, which sys.partitions of that
+    database maps to the object. Both rows of a pair use the blocked
+    process's resource.
+    */
+    SELECT
+        lr.lock_resource,
+        database_id =
+            TRY_CONVERT
+            (
+                integer,
+                LEFT(i.ids, CHARINDEX(N':', i.ids + N':') - 1)
+            ),
+        hobt_id =
+            CASE
+                WHEN lr.lock_type = 'KEY'
+                THEN TRY_CONVERT(bigint, LEFT(n.id, CHARINDEX(N' ', n.id + N' ') - 1))
+            END,
+        object_id =
+            CASE
+                WHEN lr.lock_type = 'OBJECT'
+                THEN TRY_CONVERT(integer, LEFT(n.id, CHARINDEX(N':', n.id + N':') - 1))
+            END,
+        contentious_object = CONVERT(sysname, NULL)
+    INTO #lock_objects
+    FROM
+    (
+        SELECT DISTINCT
+            b.lock_resource,
+            lock_type =
+                CASE
+                    WHEN b.lock_resource LIKE N'KEY: %'
+                    OR   b.lock_resource LIKE N'XACT: %KEY: %'
+                    THEN 'KEY'
+                    ELSE 'OBJECT'
+                END
+        FROM #blocked AS b
+        WHERE b.lock_resource LIKE N'KEY: %'
+        OR    b.lock_resource LIKE N'OBJECT: %'
+        OR    b.lock_resource LIKE N'XACT: %KEY: %'
+        OR    b.lock_resource LIKE N'XACT: %OBJECT: %'
+    ) AS lr
+    CROSS APPLY
+    (
+        /* what follows 'KEY: ' or 'OBJECT: ' */
+        SELECT
+            ids =
+                SUBSTRING
+                (
+                    lr.lock_resource,
+                    CHARINDEX(lr.lock_type + N': ', lr.lock_resource) + LEN(lr.lock_type) + 2,
+                    1024
+                )
+    ) AS i
+    CROSS APPLY
+    (
+        SELECT
+            id = SUBSTRING(i.ids, CHARINDEX(N':', i.ids) + 1, 1024)
+    ) AS n
+    OPTION(RECOMPILE);
+
+    DECLARE
+        @lock_database_id integer,
+        @lock_sql nvarchar(max);
+
+    DECLARE
+        lock_databases CURSOR
+        LOCAL FAST_FORWARD
+    FOR
+    SELECT DISTINCT
+        lo.database_id
+    FROM #lock_objects AS lo
+    WHERE lo.hobt_id IS NOT NULL
+    AND   DB_NAME(lo.database_id) IS NOT NULL;
+
+    OPEN lock_databases;
+    FETCH NEXT FROM lock_databases INTO @lock_database_id;
+
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        /* the lock timeout ends with the dynamic batch */
+        SET @lock_sql = N'
+    SET LOCK_TIMEOUT 1000;
+
+    UPDATE
+        lo
+    SET
+        lo.object_id = p.object_id
+    FROM #lock_objects AS lo
+    JOIN ' + QUOTENAME(DB_NAME(@lock_database_id)) + N'.sys.partitions AS p
+      ON p.hobt_id = lo.hobt_id
+    WHERE lo.database_id = @database_id;';
+
+        BEGIN TRY
+            EXECUTE sys.sp_executesql
+                @lock_sql,
+              N'@database_id integer',
+                @lock_database_id;
+        END TRY
+        BEGIN CATCH
+            /* no access or a lock timeout: those key locks stay unresolved */
+        END CATCH;
+
+        FETCH NEXT FROM lock_databases INTO @lock_database_id;
+    END;
+
+    BEGIN TRY
+        EXECUTE sys.sp_executesql
+            N'
+    SET LOCK_TIMEOUT 1000;
+
+    UPDATE
+        lo
+    SET
+        lo.contentious_object = OBJECT_NAME(lo.object_id, lo.database_id)
+    FROM #lock_objects AS lo;';
+    END TRY
+    BEGIN CATCH
+        /* the rows keep the Unresolved text */
+    END CATCH;
+
     SELECT
         kheb.event_time,
         kheb.database_name,
@@ -3901,38 +4046,43 @@ BEGIN
                     (
                         SELECT
                             [processing-instruction(query)] =
-                                OBJECT_SCHEMA_NAME
+                                /* the name can't be resolved for a system procedure or a dropped database */
+                                COALESCE
                                 (
-                                        SUBSTRING
-                                        (
-                                            kheb.query_text,
-                                            CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
-                                            LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
-                                        )
-                                        ,
-                                        SUBSTRING
-                                        (
-                                            kheb.query_text,
-                                            CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
-                                            CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
-                                        )
-                                ) +
-                                N'.' +
-                                OBJECT_NAME
-                                (
-                                     SUBSTRING
-                                     (
-                                         kheb.query_text,
-                                         CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
-                                         LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
-                                     )
-                                     ,
-                                     SUBSTRING
-                                     (
-                                         kheb.query_text,
-                                         CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
-                                         CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
-                                     )
+                                    OBJECT_SCHEMA_NAME
+                                    (
+                                            SUBSTRING
+                                            (
+                                                kheb.query_text,
+                                                CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
+                                                LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
+                                            )
+                                            ,
+                                            SUBSTRING
+                                            (
+                                                kheb.query_text,
+                                                CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
+                                                CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
+                                            )
+                                    ) +
+                                    N'.' +
+                                    OBJECT_NAME
+                                    (
+                                         SUBSTRING
+                                         (
+                                             kheb.query_text,
+                                             CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
+                                             LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
+                                         )
+                                         ,
+                                         SUBSTRING
+                                         (
+                                             kheb.query_text,
+                                             CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
+                                             CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
+                                         )
+                                    ),
+                                    kheb.query_text
                                 )
                         FOR XML
                             PATH(N''),
@@ -3958,46 +4108,31 @@ BEGIN
         kheb.transaction_name,
         kheb.last_transaction_started,
         kheb.last_transaction_completed,
+        kheb.last_batch_started,
+        kheb.last_batch_completed,
         client_option_1 =
             SUBSTRING
             (
-                CASE WHEN kheb.clientoption1 & 1 = 1 THEN ', DISABLE_DEF_CNST_CHECK' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 2 = 2 THEN ', IMPLICIT_TRANSACTIONS' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 4 = 4 THEN ', CURSOR_CLOSE_ON_COMMIT' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 8 = 8 THEN ', ANSI_WARNINGS' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 16 = 16 THEN ', ANSI_PADDING' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 32 = 32 THEN ', ANSI_NULLS' ELSE '' END +
+                CASE WHEN kheb.clientoption1 & 16 = 16 THEN ', ARITHIGNORE' ELSE '' END +
                 CASE WHEN kheb.clientoption1 & 64 = 64 THEN ', ARITHABORT' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 128 = 128 THEN ', ARITHIGNORE' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 256 = 256 THEN ', QUOTED_IDENTIFIER' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 512 = 512 THEN ', NOCOUNT' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 1024 = 1024 THEN ', ANSI_NULL_DFLT_ON' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 2048 = 2048 THEN ', ANSI_NULL_DFLT_OFF' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 4096 = 4096 THEN ', CONCAT_NULL_YIELDS_NULL' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 8192 = 8192 THEN ', NUMERIC_ROUNDABORT' ELSE '' END +
-                CASE WHEN kheb.clientoption1 & 16384 = 16384 THEN ', XACT_ABORT' ELSE '' END,
+                CASE WHEN kheb.clientoption1 & 32768 = 32768 THEN ', NUMERIC_ROUNDABORT' ELSE '' END +
+                CASE WHEN kheb.clientoption1 & 131072 = 131072 THEN ', XACT_ABORT' ELSE '' END +
+                CASE WHEN kheb.clientoption1 & 2097152 = 2097152 THEN ', NOCOUNT' ELSE '' END +
+                CASE WHEN kheb.clientoption1 & 134217728 = 134217728 THEN ', QUOTED_IDENTIFIER' ELSE '' END +
+                CASE WHEN kheb.clientoption1 & 536870912 = 536870912 THEN ', ANSI_NULL_DFLT_ON' ELSE '' END +
+                CASE WHEN kheb.clientoption1 & 1073741824 = 1073741824 THEN ', ANSI_NULL_DFLT_OFF' ELSE '' END,
                 3,
                 8000
             ),
         client_option_2 =
             SUBSTRING
             (
-                CASE WHEN kheb.clientoption2 & 1024 = 1024 THEN ', DB CHAINING' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 2048 = 2048 THEN ', NUMERIC ROUNDABORT' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 4096 = 4096 THEN ', ARITHABORT' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 8192 = 8192 THEN ', ANSI PADDING' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 16384 = 16384 THEN ', ANSI NULL DEFAULT' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 65536 = 65536 THEN ', CONCAT NULL YIELDS NULL' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 131072 = 131072 THEN ', RECURSIVE TRIGGERS' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 1048576 = 1048576 THEN ', DEFAULT TO LOCAL CURSOR' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 8388608 = 8388608 THEN ', QUOTED IDENTIFIER' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 16777216 = 16777216 THEN ', AUTO CREATE STATISTICS' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 33554432 = 33554432 THEN ', CURSOR CLOSE ON COMMIT' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 67108864 = 67108864 THEN ', ANSI NULLS' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 268435456 = 268435456 THEN ', ANSI WARNINGS' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 536870912 = 536870912 THEN ', FULL TEXT ENABLED' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 1073741824 = 1073741824 THEN ', AUTO UPDATE STATISTICS' ELSE '' END +
-                CASE WHEN kheb.clientoption2 & 1469283328 = 1469283328 THEN ', ALL SETTABLE OPTIONS' ELSE '' END,
+                CASE WHEN kheb.clientoption2 & 2 = 2 THEN ', IMPLICIT_TRANSACTIONS' ELSE '' END +
+                CASE WHEN kheb.clientoption2 & 4 = 4 THEN ', CURSOR_CLOSE_ON_COMMIT' ELSE '' END +
+                CASE WHEN kheb.clientoption2 & 8 = 8 THEN ', ANSI_WARNINGS' ELSE '' END +
+                CASE WHEN kheb.clientoption2 & 16 = 16 THEN ', ANSI_PADDING' ELSE '' END +
+                CASE WHEN kheb.clientoption2 & 32 = 32 THEN ', ANSI_NULLS' ELSE '' END +
+                CASE WHEN kheb.clientoption2 & 8192 = 8192 THEN ', CONCAT_NULL_YIELDS_NULL' ELSE '' END,
                 3,
                 8000
             ),
@@ -4012,19 +4147,23 @@ BEGIN
         kheb.currentdbname,
         kheb.currentdbid,
         kheb.blocked_process_report,
-        kheb.sort_order
+        kheb.sort_order,
+        kheb.blocking_spid,
+        kheb.blocking_ecid,
+        kheb.blocked_spid,
+        kheb.blocked_ecid,
+        kheb.lock_resource,
+        kheb.contentious_object_id
     INTO #blocks
     FROM
     (
         SELECT
             bg.*,
-            contentious_object =
-                OBJECT_NAME
-                (
-                    bg.object_id,
-                    bg.database_id
-                )
+            lo.contentious_object,
+            contentious_object_id = lo.object_id
         FROM #blocking AS bg
+        LEFT JOIN #lock_objects AS lo
+          ON lo.lock_resource = bg.lock_resource
         WHERE (bg.database_name = @database_name
                OR @database_name = N'')
 
@@ -4032,13 +4171,11 @@ BEGIN
 
         SELECT
             bd.*,
-            contentious_object =
-                OBJECT_NAME
-                (
-                    bd.object_id,
-                    bd.database_id
-                )
+            lo.contentious_object,
+            contentious_object_id = lo.object_id
         FROM #blocked AS bd
+        LEFT JOIN #lock_objects AS lo
+          ON lo.lock_resource = bd.lock_resource
         WHERE (bd.database_name = @database_name
                OR @database_name = N'')
     ) AS kheb
@@ -4065,6 +4202,8 @@ BEGIN
         b.transaction_name,
         b.last_transaction_started,
         b.last_transaction_completed,
+        b.last_batch_started,
+        b.last_batch_completed,
         b.client_option_1,
         b.client_option_2,
         b.wait_resource,
@@ -4085,20 +4224,24 @@ BEGIN
                 (
                     PARTITION BY
                         b.transaction_id,
-                        b.spid,
-                        b.ecid
+                        b.activity,
+                        b.blocking_spid,
+                        b.blocking_ecid,
+                        b.blocked_spid,
+                        b.blocked_ecid,
+                        b.lock_resource
                     ORDER BY
                         b.event_time DESC
                 )
         FROM #blocks AS b
     ) AS b
     WHERE b.n = 1
-    AND   (b.contentious_object = @object_name
+    AND   (b.contentious_object_id = CONVERT(integer, @object_id)
            OR @object_name = N'')
     /*
     spids are reused, so one blocking pair can show up again later
-    with the same sort_order. event_time puts those in order, and
-    transaction_id, unique per row with n = 1 above, ends the ties.
+    with the same sort_order. event_time puts those in order, and the
+    rest of the n = 1 key above ends the ties.
     */
     ORDER BY
         b.sort_order,
@@ -4110,7 +4253,12 @@ BEGIN
         b.spid,
         b.ecid,
         b.event_time,
-        b.transaction_id
+        b.transaction_id,
+        b.lock_resource,
+        b.blocking_spid,
+        b.blocking_ecid,
+        b.blocked_spid,
+        b.blocked_ecid
     OPTION(RECOMPILE);
 
     SELECT DISTINCT
@@ -4145,7 +4293,7 @@ BEGIN
         WHERE b.activity = 'blocking'
         AND  (b.database_name = @database_name
                 OR @database_name = N'')
-        AND  (b.contentious_object = @object_name
+        AND  (b.contentious_object_id = CONVERT(integer, @object_id)
                 OR @object_name = N'')
 
         UNION ALL
@@ -4171,7 +4319,7 @@ BEGIN
         WHERE b.activity = 'blocked'
         AND  (b.database_name = @database_name
                 OR @database_name = N'')
-        AND  (b.contentious_object = @object_name
+        AND  (b.contentious_object_id = CONVERT(integer, @object_id)
                 OR @object_name = N'')
     ) AS b
     OPTION(RECOMPILE);
@@ -5084,7 +5232,7 @@ BEGIN
 
         /* These binary values are the view definitions. If I didn't do this, I would have been adding >50k lines of code in here. */
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_Blocking', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0042006C006F0063006B0069006E0067000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400370029000D000A0020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A0020002000200020006B006800650062002E00640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E0063006F006E00740065006E00740069006F00750073005F006F0062006A006500630074002C000D000A0020002000200020006B006800650062002E00610063007400690076006900740079002C000D000A0020002000200020006B006800650062002E0073007000690064002C000D000A0020002000200020006B006800650062002E00710075006500720079005F0074006500780074002C000D000A0020002000200020006B006800650062002E0077006100690074005F00740069006D0065002C000D000A0020002000200020006B006800650062002E007300740061007400750073002C000D000A0020002000200020006B006800650062002E00690073006F006C006100740069006F006E005F006C006500760065006C002C000D000A0020002000200020006B006800650062002E006C006100730074005F007400720061006E00730061006300740069006F006E005F0073007400610072007400650064002C000D000A0020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E006C006F0063006B005F006D006F00640065002C000D000A0020002000200020006B006800650062002E007000720069006F0072006900740079002C000D000A0020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F0063006F0075006E0074002C000D000A0020002000200020006B006800650062002E0063006C00690065006E0074005F006100700070002C000D000A0020002000200020006B006800650062002E0068006F00730074005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E006C006F00670069006E005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E0062006C006F0063006B00650064005F00700072006F0063006500730073005F007200650070006F00720074000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B006800650062000D000A004F0052004400450052002000420059000D000A0020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200043004100530045000D000A00200020002000200020002000200020005700480045004E0020006B006800650062002E006100630074006900760069007400790020003D002000270062006C006F0063006B0069006E00670027000D000A00200020002000200020002000200020005400480045004E00200031000D000A002000200020002000200020002000200045004C005300450020003900390039000D000A00200020002000200045004E0044003B00;
+        SELECT N'HumanEvents_Blocking', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0042006C006F0063006B0069006E0067000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400370029000D000A0020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A0020002000200020006B006800650062002E00640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002F002A000D000A00200020002000200054006800650020007400610062006C00650027007300200063006F006D0070007500740065006400200063006F006C0075006D006E0020006900730020007200690067006800740020006F006E006C007900200066006F00720020004F0042004A004500430054003A002000770061006900740073002E00200042006F0074006800200072006F00770073000D000A0020002000200020006F0066002000610020007200650070006F00720074002000740061006B0065002000740068006500200062006C006F0063006B0065006400200072006F00770027007300200077006100690074005F007200650073006F0075007200630065002E000D000A0020002000200020002A002F000D000A00200020002000200063006F006E00740065006E00740069006F00750073005F006F0062006A0065006300740020003D000D000A002000200020002000200020002000200043004100530045000D000A002000200020002000200020002000200020002000200020005700480045004E0020004D00410058002800430041005300450020005700480045004E0020006B006800650062002E006100630074006900760069007400790020003D002000270062006C006F0063006B0065006400270020005400480045004E002000490053004E0055004C004C0028006B006800650062002E0077006100690074005F007200650073006F0075007200630065002C0020004E00270027002900200045004C005300450020004E0027002700200045004E004400290020004F005600450052000D000A002000200020002000200020002000200020002000200020002000200020002000200028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200050004100520054004900540049004F004E002000420059000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E006D006F006E00690074006F0072005F006C006F006F0070002C000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F00690064002C000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E00640061007400610062006100730065005F00690064002C000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E006F0062006A006500630074005F00690064000D000A0020002000200020002000200020002000200020002000200020002000200020002000290020004C0049004B00450020004E0027004F0042004A004500430054003A002000250027000D000A002000200020002000200020002000200020002000200020005400480045004E0020006B006800650062002E0063006F006E00740065006E00740069006F00750073005F006F0062006A006500630074000D000A0020002000200020002000200020002000200020002000200045004C005300450020004E00270055006E007200650073006F006C007600650064003A002000640061007400610062006100730065003A002000270020002B000D000A0020002000200020002000200020002000200020002000200020002000200020002000490053004E0055004C004C0028006B006800650062002E00640061007400610062006100730065005F006E0061006D0065002C0020004E00270075006E006B006E006F0077006E002700290020002B000D000A00200020002000200020002000200020002000200020002000200020002000200020004E00270020006F0062006A006500630074005F00690064003A002000270020002B000D000A0020002000200020002000200020002000200020002000200020002000200020002000490053004E0055004C004C00280043004F004E00560045005200540028006E00760061007200630068006100720028003200300029002C0020006B006800650062002E006F0062006A006500630074005F006900640029002C0020004E00270075006E006B006E006F0077006E00270029000D000A002000200020002000200020002000200045004E0044002C000D000A0020002000200020006B006800650062002E00610063007400690076006900740079002C000D000A0020002000200020006B006800650062002E0073007000690064002C000D000A0020002000200020006B006800650062002E00710075006500720079005F0074006500780074002C000D000A0020002000200020006B006800650062002E0077006100690074005F00740069006D0065002C000D000A0020002000200020006B006800650062002E007300740061007400750073002C000D000A0020002000200020006B006800650062002E00690073006F006C006100740069006F006E005F006C006500760065006C002C000D000A0020002000200020006B006800650062002E006C006100730074005F007400720061006E00730061006300740069006F006E005F0073007400610072007400650064002C000D000A0020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E006C006F0063006B005F006D006F00640065002C000D000A0020002000200020006B006800650062002E007000720069006F0072006900740079002C000D000A0020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F0063006F0075006E0074002C000D000A0020002000200020006B006800650062002E0063006C00690065006E0074005F006100700070002C000D000A0020002000200020006B006800650062002E0068006F00730074005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E006C006F00670069006E005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E0062006C006F0063006B00650064005F00700072006F0063006500730073005F007200650070006F00720074000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B006800650062000D000A004F0052004400450052002000420059000D000A0020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200043004100530045000D000A00200020002000200020002000200020005700480045004E0020006B006800650062002E006100630074006900760069007400790020003D002000270062006C006F0063006B0069006E00670027000D000A00200020002000200020002000200020005400480045004E00200031000D000A002000200020002000200020002000200045004C005300450020003900390039000D000A00200020002000200045004E0044003B00;
         INSERT #view_check (view_name, view_definition)
         SELECT N'HumanEvents_CompilesByDatabaseAndObject', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0043006F006D00700069006C0065007300420079004400610074006100620061007300650041006E0064004F0062006A006500630074000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006D0069006E005F006500760065006E0074005F00740069006D00650020003D0020004D0049004E0028006500760065006E0074005F00740069006D00650029002C000D000A0020002000200020006D00610078005F006500760065006E0074005F00740069006D00650020003D0020004D004100580028006500760065006E0074005F00740069006D00650029002C000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D00650020003D0020000D000A002000200020002000200020002000200043004100530045000D000A002000200020002000200020002000200020002000200020005700480045004E0020006F0062006A006500630074005F006E0061006D00650020003D0020004E00270027000D000A002000200020002000200020002000200020002000200020005400480045004E0020004E0027004E002F00410027000D000A0020002000200020002000200020002000200020002000200045004C005300450020006F0062006A006500630074005F006E0061006D0065000D000A002000200020002000200020002000200045004E0044002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A00470052004F00550050002000420059000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D0065000D000A004F00520044004500520020004200590020000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
         WHERE @compile_events = 1;
