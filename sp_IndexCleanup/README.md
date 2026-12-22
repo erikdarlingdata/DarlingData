@@ -106,7 +106,7 @@ EXECUTE dbo.sp_IndexCleanup
 - Unused Index rows carry a warning while server uptime or the database usage window is under 14 days. Index usage stats are not representative over a short window.
 - `daily_write_ops_saved`, `daily_lock_waits_saved` and `daily_latch_waits_saved` on TABLE rows divide by the usage window of the database, not by server uptime. A window under one day divides by 1, so those columns show the count so far.
 - On an availability group primary with readable secondaries, the `DATABASE` row notes that reads on the secondaries are not counted.
-- Online index operations need Enterprise, Azure SQL DB or Managed Instance. Compression needs those, or Standard edition on SQL Server 2016 or later.
+- Online index operations need Enterprise, Azure SQL DB or Managed Instance. Compression needs those, or Standard edition on SQL Server 2016 or later. SQL Server 2016 cannot rebuild an index online on a table with a clustered columnstore index, so the scripts write `ONLINE = OFF` for those tables there.
 - It is recommended to have a recent backup before making any index changes
 - The merge, compression and rebuild scripts set `FILLFACTOR = 100` on purpose, whatever the index's own fill factor was. The `original_index_definition` column shows the index's own options (data compression, fill factor and `PAD_INDEX`).
 - The multi-database processing feature (@get_all_databases) analyzes each database sequentially for better performance and resource management
@@ -116,7 +116,7 @@ EXECUTE dbo.sp_IndexCleanup
 - Indexes on graph tables that use a graph column (`$node_id`, `$from_id` or `$to_id`) are never merged or disabled as duplicates. SQL Server does not let a script name those columns. They can still be reported as unused.
 - The key index of a full-text index is never merged or disabled as a duplicate. The full-text index depends on it.
 - When using @get_all_databases, results for all databases are combined in a single result set
-- The index_count column on TABLE, DATABASE and SUMMARY rows counts only analyzed indexes. Clustered indexes, heaps, xml indexes and similar are not counted. The SUMMARY value is the sum of the DATABASE values.
+- The index_count column on TABLE, DATABASE and SUMMARY rows counts only analyzed indexes: the nonclustered indexes, plus each clustered index and nonclustered primary key that is not compressed yet and can be. Heaps, xml indexes and similar are not counted. The SUMMARY value is the sum of the DATABASE values.
 
 Copyright 2027 Darling Data, LLC  
 Released under MIT license

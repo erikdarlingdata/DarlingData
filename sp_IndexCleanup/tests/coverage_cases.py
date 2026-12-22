@@ -112,12 +112,48 @@ def setup_sql():
             "sys.all_columns AS ac;" % (name, ROWS))
         index(name, "ix_a", "(a)")
 
+    # A clustered columnstore table with a partitioned rowstore index, which
+    # also gets one rebuild script per partition
+    batches.append("CREATE PARTITION FUNCTION pf_p (integer) AS RANGE RIGHT FOR VALUES (50);")
+    batches.append("CREATE PARTITION SCHEME ps_p AS PARTITION pf_p ALL TO ([PRIMARY]);")
+    batches.append("CREATE TABLE dbo.p_cci_part (a integer NOT NULL, b integer NOT NULL) ON ps_p (a);")
+    batches.append("CREATE CLUSTERED COLUMNSTORE INDEX cci_p_cci_part ON dbo.p_cci_part;")
+    # Statistics that do not recompute, and incremental statistics
+    batches.append("CREATE TABLE dbo.p_stats (a integer NOT NULL, b integer NOT NULL) ON ps_p (a);")
+    for name in ("p_cci_part", "p_stats"):
+        batches.append(
+            "INSERT INTO dbo.%s (a, b) SELECT TOP (%d) n.n, n.n FROM (SELECT n = "
+            "ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_columns AS "
+            "ac) AS n;" % (name, ROWS))
+    index("p_cci_part", "ix_a", "(a)")
+    index("p_stats", "ix_norecompute", "(b) WITH (STATISTICS_NORECOMPUTE = ON)")
+    index("p_stats", "ix_incremental", "(a, b) WITH (STATISTICS_INCREMENTAL = ON)")
+
+    # The same keys in another order: one pair with different filters, one
+    # pair with the same filter
+    table("p_filter")
+    index("p_filter", "ix_abc", "(a, b, c) WHERE a > 0")
+    index("p_filter", "ix_acb", "(a, c, b)")
+    table("p_filter_same")
+    index("p_filter_same", "ix_abc", "(a, b, c) WHERE a > 0")
+    index("p_filter_same", "ix_acb", "(a, c, b) WHERE a > 0")
+
+    # A clustered unique constraint
+    batches.append(
+        "CREATE TABLE dbo.p_uc (id integer NOT NULL CONSTRAINT pk_p_uc PRIMARY KEY "
+        "NONCLUSTERED, a integer NOT NULL, CONSTRAINT uq_p_uc UNIQUE CLUSTERED (a));")
+    batches.append(
+        "INSERT INTO dbo.p_uc (id, a) SELECT TOP (%d) n.n, n.n FROM (SELECT n = "
+        "ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_columns AS ac) "
+        "AS n;" % ROWS)
+
     # One read of every nonclustered index, so no index counts as unused
     batches.append("""DECLARE @sql nvarchar(max) = N'DECLARE @x bigint;';
 
 SELECT
     @sql += N' SELECT @x = COUNT_BIG(*) FROM dbo.' + QUOTENAME(t.name) +
-    N' AS x WITH (INDEX (' + QUOTENAME(i.name) + N'));'
+    N' AS x WITH (INDEX (' + QUOTENAME(i.name) + N'))' +
+    ISNULL(N' WHERE ' + i.filter_definition, N'') + N';'
 FROM sys.indexes AS i
 JOIN sys.tables AS t
   ON t.object_id = i.object_id
@@ -167,6 +203,50 @@ def index_state(stdout):
     return state
 
 
+STATS_SQL = """SET NOCOUNT ON;
+SELECT
+    marker = 'STATS',
+    stats_name = s.name,
+    no_recompute = s.no_recompute,
+    is_incremental = s.is_incremental
+FROM sys.stats AS s
+WHERE s.object_id = OBJECT_ID(N'dbo.p_stats')
+AND   s.name IN (N'ix_norecompute', N'ix_incremental');
+"""
+
+# Drop the clustered unique constraint, run the definition the procedure printed
+# for it, report what exists, then roll back
+RECREATE_SQL = """SET NOCOUNT ON;
+BEGIN TRANSACTION;
+ALTER TABLE dbo.p_uc DROP CONSTRAINT uq_p_uc;
+EXECUTE (N'%s');
+SELECT
+    marker = 'RECREATED',
+    kc.type,
+    i.type_desc
+FROM sys.key_constraints AS kc
+JOIN sys.indexes AS i
+  ON  i.object_id = kc.parent_object_id
+  AND i.index_id = kc.unique_index_id
+WHERE kc.name = N'uq_p_uc';
+ROLLBACK;
+"""
+
+SERVER_SQL = """SET NOCOUNT ON;
+SELECT
+    marker = 'SERVER',
+    edition = CONVERT(integer, SERVERPROPERTY('EngineEdition')),
+    major = CONVERT(integer, PARSENAME(CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')), 4));
+"""
+
+
+def marked(stdout, marker):
+    """The tab-delimited lines that start with a marker, without it."""
+    return [cols[1:] for cols in
+            ([c.strip() for c in line.split("\t")] for line in stdout.split("\n"))
+            if cols[0] == marker]
+
+
 def uncovered(before, after, table_name):
     """The indexes of a table that no enabled index covers after the scripts."""
     missing = []
@@ -211,12 +291,8 @@ def run_coverage_tests(helpers, server, password, assert_test):
         rows = helpers.parse_output(stdout)
         summary = helpers.parse_summary(stdout)
 
-        # p_cci is here for its row count only. On SQL Server 2016 an index
-        # on a table with a clustered columnstore index cannot be rebuilt
-        # online (Msg 35352), and the scripts ask for ONLINE = ON.
         scripts = [r for r in rows
-                   if r.get("script", "").startswith(("CREATE ", "ALTER "))
-                   and r["table_name"] != "p_cci"]
+                   if r.get("script", "").startswith(("CREATE ", "ALTER "))]
         errors = errors_of(helpers.run_sql_script(
             server, password,
             "\nGO\n".join(r["script"] for r in scripts) + "\nGO\n",
@@ -273,11 +349,71 @@ def run_coverage_tests(helpers, server, password, assert_test):
                     and reported[0][1] == "Same Keys Different Order",
                     str(reported))
 
+        # SQL Server 2016 cannot rebuild an index online on a clustered
+        # columnstore table. Every other online-capable server still does.
+        edition, major = marked(helpers.run_sql_script(
+            server, password, SERVER_SQL, database=DATABASE)[0], "SERVER")[0]
+        online = "ON" if edition in ("3", "5", "8") else "OFF"
+        cci_online = "OFF" if major == "13" and edition not in ("5", "8") else online
+        for name, expected in (("p_cci", cci_online),
+                               ("p_cci_part", cci_online),
+                               ("p_heap", online)):
+            rebuilds = [r["script"] for r in scripts if r["table_name"] == name]
+            assert_test(group, "%s: every rebuild says ONLINE = %s" % (name, expected),
+                        bool(rebuilds)
+                        and all("ONLINE = %s" % expected in x for x in rebuilds),
+                        str(rebuilds))
+        assert_test(group, "p_cci_part: a single partition has its own script",
+                    any("REBUILD PARTITION = 1 " in r["script"] for r in scripts
+                        if r["table_name"] == "p_cci_part"), "")
+
+        assert_test(group, "the summary row comes first",
+                    bool(rows) and rows[0]["script_type"] == "Index Cleanup Scripts",
+                    "first row is %s" % (rows[0]["script_type"] if rows else None))
+
+        for name, flagged in (("p_filter", False), ("p_filter_same", True)):
+            rules = [r["consolidation_rule"] for r in rows
+                     if r["table_name"] == name]
+            assert_test(group,
+                        "%s: %sflagged as Same Keys Different Order"
+                        % (name, "" if flagged else "not "),
+                        bool(rules)
+                        and ("Same Keys Different Order" in rules) == flagged,
+                        str(rules))
+
+        # ix_b and ix_c are disabled, which leaves ix_a and the primary key
+        counts = [r.get("compressable_indexes") for r in summary
+                  if r.get("level") == "TABLE" and r.get("table_name") == "p_dup_abc"]
+        assert_test(group, "a disabled index is not counted as compressable",
+                    counts == ["2"], "compressable_indexes %s" % counts)
+
+        definitions = [r["original_index_definition"] for r in rows
+                       if r["index_name"] == "uq_p_uc"]
+        definition = definitions[0] if definitions else ""
+        assert_test(group, "a clustered unique constraint is written as a constraint",
+                    definition.startswith("ALTER TABLE ")
+                    and "ADD CONSTRAINT [uq_p_uc] UNIQUE CLUSTERED ([a])" in definition,
+                    definition)
+        stdout, stderr = helpers.run_sql_script(
+            server, password, RECREATE_SQL % definition.replace("'", "''"),
+            database=DATABASE)
+        recreated = marked(stdout, "RECREATED")
+        assert_test(group, "its original definition brings the constraint back",
+                    not helpers.sql_errors(stdout, stderr)
+                    and recreated == [["UQ", "CLUSTERED"]], str(recreated))
+
+        # ALTER INDEX ... REBUILD keeps both statistics options without naming
+        # them, so the compression scripts leave them out
+        stats = sorted(marked(helpers.run_sql_script(
+            server, password, STATS_SQL, database=DATABASE)[0], "STATS"))
+        assert_test(group, "the rebuild scripts keep the statistics options",
+                    stats == [["ix_incremental", "0", "1"],
+                              ["ix_norecompute", "1", "0"]], str(stats))
+
         for name in ("p_heap", "p_cci"):
             counts = [r.get("total_rows") for r in summary
                       if r.get("level") == "TABLE"
-                      and name in "%s %s" % (r.get("database_info"),
-                                             r.get("table_name"))]
+                      and r.get("table_name") == name]
             assert_test(group, "%s: the TABLE row counts its rows" % name,
                         counts == [str(ROWS)], "total_rows %s" % counts)
     finally:
