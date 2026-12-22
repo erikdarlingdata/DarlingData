@@ -2772,7 +2772,7 @@ def group_logging_views(server, password, R, caps):
         session(w)
         one_pass(reading(waits, w_b))
         for v in waits:
-            run("EXECUTE (N'ALTER VIEW dbo." + v + " AS SELECT old_view = 1 FROM dbo." + w_b + ";');",
+            run("EXECUTE (N'ALTER VIEW dbo." + v + " AS SELECT old_view = 1 FROM [dbo]." + w_b + ";');",
                 database=db)
         ok, out = one_pass(lambda: all(value(
             "SELECT 'RESULT|v|' + CASE WHEN OBJECT_DEFINITION(OBJECT_ID(N'dbo." + v + "')) "
@@ -2822,8 +2822,8 @@ def group_logging_views(server, password, R, caps):
             check_reads(label + ": HumanEvents_Queries_np", (no_plans,), want_np, ok, out)
 
         # ----- views an older version left on the other kind of session ---
-        run("EXECUTE (N'ALTER VIEW dbo." + plans + " AS SELECT old_view = 1 FROM dbo." + q + ";'); "
-            "EXECUTE (N'ALTER VIEW dbo." + no_plans + " AS SELECT old_view = 1 FROM dbo." + q_p + ";');",
+        run("EXECUTE (N'ALTER VIEW dbo." + plans + " AS SELECT old_view = 1 FROM [dbo]." + q + ";'); "
+            "EXECUTE (N'ALTER VIEW dbo." + no_plans + " AS SELECT old_view = 1 FROM [dbo]." + q_p + ";');",
             database=db)
         ok, out = one_pass(lambda: reads(plans) == q_p and reads(no_plans) == q)
         check_reads("wrong kind: HumanEvents_Queries moves to plans", (plans,), q_p, ok, out)
