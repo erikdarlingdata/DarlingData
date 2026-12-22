@@ -3271,6 +3271,339 @@ def group_query_samples(server, password, R, caps):
     run(drop)
 
 
+def group_compiles_and_waits(server, password, R, caps):
+    """Cases for issue #1059: samples of compiles, recompiles and waits.
+
+    1. Compiles and recompiles of different statements stay apart, in the
+       samples and in the logging views.
+    2. Average compile and recompile times keep their decimals.
+    3. A parameterization row has the text of its own database, and no query
+       is lost when the query hash is read.
+    4. Without sql_statement_post_compile, compiles take @object_name.
+    5. @wait_type takes the names of sys.dm_os_wait_stats.
+    6. @object_name with waits prints a message.
+    7. A sample of WAITFOR waits leaves out the procedure's own wait.
+    8. On 2012 a wait counts once with @gimme_danger = 1.
+    9. @wait_type = NULL is the default list.
+    4 and 8 use a copy of the procedure with only the version probe forced."""
+    G = "CompilesAndWaits"
+    db = "sp_HumanEvents_test_1059"
+    db2 = db + "b"
+    log = db + "_log"
+    name = "fixdd1059"
+    host = "he_1059_test"
+    ses_w = "keeper_HumanEvents_waits_" + name
+    ses_c = "keeper_HumanEvents_compiles_" + name
+    ses_r = "keeper_HumanEvents_recompiles_" + name
+    drop_db = " ".join(
+        "IF DB_ID('" + d + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + d + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + d + "]; END;" for d in (db, db2, log))
+    drop_ses = (
+        "SET NOCOUNT ON; DECLARE @d nvarchar(max) = N''; "
+        "SELECT @d += N'DROP EVENT SESSION ' + QUOTENAME(s.name) + N' ON SERVER;' "
+        "FROM sys.server_event_sessions AS s "
+        "WHERE s.name LIKE N'%HumanEvents[_]%" + name + "%'; "
+        "IF LEN(@d) > 0 EXECUTE sys.sp_executesql @d;"
+    )
+
+    def run(sql, database="master", timeout=120):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql,
+                           database=database, subprocess_timeout=timeout)
+        return out + "\n" + err
+
+    def value(sql, database="master"):
+        return _f1039_objects(server, password, database, sql)
+
+    def start(sql):
+        cmd = _sqlcmd_prefix() + [
+            "-S", server, "-U", "sa", "-P", password, "-d", "master",
+            "-W", "-s", "|", "-y", "0", "-b", "-H", host, "-t", "150", "-Q",
+            "SET NOCOUNT ON; " + sql,
+        ]
+        return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    # a one-shot session name ends with the spid of the call that made it
+    mine = ("SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) "
+            "FROM sys.dm_xe_sessions AS s WHERE EXISTS "
+            "(SELECT 1 FROM sys.dm_exec_sessions AS es WHERE es.host_name = N'" + host + "' "
+            "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id));")
+
+    def sample(procedure, params, work):
+        """Start a one-shot sample, run the work once its session is there,
+        and give the output rows split into columns."""
+        proc = start("EXECUTE " + procedure + " " + params + ";")
+        if _f1039_wait(lambda: value(mine) not in (None, "0"), 60, proc):
+            for database, sql in work:
+                run(sql, database=database)
+        try:
+            out, err = proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+        out = (out + err).decode("utf-8", errors="replace")
+        return out, [line.strip().split("|") for line in out.splitlines() if "|" in line]
+
+    def keeper(procedure, event_type, params=""):
+        """Create a keeper session, give its events and predicates, drop it."""
+        sname = "keeper_HumanEvents_" + event_type + "_" + name
+        run(drop_ses)
+        out = run("EXECUTE " + procedure + " @event_type = N'" + event_type + "', "
+                  "@keep_alive = 1, @custom_name = N'" + name + "'" + params + ";")
+        cat = run("SELECT 'RESULT|event|' + see.name FROM sys.server_event_sessions AS s "
+                  "JOIN sys.server_event_session_events AS see "
+                  "ON see.event_session_id = s.event_session_id WHERE s.name = N'" + sname + "'; "
+                  "SELECT 'RESULT|pred|' + REPLACE(REPLACE(see.predicate, NCHAR(10), N' '), NCHAR(13), N' ') "
+                  "FROM sys.server_event_sessions AS s "
+                  "JOIN sys.server_event_session_events AS see "
+                  "ON see.event_session_id = s.event_session_id WHERE s.name = N'" + sname + "';")
+        run(drop_ses)
+        events = parse_results(cat)["events"]
+        pred = " ".join(l for l in cat.splitlines() if l.startswith("RESULT|pred|"))
+        return out, events, pred
+
+    def forced(proc_name, old, new):
+        """Put a copy of the installed procedure in the log database."""
+        return run(
+            "DECLARE @d nvarchar(max) = (SELECT m.definition FROM master.sys.sql_modules AS m "
+            "WHERE m.object_id = OBJECT_ID(N'master.dbo.sp_HumanEvents')); "
+            "IF CHARINDEX(N'" + _esc(old) + "', @d) = 0 RAISERROR(N'marker not found', 16, 1); "
+            "SET @d = REPLACE(@d, N'" + _esc(old) + "', N'" + _esc(new) + "'); "
+            "SET @d = STUFF(@d, CHARINDEX(N'dbo.sp_HumanEvents', @d), LEN(N'dbo.sp_HumanEvents'), "
+            "N'dbo." + proc_name + "'); "
+            "EXECUTE [" + log + "].sys.sp_executesql @d;")
+
+    def decimals(row, at):
+        """Total, average and maximum start at column 'at', as CPU then duration."""
+        total = int(row[at])
+        for offset in (1, 4):
+            if not re.match(r"^\d*\.\d\d$", row[at + offset]):
+                return False
+        count = int(row[at - 1])
+        return (abs(float(row[at + 1]) - total / count) < 0.006
+                and abs(float(row[at + 4]) - int(row[at + 3]) / count) < 0.006)
+
+    run(drop_ses)
+    try:
+        setup = run(drop_db + " CREATE DATABASE [" + db + "]; CREATE DATABASE [" + db2 + "]; "
+                    "CREATE DATABASE [" + log + "];")
+        for database in (db, db2):
+            setup += run("CREATE TABLE dbo.he1059 (a integer NOT NULL);", database=database)
+        for p in ("p1", "p2"):
+            setup += run("EXECUTE (N'CREATE PROCEDURE dbo." + p + " AS SELECT c = COUNT_BIG(*) "
+                         "FROM dbo.he1059 AS t WHERE t.a = 1 OPTION (RECOMPILE);');", database=db)
+        R.check(G, "setup: scratch databases and objects", not find_sql_errors(setup),
+                str(find_sql_errors(setup)))
+
+        # two literals whose statements have the same CHECKSUM
+        query = "SELECT c = COUNT_BIG(*) FROM dbo.he1059 AS t WHERE t.a = "
+        pair = value(
+            "WITH n AS (SELECT TOP (90000) n = 9999 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) "
+            "FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b) "
+            "SELECT TOP (1) 'RESULT|v|' + CONVERT(varchar(11), MIN(n.n)) + ',' + "
+            "CONVERT(varchar(11), MAX(n.n)) FROM n "
+            "GROUP BY CHECKSUM(N'" + query + "' + CONVERT(nvarchar(11), n.n)) "
+            "HAVING COUNT(*) > 1 ORDER BY MIN(n.n);", database=db)
+        R.check(G, "setup: found two statements with one CHECKSUM", pair is not None, str(pair))
+        first, second = (pair or "101,102").split(",")
+
+        # ----- 1, 2 and 3: compiles --------------------------------------
+        if caps["compile_events"]:
+            shapes = ["t.a = 111", "t.a > 111", "t.a < 111", "t.a <> 111", "t.a >= 111",
+                      "t.a <= 111", "t.a BETWEEN 111 AND 112", "t.a IN (111, 112, 113)"]
+            count = "SELECT c = COUNT_BIG(*) FROM dbo.he1059 AS t WHERE "
+            work = [(db, query + first + ";"), (db, query + second + ";")]
+            work += [(db, count + s + " AND 1 = 1;") for s in shapes]
+            work += [(db2, count + s.replace("11", "99") + " AND 1 = 1;") for s in shapes]
+            out, rows = sample("dbo.sp_HumanEvents",
+                               "@event_type = N'compiles', @seconds_sample = 8", work)
+
+            compiled = [r for r in rows if r[0] == "total compiles" and r[1] == db
+                        and "dbo.he1059" in r[3]]
+            texts = [r[3] for r in compiled]
+            R.check(G, "1: compiles of statements with one CHECKSUM stay apart",
+                    any("t.a = " + first in t for t in texts)
+                    and any("t.a = " + second in t for t in texts), str(texts)[:600])
+            R.check(G, "2: average compile times keep decimals",
+                    bool(compiled) and all(decimals(r, 5) for r in compiled),
+                    str([r[4:] for r in compiled])[:600])
+
+            params = []
+            if caps["param_events"]:
+                params = [r for r in rows if r[0] == "parameterization opportunities"
+                          and "dbo.he1059" in r[2] and " AND 1 = 1" in r[2]]
+            # some builds do not raise the event for these statements
+            if params:
+                one = [r for r in params if r[1] == db]
+                two = [r for r in params if r[1] == db2]
+                R.check(G, "3: no query is lost from the parameterization rows",
+                        len(one) == 8 and len(two) == 8,
+                        "%d and %d rows of 8" % (len(one), len(two)))
+                R.check(G, "3: parameterization rows show their own database's text",
+                        bool(one) and bool(two)
+                        and all("99" not in r[2].split("he1059")[1] for r in one)
+                        and all("99" in r[2].split("he1059")[1] for r in two),
+                        str([(r[1], r[2][-40:]) for r in one + two])[:600])
+
+        # ----- 1 and 2: recompiles ---------------------------------------
+        calls = "EXECUTE dbo.p1; " * 16 + "EXECUTE dbo.p2; " * 26
+        out, rows = sample("dbo.sp_HumanEvents",
+                           "@event_type = N'recompiles', @seconds_sample = 6, "
+                           "@database_name = N'" + db + "'", [(db, calls)])
+        recompiled = [r for r in rows if r[0] == "total recompiles" and "dbo.he1059" in r[4]]
+        if caps["compile_events"]:
+            by_object = dict((r[3], int(r[5])) for r in recompiled)
+            R.check(G, "1: the same statement in two procedures stays apart",
+                    sorted(by_object) == ["p1", "p2"] and by_object["p2"] - by_object["p1"] == 10,
+                    str(by_object) + out[-300:])
+            R.check(G, "2: average recompile times keep decimals",
+                    bool(recompiled) and all(decimals(r, 6) for r in recompiled),
+                    str([r[5:] for r in recompiled])[:600])
+
+        # ----- 4: the copy without sql_statement_post_compile ------------
+        made = forced("sp_HumanEvents_nopost",
+                      "WHERE dxo.name = N'sql_statement_post_compile'",
+                      "WHERE dxo.name = N'he1059_no_such_event'")
+        R.check(G, "4: forced copy created", not find_sql_errors(made), str(find_sql_errors(made)))
+        nopost = "[" + log + "].dbo.sp_HumanEvents_nopost"
+        out, events, pred = keeper(nopost, "compiles", ", @object_name = N'p1'")
+        R.check(G, "4: compiles with @object_name run without sql_statement_post_compile",
+                not find_sql_errors(out) and "sql_statement_recompile" in events
+                and "uncached_sql_batch_statistics" not in events,
+                "%s %s" % (find_sql_errors(out), sorted(events)))
+        out, events, pred = keeper(nopost, "compiles")
+        R.check(G, "4: without @object_name both events are still there",
+                "sql_statement_recompile" in events and "uncached_sql_batch_statistics" in events,
+                str(sorted(events)))
+
+        # ----- 5 and 9: wait type names -----------------------------------
+        for typed, xe in (("ASYNC_NETWORK_IO", "NETWORK_IO"), ("network_io", "NETWORK_IO"),
+                          ("THREADPOOL", "SOS_WORKER"), ("HTBUILD", "HASH_TABLE_BUILD"),
+                          ("HTDELETE", "HASH_TABLE_DELETE"), ("HTMEMO", "HASH_TABLE_MEMO"),
+                          ("HTREINIT", "HASH_TABLE_REINIT"),
+                          ("HTREPARTITION", "HASH_TABLE_REPARTITION"),
+                          ("PREEMPTIVE_XE_CONFIG_CHANGE", "PREEMPTIVE_XE_CONFIG_CHANGE")):
+            # 2025 has HASH_TABLE_BUILD_AGG and HASH_TABLE_BUILD_JOIN, and the same for DELETE
+            keys = value("SELECT 'RESULT|v|' + CONVERT(varchar(11), MIN(m.map_key)) + ',' + "
+                         "CONVERT(varchar(11), MAX(m.map_key)) "
+                         "FROM sys.dm_xe_map_values AS m WHERE m.name = N'wait_types' "
+                         "AND UPPER(m.map_value) IN (N'" + xe + "', N'" + xe + "_AGG', N'" + xe + "_JOIN');")
+            out, events, pred = keeper("dbo.sp_HumanEvents", "waits",
+                                       ", @wait_type = N'" + typed + "'")
+            R.check(G, "5: @wait_type = " + typed,
+                    bool(events) and bool(keys)
+                    and all(re.search(r"wait_type\D{0,10}\(%s\)" % k, pred) for k in keys.split(",")),
+                    "keys %s %s %s" % (keys, pred[-300:], out[-200:]))
+        out, events, pred = keeper("dbo.sp_HumanEvents", "waits", ", @wait_type = N'HTNOTHING'")
+        R.check(G, "5: an unknown wait type is still refused",
+                "invalid wait types" in out and not events, out[-300:])
+        out, events, pred = keeper("dbo.sp_HumanEvents", "waits", ", @wait_type = NULL")
+        R.check(G, "9: @wait_type = NULL filters to the default list",
+                "wait_type" in pred, pred[-300:])
+
+        # ----- 6: @object_name with waits ---------------------------------
+        message = "@object_name does not apply to waits"
+        out, events, pred = keeper("dbo.sp_HumanEvents", "waits", ", @object_name = N'p1'")
+        R.check(G, "6: waits with @object_name say that it does not apply",
+                message in out and bool(events), out[-300:])
+        out, events, pred = keeper("dbo.sp_HumanEvents", "waits")
+        R.check(G, "6: waits without @object_name say nothing", message not in out, out[-300:])
+
+        # ----- 7: the procedure's own WAITFOR -----------------------------
+        waits = [(db, "WAITFOR DELAY '00:00:00.100'; " * 10)]
+        out, rows = sample("dbo.sp_HumanEvents",
+                           "@event_type = N'waits', @wait_type = N'WAITFOR', @seconds_sample = 5",
+                           waits)
+        total = [r for r in rows if r[0] == "total waits"]
+        R.check(G, "7: a WAITFOR sample leaves out its own wait",
+                len(total) == 1 and int(total[0][4]) >= 10 and int(total[0][5]) < 4000,
+                str(total) + out[-300:])
+
+        # ----- 8: the 2012 wait event -------------------------------------
+        made = forced("sp_HumanEvents_2012",
+                      "/*check to make sure we're on a usable version*/",
+                      "SELECT @v = 11, @mv = 7001;")
+        R.check(G, "8: forced copy created", not find_sql_errors(made), str(find_sql_errors(made)))
+        out, rows = sample("[" + log + "].dbo.sp_HumanEvents_2012",
+                           "@event_type = N'waits', @wait_type = N'WAITFOR', @seconds_sample = 5, "
+                           "@gimme_danger = 1, @wait_duration_ms = 0, "
+                           "@database_name = N'" + db + "'", waits)
+        total = [r for r in rows if r[0] == "total waits"]
+        R.check(G, "8: wait_info counts each wait once",
+                len(total) == 1 and int(total[0][4]) == 10, str(total) + out[-300:])
+
+        # ----- 1, 2 and 3 in the logging views ----------------------------
+        run(drop_ses)
+        for event_type in ("compiles", "recompiles"):
+            run("EXECUTE dbo.sp_HumanEvents @event_type = N'" + event_type + "', "
+                "@keep_alive = 1, @database_name = N'" + db + "', @custom_name = N'" + name + "';")
+        collector = start("EXECUTE dbo.sp_HumanEvents @output_database_name = N'" + log + "', "
+                          "@output_schema_name = N'dbo';")
+        wanted = 8 if caps["param_events"] else 6
+        views = ("SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.views AS v "
+                 "WHERE v.name LIKE N'HumanEvents[_]%ompiles%' "
+                 "OR v.name LIKE N'HumanEvents[_]Param%';")
+        made_views = _f1039_wait(lambda: int(value(views, log) or 0) >= wanted - 1, 60, collector)
+        time.sleep(2)
+        out = _f1039_stop(server, password, collector, host)
+        R.check(G, "logging: compiles and recompiles views created", made_views, out[-600:])
+
+        if made_views and caps["compile_events"]:
+            stem = "dbo.keeper_HumanEvents_"
+            for table in (stem + "compiles_" + name, stem + "recompiles_" + name):
+                insert = ("INSERT " + table + " (event_time, database_name, object_name, "
+                          "statement_text, compile_cpu_ms, compile_duration_ms) "
+                          "SELECT SYSDATETIME(), N'd', x.o, x.t, 5 + x.i %% 2, 2000 + x.i %% 2 "
+                          "FROM (SELECT TOP (%d) i = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), "
+                          "o = %s, t = N'%s' FROM sys.all_columns) AS x;")
+                fill = "".join(insert % args for args in (
+                    (10, "N''", query + first), (10, "N''", query + second),
+                    (16, "N'p1'", "same"), (26, "N'p2'", "same"),
+                    (10, "CONVERT(sysname, NULL)", "none"), (10, "CONVERT(sysname, NULL)", "none")))
+                made = run(fill, database=log)
+                prefix = "Recompiles" if "recompiles" in table else "Compiles"
+                expected = "%s:10,%s:10,p1:16,p2:26,none:20," % (first, second)
+                for suffix in ("ByQuery", "ByDuration"):
+                    view = "dbo.HumanEvents_" + prefix + suffix
+                    n = ("total_recompiles" if (prefix, suffix) == ("Recompiles", "ByQuery")
+                         else "total_compiles")
+                    got = value(
+                        "SELECT 'RESULT|v|' + (SELECT CASE WHEN v.statement_text = N'same' "
+                        "THEN v.object_name WHEN v.statement_text = N'none' THEN N'none' "
+                        "ELSE REPLACE(REPLACE(v.statement_text, N'" + query + "', N''), N';', N'') END + N':' + "
+                        "CONVERT(nvarchar(11), v." + n + ") + N',' FROM " + view + " AS v "
+                        "ORDER BY CASE WHEN v.statement_text LIKE N'SELECT%' THEN 0 ELSE 1 END, "
+                        "v.statement_text, v.object_name FOR XML PATH(N'')) + N'|' + "
+                        "(SELECT TOP (1) CONVERT(nvarchar(40), v.avg_compile_cpu) FROM " + view +
+                        " AS v WHERE v.statement_text = N'none');", log)
+                    parts = (got or "|").split("|")
+                    R.check(G, "1: view " + prefix + suffix + " keeps different statements apart",
+                            sorted(parts[0].split(",")) == sorted(expected.split(",")),
+                            str(got) + find_sql_errors(made).__str__())
+                    R.check(G, "2: view " + prefix + suffix + " averages keep decimals",
+                            re.match(r"^5\.50", parts[-1]) is not None, str(got))
+                got = value(
+                    "SELECT 'RESULT|v|' + CONVERT(nvarchar(40), v.avg_compile_cpu) FROM dbo.HumanEvents_"
+                    + prefix + "ByDatabaseAndObject AS v WHERE v.object_name = N'p1';", log)
+                R.check(G, "2: view " + prefix + "ByDatabaseAndObject averages keep decimals",
+                        got is not None and got.startswith("5.50"), str(got))
+
+            if caps["param_events"]:
+                table = stem + "compiles_" + name + "_parameterization"
+                run("INSERT " + table + " (event_time, database_name, sql_text, query_hash) VALUES "
+                    "(SYSDATETIME(), N'd1', N'first', 0x01), (SYSDATETIME(), NULL, N'nobody', 0x01), "
+                    "(SYSDATETIME(), N'd2', N'second', 0x01);", database=log)
+                got = value(
+                    "SELECT 'RESULT|v|' + (SELECT ISNULL(v.database_name, N'-') + N':' + v.sql_text + N',' "
+                    "FROM dbo.HumanEvents_Parameterization AS v ORDER BY v.sql_text "
+                    "FOR XML PATH(N''));", log)
+                R.check(G, "3: view Parameterization shows each database's own text",
+                        got == "d1:first,-:nobody,d2:second,", str(got))
+    finally:
+        _sqlcmd(server, password, drop_ses)
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -3337,6 +3670,7 @@ def main():
         group_samples_and_logging(args.server, args.password, R, caps)
         group_logging_views(args.server, args.password, R, caps)
         group_query_samples(args.server, args.password, R, caps)
+        group_compiles_and_waits(args.server, args.password, R, caps)
         group_blockviewer_analysis(args.server, args.password, R, caps)
         group_blockviewer_logging(args.server, args.password, R, caps)
         group_blockviewer_results(args.server, args.password, R, caps)
