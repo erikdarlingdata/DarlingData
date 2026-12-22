@@ -546,11 +546,11 @@ DECLARE
     @parameterization_events bit = 0,
     @session_exists bit = 0,
     @session_created bit = 0, /*1 once this call's own CREATE EVENT SESSION has succeeded*/
-    @lock_resource nvarchar(255),
-    @lock_result integer = 0,
-    @lock_held bit = 0,
-    @lock_sql nvarchar(max) = N'',
-    @lock_executer nvarchar(300),
+    @applock_resource nvarchar(255),
+    @applock_result integer = 0,
+    @applock_held bit = 0,
+    @applock_sql nvarchar(max) = N'',
+    @applock_executer nvarchar(300),
     @trial_name nvarchar(512) = N'',
     @trial_sql nvarchar(max) = N'',
     @errorlog nvarchar(4000),
@@ -4938,8 +4938,8 @@ the output database, which all callers share. A run that was cancelled leaves
 it with its connection, which may take it again.
 */
 SELECT
-    @lock_executer = QUOTENAME(@output_database_name) + N'.sys.sp_executesql',
-    @lock_sql = N'
+    @applock_executer = QUOTENAME(@output_database_name) + N'.sys.sp_executesql',
+    @applock_sql = N'
 SELECT
     @resource = N''HumanEvents logging '' + CONVERT(nvarchar(11), SCHEMA_ID(@schema_name));
 
@@ -4952,20 +4952,20 @@ BEGIN
         @LockTimeout = 0;
 END;';
 
-EXECUTE @lock_executer
-    @lock_sql,
+EXECUTE @applock_executer
+    @applock_sql,
   N'@schema_name sysname, @resource nvarchar(255) OUTPUT, @result integer OUTPUT',
     @output_schema_name,
-    @lock_resource OUTPUT,
-    @lock_result OUTPUT;
+    @applock_resource OUTPUT,
+    @applock_result OUTPUT;
 
-IF @lock_result < 0
+IF @applock_result < 0
 BEGIN
     RAISERROR(N'Another run of sp_HumanEvents already logs to %s.%s. It picks up new keeper sessions, so this run stops here. A run that was cancelled keeps its lock until its connection closes.', 10, 1, @output_database_name, @output_schema_name) WITH NOWAIT;
     RETURN;
 END;
 
-SET @lock_held = 1;
+SET @applock_held = 1;
 
 WHILE 1 = 1
 BEGIN
@@ -7571,13 +7571,13 @@ BEGIN CATCH
             The session cleanup below is the error handling that actually matters.
             */
             /* the connection may stay open, so a logging run lets go of its lock */
-            IF @lock_held = 1
+            IF @applock_held = 1
             BEGIN
                 BEGIN TRY
-                    EXECUTE @lock_executer
+                    EXECUTE @applock_executer
                         N'EXECUTE sys.sp_releaseapplock @Resource = @resource, @LockOwner = N''Session'';',
                         N'@resource nvarchar(255)',
-                        @lock_resource;
+                        @applock_resource;
                 END TRY
                 BEGIN CATCH
                     RAISERROR(N'Could not release the logging lock. The original error follows.', 0, 1) WITH NOWAIT;
