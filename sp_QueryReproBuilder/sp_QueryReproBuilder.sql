@@ -1542,6 +1542,22 @@ CREATE TABLE
 );
 
 /*
+The query texts that start like a declaration list, to read the plain lists
+together. next_close is the ")" being looked at, previous_close the one
+before it. list_xml is set only for a plain list, one item per parameter
+*/
+CREATE TABLE
+    #plain_lists
+(
+    query_text_id bigint NOT NULL,
+    query_sql_text nvarchar(max) NOT NULL,
+    previous_close bigint NOT NULL,
+    next_close bigint NOT NULL,
+    list_xml xml NULL,
+    INDEX query_text_id CLUSTERED (query_text_id)
+);
+
+/*
 The parameters of each declaration list
 */
 CREATE TABLE
@@ -1550,6 +1566,7 @@ CREATE TABLE
     query_text_id bigint NOT NULL,
     parameter_name sysname NULL,
     parameter_data_type sysname NULL,
+    list_item nvarchar(4000) NULL, /*the parameter as written, plain lists only*/
     INDEX query_text_id CLUSTERED (query_text_id)
 );
 
@@ -5865,9 +5882,196 @@ comments become a space, and tabs and line breaks outside quotes become
 spaces. The walk jumps from one of those characters to the next.
 
 A list that cannot be read in full gets a warning, never an error.
+
+That walk is slow over thousands of texts, so the plain lists, which are most
+of what Query Store holds, are read together first: no quote, bracket,
+comment, default, XML character, tab or line break. The walk reads the rest,
+and any plain list with an item that is not a name and a type.
 */
 SELECT
     @current_table = N'reading parameter declaration lists';
+
+INSERT
+    #plain_lists
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    query_sql_text,
+    previous_close,
+    next_close
+)
+SELECT
+    qsqt.query_text_id,
+    qsqt.query_sql_text,
+    previous_close = 1,
+    next_close =
+        CHARINDEX(N')', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2)
+FROM #query_store_query_text AS qsqt
+WHERE qsqt.query_sql_text LIKE N'(@%'
+OPTION(RECOMPILE);
+
+/*
+In a plain list only a type, as in decimal(18,2), opens a second
+parenthesis, so the list ends at the first ")" with no "(" since the ")"
+before it. Each pass moves the other texts on by one ")"
+*/
+WHILE @@ROWCOUNT > 0
+BEGIN
+    UPDATE
+        pl
+    SET
+        pl.previous_close = pl.next_close,
+        pl.next_close =
+            CHARINDEX(N')', pl.query_sql_text COLLATE Latin1_General_100_BIN2, pl.next_close + 1)
+    FROM #plain_lists AS pl
+    WHERE pl.next_close > 0
+    AND   CHARINDEX
+          (
+              N'(',
+              SUBSTRING(pl.query_sql_text, pl.previous_close + 1, pl.next_close - pl.previous_close - 1)
+          ) > 0
+    OPTION(RECOMPILE);
+END;
+
+/*
+Anything that could hide a parenthesis or a comma starts before it, so it
+is inside the list found above, and that list is left to the walk
+*/
+UPDATE
+    pl
+SET
+    pl.list_xml =
+        TRY_CAST
+        (
+            N'<p>' +
+            REPLACE(REPLACE(l.list, N', @', N',@'), N',@', N'</p><p>@') +
+            N'</p>' AS xml
+        )
+FROM #plain_lists AS pl
+CROSS APPLY
+(
+    SELECT
+        list =
+            SUBSTRING(pl.query_sql_text, 2, pl.next_close - 2)
+) AS l
+WHERE pl.next_close > 0
+AND   PATINDEX
+      (
+          N'%[''"=<>&[' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']%',
+          l.list COLLATE Latin1_General_100_BIN2
+      ) = 0
+AND   CHARINDEX(N'--', l.list) = 0
+AND   CHARINDEX(N'/*', l.list) = 0
+OPTION(RECOMPILE);
+
+/*
+One row per item. Each item is read from the XML into a column first: as an
+expression, every later use of it would read the XML again
+*/
+INSERT
+    #declared_parameters
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    list_item
+)
+SELECT
+    pl.query_text_id,
+    list_item =
+        LTRIM(RTRIM(p.c.value(N'(./text())[1]', N'nvarchar(4000)')))
+FROM #plain_lists AS pl
+CROSS APPLY pl.list_xml.nodes(N'/p') AS p (c)
+OPTION(RECOMPILE);
+
+/*
+An item that is not a name and a type keeps a NULL name. The binary
+collation and nvarchar(4000) make this several times faster
+*/
+UPDATE
+    dp
+SET
+    dp.parameter_name =
+        CASE
+            WHEN n.parameter_name LIKE N'@%'
+            AND  t.parameter_data_type <> N''
+            AND  CHARINDEX(N'@', t.parameter_data_type COLLATE Latin1_General_100_BIN2) = 0
+            AND  DATALENGTH(n.parameter_name) <= 256
+            AND  DATALENGTH(t.parameter_data_type) <= 256
+            THEN n.parameter_name
+        END,
+    dp.parameter_data_type =
+        CASE
+            WHEN DATALENGTH(t.parameter_data_type) <= 256
+            THEN t.parameter_data_type
+        END
+FROM #declared_parameters AS dp
+CROSS APPLY
+(
+    SELECT
+        name_end =
+            NULLIF(CHARINDEX(N' ', dp.list_item COLLATE Latin1_General_100_BIN2), 0)
+) AS s
+CROSS APPLY
+(
+    SELECT
+        parameter_name =
+            SUBSTRING(dp.list_item, 1, s.name_end - 1),
+        after_name =
+            LTRIM(SUBSTRING(dp.list_item, s.name_end + 1, 4000))
+) AS n
+CROSS APPLY
+(
+    SELECT
+        parameter_data_type =
+            CASE
+                WHEN SUBSTRING(n.after_name, 1, 3) COLLATE Latin1_General_100_CI_AS = N'AS '
+                THEN LTRIM(STUFF(n.after_name, 1, 3, N''))
+                ELSE n.after_name
+            END
+) AS t
+OPTION(RECOMPILE);
+
+INSERT
+    #repro_text_starts
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    declaration_end,
+    text_start,
+    declaration_failed
+)
+SELECT
+    pl.query_text_id,
+    declaration_end = pl.next_close,
+    text_start = pl.next_close + 1,
+    declaration_failed = 0
+FROM #plain_lists AS pl
+WHERE pl.list_xml IS NOT NULL
+AND   NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #declared_parameters AS dp
+    WHERE dp.query_text_id = pl.query_text_id
+    AND   dp.parameter_name IS NULL
+)
+OPTION(RECOMPILE);
+
+/*The lists left to the walk keep nothing from here*/
+DELETE
+    dp
+FROM #declared_parameters AS dp
+WHERE NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #repro_text_starts AS rts
+    WHERE rts.query_text_id = dp.query_text_id
+)
+OPTION(RECOMPILE);
 
 DECLARE
     @declaration_text_id bigint,
@@ -5897,7 +6101,14 @@ SELECT
     qsqt.query_text_id,
     qsqt.query_sql_text
 FROM #query_store_query_text AS qsqt
-WHERE qsqt.query_sql_text LIKE N'(%';
+WHERE qsqt.query_sql_text LIKE N'(%'
+AND   NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #repro_text_starts AS rts
+    WHERE rts.query_text_id = qsqt.query_text_id
+);
 
 OPEN @declaration_cursor;
 
@@ -7906,6 +8117,15 @@ BEGIN
     FROM #repro_text_starts AS rts
     ORDER BY
         rts.query_text_id
+    OPTION(RECOMPILE);
+
+    SELECT
+        table_name =
+            N'#plain_lists',
+        pl.*
+    FROM #plain_lists AS pl
+    ORDER BY
+        pl.query_text_id
     OPTION(RECOMPILE);
 
     SELECT

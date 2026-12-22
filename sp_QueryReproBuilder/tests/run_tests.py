@@ -553,6 +553,20 @@ def build_cases():
                       params=None),
             {"expect_qmark": True, "values_present": ["?, ?"], "values_absent": ["could not be read"]})
 
+    # Plain lists are read together, without the walk. An item that is not a
+    # name and a type, here after two spaces, leaves its list to the walk.
+    for tag, decl in (
+        ("plain_sizes", "@p decimal(18,2),@s nvarchar(max),@id int"),
+        ("plain_spaces_and_as", "@p AS decimal(18,2), @s nvarchar(max) , @id int"),
+        ("plain_falls_back", "@p decimal(18,2),  @s nvarchar(max),@id int"),
+    ):
+        add("decl:" + tag,
+            make_plan("(" + decl + ")SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac",
+                      params=None),
+            {"expect_qmark": True, "values_present": ["?, ?, ?"],
+             "decls_contain": ["@p decimal(18,2)", "@s nvarchar(max)", "@id int"],
+             "values_absent": ["could not be read"]})
+
     runtime = make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
                         params=[("@p", "int", "(7)")]).replace("ParameterCompiledValue", "ParameterRuntimeValue")
     add("runtime:value_when_not_sniffed", runtime,
