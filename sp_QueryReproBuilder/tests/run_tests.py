@@ -520,6 +520,84 @@ def build_cases():
                              '<Const ConstValue="(42)"/></ScalarOperator></Predicate></IndexScan>'),
         {"must_exec": True})
 
+    # ---------- Issue 1029 -------------------------------------------------
+    for tag, op, body in (
+        ("table_scan", "Table Scan",
+         '<TableScan><Predicate><ScalarOperator><Const ConstValue="(4271)"/></ScalarOperator></Predicate></TableScan>'),
+        ("filter", "Filter",
+         '<Filter><Predicate><ScalarOperator><Const ConstValue="(4271)"/></ScalarOperator></Predicate></Filter>'),
+    ):
+        plan = make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac option (recompile)",
+                         body_extra=body).replace('PhysicalOp="Clustered Index Scan"', 'PhysicalOp="%s"' % op)
+        add("const:" + tag, plan, {"must_exec": True, "raw_contains": "4271"})
+
+    cond = ('<StmtCond StatementText="IF EXISTS (SELECT 1)"><Condition><QueryPlan>'
+            '<ParameterList><ColumnReference Column="@x" ParameterDataType="int" ParameterCompiledValue="(1)"/>'
+            '</ParameterList></QueryPlan></Condition></StmtCond>')
+    add("cond:params_of_the_statement",
+        make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
+                  params=[("@p", "int", "(1)")], stmt_pre=cond),
+        {"must_exec": True, "decls_contain": ["@p int"], 
+         "stmt_contains": "statements that have a query plan"})
+
+    for tag, decl in (
+        ("decimal_output", "@p decimal(18,2) output,@id int"),
+        ("leading_space", " @p int,@id int"),
+        ("leading_line_break", "\r\n@p int,@id int"),
+        ("tabs", "@p\tint,\t@id\tint"),
+        ("line_break", "@p int,\r\n    @id int"),
+        ("default_and_comment", "@p AS int = 2 /* ), x */,@id varchar (10) = 'a,b)' -- ,)\n"),
+    ):
+        add("decl:" + tag,
+            make_plan("(" + decl + ")SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac",
+                      params=None),
+            {"expect_qmark": True, "values_present": ["?, ?"], "values_absent": ["could not be read"]})
+
+    # Plain lists are read together, without the walk. An item that is not a
+    # name and a type, here after two spaces, leaves its list to the walk.
+    for tag, decl in (
+        ("plain_sizes", "@p decimal(18,2),@s nvarchar(max),@id int"),
+        ("plain_spaces_and_as", "@p AS decimal(18,2), @s nvarchar(max) , @id int"),
+        ("plain_falls_back", "@p decimal(18,2),  @s nvarchar(max),@id int"),
+    ):
+        add("decl:" + tag,
+            make_plan("(" + decl + ")SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac",
+                      params=None),
+            {"expect_qmark": True, "values_present": ["?, ?, ?"],
+             "decls_contain": ["@p decimal(18,2)", "@s nvarchar(max)", "@id int"],
+             "values_absent": ["could not be read"]})
+
+    # A list with no end gets the warning, not an error.
+    for tag, decl in (
+        ("no_end", "@p int,@id int "),
+        ("no_end_after_size", "@p decimal(18,2),@id int "),
+    ):
+        add("decl:" + tag,
+            make_plan("(" + decl + "SELECT c = 1 FROM sys.all_columns AS ac", params=None),
+            {"stmt_contains": "could not be read"})
+
+    runtime = make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
+                        params=[("@p", "int", "(7)")]).replace("ParameterCompiledValue", "ParameterRuntimeValue")
+    add("runtime:value_when_not_sniffed", runtime,
+        {"must_exec": True, "decls_contain": ["@p int"], "stmt_contains": "uses its runtime value"})
+
+    add("cut:long_statement",
+        make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac /*%s*/" % ("x" * 4000)),
+        {"must_exec": True, "stmt_contains": "3,999 characters or more"})
+
+    for tag, lead in (
+        ("block", "BEGIN\r\n    BEGIN\r\n    "),
+        ("try", "BEGIN TRY\n    "),
+        ("catch", "-- c\nBEGIN /* c */ CATCH\n    "),
+    ):
+        add("begin:" + tag,
+            make_plan(lead + "SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac"),
+            {"must_exec": True, "values_absent": ["BEGIN"]})
+
+    add("begin:transaction_stays",
+        make_plan("BEGIN TRANSACTION SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac COMMIT"),
+        {"stmt_contains": "BEGIN TRANSACTION"})
+
     # ---------- Non-SELECT (UPDATE) against a real user table -------------
     # Needs a real table (cannot UPDATE a sys view). The harness creates
     # tempdb.dbo.qrb_repro_fixture at startup and drops it at the end; the repro
@@ -801,6 +879,10 @@ def check_case(case, gen, ex):
            "warning text absent from repro")
         for v in checks.get("decls_contain", []):
             ck(v in repro, "decls contain: %s" % v, "not found in repro")
+        for v in checks.get("values_present", []):
+            ck(v in repro, "value present: %s" % v, "not found in repro")
+        for v in checks.get("values_absent", []):
+            ck(v not in repro, "value absent: %s" % v, "found in repro")
         # documented behavior: it must NOT silently pass with a wrong value.
         ck(ex is not None and ex["exec_result"] != "PASS",
            "repro fails loud (not a silent wrong result)",
@@ -834,6 +916,10 @@ def check_case(case, gen, ex):
     if checks.get("min_repro_len"):
         ck(len(repro) >= checks["min_repro_len"],
            "repro length >= %d" % checks["min_repro_len"], "len=%d" % len(repro))
+
+    if checks.get("raw_contains"):
+        ck(checks["raw_contains"] in gen["raw"].replace(repro, ""), "output outside the repro has the value",
+           "missing %r" % checks["raw_contains"])
 
     if checks.get("stmt_contains"):
         ck(checks["stmt_contains"] in repro, "statement text preserved",
@@ -1239,6 +1325,24 @@ PROCNAME_CASES = [
         "expect_no_text": ["PROC_ERROR", "current dynamic sql"],
         "note": "a 127 character database name is bracketed in full: it lost its closing bracket "
                 "(Msg 103) in a sysname variable",
+    },
+    {
+        "name": "textsearch:brackets_are_wildcards",
+        "db": PN_DB,
+        "args": ("@database_name = 'qrb_pn_db',\n"
+                 "        @query_text_search = 'FROM dbo.qrb[_]pn[_]table AS q',\n"
+                 "        @escape_brackets = 0"),
+        "expect_repro": True,
+        "note": "without @escape_brackets, [_] is a character class that matches _",
+    },
+    {
+        "name": "textsearch:escaped_brackets_are_literal",
+        "db": PN_DB,
+        "args": ("@database_name = 'qrb_pn_db',\n"
+                 "        @query_text_search = 'FROM dbo.qrb[_]pn[_]table AS q',\n"
+                 "        @escape_brackets = 1"),
+        "expect_repro": False,
+        "note": "with @escape_brackets, [_] is those three characters",
     },
     {
         "name": "textsearch:other_case_matches",
@@ -1878,6 +1982,8 @@ def run_wait_window_cases(server, password, state):
 #   enddate: with only @end_date given, the search covers the seven days before
 #     it. It used to start at the default start date, so an @end_date older
 #     than that moved the window to the default start plus seven days.
+#     Dates at either end of the datetimeoffset range are checked too: adding
+#     or taking away days or the UTC difference there overflowed.
 LV_DB = "qrb_lv_db"
 LV_MARKER = "qrb_lv_marker"
 
@@ -2001,6 +2107,24 @@ EXECUTE dbo.sp_QueryReproBuilder
 # The result row's tail: execution types, first and last execution time,
 # waits, count, executions per second, then average, minimum, maximum, total
 # and last duration.
+# Each date list, and whether the plan that just ran is inside the window.
+LV_LIMITS = [
+    ("@start_date = '99991231'", False),
+    ("@start_date = '99991231 23:00'", False),
+    ("@end_date = '99991231'", False),
+    ("@end_date = '99991231 23:59:59.9999999'", False),
+    ("@end_date = '00010101'", False),
+    ("@start_date = '20000101', @end_date = '99991231'", True),
+    ("@start_date = '00010101', @end_date = '99991231 23:59:59.9999999'", True),
+]
+LV_LIMIT_RUN = """\
+SET NOCOUNT ON;
+EXECUTE dbo.sp_QueryReproBuilder
+    @database_name = N'qrb_lv_db',
+    @query_text_search = N'qrb_lv_marker',
+    {dates};
+"""
+
 LV_ROW = re.compile(
     r"\|((?:Regular|Aborted|Exception)(?:, (?:Regular|Aborted|Exception))*)"
     r"\|([^|]*)\|([^|]*)\|([^|]*)\|(\d+)\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)"
@@ -2054,7 +2178,8 @@ def lv_blocked(server, password, hold, timeout):
 
 def run_lastvalue_cases(server, password, only=None, verbose=False):
     """Returns (results, setup error or None)."""
-    names = ["lastvalues:aborted_then_regular", "enddate:window_from_end"]
+    names = ["lastvalues:aborted_then_regular", "enddate:window_from_end",
+             "enddate:range_limits"]
     if only and not any(only in n for n in names):
         return [], None
     out = _run_inline(server, password, LV_SETUP, "lv_setup")
@@ -2126,6 +2251,19 @@ def run_lastvalue_cases(server, password, only=None, verbose=False):
                  "an @end_date 30 days ahead covers only the seven days before it",
                  "plan found: %s" % (far_out[-200:].replace("\n", " "),)),
             ])
+
+        if not only or only in names[2]:
+            checks = []
+            for dates, inside_window in LV_LIMITS:
+                out = _run_pipe(server, password, LV_LIMIT_RUN.format(dates=dates),
+                                "lv_limit")
+                errs = find_sql_errors(out)
+                checks.append((
+                    not errs and (LV_ROW.search(out) is not None) == inside_window,
+                    "%s runs and %s the plan" % (
+                        dates, "finds" if inside_window else "does not find"),
+                    str(errs[:2] or out[-200:].replace("\n", " "))))
+            finish(names[2], checks)
         return results, None
     finally:
         _run_inline(server, password, LV_TEARDOWN, "lv_teardown")

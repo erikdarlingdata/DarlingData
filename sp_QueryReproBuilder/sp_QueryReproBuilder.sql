@@ -69,8 +69,10 @@ ALTER PROCEDURE
     @ignore_sql_handles nvarchar(4000) = NULL, /*a list of sql handles to ignore*/
     @procedure_schema sysname = NULL, /*the schema of the procedure you're searching for*/
     @procedure_name sysname = NULL, /*the name of the programmable object you're searching for*/
-    @query_text_search nvarchar(4000) = NULL, /*query text to search for*/
-    @query_text_search_not nvarchar(4000) = NULL, /*query text to exclude*/
+    @query_text_search nvarchar(4000) = NULL, /*query text to search for; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless @escape_brackets = 1*/
+    @query_text_search_not nvarchar(4000) = NULL, /*query text to exclude; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless @escape_brackets = 1*/
+    @escape_brackets bit = 0, /*set to 1 to treat [, ], and _ as literal characters in the query text searches*/
+    @escape_character nchar(1) = N'\', /*the escape character used when @escape_brackets = 1*/
     @top bigint = NULL, /*the number of plans you want to pull back, most recently executed first; NULL means 10, or every matching plan when an @include_ list or @procedure_name is given*/
     @include_maintenance bit = 0, /*set this bit to 1 to keep index and statistics maintenance plans in the result set*/
     @query_plan_xml xml = NULL, /*a single query plan XML to process directly, bypassing Query Store*/
@@ -131,8 +133,10 @@ BEGIN
                 WHEN N'@ignore_sql_handles' THEN 'a list of sql handles to ignore'
                 WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for'
                 WHEN N'@procedure_name' THEN 'the name of the programmable object you''re searching for'
-                WHEN N'@query_text_search' THEN 'query text to search for'
-                WHEN N'@query_text_search_not' THEN 'query text to exclude'
+                WHEN N'@query_text_search' THEN 'query text to search for; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless you set @escape_brackets = 1'
+                WHEN N'@query_text_search_not' THEN 'query text to exclude; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless you set @escape_brackets = 1'
+                WHEN N'@escape_brackets' THEN 'set this bit to 1 to treat [, ], and _ as literals (not LIKE wildcards) in @query_text_search and @query_text_search_not'
+                WHEN N'@escape_character' THEN 'the escape character for @escape_brackets, defaults to the SQL standard backslash'
                 WHEN N'@top' THEN 'the number of plans you want to pull back, most recently executed first'
                 WHEN N'@include_maintenance' THEN 'set this bit to 1 to keep index and statistics maintenance plans (index builds, statistics updates, StatMan, DBCC) in the result set'
                 WHEN N'@query_plan_xml' THEN 'a single query plan XML to process directly, bypassing Query Store'
@@ -162,6 +166,8 @@ BEGIN
                 WHEN N'@procedure_name' THEN 'a valid programmable object in your database'
                 WHEN N'@query_text_search' THEN 'a string; leading and trailing wildcards will be added if missing'
                 WHEN N'@query_text_search_not' THEN 'a string; leading and trailing wildcards will be added if missing'
+                WHEN N'@escape_brackets' THEN '0 or 1'
+                WHEN N'@escape_character' THEN 'some escape character, SQL standard is backslash'
                 WHEN N'@top' THEN 'a positive integer between 1 and 9,223,372,036,854,775,807'
                 WHEN N'@include_maintenance' THEN '0 or 1'
                 WHEN N'@query_plan_xml' THEN 'a valid ShowPlanXML document; when supplied, all Query Store filters are ignored'
@@ -191,6 +197,8 @@ BEGIN
                 WHEN N'@procedure_name' THEN 'NULL'
                 WHEN N'@query_text_search' THEN 'NULL'
                 WHEN N'@query_text_search_not' THEN 'NULL'
+                WHEN N'@escape_brackets' THEN '0'
+                WHEN N'@escape_character' THEN '\'
                 WHEN N'@top' THEN '10, or every matching plan when an @include_ list or @procedure_name is given'
                 WHEN N'@include_maintenance' THEN '0'
                 WHEN N'@query_plan_xml' THEN 'NULL'
@@ -508,7 +516,8 @@ length as the default window, as in sp_QuickieStore. Leaving @start_date
 at its default put it after an older @end_date, and the window was then
 quietly moved to seven days after the default start. @start_date keeps
 the offset of @end_date, so both are read the same way in the UTC
-conversion below.
+conversion below. In the first days of the datetimeoffset range there are
+not seven days to take away, so none are (Msg 517).
 */
 IF
 (
@@ -521,7 +530,7 @@ BEGIN
             DATEADD
             (
                 DAY,
-                -7,
+                CASE WHEN @end_date >= '00010109' THEN -7 ELSE 0 END,
                 @end_date
             );
 END;
@@ -629,7 +638,8 @@ difference. A value with an offset other than +00:00 is already an exact
 point in time, and moving it again shifted the window by the server's UTC
 difference a second time. Those are only switched to +00:00. An explicit
 +00:00 cannot be told apart from no offset, so it is still taken as local
-time.
+time. A time on the first or last day of the datetimeoffset range is not
+moved: the UTC difference could push it out of the range.
 */
 SELECT
     @start_date =
@@ -650,6 +660,9 @@ SELECT
             WHEN @start_date IS NOT NULL
             AND  DATEPART(TZOFFSET, @start_date) <> 0
             THEN SWITCHOFFSET(@start_date_original, N'+00:00')
+            WHEN @start_date < '00010102'
+            OR   @start_date >= '99991231'
+            THEN @start_date_original
             WHEN @start_date IS NOT NULL
             AND  @server_time_zone IS NOT NULL
             THEN
@@ -694,6 +707,9 @@ SELECT
             WHEN @end_date IS NOT NULL
             AND  DATEPART(TZOFFSET, @end_date) <> 0
             THEN SWITCHOFFSET(@end_date_original, N'+00:00')
+            WHEN @end_date < '00010102'
+            OR   @end_date >= '99991231'
+            THEN @end_date_original
             WHEN @end_date IS NOT NULL
             AND  @server_time_zone IS NOT NULL
             THEN
@@ -721,12 +737,13 @@ Validate date range
 */
 IF @start_date >= @end_date
 BEGIN
+    /*No days are added where seven would pass the end of the range*/
     SELECT
         @end_date =
             DATEADD
             (
                 DAY,
-                7,
+                CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date
             ),
         /*
@@ -738,7 +755,7 @@ BEGIN
             DATEADD
             (
                 DAY,
-                7,
+                CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date_original
             );
 END;
@@ -787,6 +804,10 @@ SELECT
         NULLIF(@query_text_search, ''),
     @query_text_search_not =
         NULLIF(@query_text_search_not, ''),
+    @escape_brackets =
+        ISNULL(@escape_brackets, 0),
+    @escape_character =
+        ISNULL(@escape_character, N'\'),
     @include_maintenance =
         ISNULL(@include_maintenance, 0);
 
@@ -1504,15 +1525,48 @@ CREATE TABLE
 );
 
 /*
-Where the statement starts in each parameterized query text, after its
-(@...) declaration list, for the repro builder
+For each query text that starts with a (@...) declaration list: where the
+list ends, found once by parenthesis depth, and where the statement starts.
+In @query_plan_xml mode a text whose leading BEGIN is left out of the repro
+has a row too. declaration_end is NULL when there is no list, or when its
+end cannot be found.
 */
 CREATE TABLE
     #repro_text_starts
 (
     query_text_id bigint NOT NULL,
-    declaration_end bigint NOT NULL,
+    declaration_end bigint NULL,
     text_start bigint NULL,
+    declaration_failed bit NOT NULL DEFAULT 0,
+    INDEX query_text_id CLUSTERED (query_text_id)
+);
+
+/*
+The query texts that start like a declaration list, to read the plain lists
+together. next_close is the ")" being looked at, previous_close the one
+before it. list_xml is set only for a plain list, one item per parameter
+*/
+CREATE TABLE
+    #plain_lists
+(
+    query_text_id bigint NOT NULL,
+    query_sql_text nvarchar(max) NOT NULL,
+    previous_close bigint NOT NULL,
+    next_close bigint NOT NULL,
+    list_xml xml NULL,
+    INDEX query_text_id CLUSTERED (query_text_id)
+);
+
+/*
+The parameters of each declaration list
+*/
+CREATE TABLE
+    #declared_parameters
+(
+    query_text_id bigint NOT NULL,
+    parameter_name sysname NULL,
+    parameter_data_type sysname NULL,
+    list_item nvarchar(4000) NULL, /*the parameter as written, plain lists only*/
     INDEX query_text_id CLUSTERED (query_text_id)
 );
 
@@ -1540,7 +1594,7 @@ CREATE TABLE
     last_compile_start_time datetimeoffset(7) NULL,
     last_execution_time datetimeoffset(7) NULL,
     avg_compile_duration_ms float NULL,
-    last_compile_duration_ms bigint NULL,
+    last_compile_duration_ms float NULL,
     plan_forcing_type_desc nvarchar(60) NULL,
     has_compile_replay_script bit NULL,
     is_optimized_plan_forcing_disabled bit NULL,
@@ -1641,7 +1695,8 @@ CREATE TABLE
     plan_id bigint NOT NULL,
     param_column sysname NULL,
     param_data_type sysname NULL,
-    param_compiled_value nvarchar(max) NULL
+    param_compiled_value nvarchar(max) NULL,
+    param_runtime_value nvarchar(max) NULL
 );
 
 /*
@@ -1670,23 +1725,6 @@ CREATE TABLE
     plan_id bigint NOT NULL,
     last_parameter_list xml NULL,
     first_parameter_list xml NULL,
-    INDEX plan_id CLUSTERED (plan_id)
-);
-
-/*
-Each plan's parameter declaration list from its query text, with the
-parameter boundaries marked by NCHAR(1), for the missing parameter fill.
-needs_xml is set when the list holds a character that XML would parse
-or reject, so those lists are still split through XML.
-*/
-CREATE TABLE
-    #parameter_declarations
-(
-    plan_id bigint NOT NULL,
-    declaration_end bigint NOT NULL,
-    declaration nvarchar(max) NULL,
-    split_text nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL,
-    needs_xml bit NOT NULL DEFAULT 0,
     INDEX plan_id CLUSTERED (plan_id)
 );
 
@@ -1740,7 +1778,9 @@ BEGIN
             @query_plan_xml.value
             (
                 N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
-                  count(//StmtSimple[QueryPlan])',
+                  count(//StmtSimple[QueryPlan]) +
+                  count(//StmtCond[Condition/QueryPlan]) +
+                  count(//StmtCursor[CursorPlan/Operation/QueryPlan])',
                 N'integer'
             );
 
@@ -1830,7 +1870,27 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
             N'multiple statements in plan',
             N'The plan holds ' +
             RTRIM(@synthetic_statement_count) +
-            N' statements that have a query plan. The repro is the first one, with its parameters. Pass the plan of a single statement for another.'
+            N' statements that have a query plan. The repro is the first one that is not an IF or WHILE condition or a cursor, with its parameters. Pass the plan of a single statement for another.'
+        );
+    END;
+
+    /*A plan holds only the first 3,999 characters of a statement*/
+    IF DATALENGTH(@synthetic_query_text) / 2 >= 3999
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'cut statement text',
+            N'The statement text in the plan is 3,999 characters or more, and a plan keeps no more than that, so the script can be cut off. It may fail, or run and return a wrong result. Take the full text from the source before running it.'
         );
     END;
 
@@ -3325,7 +3385,16 @@ BEGIN
     SELECT
         @text_search_column = N'UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2',
         @text_search_open = N'UPPER(',
-        @text_search_close = N' COLLATE SQL_Latin1_General_CP1_CI_AS) COLLATE Latin1_General_100_BIN2';
+        @text_search_close =
+            N' COLLATE SQL_Latin1_General_CP1_CI_AS) COLLATE Latin1_General_100_BIN2' +
+            CASE
+                /* A single quote as the escape character has to be doubled inside the literal */
+                WHEN @escape_brackets = 1
+                THEN N' ESCAPE ''' +
+                     REPLACE(UPPER(@escape_character COLLATE SQL_Latin1_General_CP1_CI_AS), N'''', N'''''') +
+                     N''''
+                ELSE N''
+            END;
 END;
 
 /*Process @query_text_search parameter*/
@@ -3362,6 +3431,23 @@ BEGIN
         SELECT
             @query_text_search =
                 @query_text_search + N'%';
+    END;
+
+    /*
+    With @escape_brackets, [ ] and _ are literals. The escape character itself
+    is doubled first, or LIKE reads it as escaping the next character. When it
+    is [, ] or _ the doubling already escapes that character
+    */
+    IF @escape_brackets = 1
+    BEGIN
+        SELECT
+            @query_text_search =
+                REPLACE(REPLACE(REPLACE(REPLACE(
+                    @query_text_search,
+                @escape_character, @escape_character + @escape_character),
+                N'[', CASE WHEN @escape_character = N'[' THEN N'[' ELSE @escape_character + N'[' END),
+                N']', CASE WHEN @escape_character = N']' THEN N']' ELSE @escape_character + N']' END),
+                N'_', CASE WHEN @escape_character = N'_' THEN N'_' ELSE @escape_character + N'_' END);
     END;
 
     /*Populate #query_text_search with plan IDs matching the search text*/
@@ -3492,6 +3578,23 @@ BEGIN
         SELECT
             @query_text_search_not =
                 @query_text_search_not + N'%';
+    END;
+
+    /*
+    With @escape_brackets, [ ] and _ are literals. The escape character itself
+    is doubled first, or LIKE reads it as escaping the next character. When it
+    is [, ] or _ the doubling already escapes that character
+    */
+    IF @escape_brackets = 1
+    BEGIN
+        SELECT
+            @query_text_search_not =
+                REPLACE(REPLACE(REPLACE(REPLACE(
+                    @query_text_search_not,
+                @escape_character, @escape_character + @escape_character),
+                N'[', CASE WHEN @escape_character = N'[' THEN N'[' ELSE @escape_character + N'[' END),
+                N']', CASE WHEN @escape_character = N']' THEN N']' ELSE @escape_character + N']' END),
+                N'_', CASE WHEN @escape_character = N'_' THEN N'_' ELSE @escape_character + N'_' END);
     END;
 
     /*Populate #query_text_search_not with plan IDs to exclude*/
@@ -4759,25 +4862,6 @@ OR    CHARINDEX(NCHAR(0), qsqt.query_sql_text COLLATE Latin1_General_BIN2) > 0
 OPTION(RECOMPILE);
 
 /*
-Populate the clickable XML column
-*/
-SELECT
-    @current_table = N'populating query_sql_text_clickable in #query_store_query_text';
-
-UPDATE qsqt
-SET qsqt.query_sql_text_clickable =
-    (
-        SELECT
-            [processing-instruction(_)] =
-                qsqt.query_sql_text
-        FOR XML
-            PATH(N''),
-            TYPE
-    )
-FROM #query_store_query_text AS qsqt
-OPTION(RECOMPILE);
-
-/*
 Populate the #query_context_settings table with context settings
 */
 SELECT
@@ -5378,6 +5462,25 @@ END;
 END; /*end of @query_plan_xml IS NULL Query Store population gate*/
 
 /*
+Populate the clickable XML column
+*/
+SELECT
+    @current_table = N'populating query_sql_text_clickable in #query_store_query_text';
+
+UPDATE qsqt
+SET qsqt.query_sql_text_clickable =
+    (
+        SELECT
+            [processing-instruction(_)] =
+                qsqt.query_sql_text
+        FOR XML
+            PATH(N''),
+            TYPE
+    )
+FROM #query_store_query_text AS qsqt
+OPTION(RECOMPILE);
+
+/*
 Extract parameters from query plans
 Uses substring extraction for performance,
 avoids casting the full plan to XML
@@ -5393,6 +5496,10 @@ A document can hold more than one statement, such as a multi-statement plan
 passed in @query_plan_xml. The repro uses the first statement's text, so both
 lists are the ones found before the first closing QueryPlan tag, not the last
 ParameterList of the whole document, which belongs to the last statement.
+
+A plan passed in @query_plan_xml can have the plan of an IF or WHILE condition
+or a cursor before that statement, so it is not searched as text: its
+ParameterList is read from the QueryPlan of the statement the text came from.
 */
 SELECT
     @current_table = N'extracting parameters from query plans';
@@ -5433,6 +5540,7 @@ CROSS APPLY
             CHARINDEX(N'<ParameterList>', qsp.query_plan COLLATE Latin1_General_100_BIN2)
 ) AS fs
 WHERE fs.first_start > 0
+AND   @query_plan_xml IS NULL
 OPTION(RECOMPILE);
 
 /*
@@ -5563,6 +5671,37 @@ Serial on purpose: the XML readers are costed high, so this went parallel,
 and the parallel plan spent up to 2.7 s waiting on latches and exchanges
 to shred lists that take 15 to 160 ms on one thread
 */
+IF @query_plan_xml IS NOT NULL
+BEGIN
+    INSERT
+        #parameter_shred
+    WITH
+        (TABLOCK)
+    (
+        plan_id,
+        param_column,
+        param_data_type,
+        param_compiled_value,
+        param_runtime_value
+    )
+    SELECT
+        plan_id = @synthetic_plan_id,
+        param_column =
+            cr.c.value(N'@Column', N'sysname'),
+        param_data_type =
+            cr.c.value(N'@ParameterDataType', N'sysname'),
+        param_compiled_value =
+            cr.c.value(N'@ParameterCompiledValue', N'nvarchar(max)'),
+        param_runtime_value =
+            cr.c.value(N'@ParameterRuntimeValue', N'nvarchar(max)')
+    FROM @query_plan_xml.nodes
+    (
+        N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+          (//StmtSimple[QueryPlan])[1]/QueryPlan//ParameterList/ColumnReference'
+    ) AS cr (c)
+    OPTION(RECOMPILE);
+END;
+
 INSERT
     #parameter_shred
 WITH
@@ -5644,6 +5783,9 @@ SELECT
         LTRIM(RTRIM(ps.param_data_type)),
     parameter_compiled_value =
         CASE
+            /*Neither a compiled nor a runtime value: never NULL, which is a value*/
+            WHEN v.value IS NULL
+            THEN N'?'
             /*
             CLR types (geography, geometry, hierarchyid, and any other
             schema-qualified type) and sql_variant: the plan writes the bare
@@ -5657,32 +5799,32 @@ SELECT
             The engine parses the string into the type. This comes first so a
             value with parentheses is not taken apart below. A NULL stays NULL.
             */
-            WHEN ps.param_compiled_value COLLATE Latin1_General_100_BIN2 <> N'NULL'
+            WHEN v.value COLLATE Latin1_General_100_BIN2 <> N'NULL'
             AND  ps.param_data_type = N'sql_variant'
             THEN N'N''' +
-                 ps.param_compiled_value +
+                 v.value +
                  N''''
-            WHEN ps.param_compiled_value COLLATE Latin1_General_100_BIN2 <> N'NULL'
+            WHEN v.value COLLATE Latin1_General_100_BIN2 <> N'NULL'
             AND  ps.param_data_type LIKE N'%.%'
             THEN N'N''' +
-                 REPLACE(ps.param_compiled_value, N'''', N'''''') +
+                 REPLACE(v.value, N'''', N'''''') +
                  N''''
             /*Strip parentheses from values like (13)*/
-            WHEN ps.param_compiled_value LIKE N'(%)'
+            WHEN v.value LIKE N'(%)'
             THEN SUBSTRING
                  (
-                     ps.param_compiled_value,
+                     v.value,
                      2,
-                     LEN(ps.param_compiled_value) - 2
+                     LEN(v.value) - 2
                  )
             /*Strip guid wrapper from values like {guid'...'}*/
-            WHEN ps.param_compiled_value LIKE N'{guid''%''}'
+            WHEN v.value LIKE N'{guid''%''}'
             THEN N'''' +
                  SUBSTRING
                  (
-                     ps.param_compiled_value,
+                     v.value,
                      7,
-                     LEN(ps.param_compiled_value) - 8
+                     LEN(v.value) - 8
                  ) +
                  N''''
             /*
@@ -5696,11 +5838,701 @@ SELECT
             datetimeoffset ignore DATEFORMAT for this form, so they stay as is.
             */
             WHEN ps.param_data_type IN (N'datetime', N'smalldatetime')
-            AND  ps.param_compiled_value LIKE N'''[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:%'''
-            THEN STUFF(ps.param_compiled_value, 12, 1, N'T')
-            ELSE ps.param_compiled_value
+            AND  v.value LIKE N'''[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:%'''
+            THEN STUFF(v.value, 12, 1, N'T')
+            ELSE v.value
         END
 FROM #parameter_shred AS ps
+CROSS APPLY
+(
+    /* A parameter that was not sniffed has only a runtime value */
+    SELECT
+        value =
+            ISNULL(ps.param_compiled_value, ps.param_runtime_value)
+) AS v
+OPTION(RECOMPILE);
+
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    ps.plan_id,
+    warning_type = N'runtime parameter value',
+    warning_message =
+        N'The plan has no compiled value for ' +
+        LTRIM(RTRIM(ps.param_column)) +
+        N', so the repro uses its runtime value, from the execution the plan was captured from.'
+FROM #parameter_shred AS ps
+WHERE ps.param_compiled_value IS NULL
+AND   ps.param_runtime_value IS NOT NULL
+OPTION(RECOMPILE);
+
+/*
+Read the declaration list of each parameterized query text, once per text.
+The end of the list is the parenthesis that closes the first one, so a
+declaration such as decimal(18,2) does not end it, and only a comma at that
+depth separates two parameters. Quoted and bracketed text is taken whole,
+comments become a space, and tabs and line breaks outside quotes become
+spaces. The walk jumps from one of those characters to the next.
+
+A list that cannot be read in full gets a warning, never an error.
+
+That walk is slow over thousands of texts, so the plain lists, which are most
+of what Query Store holds, are read together first: no quote, bracket,
+comment, default, XML character, tab or line break. The walk reads the rest,
+and any plain list with an item that is not a name and a type.
+*/
+SELECT
+    @current_table = N'reading parameter declaration lists';
+
+INSERT
+    #plain_lists
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    query_sql_text,
+    previous_close,
+    next_close
+)
+SELECT
+    qsqt.query_text_id,
+    qsqt.query_sql_text,
+    previous_close = 1,
+    next_close =
+        CHARINDEX(N')', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2)
+FROM #query_store_query_text AS qsqt
+WHERE qsqt.query_sql_text LIKE N'(@%'
+OPTION(RECOMPILE);
+
+/*
+In a plain list only a type, as in decimal(18,2), opens a second
+parenthesis, so the list ends at the first ")" with no "(" since the ")"
+before it. Each pass moves the other texts on by one ")". A list with no end
+has a next_close of 0. The NULLIFs keep that out of the SUBSTRING lengths,
+which can be worked out before the test for it
+*/
+WHILE @@ROWCOUNT > 0
+BEGIN
+    UPDATE
+        pl
+    SET
+        pl.previous_close = pl.next_close,
+        pl.next_close =
+            CHARINDEX(N')', pl.query_sql_text COLLATE Latin1_General_100_BIN2, pl.next_close + 1)
+    FROM #plain_lists AS pl
+    WHERE pl.next_close > 0
+    AND   CHARINDEX
+          (
+              N'(',
+              SUBSTRING(pl.query_sql_text, pl.previous_close + 1, NULLIF(pl.next_close, 0) - pl.previous_close - 1)
+          ) > 0
+    OPTION(RECOMPILE);
+END;
+
+/*
+Anything that could hide a parenthesis or a comma starts before it, so it
+is inside the list found above, and that list is left to the walk
+*/
+UPDATE
+    pl
+SET
+    pl.list_xml =
+        TRY_CAST
+        (
+            N'<p>' +
+            REPLACE(REPLACE(l.list, N', @', N',@'), N',@', N'</p><p>@') +
+            N'</p>' AS xml
+        )
+FROM #plain_lists AS pl
+CROSS APPLY
+(
+    SELECT
+        list =
+            SUBSTRING(pl.query_sql_text, 2, NULLIF(pl.next_close, 0) - 2)
+) AS l
+WHERE pl.next_close > 0
+AND   PATINDEX
+      (
+          N'%[''"=<>&[' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']%',
+          l.list COLLATE Latin1_General_100_BIN2
+      ) = 0
+AND   CHARINDEX(N'--', l.list) = 0
+AND   CHARINDEX(N'/*', l.list) = 0
+OPTION(RECOMPILE);
+
+/*
+One row per item. Each item is read from the XML into a column first: as an
+expression, every later use of it would read the XML again
+*/
+INSERT
+    #declared_parameters
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    list_item
+)
+SELECT
+    pl.query_text_id,
+    list_item =
+        LTRIM(RTRIM(p.c.value(N'(./text())[1]', N'nvarchar(4000)')))
+FROM #plain_lists AS pl
+CROSS APPLY pl.list_xml.nodes(N'/p') AS p (c)
+OPTION(RECOMPILE);
+
+/*
+An item that is not a name and a type keeps a NULL name. The binary
+collation and nvarchar(4000) make this several times faster
+*/
+UPDATE
+    dp
+SET
+    dp.parameter_name =
+        CASE
+            WHEN n.parameter_name LIKE N'@%'
+            AND  t.parameter_data_type <> N''
+            AND  CHARINDEX(N'@', t.parameter_data_type COLLATE Latin1_General_100_BIN2) = 0
+            AND  DATALENGTH(n.parameter_name) <= 256
+            AND  DATALENGTH(t.parameter_data_type) <= 256
+            THEN n.parameter_name
+        END,
+    dp.parameter_data_type =
+        CASE
+            WHEN DATALENGTH(t.parameter_data_type) <= 256
+            THEN t.parameter_data_type
+        END
+FROM #declared_parameters AS dp
+CROSS APPLY
+(
+    SELECT
+        name_end =
+            NULLIF(CHARINDEX(N' ', dp.list_item COLLATE Latin1_General_100_BIN2), 0)
+) AS s
+CROSS APPLY
+(
+    SELECT
+        parameter_name =
+            SUBSTRING(dp.list_item, 1, s.name_end - 1),
+        after_name =
+            LTRIM(SUBSTRING(dp.list_item, s.name_end + 1, 4000))
+) AS n
+CROSS APPLY
+(
+    SELECT
+        parameter_data_type =
+            CASE
+                WHEN SUBSTRING(n.after_name, 1, 3) COLLATE Latin1_General_100_CI_AS = N'AS '
+                THEN LTRIM(STUFF(n.after_name, 1, 3, N''))
+                ELSE n.after_name
+            END
+) AS t
+OPTION(RECOMPILE);
+
+INSERT
+    #repro_text_starts
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    declaration_end,
+    text_start,
+    declaration_failed
+)
+SELECT
+    pl.query_text_id,
+    declaration_end = pl.next_close,
+    text_start = pl.next_close + 1,
+    declaration_failed = 0
+FROM #plain_lists AS pl
+WHERE pl.list_xml IS NOT NULL
+AND   NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #declared_parameters AS dp
+    WHERE dp.query_text_id = pl.query_text_id
+    AND   dp.parameter_name IS NULL
+)
+OPTION(RECOMPILE);
+
+/*The lists left to the walk keep nothing from here*/
+DELETE
+    dp
+FROM #declared_parameters AS dp
+WHERE NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #repro_text_starts AS rts
+    WHERE rts.query_text_id = dp.query_text_id
+)
+OPTION(RECOMPILE);
+
+DECLARE
+    @declaration_text_id bigint,
+    @declaration_sql nvarchar(max),
+    @declaration_length bigint,
+    @declaration_position bigint,
+    @declaration_close bigint,
+    @declaration_found bigint,
+    @declaration_chunk nvarchar(4000),
+    @declaration_character nchar(1),
+    @declaration_depth integer,
+    @declaration_end bigint,
+    @declaration_item nvarchar(max),
+    @declaration_name nvarchar(max),
+    @declaration_type nvarchar(max),
+    @declaration_space bigint,
+    @declaration_failed bit,
+    @is_declaration bit,
+    @declaration_cursor CURSOR;
+
+SET @declaration_cursor =
+    CURSOR
+    LOCAL
+    FAST_FORWARD
+FOR
+SELECT
+    qsqt.query_text_id,
+    qsqt.query_sql_text
+FROM #query_store_query_text AS qsqt
+WHERE qsqt.query_sql_text LIKE N'(%'
+AND   NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #repro_text_starts AS rts
+    WHERE rts.query_text_id = qsqt.query_text_id
+);
+
+OPEN @declaration_cursor;
+
+FETCH NEXT
+FROM @declaration_cursor
+INTO
+    @declaration_text_id,
+    @declaration_sql;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SELECT
+        @declaration_length = DATALENGTH(@declaration_sql) / 2,
+        @declaration_position = 2,
+        @declaration_depth = 1,
+        @declaration_end = NULL,
+        @declaration_item = N'',
+        @declaration_failed = 0,
+        @is_declaration = NULL;
+
+    WHILE @declaration_position <= @declaration_length
+    AND   @declaration_end IS NULL
+    AND   ISNULL(@is_declaration, 1) = 1
+    BEGIN
+        SELECT
+            @declaration_chunk =
+                SUBSTRING(@declaration_sql COLLATE Latin1_General_100_BIN2, @declaration_position, 4000);
+
+        SELECT
+            @declaration_found =
+                PATINDEX(N'%[-()''",/[]%', @declaration_chunk COLLATE Latin1_General_100_BIN2);
+
+        /*The plain text before the next of those characters*/
+        SELECT
+            @declaration_item +=
+                REPLACE
+                (
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            CASE
+                                WHEN @declaration_found = 0
+                                THEN @declaration_chunk
+                                ELSE SUBSTRING(@declaration_chunk, 1, @declaration_found - 1)
+                            END,
+                            NCHAR(9),
+                            N' '
+                        ),
+                        NCHAR(10),
+                        N' '
+                    ),
+                    NCHAR(13),
+                    N' '
+                );
+
+        SELECT
+            @declaration_position +=
+                CASE
+                    WHEN @declaration_found = 0
+                    THEN DATALENGTH(@declaration_chunk) / 2
+                    ELSE @declaration_found - 1
+                END,
+            @declaration_character =
+                CASE
+                    WHEN @declaration_found = 0
+                    THEN NULL
+                    ELSE SUBSTRING(@declaration_chunk, @declaration_found, 1)
+                END,
+            /*It is a declaration list only if its first word is a parameter*/
+            @is_declaration =
+                CASE
+                    WHEN @is_declaration IS NULL
+                    AND  LTRIM(@declaration_item) <> N''
+                    THEN
+                        CASE
+                            WHEN LEFT(LTRIM(@declaration_item), 1) = N'@'
+                            THEN 1
+                            ELSE 0
+                        END
+                    ELSE @is_declaration
+                END;
+
+        IF  @declaration_character IN (N'-', N'/')
+        AND SUBSTRING(@declaration_sql, @declaration_position, 2) IN (N'--', N'/*')
+        BEGIN
+            SELECT
+                @declaration_close =
+                    CASE
+                        WHEN @declaration_character = N'/'
+                        THEN NULLIF(CHARINDEX(N'*/', @declaration_sql COLLATE Latin1_General_100_BIN2, @declaration_position + 2), 0) + 2
+                        ELSE NULLIF(CHARINDEX(NCHAR(10), @declaration_sql COLLATE Latin1_General_100_BIN2, @declaration_position + 2), 0) + 1
+                    END;
+
+            SELECT
+                @declaration_item += N' ',
+                @declaration_position = ISNULL(@declaration_close, @declaration_length + 1);
+
+            CONTINUE;
+        END;
+
+        IF @declaration_character IS NULL
+        BEGIN
+            CONTINUE;
+        END;
+
+        /*Anything else before the first parameter: not a declaration list*/
+        IF @is_declaration IS NULL
+        BEGIN
+            SELECT
+                @is_declaration = 0;
+
+            CONTINUE;
+        END;
+
+        IF @declaration_character IN (N'''', N'"', N'[')
+        BEGIN
+            SELECT
+                @declaration_close =
+                    CHARINDEX
+                    (
+                        CASE
+                            WHEN @declaration_character = N'['
+                            THEN N']'
+                            ELSE @declaration_character
+                        END,
+                        @declaration_sql COLLATE Latin1_General_100_BIN2,
+                        @declaration_position + 1
+                    );
+
+            IF @declaration_close = 0
+            BEGIN
+                SELECT
+                    @declaration_position = @declaration_length + 1;
+            END;
+            ELSE
+            BEGIN
+                SELECT
+                    @declaration_item +=
+                        SUBSTRING
+                        (
+                            @declaration_sql COLLATE Latin1_General_100_BIN2,
+                            @declaration_position,
+                            @declaration_close - @declaration_position + 1
+                        ),
+                    @declaration_position = @declaration_close + 1;
+            END;
+
+            CONTINUE;
+        END;
+
+        IF  @declaration_depth = 1
+        AND @declaration_character IN (N',', N')')
+        BEGIN
+            /*One whole parameter: @name [AS] type [= default] [OUTPUT]*/
+            SELECT
+                @declaration_item = LTRIM(RTRIM(@declaration_item));
+
+            SELECT
+                @declaration_item =
+                    CASE
+                        WHEN CHARINDEX(N'=', @declaration_item) > 0
+                        THEN RTRIM(SUBSTRING(@declaration_item, 1, CHARINDEX(N'=', @declaration_item) - 1))
+                        ELSE @declaration_item
+                    END;
+
+            SELECT
+                @declaration_space = CHARINDEX(N' ', @declaration_item);
+
+            SELECT
+                @declaration_name =
+                    CASE
+                        WHEN @declaration_space > 0
+                        THEN SUBSTRING(@declaration_item, 1, @declaration_space - 1)
+                    END,
+                @declaration_type =
+                    CASE
+                        WHEN @declaration_space > 0
+                        THEN LTRIM(SUBSTRING(@declaration_item, @declaration_space + 1, DATALENGTH(@declaration_item) / 2))
+                    END;
+
+            IF @declaration_type COLLATE Latin1_General_100_CI_AS LIKE N'AS %'
+            BEGIN
+                SELECT
+                    @declaration_type = LTRIM(STUFF(@declaration_type, 1, 3, N''));
+            END;
+
+            IF  @declaration_name LIKE N'@%'
+            AND @declaration_type <> N''
+            AND DATALENGTH(@declaration_name) <= 256
+            AND DATALENGTH(@declaration_type) <= 256
+            BEGIN
+                INSERT
+                    #declared_parameters
+                WITH
+                    (TABLOCK)
+                (
+                    query_text_id,
+                    parameter_name,
+                    parameter_data_type
+                )
+                VALUES
+                (
+                    @declaration_text_id,
+                    @declaration_name,
+                    @declaration_type
+                );
+            END;
+            ELSE
+            BEGIN
+                SELECT
+                    @declaration_failed = 1;
+            END;
+
+            SELECT
+                @declaration_item = N'',
+                @declaration_end =
+                    CASE
+                        WHEN @declaration_character = N')'
+                        THEN @declaration_position
+                    END,
+                @declaration_position += 1;
+
+            CONTINUE;
+        END;
+
+        SELECT
+            @declaration_depth +=
+                CASE @declaration_character
+                     WHEN N'(' THEN 1
+                     WHEN N')' THEN -1
+                     ELSE 0
+                END,
+            @declaration_item += @declaration_character,
+            @declaration_position += 1;
+    END;
+
+    IF @is_declaration = 1
+    BEGIN
+        INSERT
+            #repro_text_starts
+        WITH
+            (TABLOCK)
+        (
+            query_text_id,
+            declaration_end,
+            text_start,
+            declaration_failed
+        )
+        VALUES
+        (
+            @declaration_text_id,
+            @declaration_end,
+            @declaration_end + 1,
+            CASE
+                WHEN @declaration_end IS NULL
+                THEN 1
+                ELSE @declaration_failed
+            END
+        );
+    END;
+
+    FETCH NEXT
+    FROM @declaration_cursor
+    INTO
+        @declaration_text_id,
+        @declaration_sql;
+END;
+
+/*
+A cached plan's statement text can start with the BEGIN of the block, or of
+the TRY or CATCH block, that the statement is the first one in. Running it
+fails, so the repro starts after it. BEGIN TRANSACTION and the other
+statements that start with BEGIN stay. Query Store keeps no such BEGIN
+*/
+IF @query_plan_xml IS NOT NULL
+BEGIN
+    DECLARE
+        @rest nvarchar(max),
+        @rest_at_begin nvarchar(max),
+        @rest_length bigint,
+        @skip bigint;
+
+    SELECT
+        @rest =
+            SUBSTRING
+            (
+                @synthetic_query_text,
+                ISNULL
+                (
+                    (
+                        SELECT
+                            rts.text_start
+                        FROM #repro_text_starts AS rts
+                        WHERE rts.query_text_id = @synthetic_query_text_id
+                    ),
+                    1
+                ),
+                DATALENGTH(@synthetic_query_text) / 2
+            ),
+        @skip = 1;
+
+    SELECT
+        @rest_length = DATALENGTH(@rest) / 2;
+
+    WHILE @skip > 0
+    BEGIN
+        SELECT
+            @skip =
+                CASE
+                    WHEN UNICODE(@rest) IN (9, 10, 13, 32)
+                    THEN 1
+                    WHEN @rest LIKE N'--%'
+                    THEN ISNULL(NULLIF(CHARINDEX(NCHAR(10), @rest), 0), 0)
+                    WHEN @rest LIKE N'/*%'
+                    THEN ISNULL(NULLIF(CHARINDEX(N'*/', @rest), 0) + 1, 0)
+                    ELSE 0
+                END;
+
+        /*A word: the one after BEGIN decides whether that BEGIN goes*/
+        IF @skip = 0
+        BEGIN
+            IF @rest_at_begin IS NOT NULL
+            BEGIN
+                IF @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'TRY[^a-z0-9_]%'
+                BEGIN
+                    SELECT
+                        @skip = 3,
+                        @rest_at_begin = NULL;
+                END;
+                ELSE IF @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'CATCH[^a-z0-9_]%'
+                BEGIN
+                    SELECT
+                        @skip = 5,
+                        @rest_at_begin = NULL;
+                END;
+                ELSE IF @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'TRAN[^a-z0-9_]%'
+                     OR @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'TRANSACTION[^a-z0-9_]%'
+                     OR @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'DISTRIBUTED[^a-z0-9_]%'
+                     OR @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'DIALOG[^a-z0-9_]%'
+                     OR @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'CONVERSATION[^a-z0-9_]%'
+                     OR @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'ATOMIC[^a-z0-9_]%'
+                BEGIN
+                    SELECT
+                        @rest = @rest_at_begin,
+                        @rest_at_begin = NULL;
+
+                    BREAK;
+                END;
+                ELSE
+                BEGIN
+                    SELECT
+                        @rest_at_begin = NULL;
+                END;
+            END;
+
+            IF  @skip = 0
+            AND @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'BEGIN[^a-z0-9_]%'
+            BEGIN
+                SELECT
+                    @rest_at_begin = @rest,
+                    @skip = 5;
+            END;
+        END;
+
+        SELECT
+            @rest = STUFF(@rest, 1, @skip, N'')
+        WHERE @skip > 0;
+    END;
+
+    /*Only a text whose BEGIN went changes*/
+    IF  @rest <> N''
+    AND DATALENGTH(@rest) / 2 < @rest_length
+    AND SUBSTRING(@synthetic_query_text, DATALENGTH(@synthetic_query_text) / 2 - @rest_length + 1, @rest_length) COLLATE Latin1_General_100_CI_AS LIKE N'%BEGIN%'
+    BEGIN
+        UPDATE
+            rts
+        SET
+            rts.text_start = DATALENGTH(@synthetic_query_text) / 2 - DATALENGTH(@rest) / 2 + 1
+        FROM #repro_text_starts AS rts
+        WHERE rts.query_text_id = @synthetic_query_text_id;
+
+        IF ROWCOUNT_BIG() = 0
+        BEGIN
+            INSERT
+                #repro_text_starts
+            WITH
+                (TABLOCK)
+            (
+                query_text_id,
+                text_start
+            )
+            VALUES
+            (
+                @synthetic_query_text_id,
+                DATALENGTH(@synthetic_query_text) / 2 - DATALENGTH(@rest) / 2 + 1
+            );
+        END;
+    END;
+END;
+
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    qsp.plan_id,
+    warning_type = N'unreadable parameter declarations',
+    warning_message =
+        N'The parameter declaration list in the query text could not be read in full. ' +
+        N'Check the declarations and the statement in the repro by hand before running it.'
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+JOIN #repro_text_starts AS rts
+  ON rts.query_text_id = qsq.query_text_id
+WHERE rts.declaration_failed = 1
 OPTION(RECOMPILE);
 
 /*
@@ -5712,258 +6544,6 @@ be accidentally executed with incorrect values.
 SELECT
     @current_table = N'filling in missing parameters from query text';
 
-/*
-The parameter declaration list of each parameterized query text is split
-with string functions, not XML. Turning the list into XML and reading one
-<p> element per parameter ran an XML reader per parameter, and on a busy
-Query Store that was seconds. The split keeps what XML did to the text:
-each line break (CR LF, or CR alone) becomes LF, a parameter that is only
-white space reads as NULL, and the database collation applies to the
-result. A list with a character that XML parses or rejects (< & ]]>,
-control characters, surrogates, U+FFFE or U+FFFF) still goes through XML,
-so it is read the same way it always was.
-
-The end of each declaration list is found once, then the list is cut once,
-then split. In one statement each search ran again for every expression
-that used it.
-*/
-INSERT
-    #parameter_declarations
-WITH
-    (TABLOCK)
-(
-    plan_id,
-    declaration_end
-)
-SELECT
-    qsp.plan_id,
-    de.declaration_end
-FROM #query_store_plan AS qsp
-JOIN #query_store_query AS qsq
-  ON qsp.query_id = qsq.query_id
-JOIN #query_store_query_text AS qsqt
-  ON qsq.query_text_id = qsqt.query_text_id
-CROSS APPLY
-(
-    SELECT
-        declaration_end =
-            PATINDEX(N'%)[^,]%', qsqt.query_sql_text)
-) AS de
-WHERE qsqt.query_sql_text LIKE N'(@%'
-AND   de.declaration_end > 0
-OPTION(RECOMPILE);
-
-UPDATE
-    pd
-SET
-    pd.declaration =
-        SUBSTRING
-        (
-            qsqt.query_sql_text,
-            2,
-            pd.declaration_end - 2 +
-                CASE
-                    WHEN SUBSTRING
-                         (
-                             qsqt.query_sql_text,
-                             pd.declaration_end,
-                             2
-                         ) = N'))'
-                    THEN 1
-                    ELSE 0
-                END
-        )
-FROM #parameter_declarations AS pd
-JOIN #query_store_plan AS qsp
-  ON qsp.plan_id = pd.plan_id
-JOIN #query_store_query AS qsq
-  ON qsp.query_id = qsq.query_id
-JOIN #query_store_query_text AS qsqt
-  ON qsq.query_text_id = qsqt.query_text_id
-OPTION(RECOMPILE);
-
-/*
-Split on ',@' (the parameter boundary), not every comma.
-A scaled type carries its own comma (numeric(10,2),
-decimal(38,6)), always followed by a digit; the separator
-between parameters is always a comma immediately followed by
-the next parameter's @name. Splitting on every comma tore
-numeric(10,2) in half, and the malformed fragment blew up
-LEFT with error 537, aborting the whole procedure for any
-query with a scaled-type parameter.
-
-The two REPLACEs are the ones the XML split used, with NCHAR(1) where it
-put </p><p>. Query text has no control characters by now (they were
-replaced with ?), and a list that has one anyway goes through XML.
-*/
-UPDATE
-    pd
-SET
-    pd.split_text =
-        REPLACE(REPLACE(pd.declaration, N', @', N',@'), N',@', NCHAR(1) + N'@'),
-    pd.needs_xml =
-        CASE
-            WHEN CHARINDEX(N'<', pd.declaration COLLATE Latin1_General_100_BIN2) > 0
-            OR   CHARINDEX(N'&', pd.declaration COLLATE Latin1_General_100_BIN2) > 0
-            OR   CHARINDEX(N']]>', pd.declaration COLLATE Latin1_General_100_BIN2) > 0
-            OR   CHARINDEX(NCHAR(0), pd.declaration COLLATE Latin1_General_100_BIN2) > 0
-            OR   PATINDEX
-                 (
-                     N'%[' +
-                     NCHAR(1) + N'-' + NCHAR(8) +
-                     NCHAR(11) +
-                     NCHAR(12) +
-                     NCHAR(14) + N'-' + NCHAR(31) +
-                     NCHAR(55296) + N'-' + NCHAR(57343) +
-                     NCHAR(65534) +
-                     NCHAR(65535) +
-                     N']%',
-                     pd.declaration COLLATE Latin1_General_100_BIN2
-                 ) > 0
-            THEN 1
-            ELSE 0
-        END
-FROM #parameter_declarations AS pd
-OPTION(RECOMPILE);
-
-WITH
-    numbers
-(
-    n
-) AS
-(
-    /*
-    1 to 1,000,000, enough for any declaration list (2,100 parameters at
-    most); TOP below takes only as many as each list is long
-    */
-    SELECT
-        n =
-            ROW_NUMBER() OVER
-            (
-                ORDER BY
-                    (SELECT NULL)
-            )
-    FROM
-    (
-        VALUES
-            (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)
-    ) AS t1 (n)
-    CROSS JOIN
-    (
-        VALUES
-            (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)
-    ) AS t2 (n)
-    CROSS JOIN
-    (
-        VALUES
-            (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)
-    ) AS t3 (n)
-    CROSS JOIN
-    (
-        VALUES
-            (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)
-    ) AS t4 (n)
-    CROSS JOIN
-    (
-        VALUES
-            (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)
-    ) AS t5 (n)
-    CROSS JOIN
-    (
-        VALUES
-            (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)
-    ) AS t6 (n)
-),
-    parameter_items
-(
-    plan_id,
-    item
-) AS
-(
-    /*
-    Each parameter starts at position 1 or right after an NCHAR(1), and
-    runs to the next NCHAR(1) or the end of the list. Most lists fit in
-    nvarchar(4000), where the per-character work is much cheaper than on
-    nvarchar(max).
-    */
-    SELECT
-        pd.plan_id,
-        item =
-            SUBSTRING
-            (
-                ps.split_text,
-                nb.n,
-                ISNULL
-                (
-                    NULLIF
-                    (
-                        CHARINDEX(NCHAR(1), ps.split_text, nb.n),
-                        0
-                    ),
-                    ps.split_length + 1
-                ) - nb.n
-            )
-    FROM #parameter_declarations AS pd
-    CROSS APPLY
-    (
-        SELECT
-            split_text =
-                CONVERT(nvarchar(4000), pd.split_text),
-            split_length =
-                DATALENGTH(pd.split_text) / 2
-    ) AS ps
-    CROSS APPLY
-    (
-        SELECT TOP (ps.split_length)
-            n.n
-        FROM numbers AS n
-        ORDER BY
-            n.n
-    ) AS nb
-    WHERE pd.needs_xml = 0
-    AND   ps.split_length <= 4000
-    AND
-    (
-         nb.n = 1
-      OR SUBSTRING(ps.split_text, nb.n - 1, 1) = NCHAR(1)
-    )
-
-    UNION ALL
-
-    SELECT
-        pd.plan_id,
-        item =
-            SUBSTRING
-            (
-                pd.split_text,
-                nb.n,
-                ISNULL
-                (
-                    NULLIF
-                    (
-                        CHARINDEX(NCHAR(1), pd.split_text, nb.n),
-                        0
-                    ),
-                    DATALENGTH(pd.split_text) / 2 + 1
-                ) - nb.n
-            )
-    FROM #parameter_declarations AS pd
-    CROSS APPLY
-    (
-        SELECT TOP (DATALENGTH(pd.split_text) / 2)
-            n.n
-        FROM numbers AS n
-        ORDER BY
-            n.n
-    ) AS nb
-    WHERE pd.needs_xml = 0
-    AND   DATALENGTH(pd.split_text) / 2 > 4000
-    AND
-    (
-         nb.n = 1
-      OR SUBSTRING(pd.split_text, nb.n - 1, 1) = NCHAR(1)
-    )
-)
 INSERT
     #query_parameters
 WITH
@@ -5975,126 +6555,28 @@ WITH
     parameter_compiled_value
 )
 SELECT DISTINCT
-    pt.plan_id,
-    pn.parameter_name,
-    pn.parameter_data_type,
+    qsp.plan_id,
+    dp.parameter_name,
+    dp.parameter_data_type,
     parameter_compiled_value =
         N'?'
-FROM
-(
-    SELECT
-        pi.plan_id,
-        param_text =
-            CASE
-                /* XML drops a text node that is only white space */
-                WHEN PATINDEX
-                     (
-                         N'%[^ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']%',
-                         pi.item
-                     ) = 0
-                THEN NULL
-                /*
-                XML reads CR LF and a lone CR as LF. The round trip through
-                varbinary gives the text the database default collation as a
-                coercible default, as the XML value() call did, so the
-                comparisons below resolve their collation the same way.
-                */
-                ELSE
-                    LTRIM
-                    (
-                        CONVERT
-                        (
-                            nvarchar(max),
-                            CONVERT
-                            (
-                                varbinary(max),
-                                REPLACE
-                                (
-                                    REPLACE
-                                    (
-                                        pi.item,
-                                        NCHAR(13) + NCHAR(10),
-                                        NCHAR(10)
-                                    ),
-                                    NCHAR(13),
-                                    NCHAR(10)
-                                )
-                            )
-                        )
-                    )
-            END
-    FROM parameter_items AS pi
-
-    UNION ALL
-
-    SELECT
-        pd.plan_id,
-        pt.param_text
-    FROM #parameter_declarations AS pd
-    CROSS APPLY
-    (
-        SELECT
-            param_xml =
-                TRY_CAST
-                (
-                    N'<p>' +
-                    REPLACE(REPLACE(pd.declaration, N', @', N',@'), N',@', N'</p><p>@') +
-                    N'</p>' AS xml
-                )
-    ) AS px
-    CROSS APPLY px.param_xml.nodes(N'/p') AS p (param_text)
-    CROSS APPLY
-    (
-        /* Read each parameter's text once; every .value() call is its own XML reader */
-        SELECT
-            param_text =
-                LTRIM(p.param_text.value(N'(./text())[1]', N'nvarchar(max)'))
-    ) AS pt
-    WHERE pd.needs_xml = 1
-) AS pt
-CROSS APPLY
-(
-    SELECT
-        parameter_name =
-            LTRIM(RTRIM
-            (
-                LEFT
-                (
-                    pt.param_text,
-                    CHARINDEX
-                    (
-                        N' ',
-                        pt.param_text
-                    ) - 1
-                )
-            )),
-        parameter_data_type =
-            LTRIM(RTRIM
-            (
-                SUBSTRING
-                (
-                    pt.param_text,
-                    CHARINDEX
-                    (
-                        N' ',
-                        pt.param_text
-                    ) + 1,
-                    LEN(pt.param_text)
-                )
-            ))
-) AS pn
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+JOIN #declared_parameters AS dp
+  ON dp.query_text_id = qsq.query_text_id
 WHERE NOT EXISTS
 (
     SELECT
         1/0
     FROM #query_parameters AS qp
-    WHERE qp.plan_id = pt.plan_id
-    AND   qp.parameter_name = pn.parameter_name
+    WHERE qp.plan_id = qsp.plan_id
+    AND   qp.parameter_name = dp.parameter_name
 )
 OPTION(RECOMPILE);
 
 /*
-Warn when parameters were missing from the plan ParameterList
+Warn when parameters have no value in the plan
 */
 INSERT
     #reproduction_warnings
@@ -6109,7 +6591,7 @@ SELECT DISTINCT
     qp.plan_id,
     warning_type = N'missing parameter values',
     warning_message =
-        N'Some parameters declared in the query text were not found in the plan ParameterList. ' +
+        N'Some parameters have no value in the plan: they were not found in the plan ParameterList, or it has no value for them. ' +
         N'Their values are set to ? and must be filled in manually before executing.'
 FROM #query_parameters AS qp
 WHERE qp.parameter_compiled_value = N'?'
@@ -6333,7 +6815,7 @@ JOIN #query_store_query AS qsq
   ON qsp.query_id = qsq.query_id
 JOIN #query_store_query_text AS qsqt
   ON qsq.query_text_id = qsqt.query_text_id
-WHERE qsqt.query_sql_text LIKE N'%OPTION%(%RECOMPILE%)%'
+WHERE qsqt.query_sql_text COLLATE Latin1_General_100_CI_AS LIKE N'%OPTION%(%RECOMPILE%)%'
 OPTION(RECOMPILE);
 
 /*
@@ -6370,7 +6852,16 @@ SELECT DISTINCT
 FROM #reproduction_warnings AS rw
 JOIN #query_plan_xml AS x
   ON x.plan_id = rw.plan_id
-CROSS APPLY x.query_plan_xml.nodes(N'declare namespace p="http://schemas.microsoft.com/sqlserver/2004/07/showplan"; //p:RelOp[@PhysicalOp="Index Scan" or @PhysicalOp="Index Seek" or @PhysicalOp="Clustered Index Scan" or @PhysicalOp="Clustered Index Seek"]//p:Const[@ConstValue]') AS c (const)
+CROSS APPLY x.query_plan_xml.nodes
+(
+    /*
+    A table scan is a leaf, like the index operators. A filter is not, so only
+    its own predicate is read, not the operators under it
+    */
+    N'declare namespace p="http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+      //p:RelOp[@PhysicalOp="Index Scan" or @PhysicalOp="Index Seek" or @PhysicalOp="Clustered Index Scan" or @PhysicalOp="Clustered Index Seek" or @PhysicalOp="Table Scan"]//p:Const[@ConstValue],
+      //p:RelOp[@PhysicalOp="Filter"]/p:Filter/p:Predicate//p:Const[@ConstValue]'
+) AS c (const)
 CROSS APPLY
 (
     /* Read the attribute once; each .value() call is its own XML reader */
@@ -6811,7 +7302,14 @@ JOIN #query_store_query AS qsq
   ON qsp.query_id = qsq.query_id
 JOIN #query_store_query_text AS qsqt
   ON qsq.query_text_id = qsqt.query_text_id
-WHERE qsqt.query_sql_text NOT LIKE N'(@%'
+WHERE NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM #repro_text_starts AS rts
+          WHERE rts.query_text_id = qsqt.query_text_id
+          AND   (rts.declaration_end IS NOT NULL OR rts.declaration_failed = 1)
+      )
 AND   EXISTS
       (
           SELECT
@@ -6832,68 +7330,6 @@ AND   NOT EXISTS
             OR qp.parameter_compiled_value IS NULL
           )
       )
-OPTION(RECOMPILE);
-
-/*
-Find where the statement starts after the (@...) declaration list in each
-parameterized text (without its PSP hint), once per text. The end of the
-list is stored first, then the start is worked out from it, because one
-expression that used the search twice ran it twice. In the repro builder
-these searches ran for every plan, and again for each use.
-*/
-SELECT
-    @current_table = N'finding where the statement starts in parameterized query text';
-
-INSERT
-    #repro_text_starts
-WITH
-    (TABLOCK)
-(
-    query_text_id,
-    declaration_end
-)
-SELECT
-    qsqt.query_text_id,
-    declaration_end =
-        PATINDEX(N'%)[^,]%', t.query_sql_text)
-FROM #query_store_query_text AS qsqt
-LEFT JOIN #psp_hint_starts AS phs
-  ON phs.query_text_id = qsqt.query_text_id
-CROSS APPLY
-(
-    SELECT
-        query_sql_text =
-            ISNULL(phs.query_sql_text, qsqt.query_sql_text)
-) AS t
-WHERE t.query_sql_text LIKE N'(@%'
-OPTION(RECOMPILE);
-
-UPDATE
-    rts
-SET
-    rts.text_start =
-        rts.declaration_end +
-        CASE
-            WHEN SUBSTRING
-                 (
-                     t.query_sql_text,
-                     rts.declaration_end,
-                     2
-                 ) = N'))'
-            THEN 2
-            ELSE 1
-        END
-FROM #repro_text_starts AS rts
-JOIN #query_store_query_text AS qsqt
-  ON qsqt.query_text_id = rts.query_text_id
-LEFT JOIN #psp_hint_starts AS phs
-  ON phs.query_text_id = qsqt.query_text_id
-CROSS APPLY
-(
-    SELECT
-        query_sql_text =
-            ISNULL(phs.query_sql_text, qsqt.query_sql_text)
-) AS t
 OPTION(RECOMPILE);
 
 /*
@@ -7020,8 +7456,9 @@ SELECT
                 is a typed @parameter.
                 */
                 CASE
-                    WHEN qsqt.query_sql_text LIKE N'(@%'
-                    OR   pd.has_plan_parameters = 1
+                    WHEN rts.declaration_end IS NOT NULL
+                    /*A list with no end is left in the text as it is*/
+                    OR   (pd.has_plan_parameters = 1 AND ISNULL(rts.declaration_failed, 0) = 0)
                     THEN
                         N'EXECUTE sys.sp_executesql' +
                         NCHAR(10) +
@@ -7103,7 +7540,7 @@ SELECT
                                 NCHAR(10)
                         END
                     ELSE
-                        psp.query_sql_text +
+                        clean_query.query_text_cleaned +
                         NCHAR(10)
                 END
         )
@@ -7131,7 +7568,7 @@ CROSS APPLY
     SELECT
         query_text_cleaned =
             CASE
-                WHEN rts.query_text_id IS NOT NULL
+                WHEN rts.text_start IS NOT NULL
                 THEN
                     LTRIM
                     (
@@ -7658,11 +8095,12 @@ BEGIN
 
     SELECT
         table_name =
-            N'#parameter_declarations',
-        pd.*
-    FROM #parameter_declarations AS pd
+            N'#declared_parameters',
+        dp.*
+    FROM #declared_parameters AS dp
     ORDER BY
-        pd.plan_id
+        dp.query_text_id,
+        dp.parameter_name
     OPTION(RECOMPILE);
 
     SELECT
@@ -7681,6 +8119,15 @@ BEGIN
     FROM #repro_text_starts AS rts
     ORDER BY
         rts.query_text_id
+    OPTION(RECOMPILE);
+
+    SELECT
+        table_name =
+            N'#plain_lists',
+        pl.*
+    FROM #plain_lists AS pl
+    ORDER BY
+        pl.query_text_id
     OPTION(RECOMPILE);
 
     SELECT
