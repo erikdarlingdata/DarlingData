@@ -898,6 +898,8 @@ def group_collector_views(server, password, R, caps):
             if want_view not in views:
                 continue
 
+            # rows are counted by database name: the collector can log a slow
+            # statement of its own
             fill = (
                 "SET NOCOUNT ON;\n"
                 "INSERT dbo." + sname + "\n"
@@ -909,7 +911,7 @@ def group_collector_views(server, password, R, caps):
                 " N'SELECT a FROM t WHERE x < 5 AND y = ''a&b''',\n"
                 " CONVERT(xml, N'<p />'), 1, 0x01, 0x01, 0x01);\n"
                 "SELECT line = 'RESULT|rows|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
-                "FROM dbo." + want_view + " AS v;\n"
+                "FROM dbo." + want_view + " AS v WHERE v.database_name = N'test';\n"
                 "SELECT line = 'RESULT|nulltext|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
                 "FROM dbo." + want_view + " AS v\n"
                 "WHERE v.statement_text IS NULL OR v.sql_text IS NULL;\n"
@@ -3035,7 +3037,9 @@ def group_startup(server, password, R, caps):
         m = re.search(r"RESULT\|id\|(\d+)", sql(exists % ("id", name)))
         return int(m.group(1)) if m else -1
 
-    sample = "EXECUTE dbo.sp_HumanEvents @event_type = N'compiles', @seconds_sample = 1; SELECT 'B_DONE';"
+    # a small buffer: six of the default 100 MB don't fit on a server with 1 GB
+    sample = ("EXECUTE dbo.sp_HumanEvents @event_type = N'compiles', @seconds_sample = 1, "
+              "@max_memory_kb = 10240; SELECT 'B_DONE';")
     sweep_he_sessions(server, password)
 
     # The caller's input buffer does not name the procedure, as with a wrapper.
