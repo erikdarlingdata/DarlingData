@@ -105,7 +105,7 @@ BEGIN
                     WHEN N'@dedupe_by'
                     THEN 'deduplication strategy: all, query_hash, plan_hash, none. note: hash dedup removes ALL copies of duplicated hashes, not all-but-one. with a text filter, it only removes copies that match the filter. the variant queries of one parameter sensitive or optional parameter query count as one query. a query with a forced plan or a hint is never removed, protects its whole family of variants, and does not count as a copy'
                     WHEN N'@min_age_days'
-                    THEN 'only remove queries whose last execution is older than this many days; NULL = no age filter. the query and its plans are all checked. one that never finished a run has no last execution, so its compile time counts instead. one variant that is too new keeps its whole family. a query that runs again during a removal is skipped. a value above 36500 counts as 36500'
+                    THEN 'only remove queries whose last execution is older than this many days; NULL = no age filter. the query and its plans are all checked. a compile counts as a run. one variant that is too new when the list is built keeps its whole family. a query that runs again during a removal is skipped. a value above 36500 counts as 36500'
                     WHEN N'@report_only'
                     THEN 'report what would be removed without removing: one summary row, then one row per query_hash, biggest first. @debug = 1 also lists every query_id. NULL is treated as 1, never as remove. a report also runs on a read-only database, a readable secondary or a READ_ONLY Query Store, and says when a removal would be refused. a removal also runs when Query Store went READ_ONLY on its own because it is full or low on memory, but not when OPERATION_MODE was set to READ_ONLY, or the database is read-only or a secondary. removing queries (@report_only = 0) needs ALTER permission on the database; the procedure checks once and stops with one error if the caller lacks it'
                     WHEN N'@sort_direction'
@@ -301,6 +301,7 @@ SOFTWARE.
         @dedupe_join_hint nvarchar(20) = N'',
         @removal_filters nvarchar(max) = N'',
         @age_cutoff datetime = NULL,
+        @list_started datetimeoffset(7) = NULL,
         @text_target_count bigint = 0,
         @query_hash_dupe_count bigint = 0,
         @plan_hash_dupe_count bigint = 0,
@@ -836,6 +837,14 @@ SELECT
     END;
 
     /*
+    A query that Query Store first sees after this is not on the list and is
+    not counted: a new variant of a family that was already read, or a new
+    query that reuses a query_id after Query Store is cleared
+    */
+    SELECT
+        @list_started = SYSDATETIMEOFFSET();
+
+    /*
     Create temp tables
     */
     CREATE TABLE
@@ -981,7 +990,7 @@ OR    mt.start_text LIKE ' + @pattern_open + N'N''ALTER INDEX%''' + @pattern_clo
 OR    mt.start_text LIKE ' + @pattern_open + N'N''ALTER TABLE%''' + @pattern_close + N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''CREATE%INDEX%''' + @pattern_close + N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''CREATE STATISTICS%''' + @pattern_close + N'
-OR    mt.start_text LIKE ' + @pattern_open + N'N''UPDATE STATISTICS[ ["]%''' + @pattern_close + N'
+OR    mt.start_text LIKE ' + @pattern_open + N'N''UPDATE STATISTICS[-/ ["]%''' + @pattern_close + N'
 OR    st.search_text LIKE ' + @pattern_open + N'N''%SELECT StatMan%''' + @pattern_close + N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''DBCC%''' + @pattern_close + N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''(@[_]msparam%''' + @pattern_close;
@@ -1292,7 +1301,8 @@ WHERE NOT EXISTS
               1/0
           FROM #protected_queries AS pq
           WHERE pq.query_id = qsq.query_id
-      )' +
+      )
+AND   qsq.initial_compile_start_time <= @list_started' +
         CASE
             WHEN @has_query_variants = 1
             THEN N'
@@ -1324,7 +1334,9 @@ OPTION(RECOMPILE' + @dedupe_join_hint + N');';
         END;
 
         EXECUTE sys.sp_executesql
-            @sql;
+            @sql,
+            N'@list_started datetimeoffset(7)',
+            @list_started;
 
         SELECT
             @query_hash_dupe_count = ROWCOUNT_BIG();
@@ -1366,7 +1378,8 @@ WHERE NOT EXISTS
               1/0
           FROM #protected_queries AS pq
           WHERE pq.query_id = qsq.query_id
-      )' +
+      )
+AND   qsq.initial_compile_start_time <= @list_started' +
         CASE
             WHEN @has_query_variants = 1
             THEN N'
@@ -1398,7 +1411,9 @@ OPTION(RECOMPILE' + @dedupe_join_hint + N');';
         END;
 
         EXECUTE sys.sp_executesql
-            @sql;
+            @sql,
+            N'@list_started datetimeoffset(7)',
+            @list_started;
 
         SELECT
             @plan_hash_dupe_count = ROWCOUNT_BIG();
@@ -1443,14 +1458,16 @@ WITH
 SELECT
     qsq.query_id
 FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-WHERE COALESCE(qsq.last_execution_time, qsq.last_compile_start_time) > @age_cutoff
+WHERE qsq.last_execution_time > @age_cutoff
+OR    qsq.last_compile_start_time > @age_cutoff
 
 UNION
 
 SELECT
     qsp.query_id
 FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-WHERE COALESCE(qsp.last_execution_time, qsp.last_compile_start_time) > @age_cutoff
+WHERE qsp.last_execution_time > @age_cutoff
+OR    qsp.last_compile_start_time > @age_cutoff
 OPTION(RECOMPILE);';
 
         IF @debug = 1
@@ -2201,7 +2218,8 @@ OPTION(RECOMPILE);';
     What the checks before each removal need: the query's first compile time,
     which tells it apart from a later query with the same query_id (the ids
     start again at 1 when Query Store is cleared), and a variant's parent and
-    dispatcher plan.
+    dispatcher plan. A query first seen after the list was started gets no
+    first compile time, so it is skipped.
     */
     SELECT
         @sql = N'
@@ -2212,10 +2230,13 @@ SET
 FROM #removals AS r
 JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
   ON qsq.query_id = r.query_id
+WHERE qsq.initial_compile_start_time <= @list_started
 OPTION(RECOMPILE, HASH JOIN);';
 
     EXECUTE sys.sp_executesql
-        @sql;
+        @sql,
+        N'@list_started datetimeoffset(7)',
+        @list_started;
 
     IF @age_cutoff IS NOT NULL
     BEGIN
@@ -2266,10 +2287,11 @@ OPTION(RECOMPILE, HASH JOIN);';
     A removal can run for hours, so just before each query is removed, check
     again that it has not run since the age cutoff, has no hint, and that a
     variant's dispatcher plan is not forced. sys.query_store_query shows a
-    last execution only after a flush, so its plans are checked too, each by
-    plan_id. SQL Server itself refuses a query
-    with a forced plan or hint (Msg 12425 and 12456), so its own plans are not
-    looked up here: by query_id that gets slower as Query Store grows.
+    last execution only after a flush, so the plans it had when the list was
+    built are checked too, each by plan_id, and its last compile stands for a
+    run with a new plan. SQL Server itself refuses a query with a forced plan
+    or hint (Msg 12425 and 12456), so its own plans are not looked up here:
+    by query_id that gets slower as Query Store grows.
     */
     SELECT
         @remove_sql = N'
@@ -2291,7 +2313,11 @@ BEGIN' +
             1/0
         FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
         WHERE qsq.query_id = @query_id
-        AND   qsq.last_execution_time > @age_cutoff
+        AND
+        (
+             qsq.last_execution_time > @age_cutoff
+          OR qsq.last_compile_start_time > @age_cutoff
+        )
     )
     BEGIN
         SELECT

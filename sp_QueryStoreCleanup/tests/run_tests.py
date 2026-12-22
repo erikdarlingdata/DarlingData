@@ -1462,7 +1462,7 @@ def seed(server, password, db, count, mark="qsc_1086", pad=""):
         if errors or marked_count(server, password, db, mark) >= count:
             break
         time.sleep(2)
-    return errors or freeze_and_purge(server, password, db, "%qsc[_]%")
+    return errors or freeze_and_purge(server, password, db, "%/* qsc[_]1086%")
 
 
 def marked_count(server, password, db, mark="qsc_1086"):
@@ -1773,7 +1773,7 @@ def module_report_tests(server, password, R):
         if errors or marked_count(server, password, S_DB) >= 5:
             break
         time.sleep(2)
-    errors = errors or freeze_and_purge(server, password, S_DB, "%qsc[_]%")
+    errors = errors or freeze_and_purge(server, password, S_DB, "%/* qsc[_]1086%")
     out, text = call(server, password, S_DB, S_MARK + ", @report_only = 1")
     groups = {}
     for header, rows in result_sets(out):
@@ -1817,7 +1817,7 @@ def variant_report_tests(server, password, R, major):
         if errors or variants:
             break
         time.sleep(2)
-    errors = errors or freeze_and_purge(server, password, S_PSP_DB, "%qsc[_]%")
+    errors = errors or freeze_and_purge(server, password, S_PSP_DB, "%/* qsc[_]1086 */%")
     R.check(G, "fixture: a PSP parent with variants", not errors and bool(variants),
             str(errors[:1]))
     if errors or not variants:
@@ -1861,6 +1861,7 @@ REMOVE_CALL = ("    EXECUTE ' + @database_name_quoted + N'.sys.sp_query_store_re
 CUTOFF_DAYS = "DATEADD(DAY, -@min_age_days, GETUTCDATE())"
 CUTOFF_SECONDS = "DATEADD(SECOND, -@min_age_days, GETUTCDATE())"
 LOOP_START = "    OPEN @c;\n"
+START_TIMES = "    /*\n    What the checks before each removal need:"
 
 WRONG_TABLES_SQL = """
 SET NOCOUNT ON;
@@ -1889,6 +1890,7 @@ MAINTENANCE = [
     ("us_two", "UPDATE  STATISTICS dbo.StatisticsDaily /* qsc1085_us_two */ WITH FULLSCAN;"),
     ("us_break", "UPDATE\nSTATISTICS dbo.StatisticsDaily /* qsc1085_us_break */ WITH FULLSCAN;"),
     ("us_bracket", "UPDATE\tSTATISTICS[dbo].[StatisticsDaily] /* qsc1085_us_bracket */ WITH FULLSCAN;"),
+    ("us_comment", "UPDATE STATISTICS/* qsc1085_us_comment */ dbo.StatisticsDaily WITH FULLSCAN;"),
     ("ci", "CREATE  INDEX qsc_ix ON /* qsc1085_ci */ dbo.StatisticsDaily (val);"),
     ("ai", "ALTER\n    INDEX qsc_ix ON /* qsc1085_ai */ dbo.StatisticsDaily REBUILD;"),
     ("at", "ALTER   TABLE /* qsc1085_at */ dbo.StatisticsDaily REBUILD;"),
@@ -2117,17 +2119,20 @@ def removal_check_tests(server, password, R, proc_text, major):
         "CREATE TABLE dbo.qsc_c (id integer NOT NULL PRIMARY KEY);",
         "CREATE PROCEDURE dbo.qsc_again AS SELECT /* qsc1085_age_again */ c = COUNT_BIG(*) "
         "FROM dbo.qsc_c AS t JOIN dbo.qsc_c AS u ON u.id = t.id;",
+        "CREATE TABLE dbo.qsc_p (id integer NOT NULL, val integer NOT NULL);",
+        "CREATE PROCEDURE dbo.qsc_replan AS SELECT /* qsc1085_age_replan */ c = COUNT_BIG(*) "
+        "FROM dbo.qsc_p AS p WHERE p.val = 5;",
         "CREATE PROCEDURE dbo.qsc_new AS BEGIN SET NOCOUNT ON; DECLARE @n bigint; " +
         " ".join("SELECT @n = COUNT_BIG(*) + %d FROM dbo.qsc_c AS t;" % i for i in range(40)) +
         " END;",
     ]
-    statements = ["EXECUTE dbo.qsc_again;"]
+    statements = ["EXECUTE dbo.qsc_again; EXECUTE dbo.qsc_replan;"]
     for group in ("age_quiet", "force", "hint", "clear"):
         for name in ("a", "b"):
             statements.append(as_batch(
                 "SELECT /* qsc1085_%s_%s */ c = COUNT_BIG(*) FROM dbo.qsc_c AS t "
                 "JOIN dbo.qsc_c AS u ON u.id = t.id WHERE t.id > 0;" % (group, name)))
-    if not build_marked(server, password, R, CHECK_DB, setup, statements, 9):
+    if not build_marked(server, password, R, CHECK_DB, setup, statements, 10):
         return
     db = "[%s]" % CHECK_DB
 
@@ -2159,11 +2164,13 @@ def removal_check_tests(server, password, R, proc_text, major):
     out, all_text, counts = run_copy(
         server, password, R, proc_text, "dbo.sp_QueryStoreCleanup_again",
         [(CUTOFF_DAYS, CUTOFF_SECONDS),
-         (LOOP_START, "    EXECUTE %s.dbo.qsc_again;\n\n" % db + LOOP_START)],
+         (LOOP_START, "    EXECUTE %s.dbo.qsc_again;\n"
+                      "    CREATE INDEX qsc_ix_p ON %s.dbo.qsc_p (val);\n"
+                      "    EXECUTE %s.dbo.qsc_replan;\n\n" % (db, db, db) + LOOP_START)],
         CHECK_DB, custom("%qsc1085[_]age[_]%", "none") + ", @min_age_days = 5")
     left = set(marked(server, password, CHECK_DB))
-    R.check(G, "a query that ran again after the list was built is skipped",
-            counts == ("2", "3", "1", "0", "0") and "age_again" in left
+    R.check(G, "a query that ran again after the list was built, with the same plan or a new one, is skipped",
+            counts == ("2", "4", "2", "0", "0") and {"age_again", "age_replan"} <= left
             and not left & {"age_quiet_a", "age_quiet_b"}
             and "ran again after the list was built" in all_text,
             "counts %s, left %s %s" % (counts, sorted(left), find_sql_errors(all_text)[:1]))
@@ -2184,6 +2191,23 @@ def removal_check_tests(server, password, R, proc_text, major):
     R.check(G, "a new query with a listed query_id is not removed",
             counts == ("0", "2", "2", "0", "0") and len(now) >= 40,
             "counts %s, %d left %s" % (counts, len(now), find_sql_errors(all_text)[:1]))
+
+    # The same, but cleared before the start times of the list are read.
+    out, all_text, counts = run_copy(
+        server, password, R, proc_text, "dbo.sp_QueryStoreCleanup_early",
+        [(START_TIMES,
+          "    ALTER DATABASE %s SET QUERY_STORE CLEAR;\n"
+          "    ALTER DATABASE %s SET QUERY_STORE (QUERY_CAPTURE_MODE = ALL);\n"
+          "    EXECUTE %s.sys.sp_recompile N'dbo.qsc_new';\n"
+          "    EXECUTE %s.dbo.qsc_new;\n"
+          "    EXECUTE %s.sys.sp_query_store_flush_db;\n\n" % (db, db, db, db, db) + START_TIMES)],
+        CHECK_DB, custom("%COUNT_BIG(*) + % FROM dbo.qsc_c AS t%", "none"))
+    after = query_ids(server, password, CHECK_DB)
+    R.check(G, "nor when Query Store is cleared just after the list is built",
+            counts is not None and counts[0] == "0" and int(counts[1]) >= 40
+            and len(after & now) >= 40,
+            "counts %s, %d of the ids in use %s"
+            % (counts, len(after & now), find_sql_errors(all_text)[:1]))
 
 
 PSP_ONE_SQL = """
