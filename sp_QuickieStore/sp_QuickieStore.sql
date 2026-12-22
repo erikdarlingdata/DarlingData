@@ -168,7 +168,7 @@ BEGIN
                 WHEN N'@execution_count' THEN 'the minimum number of executions a query must have'
                 WHEN N'@duration_ms' THEN 'a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period'
                 WHEN N'@execution_type_desc' THEN 'the type of execution you want to filter by (regular, aborted, exception, failed); failed bundles aborted and exception'
-                WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for'
+                WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for; without @procedure_name, all procedures in that schema'
                 WHEN N'@procedure_name' THEN 'the name of the programmable object you''re searching for'
                 WHEN N'@include_plan_ids' THEN 'a list of plan ids to search for'
                 WHEN N'@include_query_ids' THEN 'a list of query ids to search for'
@@ -234,7 +234,7 @@ BEGIN
                 WHEN N'@duration_ms' THEN 'a positive integer between 1 and 9,223,372,036,854,775,807'
                 WHEN N'@execution_type_desc' THEN 'regular, aborted, exception, failed'
                 WHEN N'@procedure_schema' THEN 'a valid schema in your database'
-                WHEN N'@procedure_name' THEN 'a valid programmable object in your database, can use wildcards'
+                WHEN N'@procedure_name' THEN 'a valid programmable object in your database, can use wildcards; an exact name wins over a wildcard match'
                 WHEN N'@include_plan_ids' THEN 'a string; comma separated for multiple ids'
                 WHEN N'@include_query_ids' THEN 'a string; comma separated for multiple ids'
                 WHEN N'@include_query_hashes' THEN 'a string; comma separated for multiple hashes'
@@ -245,8 +245,8 @@ BEGIN
                 WHEN N'@ignore_query_hashes' THEN 'a string; comma separated for multiple hashes'
                 WHEN N'@ignore_plan_hashes' THEN 'a string; comma separated for multiple hashes'
                 WHEN N'@ignore_sql_handles' THEN 'a string; comma separated for multiple handles'
-                WHEN N'@query_text_search' THEN 'a string; leading and trailing wildcards will be added if missing'
-                WHEN N'@query_text_search_not' THEN 'a string; leading and trailing wildcards will be added if missing'
+                WHEN N'@query_text_search' THEN 'a string; leading and trailing wildcards will be added if missing. At most 4000 characters with them and any escape characters'
+                WHEN N'@query_text_search_not' THEN 'a string; leading and trailing wildcards will be added if missing. At most 4000 characters with them and any escape characters'
                 WHEN N'@escape_brackets' THEN '0 or 1'
                 WHEN N'@escape_character' THEN 'some escape character, SQL standard is backslash (\)'
                 WHEN N'@only_queries_with_hints' THEN '0 or 1'
@@ -2766,42 +2766,42 @@ FROM
         requires_secondary_processing
     )
 /*
-A blank list is the same as no list. The NULLIF cleanup further down
-runs after this table is filled, so skip blank values here: a blank
-include list would otherwise add an EXISTS against an empty table and
+A list with only commas and white space is blank, the same as no list.
+A blank include list would add an EXISTS against an empty table and
 hide every row.
 */
-WHERE NULLIF(v.parameter_value, N'') IS NOT NULL;
+WHERE PATINDEX(N'%[^, ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']%', v.parameter_value) > 0;
 
 /*
-Attempt at overloading procedure name so it can accept a schema.procedure or
-db.schema.procedure pasted from results from other executions of sp_QuickieStore.
-PARSENAME copes with bracketed ([dbo].[proc]) and unbracketed (dbo.proc) forms
-alike; the old LIKE '[[]%].[[]%]' pattern only matched the fully bracketed
-two-part form, so an unbracketed dbo.proc fell through and was later QUOTENAME'd
-whole into a single mangled [dbo.proc] identifier that could never resolve.
-This runs before the @database_name default below so a three-part paste can
-supply its own database.
+A schema without a name means every procedure in that schema,
+so the wildcard search does the rest.
 */
-IF  @procedure_name IS NOT NULL
-AND @procedure_schema IS NULL
-AND PARSENAME(@procedure_name, 2) IS NOT NULL
+IF  NULLIF(@procedure_schema, N'') IS NOT NULL
+AND NULLIF(@procedure_name, N'') IS NULL
 BEGIN
-    /*
-    A three-part db.schema.proc paste: adopt its database when the caller didn't
-    pass @database_name, rather than dropping it (which looked the procedure up
-    in the wrong database) or refusing to split it (a false 'not found').
-    */
-    IF  PARSENAME(@procedure_name, 3) IS NOT NULL
-    AND @database_name IS NULL
-    BEGIN
-        SELECT
-            @database_name = PARSENAME(@procedure_name, 3);
-    END;
-
     SELECT
-        @procedure_schema = PARSENAME(@procedure_name, 2),
-        @procedure_name   = PARSENAME(@procedure_name, 1);
+        @procedure_name = N'%';
+END;
+
+/*
+A three-part db.schema.proc paste: use its database when the caller
+didn't pass @database_name, unless the whole text is itself the name
+of an object. Schema and name are split further down, in each database.
+This runs before the @database_name default below so a three-part
+paste can supply its own database.
+*/
+IF  PARSENAME(@procedure_name, 3) IS NOT NULL
+AND PARSENAME(@procedure_name, 2) IS NOT NULL
+AND @database_name IS NULL
+AND OBJECT_ID
+    (
+        QUOTENAME(DB_NAME()) + N'.' +
+        QUOTENAME(ISNULL(NULLIF(@procedure_schema, N''), N'dbo')) + N'.' +
+        QUOTENAME(@procedure_name)
+    ) IS NULL
+BEGIN
+    SELECT
+        @database_name = PARSENAME(@procedure_name, 3);
 END;
 
 /*
@@ -2942,6 +2942,18 @@ BEGIN
          @query_text_search_original_value = @query_text_search,
          @query_text_search_not_original_value = @query_text_search_not;
 END;
+
+/*
+Each database splits and matches the procedure name again,
+so keep what the caller passed.
+*/
+DECLARE
+    @procedure_schema_original sysname = NULLIF(@procedure_schema, N''),
+    @procedure_name_original sysname = NULLIF(@procedure_name, N''),
+    @procedure_name_is_pattern bit,
+    @procedure_schema_named sysname,
+    @procedure_schema_differs bit,
+    @procedure_permission_note nvarchar(400);
 
 /* Validate logging parameters */
 IF @log_to_table = 1
@@ -5246,32 +5258,33 @@ SELECT
         NULLIF(@procedure_schema, ''),
     @procedure_name =
         NULLIF(@procedure_name, ''),
-    @include_plan_ids =
-        NULLIF(@include_plan_ids, ''),
-    @include_query_ids =
-        NULLIF(@include_query_ids, ''),
-    @ignore_plan_ids =
-        NULLIF(@ignore_plan_ids, ''),
-    @ignore_query_ids =
-        NULLIF(@ignore_query_ids, ''),
-    @include_query_hashes =
-        NULLIF(@include_query_hashes, ''),
-    @include_plan_hashes =
-        NULLIF(@include_plan_hashes, ''),
-    @include_sql_handles =
-        NULLIF(@include_sql_handles, ''),
-    @ignore_query_hashes =
-        NULLIF(@ignore_query_hashes, ''),
-    @ignore_plan_hashes =
-        NULLIF(@ignore_plan_hashes, ''),
-    @ignore_sql_handles =
-        NULLIF(@ignore_sql_handles, ''),
+    @query_text_search =
+        NULLIF(@query_text_search, ''),
+    @query_text_search_not =
+        NULLIF(@query_text_search_not, ''),
     @escape_character =
         ISNULL(@escape_character, N'\'),
     @wait_filter =
         NULLIF(@wait_filter, ''),
     @query_type =
         NULLIF(@query_type, '');
+
+/*
+@FilterParameters holds only the lists that are not blank,
+so a blank list becomes NULL here too.
+*/
+SELECT
+    @include_plan_ids = MAX(CASE WHEN fp.parameter_name = N'include_plan_ids' THEN fp.parameter_value END),
+    @include_query_ids = MAX(CASE WHEN fp.parameter_name = N'include_query_ids' THEN fp.parameter_value END),
+    @include_query_hashes = MAX(CASE WHEN fp.parameter_name = N'include_query_hashes' THEN fp.parameter_value END),
+    @include_plan_hashes = MAX(CASE WHEN fp.parameter_name = N'include_plan_hashes' THEN fp.parameter_value END),
+    @include_sql_handles = MAX(CASE WHEN fp.parameter_name = N'include_sql_handles' THEN fp.parameter_value END),
+    @ignore_plan_ids = MAX(CASE WHEN fp.parameter_name = N'ignore_plan_ids' THEN fp.parameter_value END),
+    @ignore_query_ids = MAX(CASE WHEN fp.parameter_name = N'ignore_query_ids' THEN fp.parameter_value END),
+    @ignore_query_hashes = MAX(CASE WHEN fp.parameter_name = N'ignore_query_hashes' THEN fp.parameter_value END),
+    @ignore_plan_hashes = MAX(CASE WHEN fp.parameter_name = N'ignore_plan_hashes' THEN fp.parameter_value END),
+    @ignore_sql_handles = MAX(CASE WHEN fp.parameter_name = N'ignore_sql_handles' THEN fp.parameter_value END)
+FROM @FilterParameters AS fp;
 
 /*
 Let's make sure things will work
@@ -5637,16 +5650,98 @@ If you specified a procedure name, we need to figure out if there are any plans 
 */
 IF @procedure_name IS NOT NULL
 BEGIN
-    IF @procedure_schema IS NULL
-    BEGIN
-        SELECT
-            @procedure_schema = N'dbo';
-    END;
+    /*
+    An object with exactly this name wins, also when the name has a dot,
+    an underscore or brackets in it. Otherwise the name is split into
+    schema and name, without brackets, and if that is not an object
+    either, a name with %, _ or [ is a LIKE pattern.
+    */
     SELECT
         @current_table = 'checking procedure existence',
-        @sql = @isolation_level;
+        @sql = @isolation_level,
+        @procedure_schema = ISNULL(@procedure_schema_original, N'dbo'),
+        @procedure_name = @procedure_name_original,
+        @procedure_name_is_pattern = 0;
 
-    IF CHARINDEX(N'%', @procedure_name) > 0
+    SELECT
+        @procedure_name_quoted =
+            @database_name_quoted + N'.' +
+            QUOTENAME(@procedure_schema) + N'.' +
+            QUOTENAME(@procedure_name);
+
+    IF OBJECT_ID(@procedure_name_quoted) IS NULL
+    BEGIN
+        IF  PARSENAME(@procedure_name_original, 2) IS NOT NULL
+        AND @procedure_schema_original IS NOT NULL
+        BEGIN
+            /* The two schemas are compared under the collation of the database searched */
+            SELECT
+                @sql = N'
+SELECT
+    @procedure_schema_differs =
+        CASE
+            WHEN @procedure_schema COLLATE ' + @collation + N' = @name_schema
+            THEN 0
+            ELSE 1
+        END;',
+                @procedure_schema_named = PARSENAME(@procedure_name_original, 2);
+
+            EXECUTE sys.sp_executesql
+                @sql,
+              N'@procedure_schema sysname,
+                @name_schema sysname,
+                @procedure_schema_differs bit OUTPUT',
+                @procedure_schema,
+                @procedure_schema_named,
+                @procedure_schema_differs OUTPUT;
+
+            IF @procedure_schema_differs = 1
+            BEGIN
+                RAISERROR('@procedure_schema is %s, but @procedure_name names the schema %s. Use the same schema in both, or leave @procedure_schema out.', 11, 1, @procedure_schema, @procedure_schema_named) WITH NOWAIT;
+                RETURN;
+            END;
+        END;
+
+        /* PARSENAME returns NULL for a name that it can't split, such as p[_]x */
+        IF PARSENAME(@procedure_name_original, 2) IS NOT NULL
+        OR PARSENAME(@procedure_name_original, 3) IS NULL
+        BEGIN
+            SELECT
+                @procedure_schema = ISNULL(PARSENAME(@procedure_name_original, 2), @procedure_schema),
+                @procedure_name = ISNULL(PARSENAME(@procedure_name_original, 1), @procedure_name_original);
+        END;
+
+        SELECT
+            @procedure_name_quoted =
+                @database_name_quoted + N'.' +
+                QUOTENAME(@procedure_schema) + N'.' +
+                QUOTENAME(@procedure_name);
+
+        IF  OBJECT_ID(@procedure_name_quoted) IS NULL
+        AND @procedure_name LIKE N'%[%_[]%'
+        BEGIN
+            SELECT
+                @procedure_name_is_pattern = 1;
+        END;
+    END;
+
+    /*
+    Without VIEW DEFINITION a procedure can be hidden from the login, so a
+    message about a name that matched no object has to say so
+    */
+    SELECT
+        @procedure_permission_note =
+            CASE
+                WHEN HAS_PERMS_BY_NAME(@database_name_quoted, N'DATABASE', N'VIEW DEFINITION') = 1
+                THEN N''
+                ELSE
+                    NCHAR(10) +
+                    N'This login may not be allowed to see the procedure. VIEW DEFINITION in database ' +
+                    @database_name +
+                    N' is needed.'
+            END;
+
+    IF @procedure_name_is_pattern = 1
     BEGIN
         SELECT
             @current_table = 'getting procedure object ids for wildcard',
@@ -5701,7 +5796,7 @@ OPTION(RECOMPILE);' + @nc10;
         IF  ROWCOUNT_BIG() = 0
         AND @get_all_databases = 0
         BEGIN
-            RAISERROR('No object_ids were found for %s in schema %s', 10, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
+            RAISERROR('No object_ids were found for %s in schema %s%s', 10, 1, @procedure_name, @procedure_schema, @procedure_permission_note) WITH NOWAIT;
             RETURN;
         END;
 
@@ -5796,7 +5891,7 @@ OPTION(RECOMPILE);' + @nc10;
         END;
     END; /*End procedure object id check*/
 
-    IF CHARINDEX(N'%', @procedure_name) = 0
+    IF @procedure_name_is_pattern = 0
     BEGIN
         SELECT
             @current_table = 'checking single procedure existence',
@@ -5860,6 +5955,19 @@ OPTION(RECOMPILE);' + @nc10;
         END;
     END;
 
+    /* The note is only for a name or pattern that matched no object */
+    IF OBJECT_ID(@procedure_name_quoted) IS NOT NULL
+    OR EXISTS
+       (
+           SELECT
+               1/0
+           FROM #procedure_object_ids AS poi
+       )
+    BEGIN
+        SELECT
+            @procedure_permission_note = N'';
+    END;
+
     IF
     (
         @procedure_exists = 0
@@ -5868,8 +5976,8 @@ OPTION(RECOMPILE);' + @nc10;
     BEGIN
         RAISERROR('The stored procedure %s does not appear to have any entries in Query Store for database %s
 Check that you spelled everything correctly and you''re in the right database
-We will skip this database and continue',
-                       10, 1, @procedure_name, @database_name) WITH NOWAIT;
+We will skip this database and continue%s',
+                       10, 1, @procedure_name, @database_name, @procedure_permission_note) WITH NOWAIT;
         /* Skipped databases are listed as skipped in the results footer, not as processed */
         INSERT
             #requested_but_skipped_databases
@@ -5904,8 +6012,8 @@ We will skip this database and continue',
     )
         BEGIN
             RAISERROR('The stored procedure %s does not appear to have any entries in Query Store for database %s
-Check that you spelled everything correctly and you''re in the right database',
-                       10, 1, @procedure_name, @database_name) WITH NOWAIT;
+Check that you spelled everything correctly and you''re in the right database%s',
+                       10, 1, @procedure_name, @database_name, @procedure_permission_note) WITH NOWAIT;
 
         IF @get_all_databases = 0
         BEGIN
@@ -11154,7 +11262,7 @@ BEGIN
     SELECT
         @procedure_filter =
             CASE
-                WHEN CHARINDEX(N'%', @procedure_name) = 0
+                WHEN @procedure_name_is_pattern = 0
                 THEN N'qsq.object_id = OBJECT_ID(@procedure_name_quoted)'
                 ELSE N'EXISTS
     (
@@ -12068,6 +12176,11 @@ first so the matches stay the same, and the search text is upper-cased
 under the column's collation, because a Turkish collation would turn
 i into a dotted capital I that the binary match can't find.
 */
+DECLARE
+    /* nvarchar(max), so nothing is cut before the length is checked */
+    @text_search_pattern nvarchar(max),
+    @text_search_length integer;
+
 IF
 (
     @query_text_search IS NOT NULL
@@ -12091,18 +12204,21 @@ END;
 
 IF @query_text_search IS NOT NULL
 BEGIN
+    SELECT
+        @text_search_pattern = @query_text_search;
+
     IF
     (
         LEFT
         (
-            @query_text_search,
+            @text_search_pattern,
             1
         ) <> N'%'
     )
     BEGIN
         SELECT
-            @query_text_search =
-                N'%' + @query_text_search;
+            @text_search_pattern =
+                N'%' + @text_search_pattern;
     END;
 
     IF
@@ -12111,15 +12227,15 @@ BEGIN
         (
             REVERSE
             (
-                @query_text_search
+                @text_search_pattern
             ),
             1
         ) <> N'%'
     )
     BEGIN
         SELECT
-            @query_text_search =
-                @query_text_search + N'%';
+            @text_search_pattern =
+                @text_search_pattern + N'%';
     END;
 
     /* If our query texts contains square brackets (common in Entity Framework queries), add a leading escape character to each bracket character */
@@ -12127,14 +12243,26 @@ BEGIN
     IF @escape_brackets = 1
     BEGIN
         SELECT
-            @query_text_search =
+            @text_search_pattern =
                 REPLACE(REPLACE(REPLACE(REPLACE(
-                    @query_text_search,
+                    @text_search_pattern,
                 @escape_character, @escape_character + @escape_character),
                 N'[', CASE WHEN @escape_character = N'[' THEN N'[' ELSE @escape_character + N'[' END),
                 N']', CASE WHEN @escape_character = N']' THEN N']' ELSE @escape_character + N']' END),
                 N'_', CASE WHEN @escape_character = N'_' THEN N'_' ELSE @escape_character + N'_' END);
     END;
+
+    SELECT
+        @text_search_length = DATALENGTH(@text_search_pattern) / 2;
+
+    IF @text_search_length > 4000
+    BEGIN
+        RAISERROR('@query_text_search is %i characters long with its wildcards and escape characters, and LIKE takes at most 4000. Use a shorter piece of the text.', 11, 1, @text_search_length) WITH NOWAIT;
+        RETURN;
+    END;
+
+    SELECT
+        @query_text_search = @text_search_pattern;
 
     SELECT
         @current_table = 'inserting #query_text_search',
@@ -12242,18 +12370,21 @@ END;
 
 IF @query_text_search_not IS NOT NULL
 BEGIN
+    SELECT
+        @text_search_pattern = @query_text_search_not;
+
     IF
     (
         LEFT
         (
-            @query_text_search_not,
+            @text_search_pattern,
             1
         ) <> N'%'
     )
     BEGIN
         SELECT
-            @query_text_search_not =
-                N'%' + @query_text_search_not;
+            @text_search_pattern =
+                N'%' + @text_search_pattern;
     END;
 
     IF
@@ -12262,15 +12393,15 @@ BEGIN
         (
             REVERSE
             (
-                @query_text_search_not
+                @text_search_pattern
             ),
             1
         ) <> N'%'
     )
     BEGIN
         SELECT
-            @query_text_search_not =
-                @query_text_search_not + N'%';
+            @text_search_pattern =
+                @text_search_pattern + N'%';
     END;
 
     /* If our query texts contains square brackets (common in Entity Framework queries), add a leading escape character to each bracket character */
@@ -12278,14 +12409,26 @@ BEGIN
     IF @escape_brackets = 1
     BEGIN
         SELECT
-            @query_text_search_not =
+            @text_search_pattern =
                 REPLACE(REPLACE(REPLACE(REPLACE(
-                    @query_text_search_not,
+                    @text_search_pattern,
                 @escape_character, @escape_character + @escape_character),
                 N'[', CASE WHEN @escape_character = N'[' THEN N'[' ELSE @escape_character + N'[' END),
                 N']', CASE WHEN @escape_character = N']' THEN N']' ELSE @escape_character + N']' END),
                 N'_', CASE WHEN @escape_character = N'_' THEN N'_' ELSE @escape_character + N'_' END);
     END;
+
+    SELECT
+        @text_search_length = DATALENGTH(@text_search_pattern) / 2;
+
+    IF @text_search_length > 4000
+    BEGIN
+        RAISERROR('@query_text_search_not is %i characters long with its wildcards and escape characters, and LIKE takes at most 4000. Use a shorter piece of the text.', 11, 1, @text_search_length) WITH NOWAIT;
+        RETURN;
+    END;
+
+    SELECT
+        @query_text_search_not = @text_search_pattern;
 
     SELECT
         @current_table = 'inserting #query_text_search_not',
@@ -12587,9 +12730,11 @@ LEFT JOIN
     WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
     OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
     OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
-    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS%''
+    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS[^A-Z0-9_@#$]%''
     OR    u.query_sql_text_start LIKE N''DBCC%''
     OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
+    /* The internal query of DBCC CHECKCONSTRAINTS */
+    OR    u.query_sql_text_start LIKE N''(@PRIV[_]CC[_]%''
     OR    u.query_sql_text_start LIKE N''WAITFOR%''
     OR
     (
@@ -12602,7 +12747,7 @@ LEFT JOIN
           u.query_sql_text_start LIKE N''(@SAMPLEPERCENT %''
       AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''(@SAMPLEPERCENT %)CREATE%INDEX%''
     )
-    OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
+    OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN[^A-Z0-9_@#$]%''
 ) AS maintenance_texts
   ON maintenance_texts.query_text_id = qsq.query_text_id
 WHERE qsp.is_online_index_plan = 1
