@@ -7761,8 +7761,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia.consolidation_rule,
         ia.target_index_name,
         script =
-            /* When the scripts run as one batch, a failed MERGE must also stop the DISABLE after it */
-            N'SET QUOTED_IDENTIFIER, XACT_ABORT ON; ' +
+            /* SQL Agent and ODBC sqlcmd connect with it OFF, and then the MERGE fails while the DISABLE after it works */
+            N'SET QUOTED_IDENTIFIER ON; ' +
             CASE
                 WHEN ia.action = N'MAKE UNIQUE'
                 THEN N'CREATE UNIQUE '

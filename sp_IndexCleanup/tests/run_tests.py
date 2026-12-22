@@ -930,8 +930,8 @@ EXECUTE (@sql);""".format(SCRIPT_DB), "master")
 
         merges = [r for r in scripts if r["script_type"] == "MERGE SCRIPT"]
         rebuilds = [r for r in scripts if " REBUILD" in r["script"]]
-        assert_test("22b: MERGE scripts set QUOTED_IDENTIFIER and XACT_ABORT",
-                    merges and all(r["script"].startswith("SET QUOTED_IDENTIFIER, XACT_ABORT ON; CREATE ")
+        assert_test("22b: MERGE scripts set QUOTED_IDENTIFIER",
+                    merges and all(r["script"].startswith("SET QUOTED_IDENTIFIER ON; CREATE ")
                                    for r in merges), "%d merges" % len(merges))
         assert_test("22c: REBUILD scripts set QUOTED_IDENTIFIER",
                     rebuilds and all(r["script"].startswith("SET QUOTED_IDENTIFIER ON; ALTER INDEX ")

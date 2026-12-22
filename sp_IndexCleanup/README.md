@@ -107,7 +107,7 @@ EXECUTE dbo.sp_IndexCleanup
 - `daily_write_ops_saved`, `daily_lock_waits_saved` and `daily_latch_waits_saved` on TABLE rows divide by the usage window of the database, not by server uptime. A window under one day divides by 1, so those columns show the count so far.
 - On an availability group primary with readable secondaries, the `DATABASE` row notes that reads on the secondaries are not counted.
 - Online index operations need Enterprise, Azure SQL DB or Managed Instance. Compression needs those, or Standard edition on SQL Server 2016 or later. SQL Server 2016 and 2017 cannot rebuild an index online on a table with a clustered columnstore index, so the scripts write `ONLINE = OFF` for those tables there.
-- MERGE scripts start with `SET QUOTED_IDENTIFIER, XACT_ABORT ON;`. The compression, rebuild and filtered index scripts start with `SET QUOTED_IDENTIFIER ON;`.
+- The merge, compression, rebuild and filtered index scripts start with `SET QUOTED_IDENTIFIER ON;`. Without it they fail on some tables, for example those with filtered indexes, and SQL Agent has it off.
 - If a MERGE script fails, do not run the DISABLE and DROP CONSTRAINT scripts that name its index as their target. The columns or the uniqueness of the index that they remove would be lost.
 - A row that is page compressed can hold less than 8060 bytes. An index whose fixed-length columns are too wide for it gets no compression script, and a MERGE script for it leaves compression out. If the merged row would not fit even without compression, or the index is already compressed, the indexes are not merged.
 - An index with a partition on a read-only filegroup is never merged or disabled. Only its partitions on writable filegroups get compression scripts.
