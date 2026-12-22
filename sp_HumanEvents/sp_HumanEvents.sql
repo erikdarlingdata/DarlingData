@@ -3947,11 +3947,14 @@ BEGIN
 
     DECLARE
         @lock_database_id integer,
-        @lock_sql nvarchar(max);
+        @lock_sql nvarchar(max),
+        @lock_cursor CURSOR;
 
-    DECLARE
-        lock_databases CURSOR
-        LOCAL FAST_FORWARD
+    SET
+        @lock_cursor =
+        CURSOR
+        LOCAL
+        FAST_FORWARD
     FOR
     SELECT DISTINCT
         lo.database_id
@@ -3959,8 +3962,11 @@ BEGIN
     WHERE lo.hobt_id IS NOT NULL
     AND   DB_NAME(lo.database_id) IS NOT NULL;
 
-    OPEN lock_databases;
-    FETCH NEXT FROM lock_databases INTO @lock_database_id;
+    OPEN @lock_cursor;
+
+    FETCH NEXT
+    FROM @lock_cursor
+    INTO @lock_database_id;
 
     WHILE @@FETCH_STATUS = 0
     BEGIN
@@ -3987,7 +3993,9 @@ BEGIN
             /* no access or a lock timeout: those key locks stay unresolved */
         END CATCH;
 
-        FETCH NEXT FROM lock_databases INTO @lock_database_id;
+        FETCH NEXT
+        FROM @lock_cursor
+        INTO @lock_database_id;
     END;
 
     BEGIN TRY

@@ -1199,33 +1199,39 @@ def group_blocking_sample(server, password, R, caps):
                 "CREATE TABLE dbo.bs_a (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
                 "CREATE TABLE dbo.bs_b (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
                 "CREATE TABLE dbo.bs_c (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+                "CREATE TABLE dbo.bs_go (id integer NOT NULL); "
                 "INSERT dbo.bs_a (id, v) VALUES (1, 0); INSERT dbo.bs_b (id, v) VALUES (1, 0); "
                 "INSERT dbo.bs_c (id, v) SELECT TOP (" + str(chain + 1) + ") "
                 "ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1, 0 FROM sys.all_objects;",
                 database=db)
 
         # a wait is reported when a monitor pass, one every 5 seconds, finds it
-        # 5 seconds old, so each wait here lasts 11 seconds or more
+        # 5 seconds old. A slow server can start a session seconds late, so each
+        # wait here lasts about twice the 10 seconds that needs
         actors = [
-            ("hold_a", 0, holds("bs_a", 12)),
-            ("hold_b", 0, holds("bs_b", 23)),
-            ("hold_app", 0, applock("Exclusive") + " WAITFOR DELAY '00:00:12';"),
+            ("hold_a", 0, holds("bs_a", 20)),
+            ("hold_b", 0, holds("bs_b", 40)),
+            ("hold_app", 0, applock("Exclusive") + " WAITFOR DELAY '00:00:20';"),
             ("app1", 1, applock("Shared")),
             ("app2", 1, applock("Shared")),
             ("two_waits", 1, "SET ANSI_NULLS OFF; SET XACT_ABORT ON; BEGIN TRANSACTION; "
                              "UPDATE dbo.bs_a SET v += 1 WHERE id = 1; "
                              "UPDATE dbo.bs_b SET v += 1 WHERE id = 1; ROLLBACK;"),
             ("c0", 0, "BEGIN TRANSACTION; UPDATE dbo.bs_c SET v += 1 WHERE id = 0; "
-                      "WAITFOR DELAY '00:00:16'; ROLLBACK;"),
+                      "WAITFOR DELAY '00:00:24'; ROLLBACK;"),
+            ("go", 6, "INSERT dbo.bs_go (id) VALUES (1);"),
         ]
+        # the chain is built from the reports of one monitor pass, so its waits
+        # all start together, when the go row is there
         for i in range(1, chain + 1):
             actors.append((
                 "c%d" % i, 1,
                 "BEGIN TRANSACTION; UPDATE dbo.bs_c SET v += 1 WHERE id = %d; "
-                "WAITFOR DELAY '00:00:03'; UPDATE dbo.bs_c SET v += 1 WHERE id = %d; ROLLBACK;" % (i, i - 1)))
+                "WHILE NOT EXISTS (SELECT 1/0 FROM dbo.bs_go AS g WITH (NOLOCK)) WAITFOR DELAY '00:00:00.050'; "
+                "UPDATE dbo.bs_c SET v += 1 WHERE id = %d; ROLLBACK;" % (i, i - 1)))
         actors.sort(key=lambda a: a[1])
 
-        out, rows, spids = sample(", @seconds_sample = 32, @client_app_name = N'nosuchapp'", actors)
+        out, rows, spids = sample(", @seconds_sample = 50, @client_app_name = N'nosuchapp'", actors)
         sql_err = find_sql_errors(out)
         R.check(group, "sample: no SQL error", not sql_err, str(sql_err))
         R.check(group, "@client_app_name: the message says it does not apply",
@@ -1281,8 +1287,8 @@ def group_blocking_sample(server, password, R, caps):
                 "levels=%s" % levels)
 
         out, rows, spids = sample(
-            ", @seconds_sample = 20, @object_name = N'bs_a'",
-            [("hold_a", 0, holds("bs_a", 13)), ("hold_b", 0, holds("bs_b", 13)),
+            ", @seconds_sample = 28, @object_name = N'bs_a'",
+            [("hold_a", 0, holds("bs_a", 20)), ("hold_b", 0, holds("bs_b", 20)),
              ("vic_a", 1, "UPDATE dbo.bs_a SET v += 1 WHERE id = 1;"),
              ("vic_b", 1, "UPDATE dbo.bs_b SET v += 1 WHERE id = 1;")])
         got = sorted((r["activity"], r["contentious_object"]) for r in rows)
