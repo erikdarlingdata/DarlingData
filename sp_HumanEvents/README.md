@@ -139,6 +139,10 @@ Each logged row also has an event_time_utc column. The next logging run starts a
 
 A logging run reads each keeper session from the target it has, so ring_buffer and event_file sessions can be logged by the same run. Events in an event_file session are logged once they are 10 seconds old.
 
+A ring_buffer keeper session keeps at most 1,000 events, so it can lose events under load before the collector reads them. The collector says so once per session. For busy logging, create the session with `@target_output = 'event_file'`.
+
+A one-shot sample with the ring_buffer target is limited by `@max_memory_kb`, not by a number of events. SQL Server returns about 4 MB of the buffer as XML, oldest events first, and the procedure warns when events are missing from the results. Use `@target_output = 'event_file'` or a shorter sample then.
+
 ## Resources
 * [YouTube playlist](https://www.youtube.com/playlist?list=PLt4QZ-7lfQifgpvqsa21WLt-u2tZlyoC_)
 * [Blog post](https://www.erikdarling.com/sp_humanevents/)

@@ -42,7 +42,7 @@ Two levers in the proc make that deterministic and fast, with no slow captures:
 
 | Script | What it does |
 | --- | --- |
-| `run_tests.py` | Drives `dbo.sp_HumanEvents` over `sqlcmd`, exercising every accepted `@event_type` and a representative filter matrix with `@keep_alive = 1`, and checks every expectation across eight groups. Self-cleaning and idempotent. |
+| `run_tests.py` | Drives `dbo.sp_HumanEvents` over `sqlcmd`, exercising every accepted `@event_type` and a representative filter matrix with `@keep_alive = 1`, and checks every expectation across its groups. Self-cleaning and idempotent. |
 
 ```
 cd sp_HumanEvents/tests
@@ -225,3 +225,7 @@ briefly and then restore it.
 
 To run the suite by hand, point `--server` and `--password` at any test
 instance that you own.
+
+## SamplesAndLogging group
+
+Cases for issue #1039: one-shot samples (event limit, lost-event warning, event_file flush, plan handles) and logging to tables (compiles tables, decimal compile times, a session added to a running collector, waits view rates, the keeper lost-event message). It runs collectors in the background, waits for a state with a limit, and ends them with KILL. It takes a few minutes.

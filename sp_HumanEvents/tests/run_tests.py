@@ -2286,6 +2286,329 @@ def group_collector_collision(server, password, R, caps):
                 left == 0, "residual objects = %s" % left)
 
 
+def _f1039_objects(server, password, db, sql):
+    """Run a query that returns RESULT|v|<value> lines and give the value."""
+    out, _ = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=db)
+    for line in out.splitlines():
+        if line.startswith("RESULT|v|"):
+            return line[len("RESULT|v|"):].strip()
+    return None
+
+
+def _f1039_wait(check, limit=60, proc=None):
+    """Poll until check() is true. Stops early when proc has ended."""
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        if check():
+            return True
+        if proc is not None and proc.poll() is not None:
+            return False
+        time.sleep(0.5)
+    return False
+
+
+def _f1039_stop(server, password, proc, host):
+    """Kill the server session of a background call, so that the client ends
+    by itself and keeps its messages. Returns the client's output."""
+    if proc.poll() is None:
+        _sqlcmd(server, password,
+                "DECLARE @k nvarchar(max) = N''; SELECT @k += N'KILL ' + "
+                "CONVERT(nvarchar(11), s.session_id) + N';' FROM sys.dm_exec_sessions AS s "
+                "WHERE s.host_name = N'" + host + "'; EXECUTE (@k);")
+    try:
+        out, err = proc.communicate(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+    return (out + err).decode("utf-8", errors="replace")
+
+
+def _f1039_start(server, password, sql, host, database="master"):
+    cmd = _sqlcmd_prefix() + [
+        "-S", server, "-U", "sa", "-P", password, "-d", database,
+        "-W", "-y", "0", "-b", "-H", host, "-t", "150", "-Q", sql,
+    ]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def group_samples_and_logging(server, password, R, caps):
+    """Cases for issue #1039.
+
+    1. A one-shot ring buffer session has no event limit, and a sample that
+       lost events says so. A keeper session says so once.
+    2. A one-shot event_file run returns events from the end of the sample.
+    3. @requested_memory_mb keeps a query whose plan handles do not all have
+       a plan.
+    4. Each compiles table is created on its own.
+    5. Parameterization compile times are decimals, also on older tables.
+    6. A keeper session added to a running collector, with a table that
+       exists, does not stop it.
+    7. HumanEvents_WaitsByDatabase rates come from elapsed time, and an
+       existing view is replaced."""
+    G = "SamplesAndLogging"
+    db = "sp_HumanEvents_test_samples"
+    log = "sp_HumanEvents_test_samples_log"
+    name = "fixdd1039"
+    host = "he_samples_test"
+    ses_q = "keeper_HumanEvents_query_" + name
+    ses_w = "keeper_HumanEvents_waits_" + name
+    ses_w2 = ses_w + "b"
+    ses_c = "keeper_HumanEvents_compiles_" + name
+    drop_db = " ".join(
+        "IF DB_ID('" + d + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + d + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + d + "]; END;" for d in (db, log))
+    drop_ses = (
+        "SET NOCOUNT ON; DECLARE @d nvarchar(max) = N''; "
+        "SELECT @d += N'DROP EVENT SESSION ' + QUOTENAME(s.name) + N' ON SERVER;' "
+        "FROM sys.server_event_sessions AS s "
+        "WHERE s.name LIKE N'%HumanEvents[_]%" + name + "%'; "
+        "IF LEN(@d) > 0 EXECUTE sys.sp_executesql @d;"
+    )
+
+    def value(database, sql):
+        return _f1039_objects(server, password, database, sql)
+
+    def run(sql, database="master", timeout=180):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql,
+                           database=database, subprocess_timeout=timeout)
+        return out + "\n" + err
+
+    # a one-shot session name ends with the spid of the call that made it
+    mine = ("EXISTS (SELECT 1 FROM sys.dm_exec_sessions AS es "
+            "WHERE es.host_name = N'" + host + "' "
+            "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id))")
+
+    def exists():
+        return value("master",
+                     "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) "
+                     "FROM sys.dm_xe_sessions AS s WHERE " + mine + ";") != "0"
+
+    def session(event_type, custom, extra=""):
+        return run("EXECUTE dbo.sp_HumanEvents @event_type = N'" + event_type + "', "
+                   "@keep_alive = 1, @database_name = N'" + db + "', "
+                   "@custom_name = N'" + custom + "'" + extra + ";")
+
+    def collector(event_type, extra=""):
+        return _f1039_start(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'" + event_type + "', "
+            "@output_database_name = N'" + log + "', @output_schema_name = N'dbo'" + extra + ";",
+            host)
+
+    def count(table):
+        v = value(log,
+                  "IF OBJECT_ID(N'dbo." + table + "') IS NULL SELECT 'RESULT|v|-1' "
+                  "ELSE EXECUTE (N'SELECT ''RESULT|v|'' + CONVERT(varchar(11), COUNT(*)) "
+                  "FROM dbo." + table + ";');")
+        return int(v) if v else -1
+
+    def column_type(table, column):
+        return value(log,
+                     "SELECT 'RESULT|v|' + TYPE_NAME(c.system_type_id) FROM sys.columns AS c "
+                     "WHERE c.object_id = OBJECT_ID(N'dbo." + table + "') "
+                     "AND c.name = N'" + column + "';")
+
+    def one_shot(params, work):
+        """Start a one-shot sample, run work when its session is there."""
+        proc = _f1039_start(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents " + params + ", "
+            "@database_name = N'" + db + "';",
+            host)
+        started = _f1039_wait(exists, 60, proc)
+        limit = None
+        if started:
+            limit = value("master",
+                          "SELECT 'RESULT|v|' + ISNULL(MAX(CONVERT(varchar(20), f.value)), 'none') "
+                          "FROM sys.server_event_sessions AS s "
+                          "JOIN sys.server_event_session_fields AS f "
+                          "ON f.event_session_id = s.event_session_id "
+                          "AND f.name = N'max_events_limit' "
+                          "WHERE " + mine + ";") if "ring" in work[0] else None
+            run(work[1], database=db)
+        try:
+            out, err = proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+        return started, limit, (out + err).decode("utf-8", errors="replace")
+
+    _sqlcmd(server, password, drop_ses)
+    setup = run(drop_db + " CREATE DATABASE [" + db + "]; CREATE DATABASE [" + log + "];")
+    R.check(G, "setup: scratch databases created", not find_sql_errors(setup),
+            str(find_sql_errors(setup)))
+    if find_sql_errors(setup):
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        return
+
+    try:
+        setup = run(
+            "CREATE TABLE dbo.big (id integer NOT NULL PRIMARY KEY, filler char(200) NOT NULL); "
+            "INSERT dbo.big (id, filler) SELECT TOP (200000) "
+            "ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), CONVERT(char(36), NEWID()) "
+            "FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;", database=db)
+        setup += run(
+            "EXECUTE (N'CREATE PROCEDURE dbo.spin @n integer AS BEGIN SET NOCOUNT ON; "
+            "DECLARE @i integer = 0, @x integer; WHILE @i < @n BEGIN "
+            "SELECT TOP (1) @x = b.id FROM dbo.big AS b WHERE b.id = @i; SET @i += 1; END; END;');", database=db)
+        R.check(G, "setup: load objects created", not find_sql_errors(setup),
+                str(find_sql_errors(setup)))
+
+        # ----- 1: no event limit, and a lost event is reported -------------
+        started, limit, out = one_shot(
+            "@event_type = N'query', @skip_plans = 1, @query_duration_ms = 0, "
+            "@seconds_sample = 10, @max_memory_kb = 2048",
+            ("ring", "EXECUTE dbo.spin @n = 20000;"))
+        R.check(G, "1: one-shot ring buffer session has no event limit",
+                started and limit == "0", "started=%s limit=%s" % (started, limit))
+        R.check(G, "1: one-shot sample that lost events warns",
+                "counts and totals are not complete" in out, out[-600:])
+
+        # ----- 2: event_file returns the end of the sample -----------------
+        started, _, out = one_shot(
+            "@event_type = N'query', @target_output = N'event_file', "
+            "@skip_plans = 1, @query_duration_ms = 0, @seconds_sample = 4",
+            ("file", "DECLARE @late_event_marker bigint; "
+                     "SELECT @late_event_marker = COUNT_BIG(*) FROM sys.all_columns AS a;"))
+        R.check(G, "2: event_file sample shorter than the dispatch latency returns its events",
+                started and "late_event_marker" in out, out[-600:])
+
+        # ----- 3: a query with a plan on only some of its handles ----------
+        # 12 small sorts and one large one share a query and plan hash. Only
+        # the large one passes the memory filter, so only its handle has a plan.
+        sorts = "".join(
+            "EXECUTE (N'DECLARE @f char(200); SELECT @f = b.filler FROM dbo.big AS b "
+            "WHERE b.id <= %d ORDER BY b.filler OPTION (MAXDOP 1);'); " % n
+            for n in [1001, 1002, 1003, 1004, 1005, 1006, 170000,
+                      1007, 1008, 1009, 1010, 1011, 1012])
+        started, _, out = one_shot(
+            "@event_type = N'query', @requested_memory_mb = 10, "
+            "@query_duration_ms = 0, @seconds_sample = 20",
+            ("file", sorts))
+        R.check(G, "3: @requested_memory_mb returns the query that met it",
+                started and "b.id <= 170000" in out, out[-600:])
+
+        # ----- 7: rates from elapsed time, on a view that already exists ---
+        session("waits", name, ", @wait_duration_ms = 1000")
+        run("EXECUTE (N'CREATE VIEW dbo.HumanEvents_WaitsByDatabase AS SELECT old_view = 1;');",
+            database=log)
+        proc = collector("waits")
+        replaced = _f1039_wait(
+            lambda: value(log,
+                          "SELECT 'RESULT|v|' + CASE WHEN m.definition LIKE N'%waits_per_hour%' "
+                          "THEN '1' ELSE '0' END FROM sys.sql_modules AS m "
+                          "WHERE m.object_id = OBJECT_ID(N'dbo.HumanEvents_WaitsByDatabase');") == "1",
+            90, proc)
+        out = _f1039_stop(server, password, proc, host)
+        R.check(G, "7: collector replaces an existing view", replaced, out[-600:])
+        run("DELETE dbo." + ses_w + "; "
+            "INSERT dbo." + ses_w + " (event_time, database_name, wait_type, duration_ms, signal_duration_ms) "
+            "SELECT DATEADD(SECOND, CASE WHEN x.n = 600 THEN 120 ELSE 0 END, '20200101 10:59'), "
+            "v.d, N'LCK_M_S', 1, 0 FROM (SELECT TOP (600) n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) "
+            "FROM sys.all_columns) AS x CROSS JOIN (VALUES (N'across_hour')) AS v(d); "
+            "INSERT dbo." + ses_w + " (event_time, database_name, wait_type, duration_ms, signal_duration_ms) "
+            "SELECT DATEADD(SECOND, CASE WHEN x.n = 600 THEN 3480 ELSE 0 END, '20200101 10:01'), "
+            "v.d, N'LCK_M_S', 1, 0 FROM (SELECT TOP (600) n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) "
+            "FROM sys.all_columns) AS x CROSS JOIN (VALUES (N'within_hour')) AS v(d);", database=log)
+        for d, hourly, daily in (("across_hour", "18000.00", "432000.00"),
+                                 ("within_hour", "620.69", "14896.55")):
+            got = value(log,
+                        "SELECT 'RESULT|v|' + CONVERT(varchar(40), v.waits_per_hour) + '/' + "
+                        "CONVERT(varchar(40), v.waits_per_day) FROM dbo.HumanEvents_WaitsByDatabase AS v "
+                        "WHERE v.database_name = N'" + d + "';")
+            R.check(G, "7: waits_per_hour and waits_per_day, %s" % d,
+                    got == hourly + "/" + daily, "got %s" % got)
+
+        # ----- 6: a session with a table, added to a running collector -----
+        session("waits", name + "b", ", @wait_duration_ms = 1000")
+        proc = collector("waits")
+        made = _f1039_wait(lambda: count(ses_w2) >= 0, 90, proc)
+        _f1039_stop(server, password, proc, host)
+        run("DROP EVENT SESSION " + ses_w2 + " ON SERVER;")
+        proc = collector("waits", ", @debug = 0")
+        running = _f1039_wait(
+            lambda: value("master",
+                          "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) "
+                          "FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s "
+                          "ON s.session_id = r.session_id WHERE s.host_name = N'" + host + "' "
+                          "AND r.wait_type = N'WAITFOR';") == "1", 90, proc)
+        session("waits", name + "b", ", @wait_duration_ms = 1000")
+        # several passes of the loop, each 5 seconds
+        ended = _f1039_wait(lambda: proc.poll() is not None, 25)
+        out = _f1039_stop(server, password, proc, host)
+        R.check(G, "6: collector keeps running when such a session appears",
+                made and running and not ended and "Msg 137" not in out,
+                "made=%s running=%s ended=%s %s" % (made, running, ended, out[-600:]))
+        run("DROP EVENT SESSION " + ses_w + " ON SERVER; DROP EVENT SESSION " + ses_w2 + " ON SERVER;")
+
+        # ----- 1, keeper: one message when events are first lost -----------
+        session("query", name, ", @skip_plans = 1, @query_duration_ms = 0")
+        proc = collector("query")
+        logged = _f1039_wait(lambda: count(ses_q) >= 0, 90, proc)
+        run("EXECUTE dbo.spin @n = 10;", database=db)
+        logged = logged and _f1039_wait(lambda: count(ses_q) > 0, 90, proc)
+        for _ in range(2):
+            before = count(ses_q)
+            run("EXECUTE dbo.spin @n = 5000;", database=db)
+            logged = logged and _f1039_wait(lambda: count(ses_q) > before, 90, proc)
+        out = _f1039_stop(server, password, proc, host)
+        R.check(G, "1: collector says once that a keeper session lost events",
+                logged and out.count("lost events before they could be logged") == 1,
+                "logged=%s count=%d %s" % (logged, out.count("lost events before"), out[-600:]))
+        run("DROP EVENT SESSION " + ses_q + " ON SERVER;")
+
+        # ----- 4 and 5: the two compiles tables ----------------------------
+        if caps["param_events"]:
+            base = ses_c
+            param = ses_c + "_parameterization"
+            session("compiles", name)
+
+            def pass_of_collector(ready):
+                p = collector("compiles")
+                ok = _f1039_wait(ready, 90, p)
+                return ok, _f1039_stop(server, password, p, host)
+
+            both = lambda: count(base) >= 0 and count(param) >= 0
+            ok, out = pass_of_collector(both)
+            R.check(G, "4: both compiles tables created", ok, out[-600:])
+            R.check(G, "5: new parameterization table has decimal compile times",
+                    column_type(param, "compile_cpu_time_ms") == "decimal"
+                    and column_type(param, "compile_duration_ms") == "decimal",
+                    "types %s %s" % (column_type(param, "compile_cpu_time_ms"),
+                                     column_type(param, "compile_duration_ms")))
+
+            view_ok = lambda: value(log, "SELECT 'RESULT|v|' + CASE WHEN OBJECT_ID("
+                                    "N'dbo.HumanEvents_Parameterization') IS NULL "
+                                    "THEN '0' ELSE '1' END;") == "1"
+            run("DROP VIEW IF EXISTS dbo.HumanEvents_Parameterization; DROP TABLE dbo." + param + ";",
+                database=log)
+            ok, out = pass_of_collector(lambda: count(param) >= 0 and view_ok())
+            R.check(G, "4: base table only: parameterization table and view created",
+                    ok and "Msg 208" not in out, out[-600:])
+
+            run("DROP TABLE dbo." + base + ";", database=log)
+            ok, out = pass_of_collector(both)
+            R.check(G, "4: parameterization table only: base table created",
+                    ok and "Msg 2714" not in out, out[-600:])
+
+            run("ALTER TABLE dbo." + param + " ALTER COLUMN compile_cpu_time_ms bigint NULL; "
+                "ALTER TABLE dbo." + param + " ALTER COLUMN compile_duration_ms bigint NULL; "
+                "DELETE dbo." + param + "; "
+                "INSERT dbo." + param + " (event_time, compile_cpu_time_ms, compile_duration_ms) "
+                "VALUES (SYSDATETIME(), 7, 8);", database=log)
+            ok, out = pass_of_collector(
+                lambda: column_type(param, "compile_cpu_time_ms") == "decimal"
+                and column_type(param, "compile_duration_ms") == "decimal")
+            kept = value(log, "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM dbo." + param
+                         + " AS p WHERE p.compile_cpu_time_ms = 7 AND p.compile_duration_ms = 8;")
+            R.check(G, "5: bigint columns changed to decimal, rows kept",
+                    ok and kept == "1", "ok=%s kept=%s %s" % (ok, kept, out[-600:]))
+    finally:
+        _sqlcmd(server, password, drop_ses)
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -2348,6 +2671,7 @@ def main():
         group_collector_collision(args.server, args.password, R, caps)
         group_review_misc(args.server, args.password, R, caps)
         group_collector_restart_targets(args.server, args.password, R, caps)
+        group_samples_and_logging(args.server, args.password, R, caps)
         group_blockviewer_analysis(args.server, args.password, R, caps)
         group_blockviewer_logging(args.server, args.password, R, caps)
         group_blockviewer_results(args.server, args.password, R, caps)
