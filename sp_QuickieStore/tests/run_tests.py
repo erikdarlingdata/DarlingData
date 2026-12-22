@@ -4618,15 +4618,358 @@ def special_modes_tests(server, password, R):
                 len(found) == 1 and "plan instability" not in found[0], str(found))
 
 
+# Wait totals, wait regression mode, plan forcing, hints on variants, and online
+# index builds. Its own database. Every query is found by a marker in its text.
+WF_DB = "QuickieStoreTestWaits"
+
+WF_CLEANUP_SQL = """
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+""".format(db=WF_DB)
+
+WF_CREATE_SQL = WF_CLEANUP_SQL + """
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET RECOVERY SIMPLE;
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL,
+     INTERVAL_LENGTH_MINUTES = 1, WAIT_STATS_CAPTURE_MODE = ON);
+""".format(db=WF_DB)
+
+# wf_g1 to wf_g5 hold one statement, so they share a query hash.
+WF_PROC_SQL = ["""
+CREATE TABLE dbo.wf_t (id integer NOT NULL PRIMARY KEY, v integer NOT NULL);
+INSERT dbo.wf_t (id, v) VALUES (1, 1);
+CREATE TABLE dbo.wf_big (id integer NOT NULL, a integer NOT NULL, b integer NOT NULL, filler char(200) NOT NULL);
+INSERT dbo.wf_big WITH (TABLOCK) (id, a, b, filler)
+SELECT TOP (300000)
+    ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), ac.object_id % 1000, ac.column_id % 777, 'x'
+FROM sys.all_columns AS ac
+CROSS JOIN sys.all_columns AS ac2;
+""",
+    "CREATE PROCEDURE dbo.wf_lock AS SELECT /* wf_marker_lock */ v = SUM(t.v) FROM dbo.wf_t AS t WITH (READCOMMITTEDLOCK) WHERE t.id = 1;",
+    "CREATE PROCEDURE dbo.wf_new AS SELECT /* wf_marker_new */ c = COUNT_BIG(*) FROM dbo.wf_t AS t WITH (READCOMMITTEDLOCK) WHERE t.id = 1;",
+    "CREATE PROCEDURE dbo.wf_never AS SELECT /* wf_marker_never */ v = MIN(t.v) FROM dbo.wf_t AS t WITH (READCOMMITTEDLOCK) WHERE t.id = 2;",
+] + [
+    "CREATE PROCEDURE dbo.wf_g%d AS SELECT /* wf_marker_grow */ v = MAX(t.v) FROM dbo.wf_t AS t WITH (READCOMMITTEDLOCK) WHERE t.id = 1;" % i
+    for i in range(1, 6)
+]
+
+# The holder keeps the row locked until every waiter is blocked, then a while longer.
+WF_HOLD_SQL = """
+SET NOCOUNT ON;
+BEGIN TRANSACTION;
+UPDATE dbo.wf_t SET v = v + 1 WHERE id = 1;
+DECLARE @i integer = 0;
+WHILE @i < 600 AND (SELECT COUNT_BIG(*) FROM sys.dm_exec_requests AS r WHERE r.blocking_session_id = @@SPID) < {waiters}
+BEGIN
+    WAITFOR DELAY '00:00:00.050';
+    SET @i += 1;
+END;
+WAITFOR DELAY '{delay}';
+ROLLBACK TRANSACTION;
+"""
+
+WF_WAIT_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 0;
+WHILE @i < 600 AND NOT EXISTS
+(
+    SELECT 1/0 FROM sys.dm_tran_locks AS l
+    JOIN sys.partitions AS p ON p.hobt_id = l.resource_associated_entity_id
+    WHERE l.resource_database_id = DB_ID() AND l.resource_type = N'KEY' AND l.request_mode = N'X'
+    AND   p.object_id = OBJECT_ID(N'dbo.wf_t')
+)
+BEGIN
+    WAITFOR DELAY '00:00:00.050';
+    SET @i += 1;
+END;
+EXECUTE dbo.{proc};
+"""
+
+WF_NEXT_MINUTE_SQL = """
+SET NOCOUNT ON;
+DECLARE @start datetime2(7) = SYSUTCDATETIME();
+WHILE DATEDIFF(MINUTE, @start, SYSUTCDATETIME()) = 0
+BEGIN
+    WAITFOR DELAY '00:00:00.500';
+END;
+"""
+
+
+def wf_sql(server, password, sql, timeout=300):
+    out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql,
+                       database=WF_DB, timeout=timeout)
+    # A syntax or name error is below level 16, and the batch still never ran
+    return out, re.findall(r"Msg \d+, Level 1[1-9][^\n]*", out + "\n" + err)
+
+
+def wf_value(server, password, sql):
+    """The text after 'WF|' in a one value query, or None."""
+    out, _ = wf_sql(server, password, sql)
+    m = re.search(r"WF\|([^\r\n]*)", out)
+    return m.group(1).strip() if m else None
+
+
+def wf_blocked(server, password, procs, delay):
+    """Run procs side by side, all of them waiting on one locked row."""
+    args = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password,
+                               "-d", WF_DB, "-b", "-Q"]
+    started = []
+    errs = []
+    try:
+        started.append(subprocess.Popen(
+            args + [WF_HOLD_SQL.format(waiters=len(procs), delay=delay)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+        for proc in procs:
+            started.append(subprocess.Popen(
+                args + [WF_WAIT_SQL.format(proc=proc)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+        for process in started:
+            out, err = process.communicate(timeout=120)
+            if process.returncode:
+                errs.append((out + err).decode("utf-8", errors="replace")[-200:])
+    finally:
+        for process in started:
+            if process.poll() is None:
+                process.kill()
+    return errs
+
+
+def wf_qs(server, password, extra):
+    out, combined = run_qs(server, password, ", @format_output = 0" + extra,
+                           database_name=WF_DB)
+    errs = find_sql_errors(combined)
+    if not completed(out):
+        errs.append("no footer")
+    return out, errs, source_rows(out, "runtime_stats")
+
+
+def wf_marked(rows, marker):
+    return [r for r in rows if marker in r.get("query_sql_text", "")]
+
+
+def wf_wait_truth(server, password, category):
+    """The wait total of wf_lock's plan, from the view."""
+    return number(wf_value(server, password, """
+        SELECT 'WF|' + CONVERT(varchar(20), SUM(qsws.total_query_wait_time_ms))
+        FROM sys.query_store_wait_stats AS qsws
+        JOIN sys.query_store_plan AS qsp ON qsp.plan_id = qsws.plan_id
+        JOIN sys.query_store_query AS qsq ON qsq.query_id = qsp.query_id
+        WHERE qsq.object_id = OBJECT_ID(N'dbo.wf_lock') %s;""" % category))
+
+
+def wf_double_count_and_force(server, password, R, G):
+    # One plan and interval with a row on disk and a row in memory
+    two_rows = None
+    errs = []
+    for _ in range(3):
+        wf_sql(server, password, WF_NEXT_MINUTE_SQL)
+        errs += wf_blocked(server, password, ["wf_lock"], "00:00:01")
+        wf_sql(server, password, "EXECUTE sys.sp_query_store_flush_db;")
+        errs += wf_blocked(server, password, ["wf_lock"], "00:00:01")
+        two_rows = wf_value(server, password, """
+            SELECT TOP (1) 'WF|' + CONVERT(varchar(20), COUNT_BIG(*))
+            FROM sys.query_store_runtime_stats AS qsrs
+            JOIN sys.query_store_plan AS qsp ON qsp.plan_id = qsrs.plan_id
+            JOIN sys.query_store_query AS qsq ON qsq.query_id = qsp.query_id
+            WHERE qsq.object_id = OBJECT_ID(N'dbo.wf_lock')
+            GROUP BY qsrs.runtime_stats_interval_id, qsrs.execution_type
+            HAVING COUNT_BIG(*) > 1;""")
+        if two_rows:
+            break
+    R.check(G, "fixture: two runtime stats rows for one plan and interval",
+            bool(two_rows) and not errs, str(errs[:2]))
+
+    for sort_order, category in (("lock waits", "AND qsws.wait_category = 3"),
+                                 ("total waits", "")):
+        truth = wf_wait_truth(server, password, category)
+        out, errs, rows = wf_qs(server, password,
+                                ", @sort_order = '%s', @procedure_name = 'wf_lock'" % sort_order)
+        shown = [number(r.get("total_wait_time_from_sort_order_ms")) for r in rows]
+        R.check(G, "%s: the total matches the wait stats view" % sort_order,
+                not errs and truth is not None and truth > 0 and shown == [truth],
+                "truth=%s shown=%s %s" % (truth, shown, errs[:2]))
+
+    out, combined = run_qs(server, password, ", @expert_mode = 1, @procedure_name = 'wf_lock'",
+                           database_name=WF_DB, width=8000)
+    script = re.search(r"EXECUTE [^\t\r\n]*?sp_query_store_force_plan [^\t\r\n]*?;", out)
+    errs = ["no script"]
+    if script:
+        out, errs = wf_sql(server, password, script.group(0))
+    R.check(G, "toggle_forcing script runs", not errs,
+            "%s %s" % (script.group(0) if script else "", errs[:2]))
+    forced = wf_value(server, password, """
+        SELECT 'WF|' + CONVERT(varchar(20), COUNT_BIG(*))
+        FROM sys.query_store_plan AS qsp
+        WHERE qsp.is_forced_plan = 1;""")
+    R.check(G, "toggle_forcing script forces the plan", forced == "1", "forced=%s" % forced)
+
+
+def wf_regression(server, password, R, G):
+    now = "SELECT 'WF|' + CONVERT(varchar(40), SYSDATETIMEOFFSET(), 121);"
+    wf_sql(server, password, WF_NEXT_MINUTE_SQL)
+    begin = wf_value(server, password, now)
+    errs = wf_blocked(server, password, ["wf_g1"], "00:00:02")
+    _, more = wf_sql(server, password, "EXECUTE dbo.wf_new; EXECUTE dbo.wf_never;")
+    errs += more
+    wf_sql(server, password, WF_NEXT_MINUTE_SQL)
+    split = wf_value(server, password, now)
+    errs += wf_blocked(server, password, ["wf_g%d" % i for i in range(1, 6)], "00:00:00.500")
+    errs += wf_blocked(server, password, ["wf_new"], "00:00:10")
+    _, more = wf_sql(server, password,
+                     "EXECUTE dbo.wf_never; EXECUTE sys.sp_query_store_flush_db;")
+    errs += more
+    end = wf_value(server, password,
+                   "SELECT 'WF|' + CONVERT(varchar(40), DATEADD(MINUTE, 1, SYSDATETIMEOFFSET()), 121);")
+    R.check(G, "regression fixture ran", not errs and bool(begin and split and end), str(errs[:2]))
+
+    window = (", @regression_baseline_start_date = '%s', @regression_baseline_end_date = '%s'"
+              ", @start_date = '%s', @end_date = '%s', @sort_order = 'lock waits'"
+              ", @query_text_search = 'wf_marker_'" % (begin, split, split, end))
+    change = "change_in_average_for_query_hash_since_regression_time_period"
+    period = "from_regression_baseline_time_period"
+    wait = "total_wait_time_from_sort_order_ms"
+
+    out, errs, rows = wf_qs(server, password, window + ", @top = 10")
+    new = {r.get(period): r for r in wf_marked(rows, "wf_marker_new")}
+    R.check(G, "a period without the wait shows as 0",
+            not errs and sorted(new) == ["No", "Yes"] and number(new["Yes"].get(wait)) == 0
+            and (number(new["No"].get(wait)) or 0) > 0
+            and (number(new["No"].get(change)) or 0) > 0,
+            "%s %s" % ([(k, v.get(wait), v.get(change)) for k, v in new.items()], errs[:2]))
+    grow = [number(r.get(change)) for r in wf_marked(rows, "wf_marker_grow")]
+    R.check(G, "more plans with a growing wait total count as a regression",
+            bool(grow) and all(c is not None and c > 0 for c in grow), str(grow))
+    R.check(G, "a query with the wait in neither period is not picked",
+            not wf_marked(rows, "wf_marker_never"), "")
+
+    out, errs, rows = wf_qs(server, password, window + ", @top = 1")
+    picked = sorted(set(r.get(period) for r in wf_marked(rows, "wf_marker_new")))
+    R.check(G, "a wait that is new in the current period is picked first",
+            not errs and picked == ["No", "Yes"],
+            "%s %s" % ([r.get("query_sql_text", "")[:60] for r in rows], errs[:2]))
+
+    out, errs, rows = wf_qs(server, password,
+                            window + ", @top = 10, @regression_comparator = 'relative'")
+    new = [r.get(change) for r in wf_marked(rows, "wf_marker_new")]
+    R.check(G, "relative change from no wait runs and is NULL",
+            not errs and new == ["NULL", "NULL"], "%s %s" % (new, errs[:2]))
+
+
+def wf_variant_hints(server, password, R, G):
+    wf_sql(server, password, """
+        CREATE TABLE dbo.wf_skew (k integer NOT NULL, filler char(50) NOT NULL);
+        INSERT dbo.wf_skew WITH (TABLOCK) (k, filler)
+        SELECT TOP (300000) 1, 'x' FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+        INSERT dbo.wf_skew (k, filler)
+        SELECT TOP (99) 1 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 'x' FROM sys.all_columns;
+        CREATE INDEX k ON dbo.wf_skew (k);
+        UPDATE STATISTICS dbo.wf_skew WITH FULLSCAN;""")
+    wf_sql(server, password, "EXECUTE(N'CREATE PROCEDURE dbo.wf_psp @k integer AS "
+           "SELECT /* wf_psp_marker */ m = MAX(s.filler) FROM dbo.wf_skew AS s WHERE s.k = @k;');")
+    runs = "EXECUTE dbo.wf_psp @k = 1; EXECUTE dbo.wf_psp @k = 5; "
+    _, errs = wf_sql(server, password, runs + "EXECUTE sys.sp_query_store_flush_db;")
+    parent = wf_value(server, password, """
+        SELECT TOP (1) 'WF|' + CONVERT(varchar(20), qsqv.parent_query_id)
+        FROM sys.query_store_query_variant AS qsqv;""")
+    R.check(G, "fixture: the query has plan variants", bool(parent) and not errs, str(errs[:2]))
+    if not parent:
+        return
+    _, errs = wf_sql(server, password,
+                     "EXECUTE sys.sp_query_store_set_hints @query_id = %s, "
+                     "@query_hints = N'OPTION(MAXDOP 1)'; " % parent + runs +
+                     "EXECUTE sys.sp_query_store_flush_db;")
+    out, more, rows = wf_qs(server, password,
+                            ", @only_queries_with_hints = 1, @procedure_name = 'wf_psp'")
+    R.check(G, "@only_queries_with_hints includes the variants of a hinted query",
+            bool(rows) and not errs and not more, "rows=%d %s" % (len(rows), (errs + more)[:2]))
+    R.check(G, "has_query_store_hints says Yes for a variant",
+            bool(rows) and all(r.get("has_query_store_hints") == "Yes" for r in rows),
+            str([r.get("has_query_store_hints") for r in rows]))
+    R.check(G, "the parent's hint is listed", "OPTION(MAXDOP 1)" in out, "")
+
+
+def wf_online_index(server, password, R, G):
+    errs = []
+    for sql in (
+        "CREATE CLUSTERED INDEX wf_ix_c ON dbo.wf_big (a);",
+        "DROP INDEX wf_ix_c ON dbo.wf_big WITH (ONLINE = ON);",
+        "CREATE INDEX wf_ix_on ON dbo.wf_big (b) INCLUDE (filler) WITH (ONLINE = ON);",
+        "SELECT /* wf_ix q1 */ c = COUNT_BIG(*) FROM dbo.wf_t AS t;",
+        "SELECT /* wf_ix q2 */ v = MAX(t.v) FROM dbo.wf_t AS t;",
+        "SELECT /* wf_ix q3 */ v = MIN(t.v) FROM dbo.wf_t AS t;",
+        "EXECUTE sys.sp_query_store_flush_db;",
+    ):
+        _, more = wf_sql(server, password, sql)
+        errs += more
+    captured = wf_value(server, password, """
+        SELECT 'WF|' + CONVERT(varchar(20), COUNT_BIG(*))
+        FROM sys.query_store_plan AS qsp
+        WHERE qsp.is_online_index_plan = 1;""")
+    R.check(G, "fixture: online index plans captured",
+            not errs and (number(captured) or 0) >= 2, "%s %s" % (captured, errs[:2]))
+
+    search = ", @query_text_search = 'wf_ix', @sort_order = 'cpu'"
+    out, errs, rows = wf_qs(server, password, search + ", @top = 3")
+    texts = [r.get("query_sql_text", "") for r in rows]
+    R.check(G, "online index plans use no places in @top",
+            not errs and len(rows) == 3, "rows=%d %s" % (len(rows), errs[:2]))
+    R.check(G, "no index builds or their statistics by default",
+            not [t for t in texts if "DROP INDEX" in t or "CREATE INDEX" in t], str(texts)[:200])
+
+    out, errs, rows = wf_qs(server, password, search + ", @top = 20, @include_maintenance = 1")
+    texts = [r.get("query_sql_text", "") for r in rows]
+    R.check(G, "@include_maintenance = 1 shows online index plans",
+            not errs and any("DROP INDEX wf_ix_c" in t for t in texts)
+            and any("CREATE INDEX wf_ix_on" in t for t in texts),
+            "%s %s" % (str(texts)[:300], errs[:2]))
+
+
+def waits_forcing_tests(server, password, R):
+    G = "WaitsForcing"
+    major = 0
+    out, _ = _sqlcmd(server, password, "SET NOCOUNT ON; SELECT 'WF|' + "
+                     "CONVERT(varchar(20), SERVERPROPERTY('ProductMajorVersion'));")
+    m = re.search(r"WF\|(\d+)", out)
+    if m:
+        major = int(m.group(1))
+    try:
+        out, err = _sqlcmd(server, password, WF_CREATE_SQL)
+        errs = find_sql_errors(out + "\n" + err)
+        for sql in WF_PROC_SQL:
+            if not errs:
+                # CREATE PROCEDURE has to start its batch
+                out, err = _sqlcmd(server, password, sql, database=WF_DB)
+                errs = re.findall(r"Msg \d+, Level 1[1-9][^\n]*", out + "\n" + err)
+        R.check(G, "fixture built", not errs, str(errs[:2]))
+        if errs:
+            return
+        # Query Store has wait stats from SQL Server 2017 on
+        if major >= 14:
+            wf_double_count_and_force(server, password, R, G)
+            wf_regression(server, password, R, G)
+        if major >= 16:
+            wf_variant_hints(server, password, R, G)
+        wf_online_index(server, password, R, G)
+    finally:
+        out, err = _sqlcmd(server, password, WF_CLEANUP_SQL)
+        R.check(G, "scratch database dropped", not find_sql_errors(out + "\n" + err), "cleanup failed")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
     ap.add_argument("--password", default="L!nt0044")
     ap.add_argument("--only", choices=["multidb", "plan_parsing", "setup",
-                                      "special_modes"],
+                                      "special_modes",
+                                      "waits_forcing"],
                     help="run one group by itself (multidb: the MultiDb group, "
                          "plan_parsing: the PlanParsing group, setup: the Setup group, "
-                         "special_modes: the SpecialModes group)")
+                         "special_modes: the SpecialModes group, "
+                         "waits_forcing: the WaitsForcing group)")
     args = ap.parse_args()
 
     print("Running sp_QuickieStore assertion tests against %s..." % args.server)
@@ -4664,6 +5007,13 @@ def main():
             special_modes_tests(args.server, args.password, R)
         finally:
             sm_cleanup(args.server, args.password)
+        for item in R.items:
+            print("  [%s] %s: %s  (%s)" % ("PASS" if item["passed"] else "FAIL",
+                                           item["group"], item["name"], item["detail"]))
+        print("Total: %d passed, %d failed" % (R.passed, R.failed))
+        sys.exit(1 if R.failed else 0)
+    if args.only == "waits_forcing":
+        waits_forcing_tests(args.server, args.password, R)
         for item in R.items:
             print("  [%s] %s: %s  (%s)" % ("PASS" if item["passed"] else "FAIL",
                                            item["group"], item["name"], item["detail"]))
@@ -4711,6 +5061,7 @@ def main():
         plan_rules_tests(args.server, args.password, R)
         setup_tests(args.server, args.password, R)
         special_modes_tests(args.server, args.password, R)
+        waits_forcing_tests(args.server, args.password, R)
     finally:
         setup_cleanup(args.server, args.password)
         sm_cleanup(args.server, args.password)
