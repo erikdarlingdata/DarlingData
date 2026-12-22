@@ -2272,7 +2272,9 @@ def run_lastvalue_cases(server, password, only=None, verbose=False):
 # ------------------------------------------------------------------ main
 
 # Index maintenance (issue 1048): online index plans, and the statistics part
-# of an index build, whose text starts with a parameter list.
+# of an index build, whose text starts with a parameter list. SQL Server only
+# issues that statement itself, so a query with the same start and a
+# ")CREATE INDEX" further on stands in for it.
 MX_DB = "qrb_mx_db"
 MX_SETUP = """\
 SET NOCOUNT ON;
@@ -2309,7 +2311,8 @@ BEGIN
     DROP INDEX IF EXISTS qrb_mx_online ON dbo.qrb_mx_t;
     DROP INDEX IF EXISTS qrb_mx_sample ON dbo.qrb_mx_t;
     CREATE INDEX qrb_mx_online ON dbo.qrb_mx_t (a) WITH (ONLINE = ON);
-    EXECUTE sys.sp_executesql N'CREATE INDEX qrb_mx_sample ON dbo.qrb_mx_t (b);', N'@samplePercent float', @samplePercent = 1;
+    EXECUTE sys.sp_executesql N'SELECT /* )CREATE INDEX qrb_mx_sample */ @n = COUNT_BIG(*) FROM dbo.qrb_mx_t AS t WHERE @samplePercent > 0;',
+        N'@samplePercent float, @n bigint OUTPUT', 1, @c OUTPUT;
     SELECT /* qrb_mx_query */ @c = COUNT_BIG(*) FROM dbo.qrb_mx_t AS t WHERE t.b = 1;
     EXECUTE sys.sp_query_store_flush_db;
 
