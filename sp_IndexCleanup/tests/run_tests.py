@@ -821,7 +821,7 @@ SELECT TOP (2000) x.n, x.n %% 10, x.n %% 7, x.n %% 5, x.n
 FROM (SELECT n = ROW_NUMBER() OVER (ORDER BY 1/0) FROM sys.all_columns AS c1 CROSS JOIN sys.all_columns AS c2) AS x;
 CREATE INDEX ix_%(t)s_exact1 ON dbo.%(t)s (a, b);
 CREATE INDEX ix_%(t)s_exact2 ON dbo.%(t)s (a, b);
-CREATE INDEX ix_%(t)s_sub ON dbo.%(t)s (c);
+CREATE INDEX ix_%(t)s_sub ON dbo.%(t)s (c) INCLUDE (b);
 CREATE INDEX ix_%(t)s_super ON dbo.%(t)s (c, a);
 CREATE INDEX ix_%(t)s_d ON dbo.%(t)s (d);
 CREATE INDEX ix_%(t)s_lonely ON dbo.%(t)s (b);
@@ -900,7 +900,7 @@ BEGIN
     SET @i += 1;
 END;
 /* ic_cold is written and never read */
-UPDATE dbo.ic_cold SET a = a, b = b, c = c, d = d WHERE id < 100;
+INSERT INTO dbo.ic_cold (id, a, b, c, d) VALUES (100001, 1, 1, 1, 100001);
 """, G25_DB)
         setup += sql("CREATE TABLE dbo.ic_only (id integer NOT NULL PRIMARY KEY, a integer NOT NULL);"
                      " CREATE INDEX ix_only_1 ON dbo.ic_only (a); CREATE INDEX ix_only_2 ON dbo.ic_only (a);",
@@ -937,8 +937,10 @@ UPDATE dbo.ic_cold SET a = a, b = b, c = c, d = d WHERE id < 100;
         dedupe = lambda rows: [r for r in rows if "COMPRESS" not in r[0]]
         check("25d: @min_reads dedupes the indexes that meet it and no others",
               dedupe(floor) == [r for r in dedupe(full) if r[1] == "ic_hot"]
-              and len(dedupe(floor)) > 0,
-              "%d of %d dedupe rows" % (len(dedupe(floor)), len(dedupe(full))))
+              and {"MERGE SCRIPT", "DISABLE SCRIPT", "DISABLE CONSTRAINT SCRIPT"}
+              <= {r[0] for r in dedupe(floor)},
+              "%d of %d dedupe rows: %s" % (len(dedupe(floor)), len(dedupe(full)),
+                                          sorted({r[0] for r in dedupe(floor)})))
         check("25e: @min_reads keeps compression on a table that is never read",
               any(r[1] == "ic_cold" and "COMPRESS" in r[0] for r in floor))
 
