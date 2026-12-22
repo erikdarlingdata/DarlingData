@@ -229,3 +229,7 @@ instance that you own.
 ## SamplesAndLogging group
 
 Cases for issue #1039: one-shot samples (event limit, lost-event warning, event_file flush, plan handles) and logging to tables (compiles tables, decimal compile times, a session added to a running collector, waits view rates, the keeper lost-event message). It runs collectors in the background, waits for a state with a limit, and ends them with KILL. It takes a few minutes.
+
+## LoggingViews group
+
+Cases for issue #1047: which table each logging view reads when an event type has more than one keeper session (a session added while the collector runs or there at the start, a restart, a dropped table, an older view, sessions with and without plans). It needs a server with no other `keeper_HumanEvents` session, and takes a few minutes.

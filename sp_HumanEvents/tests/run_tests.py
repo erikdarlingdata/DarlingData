@@ -2609,6 +2609,230 @@ def group_samples_and_logging(server, password, R, caps):
         _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
 
 
+def group_logging_views(server, password, R, caps):
+    """Cases for issue #1047: which table each logging view reads when there is
+    more than one keeper session of an event type.
+
+    A view keeps the table it reads while that table exists. Otherwise it reads
+    the session without a @custom_name, else the first by name.
+    HumanEvents_Queries takes sessions that collect plans and
+    HumanEvents_Queries_np ones that do not."""
+    G = "LoggingViews"
+    db = "fix_dd_1047_views"
+    name = "fixdd1047"
+    host = "he_views_test"
+    w = "keeper_HumanEvents_waits"
+    w_a = w + "_" + name + "a"
+    w_b = w + "_" + name + "b"
+    q = "keeper_HumanEvents_query"
+    q_p = q + "_" + name + "p"
+    q_n = q + "_" + name + "n"
+    sessions = (w, w_a, w_b, q, q_p, q_n)
+    waits = ("HumanEvents_WaitsByDatabase", "HumanEvents_WaitsByQueryAndDatabase",
+             "HumanEvents_WaitsTotal")
+    plans, no_plans = "HumanEvents_Queries", "HumanEvents_Queries_np"
+    views = waits + (plans, no_plans)
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END;")
+
+    def run(sql, database="master"):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        return out + "\n" + err
+
+    def value(sql):
+        return _f1039_objects(server, password, db, sql)
+
+    def reads(view):
+        return value(
+            "SELECT 'RESULT|v|' + CASE COUNT(DISTINCT d.referenced_entity_name) "
+            "WHEN 0 THEN 'none' WHEN 1 THEN MIN(d.referenced_entity_name) ELSE 'several' END "
+            "FROM sys.sql_expression_dependencies AS d "
+            "WHERE d.referencing_id = OBJECT_ID(N'dbo." + view + "') "
+            "AND d.referenced_entity_name LIKE N'keeper%';")
+
+    def stamp(view):
+        return value("SELECT 'RESULT|v|' + ISNULL((SELECT CONVERT(varchar(30), v.modify_date, 121) "
+                     "FROM sys.views AS v WHERE v.object_id = OBJECT_ID(N'dbo." + view + "')), 'none');")
+
+    def stamps(names):
+        return dict((v, stamp(v)) for v in names)
+
+    def remade(before):
+        return lambda: all(stamp(v) not in ("none", before[v]) for v in before)
+
+    def reading(names, table):
+        return lambda: all(reads(v) == table for v in names)
+
+    def session(sname):
+        parts = sname.split("_")
+        custom = parts[3] if len(parts) > 3 else ""
+        if parts[2] == "waits":
+            extra = "@wait_duration_ms = 60000"
+        else:
+            extra = "@query_duration_ms = 60000, @skip_plans = " + ("1" if sname in no_plan_names else "0")
+        out = run("EXECUTE dbo.sp_HumanEvents @event_type = N'" + parts[2] + "', "
+                  "@keep_alive = 1, @database_name = N'" + db + "', "
+                  "@custom_name = N'" + custom + "', " + extra + ";")
+        R.check(G, "setup: session " + sname, not find_sql_errors(out), out[-400:])
+
+    def drop(*names):
+        run(" ".join(
+            "IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'" + n + "') "
+            "DROP EVENT SESSION " + n + " ON SERVER;" for n in names))
+
+    def drop_views():
+        run(" ".join("DROP VIEW IF EXISTS dbo." + v + ";" for v in views), database=db)
+
+    def reset():
+        drop(*sessions)
+        drop_views()
+        run(" ".join("DROP TABLE IF EXISTS dbo." + t + ";" for t in sessions), database=db)
+        del no_plan_names[:]
+
+    def start():
+        return _f1039_start(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'waits', "
+            "@output_database_name = N'" + db + "', @output_schema_name = N'dbo';",
+            host)
+
+    def stop(proc):
+        return _f1039_stop(server, password, proc, host)
+
+    def one_pass(ready):
+        proc = start()
+        ok = _f1039_wait(ready, 60, proc)
+        return ok, stop(proc)
+
+    def check_reads(label, names, table, ok=True, out=""):
+        got = [reads(v) for v in names]
+        R.check(G, label, ok and all(g == table for g in got),
+                "ready=%s want %s got %s %s" % (ok, table, got, out[-600:]))
+
+    def check_message(label, out, event, text):
+        n = out.count("There is more than one " + event + " session")
+        R.check(G, label, n == 1 and text in out, "messages=%d %s" % (n, out[-600:]))
+
+    others = _f1039_objects(
+        server, password, "master",
+        "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.server_event_sessions AS s "
+        "WHERE s.name LIKE N'keeper[_]HumanEvents[_]%';")
+    R.check(G, "setup: no other keeper session on the server", others == "0", "found %s" % others)
+    if others != "0":
+        return
+
+    no_plan_names = []
+    setup = run(drop_db + " CREATE DATABASE [" + db + "];")
+    R.check(G, "setup: scratch database created", not find_sql_errors(setup),
+            str(find_sql_errors(setup)))
+    if find_sql_errors(setup):
+        return
+
+    try:
+        # ----- one table per view: second session added while running -----
+        for first, second, label in ((w, w_a, "plain first"), (w_a, w, "custom first")):
+            reset()
+            session(first)
+            proc = start()
+            ok = _f1039_wait(reading(waits, first), 60, proc)
+            before = stamps(waits)
+            session(second)
+            ok = ok and _f1039_wait(remade(before), 60, proc)
+            # several more passes, to see that the message is not repeated
+            time.sleep(12)
+            out = stop(proc)
+            check_reads("%s, second added while running: views stay" % label, waits, first, ok, out)
+            check_message("%s, second added while running: one message names the table" % label,
+                          out, "waits", "The views read [dbo].[" + first + "].")
+            ok, out = one_pass(remade(stamps(waits)))
+            check_reads("%s: views stay after a restart" % label, waits, first, ok, out)
+            check_message("%s: restart says which table" % label,
+                          out, "waits", "The views read [dbo].[" + first + "].")
+
+        # ----- both sessions there when the views are first made ----------
+        drop_views()
+        ok, out = one_pass(reading(waits, w))
+        check_reads("both at start: views read the plain name", waits, w, ok, out)
+
+        reset()
+        session(w_b)
+        session(w_a)
+        ok, out = one_pass(reading(waits, w_a))
+        check_reads("no plain name: views read the first by name", waits, w_a, ok, out)
+
+        # ----- the table a view reads is gone -----------------------------
+        drop(w_a)
+        run("DROP TABLE dbo." + w_a + ";", database=db)
+        ok, out = one_pass(reading(waits, w_b))
+        check_reads("table gone: views choose again", waits, w_b, ok, out)
+
+        # ----- upgrade: old text, table name without brackets -------------
+        session(w)
+        one_pass(reading(waits, w_b))
+        for v in waits:
+            run("EXECUTE (N'ALTER VIEW dbo." + v + " AS SELECT old_view = 1 FROM dbo." + w_b + ";');",
+                database=db)
+        ok, out = one_pass(lambda: all(value(
+            "SELECT 'RESULT|v|' + CASE WHEN OBJECT_DEFINITION(OBJECT_ID(N'dbo." + v + "')) "
+            "LIKE N'%old[_]view%' THEN '0' ELSE '1' END;") == "1" for v in waits))
+        check_reads("old view: new text, same table", waits, w_b, ok, out)
+
+        # ----- Queries views: plans and no plans --------------------------
+        for first, second, label in ((q_n, q_p, "no plans first"), (q_p, q_n, "plans first")):
+            reset()
+            no_plan_names.append(q_n)
+            first_view, second_view = (no_plans, plans) if first == q_n else (plans, no_plans)
+            session(first)
+            proc = start()
+            ok = _f1039_wait(reading((first_view,), first), 60, proc)
+            none_yet = stamp(second_view) == "none"
+            session(second)
+            ok = ok and _f1039_wait(reading((second_view,), second), 60, proc)
+            out = stop(proc)
+            check_reads("%s: HumanEvents_Queries reads the plans session" % label,
+                        (plans,), q_p, ok and none_yet, out)
+            check_reads("%s: HumanEvents_Queries_np reads the other one" % label,
+                        (no_plans,), q_n, ok, out)
+            check_message("%s: one message names both tables" % label, out, "queries",
+                          "HumanEvents_Queries reads [dbo].[" + q_p + "].")
+            ok, out = one_pass(remade(stamps((plans, no_plans))))
+            check_reads("%s: restart keeps the plans view" % label, (plans,), q_p, ok, out)
+            check_reads("%s: restart keeps the other view" % label, (no_plans,), q_n, ok, out)
+
+        drop_views()
+        ok, out = one_pass(lambda: reads(plans) == q_p and reads(no_plans) == q_n)
+        check_reads("both query sessions at start: plans", (plans,), q_p, ok, out)
+        check_reads("both query sessions at start: no plans", (no_plans,), q_n, ok, out)
+
+        for plain_has_plans in (True, False):
+            reset()
+            if plain_has_plans:
+                no_plan_names.append(q_n)
+                other, want_plans, want_np = (q_p, q_n), q, q_n
+            else:
+                no_plan_names.extend((q, q_n))
+                other, want_plans, want_np = (q_n, q_p), q_p, q
+            for sname in other + (q,):
+                session(sname)
+            ok, out = one_pass(lambda: reads(plans) == want_plans and reads(no_plans) == want_np)
+            label = "plain name %s plans" % ("with" if plain_has_plans else "without")
+            check_reads(label + ": HumanEvents_Queries", (plans,), want_plans, ok, out)
+            check_reads(label + ": HumanEvents_Queries_np", (no_plans,), want_np, ok, out)
+
+        # ----- views an older version left on the other kind of session ---
+        run("EXECUTE (N'ALTER VIEW dbo." + plans + " AS SELECT old_view = 1 FROM dbo." + q + ";'); "
+            "EXECUTE (N'ALTER VIEW dbo." + no_plans + " AS SELECT old_view = 1 FROM dbo." + q_p + ";');",
+            database=db)
+        ok, out = one_pass(lambda: reads(plans) == q_p and reads(no_plans) == q)
+        check_reads("wrong kind: HumanEvents_Queries moves to plans", (plans,), q_p, ok, out)
+        check_reads("wrong kind: HumanEvents_Queries_np moves off them", (no_plans,), q, ok, out)
+    finally:
+        drop(*sessions)
+        run(drop_db)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -2672,6 +2896,7 @@ def main():
         group_review_misc(args.server, args.password, R, caps)
         group_collector_restart_targets(args.server, args.password, R, caps)
         group_samples_and_logging(args.server, args.password, R, caps)
+        group_logging_views(args.server, args.password, R, caps)
         group_blockviewer_analysis(args.server, args.password, R, caps)
         group_blockviewer_logging(args.server, args.password, R, caps)
         group_blockviewer_results(args.server, args.password, R, caps)
