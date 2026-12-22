@@ -293,6 +293,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         /*general script variables*/
         @sql nvarchar(max) = N'',
         @object_id integer = NULL,
+        @memory_optimized_table bit = 0,
         @full_object_name nvarchar(768) = NULL,
         @uptime_warning bit = 0, /* Will set after @uptime_days is calculated */
         /*print variables*/
@@ -731,6 +732,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         is_padded bit NULL,
         /* The WITH (...) options of the index as it was, built once per index and repeated on each partition row */
         index_options nvarchar(max) NULL,
+        on_read_only_filegroup bit NOT NULL DEFAULT 0,
         /* Hash column for optimized matching */
         index_hash AS
             CONVERT
@@ -761,6 +763,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_hash varbinary(32) NOT NULL,
         total_rows bigint NULL,
         total_space_gb decimal(38, 4) NULL, /* Using 4 decimal places for GB to maintain precision */
+        compressible_space_gb decimal(38, 4) NULL, /* In-row pages of uncompressed partitions */
         PRIMARY KEY CLUSTERED
             (database_id, object_id, index_id)
     );
@@ -778,6 +781,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_name sysname NULL,
         column_name sysname NOT NULL,
         column_id integer NOT NULL,
+        column_bytes integer NOT NULL, /* Fixed-length bytes, 0 for a variable-length column */
         is_primary_key bit NULL,
         is_unique bit NULL,
         is_unique_constraint bit NULL,
@@ -885,6 +889,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         key_columns nvarchar(max) NULL,
         included_columns nvarchar(max) NULL,
         filter_definition nvarchar(max) NULL,
+        filter_search_text nvarchar(max) NULL, /* filter_definition without its string literals */
         /* Query plan for original CREATE INDEX statement */
         original_index_definition nvarchar(max) NULL,
         /*
@@ -1009,6 +1014,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     ON #index_details
         (scope_hash);
 
+    /* Merged indexes whose row would be too wide */
+    CREATE TABLE
+        #wide_merges
+    (
+        scope_hash varbinary(32) NOT NULL,
+        index_name sysname NOT NULL,
+        row_too_wide bit NOT NULL /* 0 = too wide for page compression only */
+    );
+
     CREATE TABLE
         #compression_eligibility
     (
@@ -1022,6 +1036,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_name sysname NOT NULL,
         can_compress bit NOT NULL,
         reason nvarchar(200) NULL,
+        read_only_filegroup bit NOT NULL DEFAULT 0, /* Only its writable partitions get compression scripts */
         /* Hash column for optimized matching */
         index_hash AS
             CONVERT
@@ -1288,7 +1303,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         usage_since_reason nvarchar(500) NULL,
         usage_window_days integer NULL, /* Whole days, for the 7 and 14 day limits */
         usage_rate_days decimal(38, 2) NULL, /* Divisor for the per-day columns, never less than 1 */
-        skip_unused_rule bit NULL
+        skip_unused_rule bit NULL,
+        memory_optimized_object bit NULL /* @table_name is a memory-optimized table here */
     );
 
     /*
@@ -2504,6 +2520,36 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                      @current_database_id;
                  CONTINUE;
              END;
+
+             SELECT
+                 @memory_optimized_table = 0,
+                 @sql = N'
+        SELECT
+            @memory_optimized_table = t.is_memory_optimized
+        FROM ' + QUOTENAME(@current_database_name) + N'.sys.tables AS t
+        WHERE t.object_id = @object_id
+        OPTION(RECOMPILE);
+        ';
+
+             EXECUTE sys.sp_executesql
+                 @sql,
+               N'@object_id integer,
+                 @memory_optimized_table bit OUTPUT',
+                 @object_id,
+                 @memory_optimized_table OUTPUT;
+
+             IF @memory_optimized_table = 1
+             BEGIN
+                 RAISERROR('%s is a memory-optimized table. Memory-optimized tables are not analyzed.', 10, 1, @full_object_name) WITH NOWAIT;
+
+                 UPDATE
+                     d
+                 SET
+                     d.memory_optimized_object = 1
+                 FROM #databases AS d
+                 WHERE d.database_name = @current_database_name
+                 OPTION(RECOMPILE);
+             END;
          END;
 
         /* Process current database */
@@ -2549,7 +2595,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WHERE o.is_ms_shipped = 0
         AND   o.type IN (N''U'', N''V'')
         AND   i.is_disabled = 0
-        AND   i.is_hypothetical = 0';
+        AND   i.is_hypothetical = 0
+        /* Memory-optimized tables are never analyzed: their indexes take none of the scripts */
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@current_database_name) + N'.sys.tables AS mt
+            WHERE mt.object_id = i.object_id
+            AND   mt.is_memory_optimized = 1
+        )';
 
     IF @supports_temporal_tables = 1
     BEGIN
@@ -3456,6 +3511,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_name = ISNULL(i.name, o.name + N''.Heap''),
         column_name = c.name,
         column_id = c.column_id,
+        column_bytes =
+            CASE
+                WHEN c.system_type_id IN (34, 35, 98, 99, 165, 167, 231, 240, 241)
+                THEN 0
+                ELSE c.max_length
+            END,
         i.is_primary_key,
         i.is_unique,
         i.is_unique_constraint,
@@ -3687,6 +3748,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_name,
         column_name,
         column_id,
+        column_bytes,
         is_primary_key,
         is_unique,
         is_unique_constraint,
@@ -3776,7 +3838,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 psfg.filegroup_name
             ),
         psfg.partition_function_name,
-        pc.partition_columns
+        pc.partition_columns,
+        x.on_read_only_filegroup
     FROM
     (
         SELECT DISTINCT
@@ -3796,7 +3859,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             p.data_compression_desc,
             fill_factor = CONVERT(integer, i.fill_factor),
             i.is_padded,
-            i.data_space_id
+            i.data_space_id,
+            on_read_only_filegroup =
+                MAX(CASE WHEN a.type = 1 AND afg.is_read_only = 1 THEN 1 ELSE 0 END)
         FROM ' + QUOTENAME(@current_database_name) + N'.sys.indexes AS i
         JOIN ' + QUOTENAME(@current_database_name) + N'.sys.objects AS o
           ON i.object_id = o.object_id
@@ -3807,6 +3872,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
           AND i.index_id = p.index_id
         JOIN ' + QUOTENAME(@current_database_name) + N'.sys.allocation_units AS a
           ON p.partition_id = a.container_id
+        LEFT JOIN ' + QUOTENAME(@current_database_name) + N'.sys.filegroups AS afg
+          ON afg.data_space_id = a.data_space_id
         LEFT HASH JOIN ' + QUOTENAME(@current_database_name) + N'.sys.dm_db_partition_stats AS ps
           ON p.partition_id = ps.partition_id
         WHERE o.type IN (N''U'', N''V'')
@@ -3925,7 +3992,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         is_padded,
         built_on,
         partition_function_name,
-        partition_columns
+        partition_columns,
+        on_read_only_filegroup
     )
     EXECUTE sys.sp_executesql
         @sql,
@@ -4098,7 +4166,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_id,
         index_hash,
         total_rows,
-        total_space_gb
+        total_space_gb,
+        compressible_space_gb
     )
     SELECT
         ps.database_id,
@@ -4106,7 +4175,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ps.index_id,
         ps.index_hash,
         total_rows = SUM(ps.total_rows),
-        total_space_gb = SUM(ps.total_space_gb)
+        total_space_gb = SUM(ps.total_space_gb),
+        /* Page compression leaves LOB and row-overflow pages as they are */
+        compressible_space_gb =
+            SUM
+            (
+                CASE
+                    WHEN ps.data_compression_desc = N'NONE'
+                    AND  ps.total_space_gb > ISNULL(ps.reserved_lob_gb, 0) + ISNULL(ps.reserved_row_overflow_gb, 0)
+                    THEN ps.total_space_gb - ISNULL(ps.reserved_lob_gb, 0) - ISNULL(ps.reserved_row_overflow_gb, 0)
+                    ELSE 0
+                END
+            )
     FROM #partition_stats AS ps
     GROUP BY
         ps.database_id,
@@ -4131,6 +4211,144 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         RAISERROR('Performing #index_analysis insert', 0, 0) WITH NOWAIT;
     END;
+
+    /*
+    A page compressed row holds less than 8060 bytes, about 4 bytes less for
+    each column. A clustered index carries every stored column of the table, a
+    nonclustered index its own columns and the clustering key.
+    */
+    SELECT
+        @sql = N'
+    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+    UPDATE
+        ce
+    SET
+        ce.can_compress = 0,
+        ce.reason = N''Index row is too wide for page compression''
+    FROM #compression_eligibility AS ce
+    CROSS APPLY
+    (
+        SELECT
+            row_bytes =
+                SUM
+                (
+                    CASE
+                        WHEN c.system_type_id IN (34, 35, 98, 99, 165, 167, 231, 240, 241)
+                        THEN 0
+                        ELSE CONVERT(integer, c.max_length)
+                    END
+                ),
+            column_count = COUNT_BIG(*)
+        FROM ' + QUOTENAME(@current_database_name) + N'.sys.columns AS c
+        WHERE c.object_id = ce.object_id
+        AND
+        (
+            EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@current_database_name) + N'.sys.index_columns AS ic
+                WHERE ic.object_id = c.object_id
+                AND   ic.column_id = c.column_id
+                AND
+                (
+                     ic.index_id = ce.index_id
+                  OR
+                     (
+                         ic.index_id = 1
+                     AND (ic.key_ordinal > 0 OR ic.partition_ordinal > 0)
+                     )
+                )
+            )
+            OR
+            (
+                ce.index_id = 1
+            AND NOT EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM ' + QUOTENAME(@current_database_name) + N'.sys.computed_columns AS cc
+                    WHERE cc.object_id = c.object_id
+                    AND   cc.column_id = c.column_id
+                    AND   cc.is_persisted = 0
+                )
+            )
+        )
+    ) AS w
+    WHERE ce.can_compress = 1
+    AND   w.row_bytes + 4 * w.column_count + 20 > 8060
+    OPTION(RECOMPILE);
+    ';
+
+    IF @debug = 1
+    BEGIN
+        PRINT @sql;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    /* An index with a partition on a read-only filegroup cannot be rebuilt (Msg 1924) */
+    UPDATE
+        ce
+    SET
+        ce.reason = N'Index has a partition on a read-only filegroup',
+        ce.read_only_filegroup = ce.can_compress,
+        ce.can_compress = 0
+    FROM #compression_eligibility AS ce
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #partition_stats AS ps
+        WHERE ps.database_id = ce.database_id
+        AND   ps.object_id = ce.object_id
+        AND   ps.index_id = ce.index_id
+        AND   ps.on_read_only_filegroup = 1
+    )
+    OPTION(RECOMPILE);
+
+    /* Already compressed indexes have no row yet, and are reported too */
+    INSERT INTO
+        #compression_eligibility
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        database_name,
+        schema_id,
+        schema_name,
+        object_id,
+        table_name,
+        index_id,
+        index_name,
+        can_compress,
+        reason
+    )
+    SELECT DISTINCT
+        ps.database_id,
+        ps.database_name,
+        ps.schema_id,
+        ps.schema_name,
+        ps.object_id,
+        ps.table_name,
+        ps.index_id,
+        ps.index_name,
+        can_compress = 0,
+        reason = N'Index has a partition on a read-only filegroup'
+    FROM #partition_stats AS ps
+    WHERE ps.on_read_only_filegroup = 1
+    AND   NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #compression_eligibility AS ce
+        WHERE ce.database_id = ps.database_id
+        AND   ce.object_id = ps.object_id
+        AND   ce.index_id = ps.index_id
+    )
+    OPTION(RECOMPILE);
 
     INSERT INTO
         #index_analysis
@@ -4552,6 +4770,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         OPTION(RECOMPILE);
     END;
 
+    /* An index with a partition on a read-only filegroup takes no part in the rules below */
+    UPDATE
+        ia
+    SET
+        ia.meets_usage_floor = 0
+    FROM #index_analysis AS ia
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #partition_stats AS ps
+        WHERE ps.index_hash = ia.index_hash
+        AND   ps.on_read_only_filegroup = 1
+    )
+    AND   ia.database_id = @current_database_id
+    OPTION(RECOMPILE);
+
     /*
     Rule 1: Identify unused indexes
 
@@ -4604,6 +4839,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             AND   id.is_eligible_for_dedupe = 1 /* Only eligible indexes */
         )
         AND #index_analysis.index_id <> 1 /* Don't disable clustered indexes */
+        AND #index_analysis.meets_usage_floor = 1 /* Read-only filegroup */
         AND #index_analysis.database_id = @current_database_id
         OPTION(RECOMPILE);
     END;
@@ -4699,6 +4935,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       - The KEY INDEX of a full-text index. A duplicate unique index can pair
         with it, and nothing stops ALTER INDEX ... DISABLE on it the way
         DROP is refused (Msg 7613), which would break the full-text index.
+      - The unique index or constraint that Change Data Capture names in
+        cdc.change_tables, which cannot be disabled or dropped (Msg 22983,
+        22979). The cdc schema only exists where CDC has been enabled.
     */
     SELECT
         @sql = N'
@@ -4720,6 +4959,22 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             WHERE fi.object_id = ia.object_id
             AND   fi.unique_index_id = ia.index_id
         )' +
+        CASE
+            WHEN HAS_PERMS_BY_NAME(QUOTENAME(@current_database_name) + N'.cdc.change_tables', N'OBJECT', N'SELECT') = 1
+            THEN N'
+        OR EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@current_database_name) + N'.cdc.change_tables AS ct
+            JOIN ' + QUOTENAME(@current_database_name) + N'.sys.indexes AS ci
+              ON  ci.object_id = ct.source_object_id
+              AND ci.name = ct.index_name
+            WHERE ci.object_id = ia.object_id
+            AND   ci.index_id = ia.index_id
+        )'
+            ELSE N''
+        END +
         CASE
             WHEN @supports_graph_tables = 1
             THEN N'
@@ -5961,6 +6216,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         QUOTENAME(idc.column_name)
                     FROM #index_details AS idc
                     WHERE idc.is_included_column = 1
+                    AND   idc.scope_hash = ia_winner.scope_hash
                     AND
                     (
                         /* The winner's own includes */
@@ -6576,6 +6832,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         QUOTENAME(idc.column_name)
                     FROM #index_details AS idc
                     WHERE idc.is_included_column = 1
+                    AND   idc.scope_hash = ia.scope_hash
                     AND
                     (
                         /* The winner's own includes */
@@ -6719,6 +6976,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             QUOTENAME(idc.column_name)
                         FROM #index_details AS idc
                         WHERE idc.is_included_column = 1
+                        AND   idc.scope_hash = ia.scope_hash
                         AND
                         (
                             /* The winner's own includes */
@@ -6896,6 +7154,250 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     OPTION(RECOMPILE);
 
     /*
+    Work out the row of each index that takes columns from the ones it replaces:
+    its own, theirs and the clustering key, each column once. Without
+    compression the row has 8060 bytes less its overhead, which depends on the
+    clustering key (a uniquifier or a RID). Page compression takes about 4 more
+    bytes per column, and an index that is already compressed stays so.
+    */
+    TRUNCATE TABLE
+        #wide_merges;
+
+    INSERT INTO
+        #wide_merges
+    WITH
+        (TABLOCK)
+    (
+        scope_hash,
+        index_name,
+        row_too_wide
+    )
+    SELECT
+        ia.scope_hash,
+        ia.index_name,
+        row_too_wide =
+            CASE
+                WHEN w.row_bytes + w.column_count / 8 + o.overhead > 8060
+                THEN 1
+                WHEN w.row_bytes + 4 * w.column_count + 20 > 8060
+                AND  EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #partition_stats AS ps
+                         WHERE ps.index_hash = ia.index_hash
+                         AND   ps.data_compression_desc <> N'NONE'
+                     )
+                THEN 1
+                ELSE 0
+            END
+    FROM #index_analysis AS ia
+    CROSS APPLY
+    (
+        SELECT
+            row_bytes = SUM(c.column_bytes),
+            column_count = COUNT_BIG(*)
+        FROM
+        (
+            SELECT
+                id.column_id,
+                column_bytes = MAX(id.column_bytes)
+            FROM #index_details AS id
+            WHERE id.database_id = ia.database_id
+            AND   id.object_id = ia.object_id
+            AND
+            (
+                 id.index_hash = ia.index_hash
+              OR (id.index_id = 1 AND id.key_ordinal > 0)
+              OR EXISTS
+                 (
+                     SELECT
+                         1/0
+                     FROM #index_analysis AS loser
+                     WHERE loser.scope_hash = ia.scope_hash
+                     AND   loser.target_index_name = ia.index_name
+                     AND   loser.action = N'DISABLE'
+                     AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
+                     AND   loser.index_hash = id.index_hash
+                 )
+            )
+            GROUP BY
+                id.column_id
+        ) AS c
+    ) AS w
+    CROSS APPLY
+    (
+        SELECT
+            overhead =
+                CASE
+                    WHEN COUNT_BIG(*) = 0
+                    THEN 13 /* Heap */
+                    WHEN MIN(CONVERT(integer, id.is_unique)) = 1
+                    THEN 5
+                    ELSE 13 /* Uniquifier */
+                END
+        FROM #index_details AS id
+        WHERE id.database_id = ia.database_id
+        AND   id.object_id = ia.object_id
+        AND   id.index_id = 1
+    ) AS o
+    WHERE ia.action IN (N'MERGE INCLUDES', N'MAKE UNIQUE')
+    AND   ia.target_index_name IS NULL
+    AND   ia.database_id = @current_database_id
+    AND
+    (
+         w.row_bytes + w.column_count / 8 + o.overhead > 8060
+      OR w.row_bytes + 4 * w.column_count + 20 > 8060
+    )
+    /* Only where a replaced index brings a column the keeper does not have */
+    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #index_analysis AS loser
+        JOIN #index_details AS id_loser
+          ON id_loser.index_hash = loser.index_hash
+        WHERE loser.scope_hash = ia.scope_hash
+        AND   loser.target_index_name = ia.index_name
+        AND   loser.action = N'DISABLE'
+        AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id_own
+            WHERE id_own.index_hash = ia.index_hash
+            AND   id_own.column_id = id_loser.column_id
+        )
+    )
+    OPTION(RECOMPILE);
+
+    /* The merged row fits only without page compression */
+    UPDATE
+        ce
+    SET
+        ce.can_compress = 0,
+        ce.reason = N'Merged index row is too wide for page compression'
+    FROM #compression_eligibility AS ce
+    JOIN #index_analysis AS ia
+      ON ia.index_hash = ce.index_hash
+    JOIN #wide_merges AS wm
+      ON  wm.scope_hash = ia.scope_hash
+      AND wm.index_name = ia.index_name
+    WHERE wm.row_too_wide = 0
+    AND   ce.can_compress = 1
+    OPTION(RECOMPILE);
+
+    /*
+    The merged row does not fit at all: every replaced index that brings a new
+    column stays, and the keeper keeps its own include list.
+    */
+    UPDATE
+        loser
+    SET
+        loser.action = N'KEEP',
+        loser.consolidation_rule = NULL,
+        loser.target_index_name = NULL,
+        loser.superseded_by = NULL
+    FROM #index_analysis AS loser
+    JOIN #wide_merges AS wm
+      ON  wm.scope_hash = loser.scope_hash
+      AND wm.index_name = loser.target_index_name
+    JOIN #index_analysis AS ia
+      ON  ia.scope_hash = wm.scope_hash
+      AND ia.index_name = wm.index_name
+    WHERE wm.row_too_wide = 1
+    AND   loser.action = N'DISABLE'
+    AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
+    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #index_details AS id_loser
+        WHERE id_loser.index_hash = loser.index_hash
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id_own
+            WHERE id_own.index_hash = ia.index_hash
+            AND   id_own.column_id = id_loser.column_id
+        )
+    )
+    OPTION(RECOMPILE);
+
+    UPDATE
+        ia
+    SET
+        ia.included_columns =
+            STUFF
+            (
+                (
+                    SELECT
+                        N', ' +
+                        QUOTENAME(idc.column_name)
+                    FROM #index_details AS idc
+                    WHERE idc.index_hash = ia.index_hash
+                    AND   idc.is_included_column = 1
+                    GROUP BY
+                        idc.column_name
+                    ORDER BY
+                        idc.column_name
+                    FOR
+                        XML
+                        PATH(''),
+                        TYPE
+                ).value('text()[1]', 'nvarchar(max)'),
+                1,
+                2,
+                N''
+            ),
+        ia.superseded_by =
+            N'Supersedes ' +
+            STUFF
+            (
+                (
+                    SELECT
+                        N', ' +
+                        loser.index_name
+                    FROM #index_analysis AS loser
+                    WHERE loser.scope_hash = ia.scope_hash
+                    AND   loser.target_index_name = ia.index_name
+                    AND   loser.action = N'DISABLE'
+                    ORDER BY
+                        loser.index_name
+                    FOR
+                        XML
+                        PATH(''),
+                        TYPE
+                ).value('text()[1]', 'nvarchar(max)'),
+                1,
+                2,
+                N''
+            )
+    FROM #index_analysis AS ia
+    JOIN #wide_merges AS wm
+      ON  wm.scope_hash = ia.scope_hash
+      AND wm.index_name = ia.index_name
+    WHERE wm.row_too_wide = 1
+    OPTION(RECOMPILE);
+
+    /* A keeper left with nothing to replace is an ordinary kept index */
+    UPDATE
+        ia
+    SET
+        ia.action = N'KEEP',
+        ia.consolidation_rule = NULL
+    FROM #index_analysis AS ia
+    JOIN #wide_merges AS wm
+      ON  wm.scope_hash = ia.scope_hash
+      AND wm.index_name = ia.index_name
+    WHERE wm.row_too_wide = 1
+    AND   ia.action = N'MERGE INCLUDES'
+    AND   ia.superseded_by IS NULL
+    OPTION(RECOMPILE);
+
+    /*
     Record the keepers that have to take over IGNORE_DUP_KEY from a loser (#916).
 
     Two unique structures on the same keys can differ in IGNORE_DUP_KEY, and
@@ -7063,6 +7565,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         QUOTENAME(idc.column_name)
                     FROM #index_details AS idc
                     WHERE idc.is_included_column = 1
+                    AND   idc.scope_hash = ia.scope_hash
                     AND
                     (
                         /* The winner's own includes */
@@ -7336,6 +7839,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia.consolidation_rule,
         ia.target_index_name,
         script =
+            /* SQL Agent and ODBC sqlcmd connect with it OFF, and then the MERGE fails while the DISABLE after it works */
+            N'SET QUOTED_IDENTIFIER ON; ' +
             CASE
                 WHEN ia.action = N'MAKE UNIQUE'
                 THEN N'CREATE UNIQUE '
@@ -8187,7 +8692,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
          fo.index_id = 1 /* Clustered indexes only */
       OR id.is_primary_key = 1
     )
-    AND   ce.can_compress = 1 /* Only those eligible for compression */
+    AND   (ce.can_compress = 1 OR ce.read_only_filegroup = 1) /* Only those eligible for compression */
     AND   fo.can_compress = 1 /* One #filtered_objects row per index, not one per partition compression mix */
     AND   fo.database_id = @current_database_id
     /* Only add if not already in #index_analysis */
@@ -8267,7 +8772,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia.index_name,
         script_type = 'COMPRESSION SCRIPT',
         script =
-            N'ALTER INDEX ' +
+            N'SET QUOTED_IDENTIFIER ON; ALTER INDEX ' +
             QUOTENAME(ia.index_name) +
             N' ON ' +
             QUOTENAME(ia.database_name) +
@@ -8363,6 +8868,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         /* Only indexes eligible for compression */
     AND  ce.can_compress = 1
     AND  ia.database_id = @current_database_id
+        /* A whole-index rebuild only when no partition is compressed yet; mixed ones get per-partition scripts */
+    AND  NOT EXISTS
+         (
+             SELECT
+                 1/0
+             FROM #partition_stats AS ps_done
+             WHERE ps_done.index_hash = ia.index_hash
+             AND   ps_done.data_compression_desc <> N'NONE'
+         )
     OPTION(RECOMPILE);
 
     /* Insert disable scripts for unique constraints */
@@ -8479,7 +8993,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ia.index_name,
         script_type = 'COMPRESSION SCRIPT - PARTITION',
         script =
-            N'ALTER INDEX ' +
+            N'SET QUOTED_IDENTIFIER ON; ALTER INDEX ' +
             QUOTENAME(ia.index_name) +
             N' ON ' +
             QUOTENAME(ia.database_name) +
@@ -8516,12 +9030,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 THEN N'ON'
                 ELSE N'OFF'
             END +
-            CASE
-                WHEN ce.can_compress = 1
-                THEN N', DATA_COMPRESSION = PAGE'
-                ELSE N''
-            END +
-            N');',
+            N', DATA_COMPRESSION = PAGE);',
             N'Compression type: Per Partition | Partition: ' +
             CONVERT
             (
@@ -8570,8 +9079,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     AND  ps.data_compression_desc = N'NONE'
         /* Indexes that are not being disabled or merged */
     AND  (ia.action IS NULL OR ia.action IN (N'KEEP', N'REVIEW'))
-        /* Only indexes eligible for compression */
-    AND   ce.can_compress = 1
+        /* Only indexes eligible for compression, and only writable partitions */
+    AND   (ce.can_compress = 1 OR ce.read_only_filegroup = 1)
+    AND   ps.on_read_only_filegroup = 0
     AND   ia.database_id = @current_database_id
     OPTION(RECOMPILE);
 
@@ -8858,7 +9368,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         script =
             CASE
                 WHEN ce.can_compress = 1
-                THEN N'ALTER INDEX ' +
+                THEN N'SET QUOTED_IDENTIFIER ON; ALTER INDEX ' +
                     QUOTENAME(ia.index_name) +
                     N' ON ' +
                     QUOTENAME(ia.database_name) +
@@ -8945,7 +9455,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND   ir.table_name = ia.table_name
         AND   ir.index_name = ia.index_name
         /* Exclude if already has a non-compression entry OR already has a compression script */
-        AND   (ir.script_type NOT LIKE N'COMPRESSION%' OR ir.result_type = N'COMPRESS')
+        AND   (ir.script_type NOT LIKE N'COMPRESSION%' OR ir.result_type IN (N'COMPRESS', N'COMPRESS_PARTITION'))
     )
     /* Include only indexes that should be kept */
     AND
@@ -8963,6 +9473,36 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     IF @debug = 1
     BEGIN
         RAISERROR('Analyzing filtered indexes for columns to include', 0, 0) WITH NOWAIT;
+    END;
+
+    /* Take the string literals out, so 'x [Status]' is not read as a column name */
+    UPDATE
+        ia
+    SET
+        ia.filter_search_text = ia.filter_definition
+    FROM #index_analysis AS ia
+    WHERE ia.filter_definition IS NOT NULL
+    AND   ia.database_id = @current_database_id
+    OPTION(RECOMPILE);
+
+    WHILE ROWCOUNT_BIG() > 0
+    BEGIN
+        UPDATE
+            ia
+        SET
+            ia.filter_search_text =
+                STUFF(ia.filter_search_text, q.open_quote, q.close_quote - q.open_quote + 1, N'')
+        FROM #index_analysis AS ia
+        CROSS APPLY
+        (
+            SELECT
+                open_quote = CHARINDEX(N'''', ia.filter_search_text),
+                close_quote = CHARINDEX(N'''', ia.filter_search_text, CHARINDEX(N'''', ia.filter_search_text) + 1)
+        ) AS q
+        WHERE q.open_quote > 0
+        AND   q.close_quote > q.open_quote
+        AND   ia.database_id = @current_database_id
+        OPTION(RECOMPILE);
     END;
 
     /*
@@ -9012,7 +9552,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                 QUOTENAME(c.name)
                             FROM ' + QUOTENAME(@current_database_name) + N'.sys.columns AS c
                             WHERE c.object_id = ia.object_id
-                            AND   CHARINDEX(QUOTENAME(c.name) COLLATE DATABASE_DEFAULT, ia.filter_definition) > 0
+                            AND   CHARINDEX
+                                  (
+                                      QUOTENAME(c.name) COLLATE DATABASE_DEFAULT,
+                                      /* An apostrophe in the name itself would be taken for a literal */
+                                      CASE WHEN c.name LIKE N''%''''%'' THEN ia.filter_definition ELSE ia.filter_search_text END
+                                  ) > 0
                             AND   NOT EXISTS
                             (
                                 SELECT
@@ -9061,7 +9606,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         1/0
                     FROM ' + QUOTENAME(@current_database_name) + N'.sys.columns AS c
                     WHERE c.object_id = ia.object_id
-                    AND   CHARINDEX(QUOTENAME(c.name) COLLATE DATABASE_DEFAULT, ia.filter_definition) > 0
+                    AND   CHARINDEX
+                          (
+                              QUOTENAME(c.name) COLLATE DATABASE_DEFAULT,
+                              /* An apostrophe in the name itself would be taken for a literal */
+                              CASE WHEN c.name LIKE N''%''''%'' THEN ia.filter_definition ELSE ia.filter_search_text END
+                          ) > 0
                     AND   NOT EXISTS
                     (
                         SELECT
@@ -9158,7 +9708,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         scripts so this advice stays consistent with the rest of the tool.
         */
         fica.create_index_script =
-            N'CREATE ' +
+            N'SET QUOTED_IDENTIFIER ON; CREATE ' +
             CASE
                 WHEN ia.is_unique = 1
                 THEN N'UNIQUE '
@@ -9350,6 +9900,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ia.object_id,
             ia.action,
             index_size_gb = ISNULL(pps.total_space_gb, 0),
+            compressible_size_gb = ISNULL(pps.compressible_space_gb, 0),
             can_compress = ISNULL(ce.can_compress, 0),
             user_seeks = ISNULL(us.user_seeks, 0),
             user_scans = ISNULL(us.user_scans, 0),
@@ -9508,7 +10059,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 CASE
                     WHEN (ai.action IS NULL OR ai.action IN (N'KEEP', N'REVIEW'))
                     AND   ai.can_compress = 1
-                    THEN ai.index_size_gb * 0.20
+                    THEN ai.compressible_size_gb * 0.20
                     ELSE 0
                 END
             ),
@@ -9518,7 +10069,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 CASE
                     WHEN (ai.action IS NULL OR ai.action IN (N'KEEP', N'REVIEW'))
                     AND   ai.can_compress = 1
-                    THEN ai.index_size_gb * 0.60
+                    THEN ai.compressible_size_gb * 0.60
                     ELSE 0
                 END
             ),
@@ -9530,7 +10081,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     THEN ai.index_size_gb
                     WHEN (ai.action IS NULL OR ai.action IN (N'KEEP', N'REVIEW'))
                     AND   ai.can_compress = 1
-                    THEN ai.index_size_gb * 0.20
+                    THEN ai.compressible_size_gb * 0.20
                     ELSE 0
                 END
             ),
@@ -9542,7 +10093,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     THEN ai.index_size_gb
                     WHEN (ai.action IS NULL OR ai.action IN (N'KEEP', N'REVIEW'))
                     AND   ai.can_compress = 1
-                    THEN ai.index_size_gb * 0.60
+                    THEN ai.compressible_size_gb * 0.60
                     ELSE 0
                 END
             ),
@@ -10739,7 +11290,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             empty_databases AS
         (
             SELECT
-                database_name
+                database_name,
+                memory_optimized_object
             FROM #databases AS d
             WHERE NOT EXISTS
             (
@@ -10752,7 +11304,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         SELECT
             finding_type = 'DATABASES WITH NO QUALIFYING OBJECTS',
             database_name = d.database_name + N' - Nothing Found',
-            recommendation = 'Database was processed but no objects met the analysis criteria'
+            recommendation =
+                CASE
+                    WHEN d.memory_optimized_object = 1
+                    THEN 'Memory-optimized tables are not analyzed'
+                    ELSE 'Database was processed but no objects met the analysis criteria'
+                END
         FROM empty_databases AS d
         ORDER BY
             database_name

@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -797,6 +798,382 @@ def run_tests(rows, findings=()):
     return results
 
 
+CASE_DB = "ic_cases_1074"
+
+
+def run_case_sql(server, password, sql, database=None):
+    """Run a batch and return its output, tab separated."""
+    with tempfile.NamedTemporaryFile(
+            "w", suffix=".sql", delete=False, encoding="utf-8") as handle:
+        handle.write("SET NOCOUNT ON;\nSET QUOTED_IDENTIFIER ON;\n" + sql + "\nGO\n")
+    try:
+        result = subprocess.run(
+            [*_sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password,
+             "-d", database or CASE_DB, "-i", handle.name, "-W", "-s", "\t"],
+            capture_output=True, text=True, timeout=300)
+    finally:
+        os.remove(handle.name)
+    return result.stdout + result.stderr
+
+
+def drop_case_db(server, password):
+    run_case_sql(server, password, f"""
+IF DB_ID(N'{CASE_DB}') IS NOT NULL
+BEGIN
+    IF EXISTS (SELECT 1/0 FROM sys.databases WHERE name = N'{CASE_DB}' AND is_cdc_enabled = 1)
+        EXECUTE {CASE_DB}.sys.sp_cdc_disable_db;
+    ALTER DATABASE {CASE_DB} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {CASE_DB};
+END;""", "master")
+
+
+def new_case_db(server, password):
+    drop_case_db(server, password)
+    run_case_sql(server, password, f"CREATE DATABASE {CASE_DB};", "master")
+
+
+def run_table_cases(server, password):
+    """Cases for compression, savings, filter text, memory-optimized and CDC tables."""
+    results = []
+
+    def check(name, passed, detail=""):
+        results.append({"group": "26-Tables", "name": name,
+                        "passed": bool(passed), "detail": detail})
+
+    def cleanup(args=""):
+        return run_case_sql(
+            server, password,
+            f"EXECUTE dbo.sp_IndexCleanup @database_name = N'{CASE_DB}'{args};")
+
+    def report_line(out, table):
+        return next((x for x in out.split("\n")
+                     if x.startswith("TABLE\t") and f"\t{table}\t" in x), "")
+
+    new_case_db(server, password)
+    run_case_sql(server, password, """
+CREATE PARTITION FUNCTION pf (integer) AS RANGE RIGHT FOR VALUES (1000);
+CREATE PARTITION SCHEME ps AS PARTITION pf ALL TO ([PRIMARY]);
+CREATE TABLE dbo.mixed (id integer NOT NULL, pad char(4000) NOT NULL,
+    CONSTRAINT pk_mixed PRIMARY KEY (id)) ON ps (id);
+CREATE TABLE dbo.plain (id integer NOT NULL, pad char(100) NOT NULL,
+    CONSTRAINT pk_plain PRIMARY KEY (id)) ON ps (id);
+INSERT dbo.mixed SELECT TOP (10000) ROW_NUMBER() OVER (ORDER BY 1/0) + 999,
+    CONVERT(char(4000), CONVERT(varchar(4000), CRYPT_GEN_RANDOM(2000), 2))
+    FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+INSERT dbo.mixed VALUES (1, 'x');
+INSERT dbo.plain VALUES (1, 'x'), (2000, 'x');
+ALTER TABLE dbo.mixed REBUILD PARTITION = 2 WITH (DATA_COMPRESSION = ROW);
+CREATE TABLE dbo.lob (id integer NOT NULL PRIMARY KEY, big varchar(max) NOT NULL);
+INSERT dbo.lob SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY 1/0),
+    REPLICATE(CONVERT(varchar(max), 'a'), 40000) FROM sys.all_columns;
+CREATE TABLE dbo.overflow (id integer NOT NULL PRIMARY KEY, a varchar(8000) NOT NULL, b varchar(8000) NOT NULL);
+INSERT dbo.overflow SELECT TOP (4000) ROW_NUMBER() OVER (ORDER BY 1/0),
+    REPLICATE('a', 8000), REPLICATE('b', 100) FROM sys.all_columns;
+CREATE TABLE dbo.filtered (id integer NOT NULL PRIMARY KEY, a integer NOT NULL,
+    s varchar(20) NOT NULL, Status integer NOT NULL);
+INSERT dbo.filtered VALUES (1, 1, 'x', 1), (2, 2, 'x', 2);
+CREATE INDEX f_literal ON dbo.filtered (a) WHERE s = '[Status]';
+CREATE INDEX f_column ON dbo.filtered (id) WHERE s = 'it''s' AND Status = 1;""")
+    out = cleanup()
+    rows = parse_output(out)
+    whole = find_rows(rows, script_type="COMPRESSION SCRIPT", table_name="mixed")
+    everything = [r for r in rows if r.get("table_name") == "mixed"
+                  and "PARTITION = ALL" in r.get("script", "")]
+    single = find_rows(rows, script_type="COMPRESSION SCRIPT - PARTITION", table_name="mixed")
+    check("26a: a table with a compressed partition gets no whole-index rebuild",
+          not whole and not everything, f"{len(whole)} whole, {len(everything)} ALL")
+    check("26b: its uncompressed partition still gets its own script",
+          len(single) == 1 and "PARTITION = 1 " in single[0].get("script", ""),
+          f"{len(single)} partition scripts")
+    check("26c: a partitioned table with nothing compressed keeps the whole-index script",
+          find_rows(rows, script_type="COMPRESSION SCRIPT", table_name="plain"))
+    for letter, table, what in (("d", "mixed", "compressed partitions"),
+                                ("e", "lob", "LOB pages"),
+                                ("f", "overflow", "row-overflow pages")):
+        line = report_line(out, table)
+        check(f"26{letter}: no compression savings counted for {what}",
+              "maximum 0.00GB" in line and "total maximum: 0.00GB" in line,
+              line[:200] or "no TABLE row")
+    findings = parse_findings(out)
+    literal = [f for f in findings if f.get("index_name") == "f_literal"]
+    real = [f for f in findings if f.get("index_name") == "f_column"]
+    check("26g: a column name inside a string literal is not a filter column",
+          not any("[Status]" in f.get("missing_included_columns", "") for f in literal),
+          f"{len(literal)} findings")
+    check("26h: a real filter column next to a literal with a quote is still found",
+          any("[Status]" in str(f) for f in real), f"{len(real)} findings")
+
+    new_case_db(server, password)
+    setup = run_case_sql(server, password, f"""
+DECLARE @p nvarchar(500) =
+    CONVERT(nvarchar(400), SERVERPROPERTY('InstanceDefaultDataPath')) + N'{CASE_DB}_xtp';
+ALTER DATABASE {CASE_DB} ADD FILEGROUP xtp CONTAINS MEMORY_OPTIMIZED_DATA;
+EXECUTE (N'ALTER DATABASE {CASE_DB} ADD FILE (NAME = xtp, FILENAME = ''' + @p + N''') TO FILEGROUP xtp;');""")
+    if "Msg " in setup:
+        print(f"SKIP memory-optimized cases: {setup.strip()[:300]}")
+    else:
+        run_case_sql(server, password, """
+CREATE TABLE dbo.m2 (id integer NOT NULL PRIMARY KEY NONCLUSTERED, a integer NOT NULL,
+    INDEX m2_1 NONCLUSTERED (a), INDEX m2_2 NONCLUSTERED (a),
+    INDEX m2_cs CLUSTERED COLUMNSTORE) WITH (MEMORY_OPTIMIZED = ON);
+GO
+CREATE TABLE dbo.disk (id integer NOT NULL PRIMARY KEY, a integer, INDEX d1 (a), INDEX d2 (a));
+INSERT dbo.disk VALUES (1, 1), (2, 2);""")
+        out = cleanup()
+        rows = parse_output(out)
+        check("26i: a memory-optimized table gets no rows and does not stop the run",
+              not find_sql_errors(out) and find_rows(rows, table_name="disk")
+              and not find_rows(rows, table_name="m2"),
+              "; ".join(find_sql_errors(out))[:200])
+        out = cleanup(", @table_name = N'm2'")
+        check("26j: @table_name on a memory-optimized table says it is not analyzed",
+              "Memory-optimized tables are not analyzed" in out)
+
+    new_case_db(server, password)
+    run_case_sql(server, password, """
+CREATE TABLE dbo.w (id integer NOT NULL PRIMARY KEY, a integer NOT NULL, b integer NOT NULL);
+CREATE TABLE dbo.u (id integer NOT NULL PRIMARY KEY, a integer NOT NULL, b integer NOT NULL);
+INSERT dbo.w VALUES (1, 1, 1), (2, 2, 2);
+INSERT dbo.u VALUES (1, 1, 1), (2, 2, 2);
+CREATE UNIQUE INDEX ux_w1 ON dbo.w (a);
+CREATE UNIQUE INDEX ux_w2 ON dbo.w (a);
+ALTER TABLE dbo.u ADD CONSTRAINT uq_u UNIQUE (a);
+CREATE INDEX ix_u ON dbo.u (a) INCLUDE (b);""")
+    setup = run_case_sql(server, password, """
+EXECUTE sys.sp_cdc_enable_db;
+GO
+EXECUTE sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'w',
+    @role_name = NULL, @index_name = N'ux_w2', @supports_net_changes = 1;
+EXECUTE sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'u',
+    @role_name = NULL, @index_name = N'uq_u', @supports_net_changes = 1;
+GO
+SELECT captured = COUNT(*) FROM cdc.change_tables;""")
+    if not re.search(r"(?m)^2\s*$", setup):
+        print(f"SKIP Change Data Capture case: {setup.strip()[:300]}")
+    else:
+        out = cleanup(", @dedupe_only = 1")
+        rows = parse_output(out)
+        bad = [r for r in rows if r.get("index_name") in ("ux_w2", "uq_u")
+               and r.get("script_type", "").startswith("DISABLE")]
+        check("26k: the index Change Data Capture uses is not disabled or dropped",
+              rows and not bad and not find_sql_errors(out),
+              ", ".join(r["index_name"] for r in bad))
+
+    drop_case_db(server, password)
+    return results
+
+
+# Group 22 runs in its own database: it needs a read-only filegroup, and it runs
+# the scripts that the procedure prints.
+SCRIPT_DB = "ic_script_tests_%d" % os.getpid()
+PROC = "dbo.sp_IndexCleanup"
+
+
+def run_text(server, password, text, database):
+    """Run a batch file with QUOTED_IDENTIFIER as the client leaves it."""
+    fd, path = tempfile.mkstemp(suffix=".sql")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text + "\nGO\n")
+        cmd = [
+            *_sqlcmd_prefix(),
+            "-S", server, "-U", "sa", "-P", password,
+            "-d", database, "-i", path, "-W", "-s", "\t",
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        return result.stdout + result.stderr
+    finally:
+        os.remove(path)
+
+
+def width_table(name, a, b, cluster=False, key2=False, constraint=False, page=False, computed=False):
+    """A table with two indexes that merge: (k) INCLUDE (a) and (k) INCLUDE (b),
+    or (k, k2) INCLUDE (b) with key2. The merged row holds 100 + a + b bytes."""
+    columns = ["k char(100) NOT NULL", "a char(%d) NOT NULL" % a,
+               ("b AS CONVERT(char(%d), '')" if computed else "b char(%d) NOT NULL") % b]
+    if cluster:
+        columns.append("ci integer NOT NULL")
+    if key2:
+        columns.append("k2 char(1) NOT NULL")
+    sql = ["CREATE TABLE dbo.%s (%s);" % (name, ", ".join(columns))]
+    if cluster:
+        sql.append("CREATE UNIQUE CLUSTERED INDEX c_%s ON dbo.%s (ci);" % (name, name))
+    if constraint:
+        sql.append("ALTER TABLE dbo.%s ADD CONSTRAINT uq_%s UNIQUE (k);" % (name, name))
+    options = " WITH (DATA_COMPRESSION = PAGE)" if page else ""
+    sql.append("CREATE INDEX i1_%s ON dbo.%s (k) INCLUDE (a)%s;" % (name, name, options))
+    sql.append("CREATE INDEX i2_%s ON dbo.%s (%s) INCLUDE (b)%s;"
+               % (name, name, "k, k2" if key2 else "k", options))
+    return "\n".join(sql)
+
+
+def script_fixture():
+    tables = [
+        # Page compression fits while bytes + 4 * columns + 20 <= 8060
+        width_table("w_page_fit", 4000, 3928),
+        width_table("w_page_over", 4000, 3929),
+        # Heap: the merged row fits while bytes <= 8047 (online build)
+        width_table("w_row_fit", 4000, 3947),
+        width_table("w_row_over", 4000, 3948),
+        # Unique clustering key (4 bytes, carried): fits while bytes <= 8055
+        width_table("w_ci_fit", 4000, 3951, cluster=True, computed=True),
+        width_table("w_ci_over", 4000, 3952, cluster=True, computed=True),
+        width_table("w_subset_over", 4000, 3960, key2=True, computed=True),
+        width_table("w_uc_over", 4000, 3960, constraint=True, computed=True),
+        width_table("w_compressed", 4000, 3929, page=True),
+        # One clustered index that is too wide for page compression as it is
+        """CREATE TABLE dbo.w_single (ci integer NOT NULL, a char(4000) NOT NULL, b char(4030) NOT NULL);
+CREATE CLUSTERED INDEX c_w_single ON dbo.w_single (ci);""",
+        # Filtered duplicates: CREATE INDEX needs QUOTED_IDENTIFIER ON
+        """CREATE TABLE dbo.q (id integer NOT NULL PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, c integer NOT NULL, st integer NOT NULL);
+CREATE INDEX q_1 ON dbo.q (a) INCLUDE (b) WHERE st = 0;
+CREATE INDEX q_2 ON dbo.q (a) INCLUDE (c) WHERE st = 0;""",
+        # A unique keeper, for the one batch test
+        """CREATE TABLE dbo.u (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+CREATE UNIQUE INDEX u_1 ON dbo.u (a) INCLUDE (b);
+CREATE INDEX u_2 ON dbo.u (a) INCLUDE (c);""",
+        # Read-only filegroup: one of a pair, both of a pair, one partition
+        """CREATE TABLE dbo.ro_one (id integer NOT NULL, a integer NOT NULL, b integer NOT NULL);
+CREATE INDEX ro_one_ro ON dbo.ro_one (a) INCLUDE (b) ON fg_ro;
+CREATE INDEX ro_one_rw ON dbo.ro_one (a) INCLUDE (b);
+CREATE TABLE dbo.ro_both (id integer NOT NULL, a integer NOT NULL, b integer NOT NULL);
+CREATE INDEX ro_both_1 ON dbo.ro_both (a) INCLUDE (b) ON fg_ro;
+CREATE INDEX ro_both_2 ON dbo.ro_both (a) INCLUDE (b) ON fg_ro;
+CREATE PARTITION FUNCTION pf (integer) AS RANGE RIGHT FOR VALUES (10);
+CREATE PARTITION SCHEME ps AS PARTITION pf TO (fg_ro, [PRIMARY]);
+CREATE TABLE dbo.ro_part (id integer NOT NULL, a integer NOT NULL, b integer NOT NULL);
+CREATE INDEX ro_part_1 ON dbo.ro_part (id) INCLUDE (b) ON ps (id);
+CREATE INDEX ro_part_2 ON dbo.ro_part (id) INCLUDE (b) ON ps (id);""",
+    ]
+    return "\nGO\n".join(tables)
+
+
+def run_script_tests(server, password):
+    results = []
+
+    def assert_test(name, condition, detail=""):
+        results.append({"group": "22-Scripts-Run", "name": name,
+                        "passed": bool(condition), "detail": detail})
+
+    drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER "
+            "WITH ROLLBACK IMMEDIATE; DROP DATABASE {0}; END;").format(SCRIPT_DB)
+    try:
+        out = run_text(server, password, drop + """
+CREATE DATABASE {0};
+GO
+ALTER DATABASE {0} SET RECOVERY SIMPLE;
+ALTER DATABASE {0} ADD FILEGROUP fg_ro;
+DECLARE @sql nvarchar(max) =
+    N'ALTER DATABASE {0} ADD FILE (NAME = N''{0}_ro'', FILENAME = N''' +
+    CONVERT(nvarchar(4000), SERVERPROPERTY('InstanceDefaultDataPath')) +
+    N'{0}_ro.ndf'') TO FILEGROUP fg_ro;';
+EXECUTE (@sql);""".format(SCRIPT_DB), "master")
+        out += run_text(server, password,
+                        "SET QUOTED_IDENTIFIER ON;\nGO\n" + script_fixture(), SCRIPT_DB)
+        out += run_text(server, password,
+                        "ALTER DATABASE %s MODIFY FILEGROUP fg_ro READ_ONLY;" % SCRIPT_DB, "master")
+        errors = find_sql_errors(out)
+        assert_test("22a: fixture builds", not errors, "; ".join(errors[:3]))
+
+        out = run_text(server, password,
+                       "EXECUTE %s @database_name = N'%s', @scripts_only = 1;" % (PROC, SCRIPT_DB),
+                       SCRIPT_DB)
+        rows = parse_output(out)
+        scripts = [r for r in rows if r.get("script", "NULL") not in ("", "NULL")
+                   and r.get("script_type") != "Index Cleanup Scripts"]
+
+        def of(table, kind=None, index=None):
+            return [r for r in rows if r.get("table_name") == table
+                    and (kind is None or r.get("script_type") == kind)
+                    and (index is None or r.get("index_name") == index)]
+
+        def removals(table):
+            return of(table, "DISABLE SCRIPT") + of(table, "DISABLE CONSTRAINT SCRIPT")
+
+        def compressions(table):
+            return [r for r in of(table) if "DATA_COMPRESSION = PAGE" in r.get("script", "")]
+
+        merges = [r for r in scripts if r["script_type"] == "MERGE SCRIPT"]
+        rebuilds = [r for r in scripts if " REBUILD" in r["script"]]
+        assert_test("22b: MERGE scripts set QUOTED_IDENTIFIER",
+                    merges and all(r["script"].startswith("SET QUOTED_IDENTIFIER ON; CREATE ")
+                                   for r in merges), "%d merges" % len(merges))
+        assert_test("22c: REBUILD scripts set QUOTED_IDENTIFIER",
+                    rebuilds and all(r["script"].startswith("SET QUOTED_IDENTIFIER ON; ALTER INDEX ")
+                                     for r in rebuilds), "%d rebuilds" % len(rebuilds))
+
+        for table, merged, page in (("w_page_fit", True, True), ("w_page_over", True, False),
+                                    ("w_row_fit", True, False), ("w_row_over", False, False),
+                                    ("w_ci_fit", True, False), ("w_ci_over", False, False),
+                                    ("w_subset_over", False, False), ("w_compressed", False, False)):
+            merge = of(table, "MERGE SCRIPT")
+            ok = (len(merge) == 1 and len(removals(table)) == 1
+                  and ("DATA_COMPRESSION = PAGE" in merge[0]["script"]) == page) if merged \
+                else (not merge and not removals(table))
+            assert_test("22d: %s %s" % (table, ("merges with PAGE" if page else "merges without PAGE")
+                                        if merged else "keeps both indexes"), ok,
+                        "%d merge, %d disable" % (len(merge), len(removals(table))))
+
+        merge = of("w_uc_over", "MERGE SCRIPT")
+        ok = (len(of("w_uc_over", "DISABLE CONSTRAINT SCRIPT")) == 1
+              and not of("w_uc_over", "DISABLE SCRIPT")
+              and all(not ("[a]" in r["script"] and "[b]" in r["script"]) for r in merge))
+        assert_test("22e: a constraint is replaced without the merge that does not fit", ok,
+                    "%d merge, %d disable" % (len(merge), len(removals("w_uc_over"))))
+
+        for table, index in (("w_single", "c_w_single"), ("w_page_over", None)):
+            info = of(table, "COMPRESSION INELIGIBLE", index)
+            assert_test("22f: %s has an INELIGIBLE row and no compression script for it" % table,
+                        info and "too wide" in info[0].get("additional_info", "")
+                        and not [r for r in compressions(table)
+                                 if r.get("index_name") == info[0].get("index_name")],
+                        "%d ineligible" % len(info))
+
+        for table in ("ro_one", "ro_both", "ro_part"):
+            assert_test("22g: %s: no index on a read-only filegroup is deduplicated" % table,
+                        not removals(table) and not of(table, "MERGE SCRIPT"),
+                        "%d removals" % len(removals(table)))
+        for table, index in (("ro_one", "ro_one_ro"), ("ro_both", "ro_both_1"), ("ro_part", "ro_part_1")):
+            info = of(table, "COMPRESSION INELIGIBLE", index)
+            assert_test("22h: %s has a read-only INELIGIBLE row" % index,
+                        info and "read-only filegroup" in info[0].get("additional_info", ""),
+                        "%d ineligible" % len(info))
+        parts = of("ro_part", "COMPRESSION SCRIPT - PARTITION", "ro_part_1")
+        assert_test("22i: only the writable partition gets a compression script",
+                    len(parts) == 1 and "REBUILD PARTITION = 2 " in parts[0]["script"],
+                    "%d partition scripts" % len(parts))
+
+        # Every script, as a client with QUOTED_IDENTIFIER OFF would run it
+        text = "SET QUOTED_IDENTIFIER OFF;\nGO\n" + "\nGO\n".join(
+            r["script"] for r in sorted(scripts, key=lambda r: r["script_type"] != "MERGE SCRIPT")
+            if r["table_name"] != "u")
+        errors = find_sql_errors(run_text(server, password, text, SCRIPT_DB))
+        assert_test("22j: every script runs", scripts and not errors, "; ".join(errors[:3]))
+
+        # One batch: a MERGE that fails must stop its DISABLE. Duplicates added
+        # after the scripts are printed make the unique MERGE fail with Msg 1505
+        merge = of("u", "MERGE SCRIPT")
+        disable = of("u", "DISABLE SCRIPT")
+        ok = False
+        detail = "%d merge, %d disable" % (len(merge), len(disable))
+        if len(merge) == 1 and len(disable) == 1:
+            text = ("SET QUOTED_IDENTIFIER ON;\n"
+                    "DROP INDEX u_1 ON dbo.u;\n"
+                    "INSERT INTO dbo.u (a, b, c) VALUES (1, 1, 1), (1, 1, 1);\n"
+                    "CREATE INDEX u_1 ON dbo.u (a) INCLUDE (b);\nGO\n"
+                    "%s\n%s\nGO\n"
+                    "SELECT 'disabled=' + CONVERT(varchar(10), COUNT_BIG(*)) FROM sys.indexes "
+                    "WHERE object_id = OBJECT_ID(N'dbo.u') AND is_disabled = 1;"
+                    % (merge[0]["script"], disable[0]["script"]))
+            out = run_text(server, password, text, SCRIPT_DB)
+            ok = "Msg 1505" in out and "disabled=0" in out
+            detail = " ".join(re.findall(r"Msg \d+|disabled=\d+", out))
+        assert_test("22k: a failed MERGE stops the DISABLE in the same batch", ok, detail)
+    finally:
+        run_text(server, password, drop, "master")
+    return results
+
+
 def main():
     server = "SQL2022"
     password = "L!nt0044"
@@ -851,6 +1228,7 @@ def main():
         sys.exit(1)
 
     results = run_tests(rows, findings)
+    results.extend(run_table_cases(server, password))
 
     # Group 19: the hash columns of the procedure's own temp tables are varbinary(32).
     # A column built from HASHBYTES with no CONVERT is varbinary(8000), and creating an
@@ -883,6 +1261,8 @@ def main():
         "passed": len(full_script_rows) > 0 and len(scripts_only_rows) == len(full_script_rows),
         "detail": f"{len(scripts_only_rows)} vs {len(full_script_rows)} script rows",
     })
+
+    results += run_script_tests(server, password)
 
     # Report
     passed = sum(1 for r in results if r["passed"])

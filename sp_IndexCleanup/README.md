@@ -107,12 +107,17 @@ EXECUTE dbo.sp_IndexCleanup
 - `daily_write_ops_saved`, `daily_lock_waits_saved` and `daily_latch_waits_saved` on TABLE rows divide by the usage window of the database, not by server uptime. A window under one day divides by 1, so those columns show the count so far.
 - On an availability group primary with readable secondaries, the `DATABASE` row notes that reads on the secondaries are not counted.
 - Online index operations need Enterprise, Azure SQL DB or Managed Instance. Compression needs those, or Standard edition on SQL Server 2016 or later. SQL Server 2016 and 2017 cannot rebuild an index online on a table with a clustered columnstore index, so the scripts write `ONLINE = OFF` for those tables there.
+- The merge, compression, rebuild and filtered index scripts start with `SET QUOTED_IDENTIFIER ON;`. Without it they fail on some tables, for example those with filtered indexes, and SQL Agent has it off.
+- If a MERGE script fails, do not run the DISABLE and DROP CONSTRAINT scripts that name its index as their target. The columns or the uniqueness of the index that they remove would be lost.
+- A row that is page compressed can hold less than 8060 bytes. An index whose fixed-length columns are too wide for it gets no compression script, and a MERGE script for it leaves compression out. If the merged row would not fit even without compression, or the index is already compressed, the indexes are not merged.
+- An index with a partition on a read-only filegroup is never merged or disabled. Only its partitions on writable filegroups get compression scripts.
 - It is recommended to have a recent backup before making any index changes
 - The merge, compression and rebuild scripts set `FILLFACTOR = 100` on purpose, whatever the index's own fill factor was. The `original_index_definition` column shows the index's own options (data compression, fill factor and `PAD_INDEX`).
 - The multi-database processing feature (@get_all_databases) analyzes each database sequentially for better performance and resource management
 - @get_all_databases is not supported on Azure SQL Database. The procedure raises an error there, so pass @database_name instead
 - With @get_all_databases, the system databases (master, model, msdb, tempdb) and rdsadmin are excluded. A system database that you name in @database_name is analyzed.
 - System-versioned temporal tables are analyzed. Their history tables are not.
+- Memory-optimized tables are never analyzed. With `@table_name` set to one, the output says so.
 - Indexes on graph tables that use a graph column (`$node_id`, `$from_id` or `$to_id`) are never merged or disabled as duplicates. SQL Server does not let a script name those columns. They can still be reported as unused.
 - The key index of a full-text index is never merged or disabled as a duplicate. The full-text index depends on it.
 - When using @get_all_databases, results for all databases are combined in a single result set
