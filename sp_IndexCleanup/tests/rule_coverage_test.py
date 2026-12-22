@@ -34,16 +34,13 @@ assertion fails or the fixture itself does not build.
     deliberate behavior: usage data on a freshly started instance is worthless,
     and recommending index drops from it would be actively harmful.
 
-    Rather than skip, this asserts whichever statement is true on the instance in
-    front of it:
+    The fixture tables are created by each run, and Rule 1 never calls an index
+    on a new table unused. So on every instance this asserts that no 'Unused
+    Index' rows appear, and on a server up 7 days or less also that
+    @dedupe_only was auto-enabled (from the procedure's own @debug message).
+    The DISABLE on an old table is covered by group 24 of run_tests.py.
 
-      - uptime > 7 days:  the never-read index gets a DISABLE with a consolidation
-                          rule of 'Unused Index'.
-      - uptime <= 7 days: the GUARD holds. @dedupe_only was auto-enabled (proven
-                          by the procedure's own @debug message) and no 'Unused
-                          Index' rows appear anywhere.
-
-    The guard branch is a real assertion, not a silent pass. It is kept honest by
+    The assertion is a real one, not a silent pass. It is kept honest by
     positive controls: the harness first proves the index was analyzed (it appears
     in the output) and that it genuinely has zero reads, so the absence of an
     'Unused Index' row is the guard doing its job rather than the index being
@@ -2057,6 +2054,17 @@ def _window_scratch_proc_sql():
                      for k, v in WINDOW_CREATE_SHIFT.items())
     body = body.replace(
         create, "create_date = DATEADD(MINUTE, CASE sd.name %s ELSE 0 END, sd.create_date)," % cases)
+    # The scratch tables are new and were written to just now. Move both back,
+    # so that Rule 1 and its window labels apply to them.
+    shifts = (
+        ("DATEDIFF(SECOND, o.create_date, SYSDATETIME())",
+         "DATEDIFF(SECOND, DATEADD(DAY, -30, o.create_date), SYSDATETIME())"),
+        ("MIN(v.last_use)", "DATEADD(DAY, -30, MIN(v.last_use))"),
+    )
+    for source, shifted in shifts:
+        if body.count(source) != 1:
+            return None
+        body = body.replace(source, shifted)
     return "SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n"
 
 
@@ -2259,45 +2267,35 @@ def run_tests(server, password, uptime_days, window_days):
         if "unused index" in (r.get("consolidation_rule") or "").lower()
     ]
 
-    if window_days > 7:
-        # Rule 1 is reachable: @dedupe_only defaults to 0 and stays there.
-        matches = find_rows(rows, index_name="ix_never_read",
-                            script_type="DISABLE SCRIPT",
-                            consolidation_rule__like="Unused Index")
-        assert_test("A-Rule1", "ix_never_read disabled as Unused Index",
-                    len(matches) == 1,
-                    "found %d (uptime %d days, Rule 1 reachable)"
-                    % (len(matches), uptime_days))
-    else:
-        # Rule 1 is unreachable by design. Assert the guard instead.
-        #
-        # Positive controls first: without them "no Unused Index rows" would be
-        # true for any number of uninteresting reasons.
-        present = find_rows(rows, index_name="ix_never_read")
-        assert_test("A-Guard", "positive control: ix_never_read was analyzed",
-                    len(present) >= 1,
-                    "found %d rows for the index (%s)"
-                    % (len(present), [p["script_type"] for p in present]))
+    # The fixture tables are new, so Rule 1 never calls their indexes unused,
+    # on any server. run_tests.py group 24 covers the DISABLE on old tables.
+    # Positive controls first: without them "no Unused Index rows" would be
+    # true for any number of uninteresting reasons.
+    present = find_rows(rows, index_name="ix_never_read")
+    assert_test("A-Guard", "positive control: ix_never_read was analyzed",
+                len(present) >= 1,
+                "found %d rows for the index (%s)"
+                % (len(present), [p["script_type"] for p in present]))
 
-        reads = present[0].get("index_reads") if present else None
-        assert_test("A-Guard", "positive control: ix_never_read has zero reads",
-                    reads == "0", "index_reads=%s" % reads)
+    reads = present[0].get("index_reads") if present else None
+    assert_test("A-Guard", "positive control: ix_never_read has zero reads",
+                reads == "0", "index_reads=%s" % reads)
 
-        # The procedure says so itself when asked with @debug = 1. Only the
-        # server-wide switch says it: a database that is younger than the server
-        # is skipped per database, and the DATABASE row says so (Group A-Window).
-        if uptime_days <= 7:
-            _, debug_stdout = run_proc(server, password, "ic_unused_test", debug=True)
-            assert_test("A-Guard", "@dedupe_only auto-enabled by the uptime guard",
-                        GUARD_MESSAGE in debug_stdout,
-                        "procedure reported the auto-enable"
-                        if GUARD_MESSAGE in debug_stdout
-                        else "guard message never appeared with @debug = 1")
+    # The procedure says so itself when asked with @debug = 1. Only the
+    # server-wide switch says it: a database that is younger than the server
+    # is skipped per database, and the DATABASE row says so (Group A-Window).
+    if uptime_days <= 7:
+        _, debug_stdout = run_proc(server, password, "ic_unused_test", debug=True)
+        assert_test("A-Guard", "@dedupe_only auto-enabled by the uptime guard",
+                    GUARD_MESSAGE in debug_stdout,
+                    "procedure reported the auto-enable"
+                    if GUARD_MESSAGE in debug_stdout
+                    else "guard message never appeared with @debug = 1")
 
-        # Therefore Rule 1 never ran, and nothing is recommended as unused.
-        assert_test("A-Guard", "no Unused Index rows while the guard is active",
-                    len(unused_rows) == 0,
-                    "found %d unused rows (expected 0)" % len(unused_rows))
+    # Nothing is recommended as unused, by the guard or by the table age.
+    assert_test("A-Guard", "no Unused Index rows for a table created today",
+                len(unused_rows) == 0,
+                "found %d unused rows (expected 0)" % len(unused_rows))
 
     run_window_tests(server, password, assert_test)
 
