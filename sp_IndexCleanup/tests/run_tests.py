@@ -1174,6 +1174,189 @@ EXECUTE (@sql);""".format(SCRIPT_DB), "master")
     return results
 
 
+# Group 23 runs in its own database: it executes the scripts that the procedure
+# prints, then reads the indexes back.
+DEDUPE_DB = "ic_dedupe_tests_%d" % os.getpid()
+
+# 32 key columns with 128 character names, the most an index can have
+LONG_COLUMNS = ["c%02d_%s" % (i, "x" * 124) for i in range(1, 33)]
+
+# table: (DDL, {index that must stay enabled})
+DEDUPE_TABLES = {
+    "d_two_one": ("""CREATE TABLE dbo.d_two_one (a integer NOT NULL, b integer NOT NULL);
+CREATE INDEX a_1 ON dbo.d_two_one (a);
+CREATE INDEX a_2 ON dbo.d_two_one (a);
+CREATE INDEX ab ON dbo.d_two_one (a, b);""", {"ab"}),
+    "d_chain": ("""CREATE TABLE dbo.d_chain (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+CREATE INDEX a_1 ON dbo.d_chain (a);
+CREATE INDEX ab ON dbo.d_chain (a, b);
+CREATE INDEX ab_c ON dbo.d_chain (a, b) INCLUDE (c);""", {"ab_c"}),
+    "d_include": ("""CREATE TABLE dbo.d_include (a integer NOT NULL, c integer NOT NULL);
+CREATE INDEX a_1 ON dbo.d_include (a);
+CREATE INDEX a_2 ON dbo.d_include (a);
+CREATE INDEX a_c ON dbo.d_include (a) INCLUDE (c);""", {"a_c"}),
+    "d_uc_one": ("""CREATE TABLE dbo.d_uc_one (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+CREATE INDEX ix_a ON dbo.d_uc_one (a) INCLUDE (c);
+CREATE INDEX ix_ab ON dbo.d_uc_one (a, b);
+ALTER TABLE dbo.d_uc_one ADD CONSTRAINT uq_one UNIQUE (a, b);""", {"ix_ab"}),
+    "d_uc_two": ("""CREATE TABLE dbo.d_uc_two (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.d_uc_two ADD CONSTRAINT uq_first UNIQUE (a, b);
+ALTER TABLE dbo.d_uc_two ADD CONSTRAINT uq_second UNIQUE (a, b);
+CREATE INDEX ix_keep ON dbo.d_uc_two (a, b) INCLUDE (c);
+CREATE INDEX ix_sub ON dbo.d_uc_two (a);""", {"ix_keep"}),
+    # A foreign key uses the primary key, not either of the twin constraints
+    "d_fk_column": ("""CREATE TABLE dbo.d_fk_column (a integer NOT NULL CONSTRAINT pk_col PRIMARY KEY, b integer NOT NULL);
+ALTER TABLE dbo.d_fk_column ADD CONSTRAINT uq_col_1 UNIQUE (a, b);
+ALTER TABLE dbo.d_fk_column ADD CONSTRAINT uq_col_2 UNIQUE (a, b);
+CREATE TABLE dbo.d_fk_column_child (a integer NOT NULL REFERENCES dbo.d_fk_column (a));""",
+                    {"pk_col", "uq_col_1"}),
+    # A foreign key uses the constraint whose name sorts last
+    "d_fk_backing": ("""CREATE TABLE dbo.d_fk_backing (k integer NOT NULL);
+ALTER TABLE dbo.d_fk_backing ADD CONSTRAINT z_used UNIQUE (k);
+CREATE TABLE dbo.d_fk_backing_child (k integer NOT NULL REFERENCES dbo.d_fk_backing (k));
+ALTER TABLE dbo.d_fk_backing ADD CONSTRAINT a_spare UNIQUE (k);""", {"z_used"}),
+    # Two indexes can take s: the one with fewer of its includes missing
+    "d_near_include": ("""CREATE TABLE dbo.d_near_include (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL, x integer NOT NULL);
+CREATE INDEX s ON dbo.d_near_include (a) INCLUDE (x);
+CREATE INDEX a_ac ON dbo.d_near_include (a, c);
+CREATE INDEX z_ab ON dbo.d_near_include (a, b) INCLUDE (x);""", {"a_ac", "z_ab"}),
+    # Two indexes can take s: the one with the fewest key columns
+    "d_near_keys": ("""CREATE TABLE dbo.d_near_keys (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL, d integer NOT NULL);
+CREATE INDEX s ON dbo.d_near_keys (a);
+CREATE INDEX a_acd ON dbo.d_near_keys (a, c, d);
+CREATE INDEX z_ab ON dbo.d_near_keys (a, b);""", {"a_acd", "z_ab"}),
+    "d_long": ("CREATE TABLE dbo.d_long (%s, v integer NOT NULL);\n"
+               % ", ".join("%s tinyint NOT NULL" % c for c in LONG_COLUMNS)
+               + "CREATE INDEX long_32 ON dbo.d_long (%s);\n" % ", ".join(LONG_COLUMNS)
+               + "CREATE INDEX long_31 ON dbo.d_long (%s) INCLUDE (v);" % ", ".join(LONG_COLUMNS[:31]),
+               {"long_32"}),
+    # No constraint here: the used aligned index stays, not the unused nonaligned one
+    "d_aligned": ("""CREATE PARTITION FUNCTION pf_d (integer) AS RANGE RIGHT FOR VALUES (10);
+CREATE PARTITION SCHEME ps_d AS PARTITION pf_d ALL TO ([PRIMARY]);
+CREATE TABLE dbo.d_aligned (a integer NOT NULL, d integer NOT NULL, x integer NULL) ON ps_d (d);
+INSERT dbo.d_aligned (a, d, x) VALUES (5, 5, 1);
+CREATE INDEX a_aligned ON dbo.d_aligned (a) INCLUDE (x) ON ps_d (d);
+CREATE INDEX z_nonaligned ON dbo.d_aligned (a) ON [PRIMARY];
+GO
+DECLARE @x integer;
+SELECT @x = d.x FROM dbo.d_aligned AS d WITH (INDEX (a_aligned), FORCESEEK) WHERE d.a = 5 AND d.d = 5;""",
+                  {"a_aligned"}),
+    # Enough exact duplicates with long names to pass 4,000 characters
+    "d_names": ("CREATE TABLE dbo.d_names (a integer NOT NULL, x integer NULL);\n"
+                + "\n".join("CREATE INDEX ix%03d_%s ON dbo.d_names (a) INCLUDE (x);"
+                            % (i, "n" * 120) for i in range(1, 41)),
+                {"ix001_" + "n" * 120}),
+}
+
+# One line per index: table|index|unique|disabled|key column ids|include column ids
+INDEX_SNAPSHOT = """SET NOCOUNT ON;
+SELECT
+    'IX|' + t.name + '|' + i.name + '|' +
+    CONVERT(varchar(1), i.is_unique) + '|' + CONVERT(varchar(1), i.is_disabled) + '|' +
+    ISNULL(STUFF((SELECT ',' + CONVERT(varchar(10), ic.column_id) FROM sys.index_columns AS ic
+        WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0 AND ic.key_ordinal > 0
+        ORDER BY ic.key_ordinal FOR XML PATH('')), 1, 1, ''), '') + '|' +
+    ISNULL(STUFF((SELECT ',' + CONVERT(varchar(10), ic.column_id) FROM sys.index_columns AS ic
+        WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1
+        ORDER BY ic.column_id FOR XML PATH('')), 1, 1, ''), '')
+FROM sys.indexes AS i
+JOIN sys.tables AS t
+  ON t.object_id = i.object_id
+WHERE i.index_id > 0;
+SELECT 'FK|' + CONVERT(varchar(10), COUNT_BIG(*)) FROM sys.foreign_keys AS f
+WHERE f.is_disabled = 1 OR f.is_not_trusted = 1;"""
+
+
+def run_dedupe_tests(server, password):
+    results = []
+
+    def assert_test(name, condition, detail=""):
+        results.append({"group": "23-Dedupe", "name": name,
+                        "passed": bool(condition), "detail": detail})
+
+    drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER "
+            "WITH ROLLBACK IMMEDIATE; DROP DATABASE {0}; END;").format(DEDUPE_DB)
+    wide = ":setvar SQLCMDMAXVARTYPEWIDTH 8000\n"
+    procedure = ("EXECUTE %s @database_name = N'%s', @dedupe_only = 1;" % (PROC, DEDUPE_DB))
+
+    def snapshot():
+        out = run_text(server, password, wide + INDEX_SNAPSHOT, DEDUPE_DB)
+        indexes = {}
+        for line in out.splitlines():
+            if line.startswith("IX|"):
+                _, table, index, unique, disabled, keys, includes = line.strip().split("|")
+                indexes.setdefault(table, {})[index] = {
+                    "unique": unique == "1", "disabled": disabled == "1",
+                    "keys": keys.split(","), "includes": set(filter(None, includes.split(",")))}
+        return indexes, "FK|0" in out
+
+    def covers(new, old):
+        return (new["keys"][:len(old["keys"])] == old["keys"]
+                and old["includes"] <= set(new["keys"]) | new["includes"])
+
+    try:
+        out = run_text(server, password,
+                       drop + "\nCREATE DATABASE %s;\nGO\nALTER DATABASE %s SET RECOVERY SIMPLE;"
+                       % (DEDUPE_DB, DEDUPE_DB), "master")
+        out += run_text(server, password,
+                        "\nGO\n".join(ddl for ddl, _ in DEDUPE_TABLES.values()), DEDUPE_DB)
+        errors = find_sql_errors(out)
+        before, _ = snapshot()
+        assert_test("23a: fixture builds", not errors and len(before) >= len(DEDUPE_TABLES),
+                    "; ".join(errors[:3]))
+
+        out = run_text(server, password, wide + procedure, DEDUPE_DB)
+        errors = find_sql_errors(out)
+        rows = parse_output(out)
+        scripts = [r for r in rows if r.get("script", "NULL") not in ("", "NULL")
+                   and r.get("script_type") != "Index Cleanup Scripts"]
+        assert_test("23b: the procedure runs", scripts and not errors, "; ".join(errors[:3]))
+
+        def superseded(table, index):
+            return " ".join(r.get("superseded_info", "") for r in rows
+                            if r.get("table_name") == table and r.get("index_name") == index)
+
+        text = "SET QUOTED_IDENTIFIER ON;\nGO\n" + "\nGO\n".join(r["script"] for r in scripts)
+        errors = find_sql_errors(run_text(server, password, text, DEDUPE_DB))
+        assert_test("23c: every script runs", scripts and not errors, "; ".join(errors[:3]))
+
+        after, keys_ok = snapshot()
+        for table, (_, stay) in DEDUPE_TABLES.items():
+            old = before.get(table, {})
+            enabled = {n: i for n, i in after.get(table, {}).items() if not i["disabled"]}
+            assert_test("23d: %s: one run leaves %s" % (table, ", ".join(sorted(stay))),
+                        set(enabled) == stay, "enabled: %s" % ", ".join(sorted(enabled)))
+            lost = [n for n, o in old.items()
+                    if not any(covers(i, o) for i in enabled.values())
+                    or (o["unique"] and not any(i["unique"] and i["keys"] == o["keys"]
+                                                for i in enabled.values()))]
+            assert_test("23e: %s: no key, include or uniqueness is lost" % table,
+                        old and not lost, "lost: %s" % ", ".join(sorted(lost)))
+
+        assert_test("23f: the foreign keys stay enabled and trusted", keys_ok)
+
+        text = superseded("d_uc_two", "ix_keep")
+        assert_test("23g: \"Will replace constraint\" lists both constraints and nothing else",
+                    "Will replace constraint uq_first, uq_second, Supersedes ix_sub" in text, text)
+        text = superseded("d_uc_one", "ix_ab")
+        assert_test("23h: \"Will replace constraint\" names the constraint, not a plain index",
+                    "Will replace constraint uq_one, Supersedes ix_a" in text, text)
+        for table, index in (("d_near_include", "z_ab"), ("d_near_keys", "z_ab")):
+            text = superseded(table, index)
+            assert_test("23i: %s: %s takes the place of s" % (table, index),
+                        "Supersedes s" in text, text)
+
+        out = run_text(server, password, wide + procedure, DEDUPE_DB)
+        errors = find_sql_errors(out)
+        again = ["%s.%s" % (r.get("table_name"), r.get("index_name")) for r in parse_output(out)
+                 if r.get("script_type") in ("MERGE SCRIPT", "DISABLE SCRIPT", "DISABLE CONSTRAINT SCRIPT")]
+        assert_test("23j: a second run finds nothing", not errors and not again,
+                    "; ".join(errors[:3] + again[:8]))
+    finally:
+        run_text(server, password, drop, "master")
+    return results
+
+
 def main():
     server = "SQL2022"
     password = "L!nt0044"
@@ -1263,6 +1446,7 @@ def main():
     })
 
     results += run_script_tests(server, password)
+    results += run_dedupe_tests(server, password)
 
     # Report
     passed = sum(1 for r in results if r["passed"])
