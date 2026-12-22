@@ -620,6 +620,8 @@ SELECT
     event_time_utc existed have it NULL; for those the UTC time comes
     from the event XML in the row, and only a row without it has its
     local time converted back with today's offset.
+    CASE and not ISNULL, so that the XML is only read where it is
+    needed: ISNULL reads it for every row of the table.
     */
     @mdsql = N'
 IF OBJECT_ID(''{table_check_literal}'', ''U'') IS NOT NULL
@@ -630,25 +632,26 @@ BEGIN
             (
                 MAX
                 (
-                    ISNULL
-                    (
-                        event_time_utc,
-                        ISNULL
-                        (
-                            blocked_process_report_xml.value(''(/event/@timestamp)[1]'', ''datetime2''),
-                            DATEADD
+                    CASE
+                        WHEN event_time_utc IS NOT NULL
+                        THEN event_time_utc
+                        ELSE
+                            ISNULL
                             (
-                                MINUTE,
-                                DATEDIFF
+                                blocked_process_report_xml.value(''(/event/@timestamp)[1]'', ''datetime2''),
+                                DATEADD
                                 (
                                     MINUTE,
-                                    SYSDATETIME(),
-                                    GETUTCDATE()
-                                ),
-                                event_time
+                                    DATEDIFF
+                                    (
+                                        MINUTE,
+                                        SYSDATETIME(),
+                                        GETUTCDATE()
+                                    ),
+                                    event_time
+                                )
                             )
-                        )
-                    )
+                    END
                 ),
                 @fallback_date
             )
