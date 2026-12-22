@@ -111,6 +111,8 @@ EXECUTE dbo.sp_IndexCleanup
 - If a MERGE script fails, do not run the DISABLE and DROP CONSTRAINT scripts that name its index as their target. The columns or the uniqueness of the index that they remove would be lost.
 - A row that is page compressed can hold less than 8060 bytes. An index whose fixed-length columns are too wide for it gets no compression script, and a MERGE script for it leaves compression out. If the merged row would not fit even without compression, or the index is already compressed, the indexes are not merged.
 - An index with a partition on a read-only filegroup is never merged or disabled. Only its partitions on writable filegroups get compression scripts.
+- Indexes are paired as duplicates, key subsets or constraint replacements only when both are not partitioned, or both use the same partition scheme and partitioning column.
+- A DISABLE or DROP CONSTRAINT row gets a warning in `additional_info` when an INDEX hint in a module or plan guide may name the index, or a forced Query Store plan of the same database names it. It cannot see hints in application code, dynamic SQL built from parts, encrypted modules, other databases, or anything that the login cannot read.
 - It is recommended to have a recent backup before making any index changes
 - The merge, compression and rebuild scripts set `FILLFACTOR = 100` on purpose, whatever the index's own fill factor was. The `original_index_definition` column shows the index's own options (data compression, fill factor and `PAD_INDEX`).
 - The multi-database processing feature (@get_all_databases) analyzes each database sequentially for better performance and resource management

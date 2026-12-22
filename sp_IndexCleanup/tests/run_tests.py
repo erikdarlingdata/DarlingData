@@ -1357,6 +1357,174 @@ def run_dedupe_tests(server, password):
     return results
 
 
+# Group 27 runs in its own database: partitioned indexes, and indexes that a hint
+# or a forced plan names.
+PAIRS_DB = "ic_pairs_tests_%d" % os.getpid()
+
+
+def pairs_fixture():
+    """Each table is one case. Partition 1 of both schemes is on PRIMARY."""
+    sql = [
+        "CREATE PARTITION FUNCTION pf (integer) AS RANGE RIGHT FOR VALUES (10, 20);",
+        "CREATE PARTITION SCHEME ps_one AS PARTITION pf ALL TO ([PRIMARY]);",
+        "CREATE PARTITION SCHEME ps_two AS PARTITION pf ALL TO ([PRIMARY]);",
+    ]
+    partitioned = "(a integer NOT NULL, b integer NOT NULL, p integer NOT NULL, q integer NOT NULL%s) ON ps_one (p)"
+    for table, extra, indexes in (
+        ("p_aligned", "", ["ix_al ON dbo.p_aligned (a) ON ps_one (p)",
+                           "ix_non ON dbo.p_aligned (a) ON [PRIMARY]"]),
+        ("p_subset", "", ["ix_narrow ON dbo.p_subset (a) ON [PRIMARY]",
+                          "ix_wide ON dbo.p_subset (a, b) ON ps_one (p)"]),
+        ("p_column", "", ["ix_on_p ON dbo.p_column (a) ON ps_one (p)",
+                          "ix_on_q ON dbo.p_column (a) ON ps_one (q)"]),
+        ("p_scheme", "", ["ix_one ON dbo.p_scheme (a) ON ps_one (p)",
+                          "ix_two ON dbo.p_scheme (a) ON ps_two (p)"]),
+        ("p_same", "", ["ix_same_1 ON dbo.p_same (a) ON ps_one (p)",
+                        "ix_same_2 ON dbo.p_same (a) ON ps_one (p)"]),
+        ("p_uc_apart", ", CONSTRAINT uq_apart UNIQUE (a, p) ON [PRIMARY]",
+         ["ix_uc_apart ON dbo.p_uc_apart (a, p) ON ps_one (p)"]),
+        ("p_uc_same", ", CONSTRAINT uq_same UNIQUE (a, p) ON ps_one (p)",
+         ["ix_uc_same ON dbo.p_uc_same (a, p) ON ps_one (p)"]),
+    ):
+        sql.append("CREATE TABLE dbo.%s %s;" % (table, partitioned % extra))
+        sql += ["CREATE INDEX %s;" % ix for ix in indexes]
+
+    sql += [
+        "CREATE TABLE dbo.p_filegroup (a integer NOT NULL);",
+        "CREATE INDEX ix_fg_primary ON dbo.p_filegroup (a) ON [PRIMARY];",
+        "CREATE INDEX ix_fg_other ON dbo.p_filegroup (a) ON fg_other;",
+    ]
+
+    # Each hint table: the narrow index goes into the wider one
+    for table, index in (("h_module", "ix_mod"), ("h_guide", "ix_pg"), ("h_forced", "ix_qs"),
+                         ("h_control", "ix_ctl"), ("h_substring", "ix_s")):
+        sql += [
+            "CREATE TABLE dbo.%s (a integer NOT NULL, b integer NOT NULL);" % table,
+            "CREATE INDEX %s ON dbo.%s (a);" % (index, table),
+            "CREATE INDEX %s_wide ON dbo.%s (a, b);" % (index, table),
+        ]
+    sql += [
+        "CREATE TABLE dbo.h_constraint (a integer NOT NULL, CONSTRAINT uq_hinted UNIQUE (a));",
+        "CREATE INDEX ix_uc_target ON dbo.h_constraint (a);",
+        "CREATE PROCEDURE dbo.usp_hint AS SELECT h.a FROM dbo.h_module AS h WITH (NOLOCK, INDEX (ix_mod)) WHERE h.a = 1;",
+        "CREATE PROCEDURE dbo.usp_longer AS SELECT h.a FROM dbo.h_substring AS h WITH (INDEX = [ix_s_wide]) WHERE h.a = 1;",
+        "CREATE VIEW dbo.v_constraint AS SELECT h.a FROM dbo.h_constraint AS h WITH (INDEX([uq_hinted]));",
+        "CREATE PROCEDURE dbo.usp_hidden WITH ENCRYPTION AS SELECT h.a FROM dbo.h_control AS h WITH (INDEX(ix_ctl));",
+        """EXECUTE sys.sp_create_plan_guide @name = N'pg_hint', @stmt = N'SELECT h.a FROM dbo.h_guide AS h WHERE h.a = 1;',
+    @type = N'SQL', @module_or_batch = NULL, @params = NULL, @hints = N'OPTION (TABLE HINT (h, INDEX (ix_pg)))';""",
+    ]
+    return "\nGO\n".join(sql)
+
+
+FORCE_PLAN = """SET NOCOUNT ON;
+DECLARE @query_id bigint, @plan_id bigint, @tries integer = 0;
+/* A new database can take a moment before Query Store captures */
+WHILE @plan_id IS NULL AND @tries < 30
+BEGIN
+    SELECT h.a FROM dbo.h_forced AS h WITH (INDEX (ix_qs)) WHERE h.a = 1;
+    EXECUTE sys.sp_query_store_flush_db;
+    SELECT TOP (1) @query_id = q.query_id, @plan_id = p.plan_id
+    FROM sys.query_store_query_text AS t
+    JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+    JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+    WHERE t.query_sql_text LIKE N'SELECT h.a FROM dbo.h[_]forced%';
+    IF @plan_id IS NULL WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+EXECUTE sys.sp_query_store_force_plan @query_id, @plan_id;
+SELECT CONCAT('FORCED|', @query_id);"""
+
+
+def run_pairs_tests(server, password):
+    results = []
+
+    def assert_test(name, condition, detail=""):
+        results.append({"group": "27-Pairs", "name": name,
+                        "passed": bool(condition), "detail": detail})
+
+    drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER "
+            "WITH ROLLBACK IMMEDIATE; DROP DATABASE {0}; END;").format(PAIRS_DB)
+    wide = ":setvar SQLCMDMAXVARTYPEWIDTH 8000\n"
+    procedure = ("EXECUTE %s @database_name = N'%s', @dedupe_only = 1;" % (PROC, PAIRS_DB))
+
+    try:
+        out = run_text(server, password, drop + """
+CREATE DATABASE {0};
+GO
+ALTER DATABASE {0} SET RECOVERY SIMPLE;
+ALTER DATABASE {0} SET QUERY_STORE = ON;
+ALTER DATABASE {0} SET QUERY_STORE (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+ALTER DATABASE {0} ADD FILEGROUP fg_other;
+DECLARE @sql nvarchar(max) =
+    N'ALTER DATABASE {0} ADD FILE (NAME = N''{0}_other'', FILENAME = N''' +
+    CONVERT(nvarchar(4000), SERVERPROPERTY('InstanceDefaultDataPath')) +
+    N'{0}_other.ndf'') TO FILEGROUP fg_other;';
+EXECUTE (@sql);""".format(PAIRS_DB), "master")
+        out += run_text(server, password, "SET QUOTED_IDENTIFIER ON;\nGO\n" + pairs_fixture(), PAIRS_DB)
+        forced = run_text(server, password, FORCE_PLAN, PAIRS_DB)
+        match = re.search(r"FORCED\|(\d+)", forced)
+        query_id = match.group(1) if match else "(none)"
+        errors = find_sql_errors(out + forced)
+        assert_test("27a: fixture builds", not errors and match, "; ".join(errors[:3]))
+
+        out = run_text(server, password, wide + procedure, PAIRS_DB)
+        errors = find_sql_errors(out)
+        rows = parse_output(out)
+        disables = [r for r in rows
+                    if r.get("script_type") in ("DISABLE SCRIPT", "DISABLE CONSTRAINT SCRIPT")]
+        assert_test("27b: the procedure runs", disables and not errors, "; ".join(errors[:3]))
+
+        def gone(table):
+            return sorted(r["index_name"] for r in disables if r["table_name"] == table)
+
+        for label, table in (("aligned and nonaligned are not duplicates", "p_aligned"),
+                             ("a nonaligned key subset of an aligned index stays", "p_subset"),
+                             ("different partitioning columns are not duplicates", "p_column"),
+                             ("different partition schemes are not duplicates", "p_scheme"),
+                             ("a partitioned index does not replace a constraint elsewhere", "p_uc_apart")):
+            assert_test("27c: " + label, disables and not gone(table), ", ".join(gone(table)))
+        for label, table in (("same scheme and column are still paired", "p_same"),
+                             ("two plain filegroups are still paired", "p_filegroup"),
+                             ("an aligned index still replaces an aligned constraint", "p_uc_same")):
+            assert_test("27d: " + label, len(gone(table)) == 1, ", ".join(gone(table)))
+
+        def info(table, index):
+            return " ".join(r.get("additional_info", "") for r in disables
+                            if r["table_name"] == table and r["index_name"] == index)
+
+        for label, table, index, expected in (
+                ("a module hint", "h_module", "ix_mod", "module [dbo].[usp_hint]"),
+                ("a plan guide hint", "h_guide", "ix_pg", "plan guide [pg_hint]"),
+                ("a forced plan", "h_forced", "ix_qs", "Query Store query id %s." % query_id),
+                ("a hint on a dropped constraint", "h_constraint", "uq_hinted", "module [dbo].[v_constraint]")):
+            text = info(table, index)
+            assert_test("27e: %s is warned about" % label,
+                        "WARNING" in text and expected in text, text)
+        for label, table, index in (("an index nothing names", "h_control", "ix_ctl"),
+                                    ("a name inside a longer hinted name", "h_substring", "ix_s")):
+            text = info(table, index)
+            assert_test("27f: %s has no warning" % label,
+                        index in gone(table) and "WARNING" not in text, text)
+
+        scripts = [r for r in rows if r.get("script", "NULL") not in ("", "NULL")
+                   and r.get("script_type") != "Index Cleanup Scripts"]
+        text = "SET QUOTED_IDENTIFIER ON;\nGO\n" + "\nGO\n".join(r["script"] for r in scripts)
+        errors = find_sql_errors(run_text(server, password, text, PAIRS_DB))
+        assert_test("27g: every script runs", scripts and not errors, "; ".join(errors[:3]))
+
+        out = run_text(server, password, """SET QUOTED_IDENTIFIER ON;
+GO
+CREATE TABLE dbo.stage (a integer NOT NULL, b integer NOT NULL, p integer NOT NULL, q integer NOT NULL);
+CREATE UNIQUE INDEX ix_stage ON dbo.stage (a, p);
+ALTER TABLE dbo.p_uc_same SWITCH PARTITION 1 TO dbo.stage;""", PAIRS_DB)
+        errors = find_sql_errors(out)
+        assert_test("27h: a partition still switches out after the scripts", not errors,
+                    "; ".join(errors[:3]))
+    finally:
+        run_text(server, password, drop, "master")
+    return results
+
+
 def main():
     server = "SQL2022"
     password = "L!nt0044"
@@ -1447,6 +1615,7 @@ def main():
 
     results += run_script_tests(server, password)
     results += run_dedupe_tests(server, password)
+    results += run_pairs_tests(server, password)
 
     # Report
     passed = sum(1 for r in results if r["passed"])

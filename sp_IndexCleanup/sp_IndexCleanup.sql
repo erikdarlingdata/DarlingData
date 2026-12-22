@@ -7390,7 +7390,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 SELECT
                     compact =
                         REPLACE(REPLACE(REPLACE(REPLACE(m.hint_text COLLATE Latin1_General_BIN2,
-                        N'' '', N), NCHAR(9), N), NCHAR(10), N), NCHAR(13), N)
+                        N'' '', N''''), NCHAR(9), N''''), NCHAR(10), N''''), NCHAR(13), N'''')
             ) AS c
             WHERE c.compact LIKE N''%INDEX[(=]%''
             OR    c.compact LIKE N''%FORCESEEK(%''
@@ -7421,7 +7421,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 hint_text =
                     UPPER
                     (
-                        (ISNULL(pg.hints, N) + N  + ISNULL(pg.query_text, N))
+                        (ISNULL(pg.hints, N'''') + N'' '' + ISNULL(pg.query_text, N''''))
                         COLLATE Latin1_General_100_CI_AS
                     )
             FROM ' + QUOTENAME(@current_database_name) + N'.sys.plan_guides AS pg
