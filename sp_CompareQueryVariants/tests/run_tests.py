@@ -307,6 +307,99 @@ def json_vector_cases():
     return cases
 
 
+def string_cases():
+    """String columns are compared as nvarchar sized from the column (#1055),
+    so these hold short, full-length and over-4000 values."""
+    cases = []
+
+    select = "SELECT vc = {}, ch = {}, nv = {}, nc = {}, sn = {} FROM dbo.cqv_str AS s"
+    cols = ["s.vc", "s.ch", "s.nv", "s.nc", "s.sn"]
+
+    def changed(column, value):
+        out = list(cols)
+        out[column] = "CASE WHEN s.id = 1 THEN {} ELSE s.{} END".format(
+            value, cols[column][2:])
+        return select.format(*out)
+
+    original = select.format(*cols)
+    variants = [(1, "original", original), (2, "same", original)]
+    wrong = [("varchar case", 0, "'AbC'"),
+             ("varchar accent", 0, "'\u00e1bc'"),
+             ("varchar trailing space", 0, "'abc '"),
+             ("char case", 1, "'AbC'"),
+             ("nvarchar accent", 2, "N'\u00e1bc'"),
+             ("nvarchar trailing space", 2, "N'abc '"),
+             ("nchar case", 3, "N'AbC'"),
+             ("sysname trailing space", 4, "N'abc '"),
+             ("NULL for an empty varchar", 0, "NULL"),
+             ]
+    for name, column, value in wrong:
+        variants.append((len(variants) + 1, name, changed(column, value)))
+    empty = len(variants) + 1
+    variants.append((empty, "empty string for NULL",
+                     "SELECT vc = s.vc, ch = s.ch, nv = ISNULL(s.nv, N''), nc = s.nc, "
+                     "sn = s.sn FROM dbo.cqv_str AS s"))
+    cases.append(Case(
+        "short string columns compare exactly",
+        variants,
+        setup=("CREATE TABLE dbo.cqv_str (id integer NOT NULL, vc varchar(10) NULL, "
+               "ch char(5) NULL, nv nvarchar(10) NULL, nc nchar(5) NULL, sn sysname NULL);\n"
+               "INSERT dbo.cqv_str VALUES (1, 'abc', 'abc', N'abc', N'abc', N'abc'), "
+               "(2, '', '', NULL, N'', N'x');"),
+        checks=[control_is("yes"), matches(2)]
+        + [mismatch(i) for i in range(3, empty + 1)]))
+
+    # Every column is full, and each rewrite changes only the last character,
+    # so a size that cut the value short would report a match.
+    wide = ["a", "b", "c", "d", "e"]
+    wide_select = "SELECT {} FROM dbo.cqv_wide AS w"
+    original = wide_select.format(", ".join("w." + c for c in wide))
+    variants = [(1, "original", original), (2, "same", original)]
+    for column in wide:
+        out = ["w." + c for c in wide]
+        out[wide.index(column)] = (
+            "{0} = CASE WHEN w.id = 1 THEN STUFF(w.{0}, LEN(w.{0}), 1, '~') "
+            "ELSE w.{0} END".format(column))
+        variants.append((len(variants) + 1, "last character of " + column,
+                         wide_select.format(", ".join(out))))
+    cases.append(Case(
+        "full-length and over-4000 string columns compare to the last character",
+        variants,
+        setup=("CREATE TABLE dbo.cqv_wide (id integer NOT NULL, a varchar(4000) NULL, "
+               "b varchar(8000) NULL, c nvarchar(4000) NULL, d nvarchar(4000) NULL, "
+               "e varchar(max) NULL);\n"
+               "INSERT dbo.cqv_wide SELECT x.i, "
+               "LEFT(REPLICATE(CONVERT(varchar(max), NEWID()), 112), 4000), "
+               "LEFT(REPLICATE(CONVERT(varchar(max), NEWID()), 223), 8000), "
+               "LEFT(REPLICATE(CONVERT(nvarchar(max), NEWID()), 112), 4000), "
+               "LEFT(REPLICATE(CONVERT(nvarchar(max), NEWID()), 112), 4000), "
+               "REPLICATE(CONVERT(varchar(max), NEWID()), 300) "
+               "FROM (VALUES (1), (2), (3)) AS x (i);"),
+        checks=[control_is("yes"), matches(2)]
+        + [mismatch(i) for i in range(3, len(variants) + 1)]))
+
+    return cases
+
+
+def utf8_cases():
+    """UTF-8 collations exist from SQL Server 2019. A 4-byte character takes
+    two UTF-16 units, so these columns are full of them."""
+    face = "NCHAR(55357) + NCHAR(56832)"
+    other = "NCHAR(55357) + NCHAR(56833)"
+    table = "SELECT s = u.s FROM dbo.cqv_utf8 AS u"
+    last = ("SELECT s = CONVERT(varchar(8), CASE WHEN u.id = 1 THEN {} ELSE u.s END "
+            "COLLATE Latin1_General_100_CI_AS_SC_UTF8) FROM dbo.cqv_utf8 AS u")
+    return [Case(
+        "UTF-8 varchar full of 4-byte characters compares to the last one",
+        [(1, "original", table),
+         (2, "same", table),
+         (3, "other last character", last.format(face + " + " + other))],
+        setup=("CREATE TABLE dbo.cqv_utf8 (id integer NOT NULL, "
+               "s varchar(8) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL);\n"
+               "INSERT dbo.cqv_utf8 VALUES (1, {0} + {0}), (2, N'abcdefgh');".format(face)),
+        checks=[control_is("yes"), matches(2), mismatch(3)])]
+
+
 def make_cases():
     cases = []
 
@@ -833,7 +926,11 @@ def main():
                       "SELECT v = 'MAJOR=' + CONVERT(varchar(10), "
                       "SERVERPROPERTY('ProductMajorVersion'));")
     found = re.search(r"MAJOR=(\d+)", version)
-    cases = make_cases()
+    cases = make_cases() + string_cases()
+    if found and int(found.group(1)) >= 15:
+        cases += utf8_cases()
+    else:
+        print("UTF-8 cases skipped: they need SQL Server 2019")
     if found and int(found.group(1)) >= 17:
         cases += json_vector_cases()
     else:
