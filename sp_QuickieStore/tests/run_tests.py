@@ -2643,6 +2643,21 @@ CREATE INDEX ix_a ON dbo.pp_upd (a);
 CREATE INDEX ix_b ON dbo.pp_upd (b);
 CREATE INDEX ix_n ON dbo.pp_upd (n);
 
+/* missing index columns with XML characters, a space, a comma and brackets in their names */
+CREATE TABLE dbo.pp_mix
+(
+    id integer NOT NULL PRIMARY KEY CLUSTERED,
+    [R&D] integer NOT NULL,
+    [a<b>, c] integer NOT NULL,
+    [x]] [y] integer NOT NULL,
+    w integer NOT NULL,
+    pad char(200) NOT NULL
+);
+INSERT dbo.pp_mix WITH (TABLOCK) (id, [R&D], [a<b>, c], [x]] [y], w, pad)
+SELECT TOP (20000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), ROW_NUMBER() OVER (ORDER BY (SELECT NULL)),
+       ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 1, 1, 'm'
+FROM sys.all_columns AS ac1 CROSS JOIN sys.all_columns AS ac2;
+
 /* a procedure whose only plan statement is an IF condition */
 EXECUTE (N'CREATE PROCEDURE dbo.pp_ifproc AS BEGIN IF /*pp_cond*/ EXISTS (SELECT 1/0 FROM dbo.pp_small AS s WHERE s.a = 5) SELECT 1; END;');
 """
@@ -2691,6 +2706,33 @@ SELECT /*pp_r5wild*/ @i = s.id FROM dbo.pp_small AS s WHERE s.id < 3000 AND NOT 
 DECLARE @tv TABLE (a integer NOT NULL PRIMARY KEY, k integer NOT NULL);
 INSERT @tv (a, k) SELECT p.id, p.id % 7 FROM dbo.pp_pk AS p;
 SELECT /*pp_r10tv*/ @i = t.a FROM @tv AS t WHERE ABS(t.k) = 3 OPTION (RECOMPILE);
+
+/* 10: the inner scan's predicate wraps the outer row's column only, first from
+   another table, then from another alias of the same table. An index on b can seek. */
+SELECT /*pp_r10out*/ @c = COUNT_BIG(*) FROM dbo.pp_outer AS o CROSS APPLY (SELECT TOP (1) s.id FROM dbo.pp_small AS s WHERE s.b = ABS(o.a) ORDER BY s.c) AS x OPTION (LOOP JOIN, FORCE ORDER, MAXDOP 1, QUERYTRACEON 8690);
+SELECT /*pp_r10self*/ @c = COUNT_BIG(*) FROM dbo.pp_small AS o CROSS APPLY (SELECT TOP (1) s.id FROM dbo.pp_small AS s WHERE s.b = ABS(o.b) ORDER BY s.c) AS x WHERE o.id < 3 OPTION (LOOP JOIN, FORCE ORDER, MAXDOP 1, QUERYTRACEON 8690);
+
+/* 10, positive: the inner scan of a self join wraps its own column */
+SELECT /*pp_r10own*/ @c = COUNT_BIG(*) FROM dbo.pp_small AS o CROSS APPLY (SELECT TOP (1) s.id FROM dbo.pp_small AS s WHERE ABS(s.b) = o.b ORDER BY s.c) AS x WHERE o.id < 3 OPTION (LOOP JOIN, FORCE ORDER, MAXDOP 1, QUERYTRACEON 8690);
+
+/* 10, positive: a temp table with no alias */
+CREATE TABLE #pp_t (a integer NOT NULL, k integer NOT NULL);
+INSERT #pp_t (a, k) SELECT p.id, p.id % 7 FROM dbo.pp_pk AS p;
+SELECT /*pp_r10tmp*/ @i = #pp_t.a FROM #pp_t WHERE ABS(#pp_t.k) = 3 OPTION (RECOMPILE);
+
+/* 15, negative: a local bulk load reads a Remote Scan on STREAM. The file only
+   has to exist and be readable. */
+DECLARE @file nvarchar(260) = CASE WHEN @@VERSION LIKE N'%Linux%' THEN N'/etc/hostname' ELSE N'C:\\Windows\\win.ini' END;
+DECLARE @bulk nvarchar(1000) = N'SELECT /*pp_r15bulk*/ @c = DATALENGTH(f.BulkColumn) FROM OPENROWSET(BULK N''' + @file + N''', SINGLE_CLOB) AS f;';
+EXECUTE sys.sp_executesql @bulk, N'@c bigint OUTPUT', @c OUTPUT;
+
+/* 7: the missing index script for columns whose names need care */
+DECLARE @k integer = 0;
+WHILE @k < 1100
+BEGIN
+    SELECT /*pp_r7x*/ @j = m.[x]] [y] FROM dbo.pp_mix AS m JOIN dbo.pp_outer AS o ON o.a = m.w WHERE m.[R&D] = @k AND m.[a<b>, c] = @k;
+    SET @k += 1;
+END;
 
 /* 8, negative: a catalog view has a has_access filter on its base table */
 SELECT /*pp_r8cat*/ @i = o.object_id FROM sys.objects AS o WHERE o.name LIKE N'pp_x%';
@@ -2812,7 +2854,7 @@ PP_RULE_CASES = [
     (9, "scan with residual predicate", "r9"),
     (10, "non-SARGable predicate", "r10"),
     (10, "non-SARGable predicate", "r10b"),
-    (11, "multi-statement table-valued function", "r11"),
+    (11, "table-valued function", "r11"),
     (12, "TOP over scan", "r12"),
     (13, "many-to-many merge join", "r13"),
     (16, "wide DML", "r16"),
@@ -2902,6 +2944,20 @@ def pp_operators(server, password, query_id):
         return " | plan operators unavailable: %s" % ex
 
 
+def pp_scan_predicates(server, password, query_id):
+    """The predicates of the scans in a query's newest Query Store plan."""
+    out, _ = _sqlcmd(
+        server, password,
+        "SET NOCOUNT ON; WITH XMLNAMESPACES (DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan') "
+        "SELECT 'PRED:' + r.n.value('(*/Predicate/ScalarOperator/@ScalarString)[1]', 'nvarchar(600)') "
+        "FROM (SELECT TOP (1) x = TRY_CAST(p.query_plan AS xml) FROM sys.query_store_plan AS p "
+        "WHERE p.query_id = %d ORDER BY p.plan_id DESC) AS x "
+        "CROSS APPLY x.x.nodes('//RelOp[@PhysicalOp = (\"Table Scan\", \"Index Scan\", \"Clustered Index Scan\")]') AS r (n);"
+        % int(query_id),
+        database=PP_DB, width=700)
+    return " ".join(re.findall(r"PRED:([^\r\n]*)", out))
+
+
 def pp_phase_ops(server, password, query_id):
     """The operators of a cursor's newest Query Store plan, by phase:
     {(phase, node_id): physical_op}, phase being populate, fetch or refresh."""
@@ -2964,6 +3020,65 @@ def pp_sql_errors(text):
     if not text:
         return []
     return re.findall(r"Msg (?:\d+, Level 1[1-9]|4060|911)[^\n]*", text)
+
+
+def pp_variant_hint_tests(server, password, R, G):
+    """A MAXDOP 2 hint on a Parameter Sensitive Plan parent counts for its
+    variants. The flag only feeds rule 17, which needs Standard Edition, so it
+    is read from the #plan_facts dump that @debug = 1 prints."""
+    out, _ = _sqlcmd(server, password,
+                     "SET NOCOUNT ON; SELECT 'MAJOR:' + CONVERT(varchar(10), "
+                     "SERVERPROPERTY('ProductMajorVersion'));")
+    m = re.search(r"MAJOR:(\d+)", out)
+    if not m or int(m.group(1)) < 16:
+        return
+    out, err = _sqlcmd(
+        server, password,
+        "SET NOCOUNT ON; ALTER DATABASE CURRENT SET COMPATIBILITY_LEVEL = 160; "
+        "CREATE TABLE dbo.pp_skew (k integer NOT NULL, filler char(50) NOT NULL); "
+        "INSERT dbo.pp_skew WITH (TABLOCK) (k, filler) "
+        "SELECT TOP (300000) 1, 'x' FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b; "
+        "INSERT dbo.pp_skew (k, filler) "
+        "SELECT TOP (99) 1 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 'x' FROM sys.all_columns; "
+        "CREATE INDEX k ON dbo.pp_skew (k); UPDATE STATISTICS dbo.pp_skew WITH FULLSCAN; "
+        "EXECUTE(N'CREATE PROCEDURE dbo.pp_psp @k integer AS "
+        "SELECT /* pp_psp */ m = MAX(s.filler) FROM dbo.pp_skew AS s WHERE s.k = @k;');",
+        database=PP_DB, timeout=900)
+    errs = pp_sql_errors(out + "\n" + err)
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; EXECUTE dbo.pp_psp @k = 1; EXECUTE dbo.pp_psp @k = 5; "
+                       "EXECUTE sys.sp_query_store_flush_db;", database=PP_DB)
+    errs += pp_sql_errors(out + "\n" + err)
+    out, _ = _sqlcmd(server, password,
+                     "SET NOCOUNT ON; SELECT 'VAR:' + CONVERT(varchar(20), v.parent_query_id) + ':' "
+                     "+ CONVERT(varchar(20), v.query_variant_query_id) "
+                     "FROM sys.query_store_query_variant AS v;", database=PP_DB)
+    variants = [(int(p), int(v)) for p, v in re.findall(r"VAR:(\d+):(\d+)", out)]
+    R.check(G, "fixture: the query has plan variants", bool(variants) and not errs, str(errs[:2]))
+    if not variants:
+        return
+
+    def hint_flags():
+        out, _, _ = pp_run(server, password, [v for _, v in variants], ", @debug = 1")
+        flags, header = [], None
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if parts[0] == "table_name" and "qs_hint_maxdop_2" in parts:
+                header = parts
+            elif header and parts[0] == "#plan_facts":
+                flags.append(parts[header.index("qs_hint_maxdop_2")])
+        return flags
+
+    flags = hint_flags()
+    R.check(G, "the variants have no MAXDOP 2 hint before one is set",
+            bool(flags) and set(flags) == {"0"}, str(flags))
+    out, err = _sqlcmd(server, password,
+                       "EXECUTE sys.sp_query_store_set_hints @query_id = %d, "
+                       "@query_hints = N'OPTION(MAXDOP 2)';" % variants[0][0], database=PP_DB)
+    errs = pp_sql_errors(out + "\n" + err)
+    flags = hint_flags()
+    R.check(G, "a MAXDOP 2 hint on the parent counts for its variants",
+            not errs and bool(flags) and set(flags) == {"1"}, "%s %s" % (flags, errs[:1]))
 
 
 def plan_parsing_tests(server, password, R):
@@ -3052,7 +3167,8 @@ def plan_parsing_tests(server, password, R):
         want = {c[2] for c in PP_RULE_CASES} | {
             "r2cheap", "clean", "r14old", "r0", "r1b", "r4b", "r4self", "r5nn", "r5ne",
             "r5c", "r8cat", "r8expr", "r8hav", "r8rn", "r8cs", "r8mix", "r8upd", "r8semi", "r8semiL", "r8val", "r1tv", "r1tvmax", "r3m", "cond", "curs", "curk", "curn", "curd", "r2c", "r5pk",
-            "r5pk2", "r5tr", "r5wild", "r10tv"}
+            "r5pk2", "r5tr", "r5wild", "r10tv",
+            "r10out", "r10self", "r10own", "r10tmp", "r15bulk", "r7x"}
         missing = sorted(want - set(ids))
         R.check(G, "every fixture query is in Query Store", not missing,
                 "missing markers: %s" % missing)
@@ -3148,11 +3264,13 @@ def plan_parsing_tests(server, password, R):
                     ("rule %d fired" % rule_id) + pp_operators(server, password, ids[marker])
                     if hit else "no findings at all")
 
+        pp_variant_hint_tests(server, password, R, G)
+
         # Rule 1 scripts a valid CREATE INDEX: the equality spool (r1), and a
         # range seek that also outputs a computed column (r1b). The harness
         # cuts wide columns at 200 characters, so read these at full width.
         out, combined, found_full = pp_run(server, password,
-                                           [ids["r1"], ids["r1b"], ids["r4b"], ids["r4self"], ids["r1tv"], ids["r1tvmax"], ids["r2c"], ids["r8mix"]]
+                                           [ids["r1"], ids["r1b"], ids["r4b"], ids["r4self"], ids["r1tv"], ids["r1tvmax"], ids["r2c"], ids["r8mix"], ids["r7x"], ids["r11"]]
                                            + ([ids["r8bat2"]] if "r8bat2" in ids else []),
                                            width=8000)
         found_full = found_full or []
@@ -3374,6 +3492,47 @@ def plan_parsing_tests(server, password, R):
         R.check(G, "rule 10 fires for a function over a table variable column",
                 pp_has(found, ids["r10tv"], 10),
                 "no row" + pp_operators(server, password, ids["r10tv"]))
+
+        # Rule 10 reads the columns of the scanned object only. The negative
+        # cases are only worth something if the scan's predicate really wraps
+        # the outer column, so the plan is checked first.
+        for marker, outer, label in (
+                ("r10out", "[o].[a]", "another table's column"),
+                ("r10self", "[o].[b]", "a column of another alias of the same table")):
+            preds = pp_scan_predicates(server, password, ids[marker])
+            R.check(G, "%s: the inner scan's predicate wraps %s" % (marker, label),
+                    "abs(" in preds and outer in preds, preds[:300])
+            quiet(marker, 10, "rule 10 stays quiet when the scan's predicate wraps only %s" % label)
+        for marker, label in (("r10own", "its own column in a self join"),
+                              ("r10tmp", "a temp table column with no alias")):
+            R.check(G, "rule 10 fires when a scan wraps %s" % label,
+                    pp_has(found, ids[marker], 10),
+                    "no row" + pp_scan_predicates(server, password, ids[marker]))
+
+        # Rule 11 does not say which kind of function it is
+        tvf = full_text("r11", 11)
+        R.check(G, "rule 11 finding says table-valued function and nothing that only fits T-SQL",
+                "table-valued function" in tvf and "multi-statement" not in tvf
+                and "interleaved" not in tvf and "inline" not in tvf, tvf[:300])
+
+        # Rule 15: a bulk load is local
+        bulk_ops = pp_operators(server, password, ids["r15bulk"])
+        R.check(G, "r15bulk: the plan has a Remote Scan", "Remote Scan" in bulk_ops, bulk_ops)
+        quiet("r15bulk", 15, "rule 15 stays quiet for OPENROWSET(BULK ...)")
+
+        # Rule 7: the script names the columns as they are, and runs
+        mix = full_text("r7x", 7)
+        m7 = re.search(r"CREATE INDEX \[ix_missing\] ON .*?\);", mix)
+        R.check(G, "rule 7 finding has a CREATE INDEX for the odd column names",
+                m7 is not None, mix[:400] or "no rule 7 row")
+        if m7:
+            stmt = m7.group(0)
+            R.check(G, "rule 7 column names have no XML entities and keep their brackets",
+                    all(n in stmt for n in ("[R&D]", "[a<b>, c]", "[x]] [y]"))
+                    and "&amp;" not in stmt and "&lt;" not in stmt, stmt)
+            out7, err7 = _sqlcmd(server, password, stmt, database=PP_DB)
+            errs = pp_sql_errors(out7 + "\n" + err7)
+            R.check(G, "rule 7 CREATE INDEX runs", not errs, str(errs[:1]) + " " + stmt)
 
         # Rule 1's index covers the columns behind a computed spool output:
         # r1b outputs LEN(c), so c has to be in the INCLUDE list
@@ -4355,6 +4514,87 @@ def setup_tests(server, password, R):
     R.check(G, "a narrower log table column is widened to nvarchar(1000)",
             "LEN=2000" in out and not find_sql_errors(combined),
             "%s %s" % (out.strip(), find_sql_errors(combined)[:2]))
+
+    setup_parameter_tests(server, password, R, G)
+
+
+def setup_parameter_tests(server, password, R, G):
+    """Baseline dates are compared in UTC, ignored regression parameters are
+    reported, a hash in two letter cases is one hash, a NULL bit is its default,
+    and the help text says which time zone and window it means."""
+    out, _ = _sqlcmd(server, password,
+                     "SET NOCOUNT ON; DECLARE @o integer = DATEDIFF(MINUTE, SYSUTCDATETIME(), SYSDATETIME()); "
+                     "DECLARE @s datetime2(0) = DATEADD(HOUR, 12, CONVERT(datetime2(0), CONVERT(date, DATEADD(DAY, -3, SYSDATETIME())))); "
+                     "DECLARE @d integer = CASE WHEN ABS(@o) / 2 > 30 THEN ABS(@o) / 2 ELSE 30 END; "
+                     "DECLARE @u datetime2(0) = DATEADD(MINUTE, -@o, @s); "
+                     "SELECT 'BASE|' + CONVERT(varchar(19), @s, 126) "
+                     "+ '|' + CONVERT(varchar(19), DATEADD(MINUTE, 60 + @d, @u), 126) + '+01:00' "
+                     "+ '|' + CONVERT(varchar(19), DATEADD(MINUTE, 60 - @d, @u), 126) + '+01:00';")
+    base = re.search(r"BASE\|([^|]+)\|([^|]+)\|(\S+)", out)
+    refused = "greater than or equal to @regression_baseline_end_date"
+    if base:
+        # The start has no offset (server local time) and the end has one
+        start, later, earlier = base.groups()
+        dates = ", @regression_baseline_start_date = '%s', @regression_baseline_end_date = '%s'"
+        out, combined = run_qs(server, password, dates % (start, later), database_name=SU_DB)
+        R.check(G, "a baseline end after the start in UTC is accepted",
+                completed(out) and refused not in combined,
+                "%s %s %s" % (start, later, combined[-300:]))
+        out, combined = run_qs(server, password, dates % (start, earlier), database_name=SU_DB)
+        R.check(G, "a baseline end before the start in UTC is refused",
+                refused in combined, "%s %s %s" % (start, earlier, combined[-300:]))
+    else:
+        R.check(G, "baseline dates could be built", False, out[:200])
+
+    ignored = "@regression_ parameters are ignored"
+    for mode in ("@find_high_impact", "@find_parameter_sensitive"):
+        out, combined = run_qs(server, password,
+                               ", %s = 1, @regression_baseline_start_date = '20200101'" % mode,
+                               database_name=SU_DB)
+        R.check(G, "%s says it ignores the @regression_ parameters" % mode,
+                ignored in combined and not find_sql_errors(combined),
+                str(find_sql_errors(combined)[:2]))
+        out, combined = run_qs(server, password, ", %s = 1" % mode, database_name=SU_DB)
+        R.check(G, "%s alone has no ignored parameter message" % mode,
+                ignored not in combined, combined[-300:])
+
+    for name, value in (
+        ("@include_query_hashes", "0x1234567890ABCDEF"),
+        ("@include_plan_hashes", "0x1234567890ABCDEF"),
+        ("@include_sql_handles", "0x0900ABCDEF"),
+        ("@ignore_query_hashes", "0x1234567890ABCDEF"),
+        ("@ignore_plan_hashes", "0x1234567890ABCDEF"),
+        ("@ignore_sql_handles", "0x0900ABCDEF"),
+    ):
+        both = "%s,0x%s" % (value, value[2:].lower())
+        out, combined = run_qs(server, password, ", %s = '%s'" % (name, both),
+                               database_name=SU_DB)
+        R.check(G, "%s takes one value in two letter cases" % name,
+                completed(out) and not find_sql_errors(combined),
+                str(find_sql_errors(combined)[:2]))
+
+    # The main result set, told apart by a column only it has
+    main_column = "count_executions"
+    switches = ("@log_to_table", "@get_all_databases", "@find_high_impact",
+                "@find_parameter_sensitive", "@plan_parsing", "@expert_mode",
+                "@format_output", "@hide_help_table", "@include_maintenance")
+    for label, extra in (
+        ("@log_to_table = NULL", ", @log_to_table = NULL"),
+        ("every mode switch NULL", "".join(", %s = NULL" % s for s in switches)),
+    ):
+        out, combined = run_qs(server, password, extra, database_name=SU_DB)
+        R.check(G, "%s returns the main result" % label,
+                completed(out) and main_column in out and not find_sql_errors(combined),
+                str(find_sql_errors(combined)[:2]))
+
+    out, _ = _sqlcmd(server, password,
+                     "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @help = 1;",
+                     width=8000)
+    R.check(G, "@help says the @find_high_impact window is local time or @timezone",
+            "start_date, end_date: the time window analyzed, in server local time" in out
+            and "the time window analyzed (UTC)" not in out, "")
+    R.check(G, "@help says shapes_for_query_hash counts the time window",
+            "this query_hash has in the time window" in out, "")
 
 
 # ---------------------------------------------------------------------------

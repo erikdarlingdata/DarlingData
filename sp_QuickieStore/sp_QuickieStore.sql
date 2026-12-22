@@ -419,7 +419,7 @@ BEGIN
     SELECT 'each plan is converted to XML and shredded once, then the rules run over the shredded rows. rules, by rule_id:' UNION ALL
     SELECT '    0 plan not checked, 1 eager index spool, 2 serial plan, 3 scalar UDF, 4 lookup with predicate, 5 NOT IN on nullable column,' UNION ALL
     SELECT '    6 implicit conversion prevents seek, 7 missing index request, 8 late filter, 9 scan with residual predicate,' UNION ALL
-    SELECT '    10 non-SARGable predicate, 11 multi-statement table-valued function, 12 TOP over scan, 13 many-to-many merge join,' UNION ALL
+    SELECT '    10 non-SARGable predicate, 11 table-valued function, 12 TOP over scan, 13 many-to-many merge join,' UNION ALL
     SELECT '    14 table variable, 15 remote query, 16 wide DML, 17 Standard Edition batch mode DOP 2, 18 scan on inner side of nested loops,' UNION ALL
     SELECT '    19 long compile' UNION ALL
     SELECT 'no row means the rule did not fire, or the plan did not have the attribute the rule reads (older builds omit some)' UNION ALL
@@ -444,7 +444,7 @@ BEGIN
     SELECT '    set typically contains several times @top rows.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'database_name: the database being analyzed' UNION ALL
-    SELECT 'start_date, end_date: the time window analyzed (UTC)' UNION ALL
+    SELECT 'start_date, end_date: the time window analyzed, in server local time, or in @timezone when that is set' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'primary_window: when this query runs most. Business (during @work_start to @work_end on weekdays),' UNION ALL
     SELECT '    Off-hours (weekday nights), Weekend, or Spread (no single window > 50%). Percentage shown.' UNION ALL
@@ -531,7 +531,7 @@ BEGIN
     SELECT 'top_waits: top 3 Query Store wait categories for this shape (SQL 2017+ with wait stats enabled, omitted otherwise)' UNION ALL
     SELECT 'query_hash, query_plan_hash: the grouping keys' UNION ALL
     SELECT 'query_count, plan_count: distinct query_ids and plan_ids that make up this shape' UNION ALL
-    SELECT 'shapes_for_query_hash: how many distinct plan shapes this query_hash has overall.' UNION ALL
+    SELECT 'shapes_for_query_hash: how many distinct plan shapes this query_hash has in the time window.' UNION ALL
     SELECT '    1 shape with high volatility = one plan that cannot serve every parameter value.' UNION ALL
     SELECT '    Multiple shapes = the optimizer also flips plans; check the other shapes'' averages in signals.' UNION ALL
     SELECT 'query_id_list, plan_id_list: comma-separated IDs for drilling into Query Store views' UNION ALL
@@ -679,6 +679,53 @@ SELECT
 
 
 /*
+A NULL bit parameter means its default. This runs before the first check reads one:
+a NULL mode switch matches neither = 0 nor = 1
+*/
+SELECT
+    @escape_brackets =
+        ISNULL(@escape_brackets, 0),
+    @only_queries_with_hints =
+        ISNULL(@only_queries_with_hints, 0),
+    @only_queries_with_feedback =
+        ISNULL(@only_queries_with_feedback, 0),
+    @only_queries_with_variants =
+        ISNULL(@only_queries_with_variants, 0),
+    @only_queries_with_forced_plans =
+        ISNULL(@only_queries_with_forced_plans, 0),
+    @only_queries_with_forced_plan_failures =
+        ISNULL(@only_queries_with_forced_plan_failures, 0),
+    @expert_mode =
+        ISNULL(@expert_mode, 0),
+    @hide_help_table =
+        ISNULL(@hide_help_table, 0),
+    @format_output =
+        ISNULL(@format_output, 1),
+    @get_all_databases =
+        ISNULL(@get_all_databases, 0),
+    @workdays =
+        ISNULL(@workdays, 0),
+    @include_query_hash_totals =
+        ISNULL(@include_query_hash_totals, 0),
+    @include_maintenance =
+        ISNULL(@include_maintenance, 0),
+    @find_high_impact =
+        ISNULL(@find_high_impact, 0),
+    @find_parameter_sensitive =
+        ISNULL(@find_parameter_sensitive, 0),
+    @plan_parsing =
+        ISNULL(@plan_parsing, 0),
+    @help =
+        ISNULL(@help, 0),
+    @debug =
+        ISNULL(@debug, 0),
+    @troubleshoot_performance =
+        ISNULL(@troubleshoot_performance, 0),
+    @log_to_table =
+        ISNULL(@log_to_table, 0);
+
+
+/*
 Normalize Sort Order.
 Allow avg/average prefix for backwards compatibility,
 e.g. 'avg cpu' or 'average cpu' maps to 'cpu'.
@@ -816,24 +863,6 @@ IF
 )
 BEGIN
     RAISERROR('@regression_baseline_start_date is mandatory if you have specified any other @regression_ parameter.', 11, 1) WITH NOWAIT;
-    RETURN;
-END;
-
-/*
-Error out if the @regression_baseline_start_date and
-@regression_baseline_end_date are incompatible.
-We could try and guess a sensible resolution, but
-I do not think that we can know what people want.
-*/
-IF
-(
-    @regression_baseline_start_date IS NOT NULL
-AND @regression_baseline_end_date IS NOT NULL
-AND @regression_baseline_start_date >= @regression_baseline_end_date
-)
-BEGIN
-    RAISERROR('@regression_baseline_start_date has been set greater than or equal to @regression_baseline_end_date.
-This does not make sense. Check that the values of both parameters are as you intended them to be.', 11, 1) WITH NOWAIT;
     RETURN;
 END;
 
@@ -987,15 +1016,30 @@ BEGIN
 END;
 
 /*
+The takeover modes have no baseline comparison, so say that the @regression_ parameters do nothing
+*/
+IF
+(
+    @regression_mode = 1
+AND
+(
+     @find_high_impact = 1
+  OR @find_parameter_sensitive = 1
+)
+)
+BEGIN
+    RAISERROR('The @regression_ parameters are ignored with @find_high_impact and @find_parameter_sensitive.', 10, 1) WITH NOWAIT;
+END;
+
+/*
 @plan_parsing adds one result set to the normal path, so it can't be
 combined with the takeover modes (which skip that path), with
 regression mode (two time windows, no plan findings for either),
 or with logging (the findings are not logged to a table).
-The check uses ISNULL because the parameter normalization runs later
 */
 IF
 (
-    ISNULL(@plan_parsing, 0) = 1
+    @plan_parsing = 1
 AND @find_high_impact = 1
 )
 BEGIN
@@ -1005,7 +1049,7 @@ END;
 
 IF
 (
-    ISNULL(@plan_parsing, 0) = 1
+    @plan_parsing = 1
 AND @find_parameter_sensitive = 1
 )
 BEGIN
@@ -1015,7 +1059,7 @@ END;
 
 IF
 (
-    ISNULL(@plan_parsing, 0) = 1
+    @plan_parsing = 1
 AND ISNULL(@regression_mode, 0) = 1
 )
 BEGIN
@@ -1025,7 +1069,7 @@ END;
 
 IF
 (
-    ISNULL(@plan_parsing, 0) = 1
+    @plan_parsing = 1
 AND @log_to_table = 1
 )
 BEGIN
@@ -1158,6 +1202,7 @@ CREATE TABLE
             1
         ) PERSISTED NOT NULL
           PRIMARY KEY CLUSTERED
+          WITH (IGNORE_DUP_KEY = ON)
 );
 
 /*
@@ -1306,6 +1351,7 @@ CREATE TABLE
             1
         ) PERSISTED NOT NULL
           PRIMARY KEY CLUSTERED
+          WITH (IGNORE_DUP_KEY = ON)
 );
 
 /*
@@ -1323,6 +1369,7 @@ CREATE TABLE
             1
         ) PERSISTED NOT NULL
           PRIMARY KEY CLUSTERED
+          WITH (IGNORE_DUP_KEY = ON)
 );
 
 /*
@@ -1340,6 +1387,7 @@ CREATE TABLE
             1
         ) PERSISTED NOT NULL
           PRIMARY KEY CLUSTERED
+          WITH (IGNORE_DUP_KEY = ON)
 );
 
 /*
@@ -1357,6 +1405,7 @@ CREATE TABLE
             1
         ) PERSISTED NOT NULL
           PRIMARY KEY CLUSTERED
+          WITH (IGNORE_DUP_KEY = ON)
 );
 
 /*
@@ -1374,6 +1423,7 @@ CREATE TABLE
             1
         ) PERSISTED NOT NULL
           PRIMARY KEY CLUSTERED
+          WITH (IGNORE_DUP_KEY = ON)
 );
 
 /*
@@ -1968,7 +2018,9 @@ CREATE TABLE
     obj_schema nvarchar(258) NULL,
     obj_table nvarchar(258) NULL,
     obj_index nvarchar(258) NULL,
-    obj_storage nvarchar(60) NULL
+    obj_storage nvarchar(60) NULL,
+    obj_alias nvarchar(258) NULL,
+    is_bulk_load bit NULL
 );
 
 /*
@@ -1986,7 +2038,8 @@ CREATE TABLE
     obj_schema nvarchar(258) NULL,
     obj_table nvarchar(258) NULL,
     obj_index nvarchar(258) NULL,
-    obj_storage nvarchar(60) NULL
+    obj_storage nvarchar(60) NULL,
+    obj_alias nvarchar(258) NULL
 );
 
 /*
@@ -4502,6 +4555,21 @@ Offsets work the same way as for @start_date and @end_date.
                         @regression_baseline_end_date_original
                     )
             END;
+
+    /*
+    Error out if the @regression_baseline_start_date and
+    @regression_baseline_end_date are incompatible.
+    We could try and guess a sensible resolution, but
+    I do not think that we can know what people want.
+    The dates are compared in UTC: two different offsets, or one date
+    with an offset and one without, order differently as given
+    */
+    IF @regression_baseline_start_date >= @regression_baseline_end_date
+    BEGIN
+        RAISERROR('@regression_baseline_start_date has been set greater than or equal to @regression_baseline_end_date.
+This does not make sense. Check that the values of both parameters are as you intended them to be.', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
 END;
 
 /*
@@ -5164,10 +5232,6 @@ SELECT
         ISNULL(@sort_order, 'cpu'),
     @top =
         ISNULL(@top, 10),
-    @expert_mode =
-        ISNULL(@expert_mode, 0),
-    @hide_help_table =
-        ISNULL(@hide_help_table, 0),
     @procedure_schema =
         NULLIF(@procedure_schema, ''),
     @procedure_name =
@@ -5192,42 +5256,12 @@ SELECT
         NULLIF(@ignore_plan_hashes, ''),
     @ignore_sql_handles =
         NULLIF(@ignore_sql_handles, ''),
-    @only_queries_with_hints =
-        ISNULL(@only_queries_with_hints, 0),
-    @only_queries_with_feedback =
-        ISNULL(@only_queries_with_feedback, 0),
-    @only_queries_with_variants =
-        ISNULL(@only_queries_with_variants, 0),
-    @only_queries_with_forced_plans =
-        ISNULL(@only_queries_with_forced_plans, 0),
-    @only_queries_with_forced_plan_failures =
-        ISNULL(@only_queries_with_forced_plan_failures, 0),
-    @escape_brackets =
-        ISNULL(@escape_brackets, 0),
     @escape_character =
         ISNULL(@escape_character, N'\'),
     @wait_filter =
         NULLIF(@wait_filter, ''),
     @query_type =
-        NULLIF(@query_type, ''),
-    @format_output =
-        ISNULL(@format_output, 1),
-    @help =
-        ISNULL(@help, 0),
-    @debug =
-        ISNULL(@debug, 0),
-    @troubleshoot_performance =
-        ISNULL(@troubleshoot_performance, 0),
-    @get_all_databases =
-        ISNULL(@get_all_databases, 0),
-    @workdays =
-        ISNULL(@workdays, 0),
-    @include_query_hash_totals =
-        ISNULL(@include_query_hash_totals, 0),
-    @include_maintenance =
-        ISNULL(@include_maintenance, 0),
-    @plan_parsing =
-        ISNULL(@plan_parsing, 0);
+        NULLIF(@query_type, '');
 
 /*
 Let's make sure things will work
@@ -19497,7 +19531,20 @@ BEGIN
                              1/0
                          FROM #query_store_query_hints AS qsqh
                          WHERE qsqh.database_id = qsp.database_id
-                         AND   qsqh.query_id = qsp.query_id
+                         AND
+                         (
+                              qsqh.query_id = qsp.query_id
+                              /* A hint on a Parameter Sensitive Plan parent applies to its variants */
+                           OR EXISTS
+                              (
+                                  SELECT
+                                      1/0
+                                  FROM #query_store_query_variant AS qsqv
+                                  WHERE qsqv.query_variant_query_id = qsp.query_id
+                                  AND   qsqv.database_id = qsp.database_id
+                                  AND   qsqv.parent_query_id = qsqh.query_id
+                              )
+                         )
                          AND   UPPER(qsqh.query_hint_text) + N' ' LIKE N'%MAXDOP 2[^0-9]%'
                      )
                 THEN 1
@@ -19747,7 +19794,8 @@ BEGIN
         logical_op,
         est_rows,
         table_cardinality,
-        exec_mode
+        exec_mode,
+        is_bulk_load
     )
     SELECT
         ps.database_id,
@@ -19759,7 +19807,8 @@ BEGIN
         ov.logical_op,
         ov.est_rows,
         tc.table_cardinality,
-        ov.exec_mode
+        ov.exec_mode,
+        bl.is_bulk_load
     FROM #plan_statements AS ps
     CROSS APPLY ps.qp_xml.nodes(N'.//RelOp') AS r (rel)
     CROSS APPLY
@@ -19790,6 +19839,14 @@ BEGIN
         OR    ov.physical_op LIKE N'%Seek%'
         OR    ov.physical_op LIKE N'%Lookup%'
     ) AS tc
+    /* BULK INSERT, bcp and OPENROWSET(BULK ...) read their file as a Remote Scan on STREAM, with no remote source */
+    OUTER APPLY
+    (
+        SELECT
+            is_bulk_load =
+                r.rel.exist(N'RemoteScan[@RemoteObject = "STREAM"][empty(@RemoteSource)]')
+        WHERE ov.physical_op = N'Remote Scan'
+    ) AS bl
     OPTION(RECOMPILE, MAXDOP 1);
 
     CREATE CLUSTERED INDEX
@@ -19826,7 +19883,8 @@ BEGIN
         obj_schema,
         obj_table,
         obj_index,
-        obj_storage
+        obj_storage,
+        obj_alias
     )
     SELECT
         ps.database_id,
@@ -19838,7 +19896,8 @@ BEGIN
         obv.obj_schema,
         obv.obj_table,
         obv.obj_index,
-        obv.obj_storage
+        obv.obj_storage,
+        obv.obj_alias
     FROM #plan_statements AS ps
     CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[*/Object]') AS r (rel)
     CROSS APPLY
@@ -19860,7 +19919,9 @@ BEGIN
             obj_index =
                 ob.obj.value(N'(@Index)[1]', N'nvarchar(258)'),
             obj_storage =
-                ob.obj.value(N'(@Storage)[1]', N'nvarchar(60)')
+                ob.obj.value(N'(@Storage)[1]', N'nvarchar(60)'),
+            obj_alias =
+                ob.obj.value(N'(@Alias)[1]', N'nvarchar(258)')
     ) AS obv
     WHERE rv.node_id IS NOT NULL
     OPTION(RECOMPILE, MAXDOP 1);
@@ -19875,7 +19936,8 @@ BEGIN
         po.obj_schema = po2.obj_schema,
         po.obj_table = po2.obj_table,
         po.obj_index = po2.obj_index,
-        po.obj_storage = po2.obj_storage
+        po.obj_storage = po2.obj_storage,
+        po.obj_alias = po2.obj_alias
     FROM #plan_operators AS po
     CROSS APPLY
     (
@@ -20118,6 +20180,9 @@ BEGIN
     or a LIKE that starts with a wildcard. Only columns of a real table count: a column
     reference with no database (a system view) or in schema sys is left out. A table variable
     column has no database either, but it is a real table, so a table name that starts with @ counts.
+    The function, conversion and CASE flags also want a column of the object the operator reads
+    (same database, schema, table and alias): on the inner side of a join the predicate can wrap
+    another table's column, which does not stop a seek. A Filter reads no object, so its flags are 0.
     pred_expr_col marks a predicate that reads a column another operator computed (an Expr, not a
     parameter or variable, and not the bitmap a PROBE reads): a Filter on it cannot move down to a scan.
     */
@@ -20131,11 +20196,11 @@ BEGIN
         pp.pred_text =
             pp.pred_xml.value(N'(*/ScalarOperator/@ScalarString)[1]', N'nvarchar(4000)'),
         pp.pred_intrinsic =
-            pp.pred_xml.exist(N'Predicate//Intrinsic[lower-case(@FunctionName) != "like"][lower-case(@FunctionName) != "probe"][.//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+            pp.pred_xml.exist(N'Predicate//Intrinsic[lower-case(@FunctionName) != "like"][lower-case(@FunctionName) != "probe"][.//ColumnReference[@Table = sql:column("so.obj_table")][string((@Alias)[1]) = sql:column("so.obj_alias")][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
         pp.pred_convert =
-            pp.pred_xml.exist(N'Predicate//Convert[@Implicit = "1"][.//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+            pp.pred_xml.exist(N'Predicate//Convert[@Implicit = "1"][.//ColumnReference[@Table = sql:column("so.obj_table")][string((@Alias)[1]) = sql:column("so.obj_alias")][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
         pp.pred_if =
-            pp.pred_xml.exist(N'Predicate//IF[.//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+            pp.pred_xml.exist(N'Predicate//IF[.//ColumnReference[@Table = sql:column("so.obj_table")][string((@Alias)[1]) = sql:column("so.obj_alias")][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
         pp.pred_like_lead =
             pp.pred_xml.exist(N'Predicate//Intrinsic[@FunctionName = "like"][ScalarOperator[2]/Const[substring(@ConstValue, 1, 3) = "N''%" or substring(@ConstValue, 1, 2) = "''%"]]'),
         pp.pred_base_col =
@@ -20143,6 +20208,20 @@ BEGIN
         pp.pred_expr_col =
             pp.pred_xml.exist(N'Predicate//ColumnReference[not(@Table)][not(substring(@Column, 1, 1) = "@")][not(substring(@Column, 1, 10) = "Opt_Bitmap")]')
     FROM #plan_predicates AS pp
+    JOIN #plan_operators AS po
+      ON  po.database_id = pp.database_id
+      AND po.plan_id = pp.plan_id
+      AND po.stmt_id = pp.stmt_id
+      AND po.qp_id = pp.qp_id
+      AND po.node_id = pp.node_id
+    CROSS APPLY
+    (
+        SELECT
+            obj_database = ISNULL(po.obj_database, N''),
+            obj_schema = ISNULL(po.obj_schema, N''),
+            obj_table = ISNULL(po.obj_table, N''),
+            obj_alias = ISNULL(po.obj_alias, N'')
+    ) AS so
     OPTION(RECOMPILE);
 
     UPDATE
@@ -21854,12 +21933,13 @@ BEGIN
                 m.mi.value(N'(@Schema)[1]', N'nvarchar(258)'),
             mi_table =
                 m.mi.value(N'(@Table)[1]', N'nvarchar(258)'),
+            /* .value() turns the entities in the serialized text back into &, < and > */
             equality_cols =
-                CONVERT(nvarchar(max), m.mi.query(N'data(ColumnGroup[@Usage = "EQUALITY"]/Column/@Name)')),
+                ISNULL(STUFF(m.mi.query(N'for $c in ColumnGroup[@Usage = "EQUALITY"]/Column return <c>{concat(", ", string($c/@Name))}</c>').value(N'.', N'nvarchar(max)'), 1, 2, N''), N''),
             inequality_cols =
-                CONVERT(nvarchar(max), m.mi.query(N'data(ColumnGroup[@Usage = "INEQUALITY"]/Column/@Name)')),
+                ISNULL(STUFF(m.mi.query(N'for $c in ColumnGroup[@Usage = "INEQUALITY"]/Column return <c>{concat(", ", string($c/@Name))}</c>').value(N'.', N'nvarchar(max)'), 1, 2, N''), N''),
             include_cols =
-                CONVERT(nvarchar(max), m.mi.query(N'data(ColumnGroup[@Usage = "INCLUDE"]/Column/@Name)')),
+                ISNULL(STUFF(m.mi.query(N'for $c in ColumnGroup[@Usage = "INCLUDE"]/Column return <c>{concat(", ", string($c/@Name))}</c>').value(N'.', N'nvarchar(max)'), 1, 2, N''), N''),
             n_equality =
                 m.mi.value(N'count(ColumnGroup[@Usage = "EQUALITY"]/Column)', N'integer'),
             n_inequality =
@@ -21868,19 +21948,6 @@ BEGIN
                 m.mi.value(N'count(ColumnGroup[@Usage = "INCLUDE"]/Column)', N'integer')
     ) AS mv
     OPTION(RECOMPILE, MAXDOP 1);
-
-    /*
-    The missing index column names are bracketed and come out of the xml separated by single spaces:
-    put commas between them
-    */
-    UPDATE
-        pmi
-    SET
-        pmi.equality_cols = REPLACE(pmi.equality_cols, N'] [', N'], ['),
-        pmi.inequality_cols = REPLACE(pmi.inequality_cols, N'] [', N'], ['),
-        pmi.include_cols = REPLACE(pmi.include_cols, N'] [', N'], [')
-    FROM #plan_missing_indexes AS pmi
-    OPTION(RECOMPILE);
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -23183,9 +23250,10 @@ BEGIN
     OPTION(RECOMPILE, MAXDOP 1);
 
     /*
-    Rule 11: multi-statement table-valued function
+    Rule 11: table-valued function
     A table-valued function operator with a schema is a function you wrote
-    (built in functions have none); inline functions are expanded and do not show up
+    (built in functions have none); inline functions are expanded and do not show up.
+    A CLR function and a multi-statement T-SQL function look the same in the plan
     */
     INSERT
         #plan_findings
@@ -23208,19 +23276,14 @@ BEGIN
         pf.plan_id,
         pf.query_id,
         rule_id = 11,
-        rule_name = 'multi-statement table-valued function',
+        rule_name = 'table-valued function',
         po.stmt_id,
         po.qp_id,
         po.node_id,
         object_name = tn.table_name,
         finding =
-            N'The plan calls the multi-statement table-valued function ' + ISNULL(tn.table_name, N'') +
-            N', which the optimizer cannot see into and usually guesses at row counts for.' +
-            CASE
-                WHEN pf.compatibility_level >= 140
-                THEN N' Database compatibility level is ' + CONVERT(nvarchar(20), pf.compatibility_level) + N', so interleaved execution can fix the row guess if the plan is not already using it; an inline function is still better.'
-                ELSE N' An inline table-valued function is usually the fix.'
-            END
+            N'The plan calls the table-valued function ' + ISNULL(tn.table_name, N'') +
+            N', which the optimizer cannot see into and usually guesses at row counts for.'
     FROM #plan_operators AS po
     JOIN #plan_facts AS pf
       ON  pf.database_id = po.database_id
@@ -23517,6 +23580,8 @@ BEGIN
               N'Remote Update',
               N'Remote Delete'
           )
+    /* A bulk load is local */
+    AND   ISNULL(po.is_bulk_load, 0) = 0
     OPTION(RECOMPILE, MAXDOP 1);
 
     /*
