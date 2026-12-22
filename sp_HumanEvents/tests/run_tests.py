@@ -4035,6 +4035,138 @@ def group_logging_fixes(server, password, R, caps):
         run(drop_db)
 
 
+# What Amazon RDS refuses in CREATE EVENT SESSION, as a server DDL trigger.
+# The allowed event_file folder is the folder of the error log.
+FAKE_RDS_TRIGGER = r"""CREATE TRIGGER sp_HumanEvents_test_rds
+ON ALL SERVER FOR CREATE_EVENT_SESSION, ALTER_EVENT_SESSION
+AS
+BEGIN
+    DECLARE
+        @c nvarchar(max) = EVENTDATA().value(N'(/EVENT_INSTANCE/TSQLCommand/CommandText)[1]', N'nvarchar(max)'),
+        @log nvarchar(4000) = CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName')),
+        @s nvarchar(max), @m nvarchar(2000) = N'', @p integer, @file nvarchar(4000);
+    SET @log = LEFT(@log, LEN(@log) - CHARINDEX(N'\', REPLACE(REVERSE(@log), N'/', N'\')) + 1);
+    SET @s = UPPER(REPLACE(REPLACE(REPLACE(REPLACE(@c, N' ', N''), NCHAR(10), N''), NCHAR(13), N''), NCHAR(9), N''));
+    IF CHARINDEX(N'MEMORY_PARTITION_MODE=PER_', @s) > 0
+        SET @m += N'Only ''NONE'' is allowed for memory_partition_mode. ';
+    SET @p = CHARINDEX(N'RING_BUFFER(SETMAX_MEMORY=', @s);
+    IF @p > 0 AND ISNULL(NULLIF(TRY_CONVERT(bigint, LEFT(SUBSTRING(@s, @p + 26, 30), PATINDEX(N'%[^0-9]%', SUBSTRING(@s, @p + 26, 30) + N'x') - 1)), 0), 999999) > 4096
+        SET @m += N'ring buffer target memory cannot exceed 4 MB. ';
+    SET @p = CHARINDEX(N'WITH(MAX_MEMORY=', @s);
+    IF @p > 0 AND TRY_CONVERT(bigint, LEFT(SUBSTRING(@s, @p + 16, 30), PATINDEX(N'%[^0-9]%', SUBSTRING(@s, @p + 16, 30) + N'x') - 1)) > 4096
+        SET @m += N'max_memory can''t exceed 4 MB. ';
+    SET @p = CHARINDEX(N'MAX_EVENT_SIZE=', @s);
+    IF @p > 0 AND TRY_CONVERT(bigint, LEFT(SUBSTRING(@s, @p + 15, 30), PATINDEX(N'%[^0-9]%', SUBSTRING(@s, @p + 15, 30) + N'x') - 1)) > 4096
+        SET @m += N'max_event_size can''t exceed 4 MB. ';
+    IF CHARINDEX(N'PACKAGE0.EVENT_FILE', @s) > 0
+    BEGIN
+        SET @p = CHARINDEX(N'MAX_FILE_SIZE=', @s);
+        IF @p = 0 OR TRY_CONVERT(bigint, LEFT(SUBSTRING(@s, @p + 14, 30), PATINDEX(N'%[^0-9]%', SUBSTRING(@s, @p + 14, 30) + N'x') - 1)) > 100
+            SET @m += N'max file size can''t exceed 100 MB. ';
+        SET @p = CHARINDEX(N'''', @c, CHARINDEX(N'FILENAME', UPPER(@c))) + 1;
+        SET @file = SUBSTRING(@c, @p, CHARINDEX(N'''', @c, @p) - @p);
+        IF LOWER(LEFT(@file, LEN(@log))) <> LOWER(@log)
+            SET @m += N'event_file target is allowed only to ' + @log + N' ';
+    END;
+    IF @m <> N''
+    BEGIN
+        RAISERROR(N'%s', 16, 1, @m);
+        ROLLBACK;
+    END;
+END;"""
+
+
+def group_rds(server, password, R, caps):
+    """sp_HumanEvents on Amazon RDS. Off RDS the session text is unchanged.
+    The RDS half runs only on a throwaway server (SPHE_TEST_FAKE_RDS=1, set by
+    the workflow) with no rdsadmin database, and removes what it creates."""
+    G = "RDS"
+    out, _ = _sqlcmd(server, password,
+                     "SET NOCOUNT ON; SELECT 'RESULT|rds|' + CASE WHEN DB_ID(N'rdsadmin') IS NULL THEN '0' ELSE '1' END;")
+    if "RESULT|rds|0" not in out:
+        print("[rds] skipped: the server has an rdsadmin database")
+        return
+
+    def run(sql, database="master", **kwargs):
+        o, e = _sqlcmd(server, password, sql, database, **kwargs)
+        return o + "\n" + e
+
+    def keeper(event_type, target, extra=""):
+        return run("EXECUTE dbo.sp_HumanEvents @event_type = N'%s', @keep_alive = 1, "
+                   "@target_output = N'%s'%s;" % (event_type, target, extra))
+
+    def drop_keeper(event_type):
+        sname = session_name(event_type)
+        run("IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'%s') "
+            "EXECUTE (N'DROP EVENT SESSION %s ON SERVER;');" % (sname, sname))
+
+    # recompiles has the shortest DDL, which sqlcmd prints whole
+    ring = keeper("recompiles", "ring_buffer", ", @debug = 1")
+    drop_keeper("recompiles")
+    xel = keeper("recompiles", "event_file", ", @debug = 1")
+    drop_keeper("recompiles")
+    for text in ("MEMORY_PARTITION_MODE = PER_CPU", "max_memory = 102400",
+                 "MAX_MEMORY = 102400KB", "MAX_EVENT_SIZE = 0KB"):
+        R.check(G, "off RDS: session text has %s" % text, text in ring, ring[-600:])
+    R.check(G, "off RDS: event_file has a bare name and 1024 MB files",
+            "filename = N'keeper_HumanEvents_recompiles.xel', max_file_size = 1024" in xel, xel[-600:])
+
+    if os.environ.get("SPHE_TEST_FAKE_RDS") != "1":
+        print("[rds] the fake RDS checks were skipped: SPHE_TEST_FAKE_RDS is not set")
+        return
+
+    db = "sp_HumanEvents_test_rds"
+    logged = "compiles" if caps["compile_events"] else "recompiles"
+    try:
+        run("CREATE DATABASE rdsadmin; CREATE DATABASE %s;" % db)
+        o = run("SET QUOTED_IDENTIFIER ON; EXECUTE (N'%s');" % _esc(FAKE_RDS_TRIGGER))
+        R.check(G, "fake RDS trigger installed", not find_sql_errors(o), o[-600:])
+        o = run("CREATE EVENT SESSION HumanEvents_trial_rds_0 ON SERVER ADD EVENT sqlos.wait_completed "
+                "WITH (MAX_MEMORY = 102400KB, MEMORY_PARTITION_MODE = PER_CPU);")
+        R.check(G, "fake RDS refuses PER_CPU", "Only 'NONE'" in o, o[-600:])
+
+        for target in ("ring_buffer", "event_file"):
+            o = run("EXECUTE dbo.sp_HumanEvents @event_type = N'waits', @seconds_sample = 1, "
+                    "@target_output = N'%s';" % target)
+            R.check(G, "one-shot %s runs" % target,
+                    not find_sql_errors(o) and "Msg 50000" not in o, o[-600:])
+            R.check(G, "one-shot %s says RDS allows 4 MB" % target,
+                    "Amazon RDS allows 4 MB of session memory." in o, o[-600:])
+
+        o = keeper(logged, "ring_buffer", ", @max_memory_kb = 8000, @debug = 1")
+        drop_keeper(logged)
+        R.check(G, "a larger @max_memory_kb is lowered and said", "lowered from 8000 to 4096" in o, o[-600:])
+        o = keeper("recompiles", "ring_buffer", ", @max_memory_kb = 2048, @debug = 1")
+        drop_keeper("recompiles")
+        for text in ("max_memory = 2048", "MAX_MEMORY = 2048KB", "MEMORY_PARTITION_MODE = NONE",
+                     "MAX_EVENT_SIZE = 4096KB"):
+            R.check(G, "session text has %s" % text, text in o, o[-600:])
+        R.check(G, "a smaller @max_memory_kb gets no message", "Amazon RDS allows" not in o, o[-600:])
+
+        o = keeper(logged, "event_file")
+        R.check(G, "event_file keeper is created", not find_sql_errors(o), o[-600:])
+        o = run("SET NOCOUNT ON; SELECT 'RESULT|path|' + CASE WHEN CONVERT(nvarchar(4000), f.value) "
+                "LIKE N'%%[/\\\\]keeper[_]HumanEvents[_]%s.xel' THEN '1' ELSE '0' END "
+                "FROM sys.server_event_sessions AS s JOIN sys.server_event_session_fields AS f "
+                "ON f.event_session_id = s.event_session_id AND f.name = N'filename' "
+                "WHERE s.name = N'%s';" % (logged, session_name(logged)))
+        R.check(G, "event_file keeper has a full path", "RESULT|path|1" in o, o[-600:])
+        run("DECLARE @s nvarchar(200) = N'SELECT TOP (1) name FROM sys.objects WHERE name <> N''' "
+            "+ CONVERT(nvarchar(36), NEWID()) + N''';'; EXECUTE (@s); WAITFOR DELAY '00:00:11';", db)
+        run("EXECUTE dbo.sp_HumanEvents @output_database_name = N'%s', @output_schema_name = N'dbo';" % db,
+            query_timeout=12)
+        o = run("SET NOCOUNT ON; SELECT 'RESULT|logged|' + CASE WHEN EXISTS (SELECT 1 FROM dbo.%s) "
+                "THEN '1' ELSE '0' END;" % session_name(logged), db)
+        R.check(G, "logging reads an event_file with a full path", "RESULT|logged|1" in o, o[-600:])
+    finally:
+        sweep_he_sessions(server, password)
+        run("IF EXISTS (SELECT 1 FROM sys.server_triggers WHERE name = N'sp_HumanEvents_test_rds') "
+            "DROP TRIGGER sp_HumanEvents_test_rds ON ALL SERVER;")
+        for name in ("rdsadmin", db):
+            run("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+                "DROP DATABASE %s; END;" % (name, name, name))
+
+
 # Every group, in run order, with the CI part that runs it (--part k/PART_COUNT).
 # CI runs each part on its own server, so balance the parts by the seconds in
 # the [timing] lines, not by the number of groups.
@@ -4044,6 +4176,7 @@ GROUPS = (
     (group_matrix_base, 1),
     (group_matrix_filters, 1),
     (group_debug_ddl, 1),
+    (group_rds, 1),
     (group_live_sample, 3),
     (group_orphan_cleanup, 2),
     (group_startup, 1),

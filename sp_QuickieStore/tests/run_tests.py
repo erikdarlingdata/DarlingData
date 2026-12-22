@@ -4466,8 +4466,14 @@ def setup_tests(server, password, R):
                 "(OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);" % (db, db))
         out, err = _sqlcmd(
             server, password,
-            "SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM sys.all_columns; "
-            "EXECUTE sys.sp_query_store_flush_db;", database=db)
+            # Query Store misses a query that runs right after it is turned on
+            "SET NOCOUNT ON; DECLARE @i integer = 0; "
+            "WHILE @i < 30 AND NOT EXISTS (SELECT 1/0 FROM sys.query_store_runtime_stats AS rs) "
+            "BEGIN IF @i > 0 WAITFOR DELAY '00:00:01'; SET @i += 1; "
+            "EXECUTE sys.sp_executesql N'DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM sys.all_columns;'; "
+            "EXECUTE sys.sp_query_store_flush_db; END; "
+            "IF NOT EXISTS (SELECT 1/0 FROM sys.query_store_runtime_stats AS rs) "
+            "RAISERROR('Query Store caught no query', 16, 1);", database=db)
         R.check(G, "%s created and loaded" % db,
                 not find_sql_errors(out + "\n" + err), str(find_sql_errors(out + err)[:2]))
 
@@ -5254,8 +5260,6 @@ GROUPS = (
     (misc_fix_tests, 2, False),
     (plan_parsing_tests, 1, False),
     (plan_rules_tests, 2, False),
-    # Without plan_parsing_tests ahead of it, two setup_tests checks fail on
-    # SQL Server 2025, so the two stay in one part.
     (setup_tests, 1, False),
     (special_modes_tests, 2, False),
     (waits_forcing_tests, 1, False),

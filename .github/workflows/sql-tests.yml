@@ -429,6 +429,7 @@ jobs:
           SQLCMD_BIN: /usr/local/bin/sqlcmd
           SQLCMD_CONN_ARGS: "-C -N disable"
           PART: ${{ matrix.part }}
+          SPHE_TEST_FAKE_RDS: "1"
         run: |
           python3 sp_HumanEvents/tests/run_tests.py --server localhost --password "$SA_PASSWORD" --part "${PART#humanevents }"
 
