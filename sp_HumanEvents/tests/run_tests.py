@@ -1128,6 +1128,179 @@ def group_collector_blocking(server, password, R, caps):
 
 # ---------------------------------------------------------------- BlockViewer analysis
 
+def group_blocking_sample(server, password, R, caps):
+    """The one-off blocking sample (#1060), from real blocking: one row for
+    each wait, key locks named by their table, the SET options of the session,
+    batch times apart from transaction times, and a long chain in order."""
+    db = "sp_HumanEvents_test_bs"
+    group = "BlockingSample"
+    chain = 25
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END; ")
+
+    def sample(extra, actors):
+        """Start the sample, then the actors (delay, batch). Returns the
+        output, the detail rows as dicts, and the spid of each actor."""
+        cmd = _sqlcmd_prefix() + [
+            "-S", server, "-U", "sa", "-P", password, "-d", "master", "-W", "-s", "~", "-Q",
+            "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'blocking', "
+            "@database_name = N'" + db + "'" + extra + ";"]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # the waits have to start after the sample's session does
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            up, _ = _sqlcmd(server, password,
+                            "SET NOCOUNT ON; SELECT line = 'RESULT|up' FROM sys.dm_xe_sessions "
+                            "WHERE name LIKE N'HumanEvents[_]blocking%';")
+            if "RESULT|up" in up:
+                break
+            time.sleep(1)
+        start = time.time()
+        procs = []
+        for name, at, batch in actors:
+            time.sleep(max(0, start + at - time.time()))
+            procs.append((name, _sqlcmd_popen(
+                server, password,
+                "SET NOCOUNT ON; SELECT line = 'RESULT|spid|' + CONVERT(varchar(11), @@SPID); " + batch,
+                database=db)))
+        out = p.communicate(timeout=120)[0].decode("utf-8", errors="replace").replace("\r\n", "\n")
+        if os.environ.get("BS_DUMP"):
+            open(os.environ["BS_DUMP"], "a", encoding="utf-8").write(out)
+        spids = {}
+        for name, a in procs:
+            o = a.communicate(timeout=60)[0].decode("utf-8", errors="replace")
+            mm = re.search(r"RESULT\|spid\|(\d+)", o)
+            spids[name] = mm.group(1) if mm else "?"
+        rows, names = [], None
+        for chunk in re.split(r"(?m)^(?=blocked_process_report[~ ]|available_plans~)", out):
+            if chunk.startswith("blocked_process_report~event_time~"):
+                names = chunk.split("\n", 1)[0].split("~")
+                continue
+            if names and chunk.startswith("blocked_process_report~"):
+                rows.append(dict(zip(names, chunk.split("~"))))
+        return out, rows, spids
+
+    out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db + "CREATE DATABASE [" + db + "];")
+    setup_err = find_sql_errors(out) + find_sql_errors(err)
+    R.check(group, "setup: scratch database created", not setup_err, str(setup_err))
+    if setup_err:
+        return
+
+    def holds(table, seconds):
+        return ("BEGIN TRANSACTION; UPDATE dbo." + table + " SET v += 1 WHERE id = 1; "
+                "WAITFOR DELAY '00:00:%02d'; ROLLBACK;" % seconds)
+
+    def applock(mode):
+        return ("EXECUTE sys.sp_getapplock @Resource = N'bs_r', @LockMode = '" + mode +
+                "', @LockOwner = 'Session';")
+
+    try:
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; "
+                "CREATE TABLE dbo.bs_a (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+                "CREATE TABLE dbo.bs_b (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+                "CREATE TABLE dbo.bs_c (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+                "CREATE TABLE dbo.bs_go (id integer NOT NULL); "
+                "INSERT dbo.bs_a (id, v) VALUES (1, 0); INSERT dbo.bs_b (id, v) VALUES (1, 0); "
+                "INSERT dbo.bs_c (id, v) SELECT TOP (" + str(chain + 1) + ") "
+                "ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1, 0 FROM sys.all_objects;",
+                database=db)
+
+        # a wait is reported when a monitor pass, one every 5 seconds, finds it
+        # 5 seconds old. A slow server can start a session seconds late, so each
+        # wait here lasts about twice the 10 seconds that needs
+        actors = [
+            ("hold_a", 0, holds("bs_a", 20)),
+            ("hold_b", 0, holds("bs_b", 40)),
+            ("hold_app", 0, applock("Exclusive") + " WAITFOR DELAY '00:00:20';"),
+            ("app1", 1, applock("Shared")),
+            ("app2", 1, applock("Shared")),
+            ("two_waits", 1, "SET ANSI_NULLS OFF; SET XACT_ABORT ON; BEGIN TRANSACTION; "
+                             "UPDATE dbo.bs_a SET v += 1 WHERE id = 1; "
+                             "UPDATE dbo.bs_b SET v += 1 WHERE id = 1; ROLLBACK;"),
+            ("c0", 0, "BEGIN TRANSACTION; UPDATE dbo.bs_c SET v += 1 WHERE id = 0; "
+                      "WAITFOR DELAY '00:00:24'; ROLLBACK;"),
+            ("go", 6, "INSERT dbo.bs_go (id) VALUES (1);"),
+        ]
+        # the chain is built from the reports of one monitor pass, so its waits
+        # all start together, when the go row is there
+        for i in range(1, chain + 1):
+            actors.append((
+                "c%d" % i, 1,
+                "BEGIN TRANSACTION; UPDATE dbo.bs_c SET v += 1 WHERE id = %d; "
+                "WHILE NOT EXISTS (SELECT 1/0 FROM dbo.bs_go AS g WITH (NOLOCK)) WAITFOR DELAY '00:00:00.050'; "
+                "UPDATE dbo.bs_c SET v += 1 WHERE id = %d; ROLLBACK;" % (i, i - 1)))
+        actors.sort(key=lambda a: a[1])
+
+        out, rows, spids = sample(", @seconds_sample = 50, @client_app_name = N'nosuchapp'", actors)
+        sql_err = find_sql_errors(out)
+        R.check(group, "sample: no SQL error", not sql_err, str(sql_err))
+        R.check(group, "@client_app_name: the message says it does not apply",
+                "@client_app_name and @client_hostname do not apply to blocking" in out,
+                out[:600])
+
+        def of(name, activity):
+            return [r for r in rows if r["spid"] == spids.get(name) and r["activity"] == activity]
+
+        got = sorted(r["contentious_object"] for r in of("two_waits", "blocked"))
+        R.check(group, "one transaction, two waits: a row for each, named by its table",
+                got == ["bs_a", "bs_b"], "objects=%s" % got)
+        got = [r["contentious_object"] for r in of("hold_a", "blocking") + of("hold_b", "blocking")]
+        R.check(group, "key lock: the blocking row shows the same table",
+                sorted(got) == ["bs_a", "bs_b"], "objects=%s" % got)
+        # an application lock wait has transaction_id 0; whichever session each
+        # victim is reported behind, both waits give a blocked and a blocking row
+        app = [r for r in rows if r["wait_resource"].startswith("APPLICATION")
+               or r["spid"] in (spids.get("hold_app"), spids.get("app1"), spids.get("app2"))]
+        got = sorted((r["activity"], r["spid"]) for r in app)
+        want = sorted([("blocked", spids.get("app1")), ("blocked", spids.get("app2"))])
+        R.check(group, "session application locks: a blocked and a blocking row for each victim",
+                [g for g in got if g[0] == "blocked"] == want
+                and len([g for g in got if g[0] == "blocking"]) == 2,
+                "rows=%s spids=%s" % (got, [(k, spids.get(k)) for k in ("hold_app", "app1", "app2")]))
+
+        t = of("two_waits", "blocked")
+        o1 = t[0]["client_option_1"] if t else "?"
+        o2 = t[0]["client_option_2"] if t else "?"
+        R.check(group, "SET options: XACT_ABORT ON shows, ARITHABORT does not",
+                "XACT_ABORT" in o1 and "ARITHABORT" not in o1 + o2, "1=%s 2=%s" % (o1, o2))
+        R.check(group, "SET options: ANSI_NULLS OFF does not show, ANSI_WARNINGS does",
+                "ANSI_NULLS" not in o1 + o2 and "ANSI_WARNINGS" in o2, "1=%s 2=%s" % (o1, o2))
+
+        b = of("hold_a", "blocking")
+        got = [(r.get("last_transaction_started"), r.get("last_transaction_completed"),
+                r.get("last_batch_started"), r.get("last_batch_completed")) for r in b]
+        R.check(group, "blocking row: no transaction times, batch times in their own columns",
+                len(got) == 1 and got[0][0] == "NULL" and got[0][1] == "NULL"
+                and str(got[0][2]).startswith("20") and str(got[0][3]).startswith("20"),
+                "times=%s" % got)
+        t = of("two_waits", "blocked")
+        R.check(group, "blocked row: transaction and batch start times",
+                bool(t) and all(str(r.get("last_transaction_started")).startswith("20")
+                                and str(r.get("last_batch_started")).startswith("20") for r in t),
+                "rows=%s" % [(r.get("last_transaction_started"), r.get("last_batch_started")) for r in t])
+
+        chain_spids = set(spids["c%d" % i] for i in range(0, chain + 1))
+        levels = [r["blocking_tree"].count(" > ") - (1 if r["activity"] == "blocked" else 0)
+                  for r in rows if r["spid"] in chain_spids]
+        R.check(group, "chain of %d: every level is there, in order" % chain,
+                levels == sorted(levels) and set(levels) == set(range(chain)),
+                "levels=%s" % levels)
+
+        out, rows, spids = sample(
+            ", @seconds_sample = 28, @object_name = N'bs_a'",
+            [("hold_a", 0, holds("bs_a", 20)), ("hold_b", 0, holds("bs_b", 20)),
+             ("vic_a", 1, "UPDATE dbo.bs_a SET v += 1 WHERE id = 1;"),
+             ("vic_b", 1, "UPDATE dbo.bs_b SET v += 1 WHERE id = 1;")])
+        got = sorted((r["activity"], r["contentious_object"]) for r in rows)
+        R.check(group, "@object_name: key lock blocking on that table, and no other",
+                got == [("blocked", "bs_a"), ("blocking", "bs_a")], "rows=%s" % got)
+    finally:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+
+
 def _bv_event(minutes_ago, wait_ms, loop, xid, vspid, vres, vtext,
               bspid, bstatus, bres, bframes, btext):
     """One blocked_process_report event as XML text, shaped like a real one
@@ -1623,6 +1796,12 @@ def group_blockviewer_results(server, password, R, caps):
         want = sorted([("blocked", 60), ("blocking", 55), ("blocked", 70), ("blocking", 60),
                        ("blocked", 90), ("blocking", 80), ("blocked", 61), ("blocking", 56)])
         R.check(group, "normal chain: no duplicate rows", got == want, "rows=%s" % got)
+        # the fixture's clientoption1 is 0x28000020 and clientoption2 is 0x1F438
+        R.check(group, "SET options: the names are the ones in the stored report",
+                all(re.search(r"\sQUOTED_IDENTIFIER, ANSI_NULL_DFLT_ON\s+"
+                              r"ANSI_WARNINGS, ANSI_PADDING, ANSI_NULLS, CONCAT_NULL_YIELDS_NULL\s", c)
+                    for _, _, c in details(o)),
+                "rows=%s" % [c[-700:] for _, _, c in details(o)][:1])
         execute("SET NOCOUNT ON; DROP TABLE IF EXISTS " + log_table + ";", db)
         run_viewer("chain", log_args)
         n1 = scalar("SELECT COUNT_BIG(*) FROM " + log_table)
@@ -3125,6 +3304,7 @@ def group_query_samples(server, password, R, caps):
             % seconds + params + ";"]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if _f1039_wait(session_up, 60, proc):
+            time.sleep(1)  # the session is listed before its events are on
             job()
         try:
             out, err = proc.communicate(timeout=180)
@@ -3334,6 +3514,7 @@ def group_compiles_and_waits(server, password, R, caps):
         and give the output rows split into columns."""
         proc = start("EXECUTE " + procedure + " " + params + ";")
         if _f1039_wait(lambda: value(mine) not in (None, "0"), 60, proc):
+            time.sleep(1)  # the session is listed before its events are on
             for database, sql in work:
                 run(sql, database=database)
         try:
@@ -3669,6 +3850,7 @@ def main():
         group_collector_restart_targets(args.server, args.password, R, caps)
         group_samples_and_logging(args.server, args.password, R, caps)
         group_logging_views(args.server, args.password, R, caps)
+        group_blocking_sample(args.server, args.password, R, caps)
         group_query_samples(args.server, args.password, R, caps)
         group_compiles_and_waits(args.server, args.password, R, caps)
         group_blockviewer_analysis(args.server, args.password, R, caps)

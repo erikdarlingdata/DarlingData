@@ -73,7 +73,7 @@ Add your own login options, such as -E for Windows authentication. The -C option
 | @session_id            | nvarchar       | (inclusive) filter to only a specific session id, or a sample of session ids                 | an integer, or "sample" to sample a workload                                                                        | intentionally left blank                        |
 | @sample_divisor        | integer        | the divisor for session ids when sampling a workload, e.g. SPID % 5                          | an integer                                                                                                          | 5                                               |
 | @username              | sysname        | (inclusive) filter to only a specific user                                                   | a stringy thing                                                                                                     | intentionally left blank                        |
-| @object_name           | sysname        | (inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. With the blocking event, also pass @database_name. It does not apply to waits | a stringy thing                                                                                                     | intentionally left blank                        |
+| @object_name           | sysname        | (inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. With the blocking event, also pass @database_name. A blocking sample matches table and key lock waits; a logging session collects table-level (OBJECT) lock waits only. It does not apply to waits | a stringy thing                                                                                                     | intentionally left blank                        |
 | @object_schema         | sysname        | (inclusive) the schema of the object you want to filter to; only needed with blocking events | a stringy thing                                                                                                     | dbo                                             |
 | @requested_memory_mb   | integer        | (>=) the memory grant a query must ask for to have data collected. It has no effect when @skip_plans = 1, and a warning says so                            | an integer                                                                                                          | 0                                               |
 | @seconds_sample        | tinyint        | the duration in seconds to run the event session for                                         | an integer                                                                                                          | 10                                              |
@@ -132,6 +132,13 @@ EXECUTE dbo.sp_HumanEvents
     @output_database_name = 'DBA',
     @output_schema_name = 'dbo';
 ```
+
+A blocking sample returns one row for each transaction, blocking pair, side (blocked or blocking) and lock resource, with the newest report of that wait.
+
+* `contentious_object` is named for table (OBJECT) and key lock waits. Other waits show "Unresolved".
+* `client_option_1` and `client_option_2` list the SET options that are on.
+* `last_transaction_started` and `last_transaction_completed` are NULL on blocking rows, because the report has no transaction times for the blocking process. `last_batch_started` and `last_batch_completed` are on both kinds of row.
+* `@session_id`, `@username`, `@client_app_name` and `@client_hostname` do not apply to blocking, because a background task raises the blocked process report.
 
 When logging blocking to a table, each blocking episode gets one row per process: the same spid, ecid, transaction, locked object and side (blocked or blocking). The row holds the first report of the episode, and later reports raise its wait_time to the longest wait seen.
 
