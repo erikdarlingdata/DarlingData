@@ -54,6 +54,16 @@ BEGIN
     SET NOCOUNT ON;
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
+    /*
+    A caller's settings must not cut the removal list (ROWCOUNT), stop the
+    compaction with Msg 8115 (NUMERIC_ROUNDABORT), or leave a transaction
+    open that undoes the removal (IMPLICIT_TRANSACTIONS). A procedure puts
+    the caller's settings back when it returns.
+    */
+    SET ROWCOUNT 0;
+    SET NUMERIC_ROUNDABORT OFF;
+    SET IMPLICIT_TRANSACTIONS OFF;
+
     SELECT
         @version = '2.0',
         @version_date = '20270101';
@@ -87,7 +97,7 @@ BEGIN
                 CASE
                     ap.name
                     WHEN N'@database_name'
-                    THEN 'the database to clean query store in'
+                    THEN 'the database to clean query store in. the default is the current database, but with a three-part call (tools.dbo.sp_QueryStoreCleanup) that is the database that holds the procedure, so it is best to pass this'
                     WHEN N'@cleanup_targets'
                     THEN 'what to target: all, system, maintenance (or maint), custom, none. an unknown item raises an error, and so does all or none together with other items'
                     WHEN N'@custom_query_filter'
@@ -97,11 +107,11 @@ BEGIN
                     WHEN N'@min_age_days'
                     THEN 'only remove queries whose last execution is older than this many days; NULL = no age filter. the query and its plans are all checked. one that never finished a run has no last execution, so its compile time counts instead'
                     WHEN N'@report_only'
-                    THEN 'report what would be removed without removing: one summary row, then one row per query_hash, biggest first. @debug = 1 also lists every query_id. NULL is treated as 1, never as remove. a report also runs on a READ_ONLY Query Store or a readable secondary, and says that a removal would be refused. removing queries (@report_only = 0) needs ALTER permission on the database; the procedure checks once and stops with one error if the caller lacks it'
+                    THEN 'report what would be removed without removing: one summary row, then one row per query_hash, biggest first. @debug = 1 also lists every query_id. NULL is treated as 1, never as remove. a report also runs on a read-only database, a readable secondary or a READ_ONLY Query Store, and says when a removal would be refused. a removal also runs when Query Store went READ_ONLY on its own because it is full or low on memory, but not when OPERATION_MODE was set to READ_ONLY, or the database is read-only or a secondary. removing queries (@report_only = 0) needs ALTER permission on the database; the procedure checks once and stops with one error if the caller lacks it'
                     WHEN N'@sort_direction'
                     THEN 'removal order by query_id. to split a long removal, run two sessions at once, one ASC and one DESC. each skips queries the other already removed'
                     WHEN N'@compact_tables'
-                    THEN 'afterwards, compact every Query Store internal table index with DBCC INDEXDEFRAG, to give back the pages removed queries leave part empty. online and cancellable, but logged, so an AG ships it to secondaries. with @cleanup_targets = none and @dedupe_by = none it only compacts, and on a READ_ONLY Query Store it compacts without removing'
+                    THEN 'afterwards, compact every Query Store internal table index with DBCC INDEXDEFRAG, to give back the pages removed queries leave part empty. online and cancellable, but logged, so an AG ships it to secondaries. with @cleanup_targets = none and @dedupe_by = none it only compacts, and when OPERATION_MODE was set to READ_ONLY it compacts without removing. compacting needs sysadmin, db_owner or db_ddladmin in the database, and cannot run in a transaction or on a read-only database or secondary'
                     WHEN N'@debug'
                     THEN 'prints dynamic sql and diagnostics'
                     WHEN N'@help'
@@ -261,6 +271,16 @@ SOFTWARE.
         @sql nvarchar(max) = N'',
         @database_name_quoted nvarchar(258) = N'',
         @actual_state integer = NULL,
+        @desired_state integer = NULL,
+        @readonly_reason integer = NULL,
+        @readonly_text nvarchar(200) = N'',
+        @is_secondary bit = 0,
+        @not_writable bit = 0,
+        @can_compact bit = 0,
+        @sp_executesql nvarchar(400) = N'',
+        @compact_failed bigint = 0,
+        @compact_indexes bigint = 0,
+        @compact_failed_text nvarchar(100) = N'',
         @has_query_store_hints bit = 0,
         @include_system bit = 0,
         @include_maintenance bit = 0,
@@ -340,7 +360,9 @@ SOFTWARE.
     SELECT
         @sql = N'
 SELECT
-    @actual_state = dqso.actual_state
+    @actual_state = dqso.actual_state,
+    @desired_state = dqso.desired_state,
+    @readonly_reason = dqso.readonly_reason
 FROM ' + @database_name_quoted + N'.sys.database_query_store_options AS dqso
 OPTION(RECOMPILE);';
 
@@ -352,8 +374,10 @@ OPTION(RECOMPILE);';
 
     EXECUTE sys.sp_executesql
         @sql,
-        N'@actual_state integer OUTPUT',
-        @actual_state OUTPUT;
+        N'@actual_state integer OUTPUT, @desired_state integer OUTPUT, @readonly_reason integer OUTPUT',
+        @actual_state OUTPUT,
+        @desired_state OUTPUT,
+        @readonly_reason OUTPUT;
 
     IF @actual_state IS NULL
     OR @actual_state = 0
@@ -380,17 +404,16 @@ OPTION(RECOMPILE);';
     END;
 
     /*
-    sp_query_store_remove_query modifies Query Store data, so a removal needs
-    actual_state 2 (READ_WRITE). Against a READ_ONLY (1) Query Store or a
-    readable secondary (4, READ_CAPTURE_SECONDARY) it fails once per target in
-    the cursor, producing noisy error output and leaving the caller with no
-    useful result. Catch it up front instead. A report writes nothing, so it
-    runs in all three states.
-    With @compact_tables = 1, a READ_ONLY Query Store skips removal and only
-    compacts: DBCC INDEXDEFRAG works on the pages directly and does not need
-    Query Store to accept writes, and a store that hit MAX_STORAGE_SIZE_MB is
-    where compaction helps most. That jump comes after the parameter checks
-    below, so a bad parameter still raises an error.
+    sp_query_store_remove_query and DBCC INDEXDEFRAG both write to the
+    database, so neither works when the database is not writable: a read-only
+    database, a snapshot or a secondary replica. A report writes nothing.
+
+    A writable database can still have a READ_ONLY Query Store:
+    - desired_state 1: somebody set OPERATION_MODE = READ_ONLY on purpose.
+      Removal is refused. @compact_tables = 1 only compacts.
+    - desired_state 2: Query Store stopped writing on its own (full, or low
+      on memory). sp_query_store_remove_query still works, and this is where
+      a cleanup is needed most, so it runs.
     */
     SELECT
         @state_name =
@@ -403,28 +426,86 @@ OPTION(RECOMPILE);';
                 WHEN 4
                 THEN N'READ_CAPTURE_SECONDARY'
                 ELSE CONVERT(nvarchar(11), @actual_state)
+            END,
+        @is_secondary =
+            CASE
+                WHEN @actual_state = 4
+                OR   @readonly_reason & 8 = 8
+                THEN 1
+                ELSE 0
+            END;
+
+    SELECT
+        @not_writable =
+            CASE
+                WHEN @is_secondary = 1
+                OR   @readonly_reason & 1 = 1
+                OR   CONVERT(nvarchar(20), DATABASEPROPERTYEX(@database_name, 'Updateability')) = N'READ_ONLY'
+                THEN 1
+                ELSE 0
             END;
 
     IF  @report_only = 0
-    AND @actual_state = 1
-    AND @compact_tables = 0
+    AND @not_writable = 1
+    AND @is_secondary = 1
     BEGIN
-        RAISERROR('Query Store is in READ_ONLY state for database %s. Writes are blocked, so cleanup cannot run. This is typically caused by hitting MAX_STORAGE_SIZE_MB or by an explicit READ_ONLY operation_mode. @compact_tables = 1 can still compact its internal tables, and @report_only = 1 still reports.', 16, 1, @database_name) WITH NOWAIT;
+        RAISERROR('Database %s is a secondary replica (Query Store state %s), so queries cannot be removed and tables cannot be compacted here. Run the cleanup on the primary. @report_only = 1 still reports.', 16, 1, @database_name, @state_name) WITH NOWAIT;
         RETURN;
     END;
 
     IF  @report_only = 0
-    AND @actual_state NOT IN (1, 2)
+    AND @not_writable = 1
     BEGIN
-        RAISERROR('Query Store is in %s state for database %s, so queries cannot be removed here. On a readable secondary, run the cleanup on the primary. @report_only = 1 still reports.', 16, 1, @state_name, @database_name) WITH NOWAIT;
+        RAISERROR('Database %s is read-only (Query Store state %s), so queries cannot be removed and tables cannot be compacted. Make the database writable first. @report_only = 1 still reports.', 16, 1, @database_name, @state_name) WITH NOWAIT;
         RETURN;
     END;
 
     IF  @report_only = 1
-    AND @actual_state <> 2
-    AND NOT (@actual_state = 1 AND @compact_tables = 1)
+    AND @not_writable = 1
     BEGIN
-        RAISERROR('Query Store is in %s state for database %s. This is a report only: a removal would be refused in this state.', 0, 1, @state_name, @database_name) WITH NOWAIT;
+        IF @is_secondary = 1
+        BEGIN
+            RAISERROR('Database %s is a secondary replica (Query Store state %s). This is a report only: a removal would be refused here, and so would a compaction. Run the cleanup on the primary.', 0, 1, @database_name, @state_name) WITH NOWAIT;
+        END;
+        ELSE
+        BEGIN
+            RAISERROR('Database %s is read-only (Query Store state %s). This is a report only: a removal would be refused, and so would a compaction.', 0, 1, @database_name, @state_name) WITH NOWAIT;
+        END;
+    END;
+
+    IF  @not_writable = 0
+    AND @actual_state = 1
+    AND @desired_state = 1
+    AND @compact_tables = 0
+    BEGIN
+        IF @report_only = 0
+        BEGIN
+            RAISERROR('Query Store is in READ_ONLY state for database %s because it was set to READ_ONLY on purpose (OPERATION_MODE = READ_ONLY), so nothing is removed. Set it to READ_WRITE first, use @report_only = 1 to report, or use @compact_tables = 1 to compact only.', 16, 1, @database_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        RAISERROR('Query Store is in READ_ONLY state for database %s because it was set to READ_ONLY on purpose. This is a report only: a removal would be refused in this state.', 0, 1, @database_name) WITH NOWAIT;
+    END;
+
+    IF  @not_writable = 0
+    AND @actual_state = 1
+    AND @desired_state = 2
+    BEGIN
+        SELECT
+            @readonly_text =
+                CASE
+                    WHEN @readonly_reason & 65536 = 65536
+                    THEN N'it reached MAX_STORAGE_SIZE_MB'
+                    WHEN @readonly_reason & 131072 = 131072
+                    THEN N'it reached the limit on the number of statements'
+                    WHEN @readonly_reason & 262144 = 262144
+                    THEN N'it reached the limit on in-memory items'
+                    WHEN @readonly_reason & 524288 = 524288
+                    THEN N'the database reached its size limit'
+                    ELSE N'of readonly_reason ' + CONVERT(nvarchar(11), @readonly_reason)
+                END;
+
+        RAISERROR('Query Store is READ_ONLY for database %s because %s. Queries can still be removed, and it does not go back to READ_WRITE before there is room.', 0, 1, @database_name, @readonly_text) WITH NOWAIT;
     END;
 
     /*
@@ -468,7 +549,7 @@ OPTION(RECOMPILE);';
     Blank items are ignored.
     */
     SELECT
-        @cleanup_targets = LOWER(LTRIM(RTRIM(@cleanup_targets)));
+        @cleanup_targets = LOWER(LTRIM(RTRIM(@cleanup_targets)) COLLATE Latin1_General_100_CI_AS);
 
     SELECT
         @target_list = @cleanup_targets + ',';
@@ -563,11 +644,17 @@ OPTION(RECOMPILE);';
         RETURN;
     END;
 
+    IF  @custom_query_filter IS NOT NULL
+    AND @include_custom = 0
+    BEGIN
+        RAISERROR('@custom_query_filter is not used: @cleanup_targets = ''%s'' does not include custom.', 0, 1, @cleanup_targets) WITH NOWAIT;
+    END;
+
     /*
     Parse @dedupe_by
     */
     SELECT
-        @dedupe_by = LOWER(LTRIM(RTRIM(@dedupe_by)));
+        @dedupe_by = LOWER(LTRIM(RTRIM(@dedupe_by)) COLLATE Latin1_General_100_CI_AS);
 
     IF @dedupe_by = 'all'
     BEGIN
@@ -624,7 +711,7 @@ OPTION(RECOMPILE);';
     Validate @sort_direction
     */
     SELECT
-        @sort_direction = UPPER(LTRIM(RTRIM(ISNULL(@sort_direction, 'ASC'))));
+        @sort_direction = UPPER(LTRIM(RTRIM(ISNULL(@sort_direction, 'ASC'))) COLLATE Latin1_General_100_CI_AS);
 
     IF @sort_direction NOT IN ('ASC', 'DESC')
     BEGIN
@@ -647,13 +734,85 @@ OPTION(RECOMPILE);';
     END;
 
     /*
-    A READ_ONLY Query Store with @compact_tables = 1:
-    skip removal and only compact
+    DBCC INDEXDEFRAG needs more than ALTER on the database: sysadmin, or
+    db_owner or db_ddladmin in that database. Without it every index fails
+    after the removal is done, so check first, in the target database.
     */
-    IF  @actual_state = 1
+    IF  @report_only = 0
     AND @compact_tables = 1
     BEGIN
-        RAISERROR('Query Store is in READ_ONLY state for database %s, so no queries can be removed. Compacting its internal tables only.', 0, 1, @database_name) WITH NOWAIT;
+        SELECT
+            @sp_executesql = @database_name_quoted + N'.sys.sp_executesql',
+            @sql = N'
+SELECT
+    @can_compact =
+        CASE
+            WHEN IS_SRVROLEMEMBER(N''sysadmin'') = 1
+            OR   IS_ROLEMEMBER(N''db_owner'') = 1
+            OR   IS_ROLEMEMBER(N''db_ddladmin'') = 1
+            THEN 1
+            ELSE 0
+        END;';
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('/* Compaction rights check */', 0, 1) WITH NOWAIT;
+            PRINT @sql;
+        END;
+
+        EXECUTE @sp_executesql
+            @sql,
+            N'@can_compact bit OUTPUT',
+            @can_compact OUTPUT;
+
+        IF @can_compact = 0
+        BEGIN
+            RAISERROR('@compact_tables = 1 needs sysadmin, or db_owner or db_ddladmin in database %s. Nothing was removed. Run it with one of those, or with @compact_tables = 0.', 16, 1, @database_name) WITH NOWAIT;
+            RETURN;
+        END;
+    END;
+
+    /*
+    Compaction fails on every index inside a transaction. A removal works,
+    but a rollback undoes it.
+    */
+    IF  @report_only = 0
+    AND @@TRANCOUNT > 0
+    BEGIN
+        IF @compact_tables = 1
+        BEGIN
+            RAISERROR('@compact_tables = 1 cannot run in a transaction. Nothing was removed. Commit or roll back first.', 16, 1) WITH NOWAIT;
+            RETURN;
+        END;
+
+        RAISERROR('Warning: there is an open transaction. A rollback brings the removed queries back.', 0, 1) WITH NOWAIT;
+    END;
+
+    /*
+    Name the database, since the default depends on how the call was made
+    */
+    SELECT
+        @database_name = DB_NAME(@database_id);
+
+    IF @report_only = 1
+    BEGIN
+        RAISERROR('Reporting on database %s.', 0, 1, @database_name) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR('Cleaning database %s.', 0, 1, @database_name) WITH NOWAIT;
+    END;
+
+    /*
+    OPERATION_MODE = READ_ONLY with @compact_tables = 1:
+    skip removal and only compact
+    */
+    IF  @not_writable = 0
+    AND @actual_state = 1
+    AND @desired_state = 1
+    AND @compact_tables = 1
+    BEGIN
+        RAISERROR('Query Store is in READ_ONLY state for database %s because it was set to READ_ONLY on purpose, so no queries are removed. Compacting its internal tables only.', 0, 1, @database_name) WITH NOWAIT;
         GOTO compact_tables;
     END;
 
@@ -1326,6 +1485,45 @@ OPTION(RECOMPILE, HASH JOIN);';
     /*
     Step 5: Report or remove
     */
+
+    /*
+    Note the variant queries on the removal list while the catalog still has
+    them, for the message after the removal
+    */
+    IF  @report_only = 0
+    AND @has_query_variants = 1
+    BEGIN
+        CREATE TABLE
+            #removal_variants
+        (
+            query_id bigint NOT NULL
+        );
+
+        SELECT
+            @sql = N'
+INSERT
+    #removal_variants
+WITH
+    (TABLOCK)
+(
+    query_id
+)
+SELECT
+    qsqv.query_variant_query_id
+FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+WHERE EXISTS
+      (
+          SELECT
+              1/0
+          FROM #removals AS r
+          WHERE r.query_id = qsqv.query_variant_query_id
+      )
+OPTION(RECOMPILE, HASH JOIN);';
+
+        EXECUTE sys.sp_executesql
+            @sql;
+    END;
+
     IF @report_only = 1
     BEGIN
         /*
@@ -1360,6 +1558,8 @@ OPTION(RECOMPILE, HASH JOIN);';
             plans bigint NOT NULL,
             plan_hashes bigint NOT NULL,
             object_id bigint NOT NULL,
+            modules bigint NOT NULL,
+            queries_in_modules bigint NOT NULL,
             oldest_last_execution datetimeoffset(7) NULL,
             newest_last_execution datetimeoffset(7) NULL,
             sample_query_id bigint NOT NULL
@@ -1382,9 +1582,23 @@ SELECT
     qsq.query_id,
     qsq.query_hash,
     qsq.query_text_id,
-    qsq.object_id,
+    object_id = ' +
+        CASE
+            WHEN @has_query_variants = 1
+            THEN N'ISNULL(qsq_parent.object_id, qsq.object_id)'
+            ELSE N'qsq.object_id'
+        END + N',
     qsq.last_execution_time
-FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq' +
+        CASE
+            WHEN @has_query_variants = 1
+            THEN N'
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+  ON qsqv.query_variant_query_id = qsq.query_id
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq_parent
+  ON qsq_parent.query_id = qsqv.parent_query_id'
+            ELSE N''
+        END + N'
 WHERE EXISTS
       (
           SELECT
@@ -1451,6 +1665,8 @@ OPTION(RECOMPILE);';
             plans,
             plan_hashes,
             object_id,
+            modules,
+            queries_in_modules,
             oldest_last_execution,
             newest_last_execution,
             sample_query_id
@@ -1462,6 +1678,8 @@ OPTION(RECOMPILE);';
             plans = MAX(ISNULL(p.plans, 0)),
             plan_hashes = MAX(ISNULL(p.plan_hashes, 0)),
             object_id = MAX(rq.object_id),
+            modules = MAX(ISNULL(m.modules, 0)),
+            queries_in_modules = MAX(ISNULL(m.queries_in_modules, 0)),
             oldest_last_execution = le.oldest_last_execution,
             newest_last_execution = le.newest_last_execution,
             sample_query_id = MAX(rq.query_id)
@@ -1479,6 +1697,18 @@ OPTION(RECOMPILE);';
                 rq2.query_hash
         ) AS p
           ON p.query_hash = rq.query_hash
+        LEFT JOIN
+        (
+            SELECT
+                rq4.query_hash,
+                modules = COUNT_BIG(DISTINCT rq4.object_id),
+                queries_in_modules = COUNT_BIG(*)
+            FROM #report_queries AS rq4
+            WHERE rq4.object_id <> 0
+            GROUP BY
+                rq4.query_hash
+        ) AS m
+          ON m.query_hash = rq.query_hash
         LEFT JOIN
         (
             SELECT
@@ -1571,11 +1801,13 @@ SELECT
     rg.plan_hashes,
     object_name =
         CASE
-            WHEN rg.object_id <> 0
+            WHEN rg.modules = 1
             THEN OBJECT_SCHEMA_NAME(rg.object_id, @database_id) +
                  N''.'' +
                  OBJECT_NAME(rg.object_id, @database_id)
         END,
+    rg.modules,
+    rg.queries_in_modules,
     rg.oldest_last_execution,
     rg.newest_last_execution,
     rg.sample_query_id,
@@ -1825,6 +2057,31 @@ END;';
 
     RAISERROR('Finished: %I64d of %I64d removed (%I64d skipped, %I64d PSP parents waiting on variants, %I64d failed)', 0, 1, @removed, @removal_count, @skipped, @variant_waits, @failed) WITH NOWAIT;
 
+    IF @has_query_variants = 1
+    BEGIN
+        SELECT
+            @sql = N'
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #removal_variants AS rv
+    WHERE NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+              WHERE qsq.query_id = rv.query_id
+          )
+)
+BEGIN
+    RAISERROR(''Variants of a parameter sensitive or optional parameter query were removed. Query Store does not capture them again until their plan is compiled again: sp_recompile on a table of the query does that.'', 0, 1) WITH NOWAIT;
+END;';
+
+        EXECUTE sys.sp_executesql
+            @sql;
+    END;
+
 compact_tables:
 
     /*
@@ -1909,6 +2166,15 @@ OPTION(RECOMPILE);';
         EXECUTE sys.sp_executesql
             @sql;
 
+        SELECT
+            @compact_indexes = COUNT_BIG(*)
+        FROM #compact_indexes AS ci;
+
+        IF @compact_indexes = 0
+        BEGIN
+            RAISERROR('This login cannot see the internal tables of Query Store in database %s, so there is nothing to compact.', 0, 1, @database_name) WITH NOWAIT;
+        END;
+
         /*
         Smallest table first, so the large plan, text and runtime stats
         tables come last and a cancel still leaves the rest done
@@ -1974,6 +2240,7 @@ OPTION(RECOMPILE);';
                 END TRY
                 BEGIN CATCH
                     SELECT
+                        @compact_failed += 1,
                         @error_message = ERROR_MESSAGE();
 
                     RAISERROR('Compacting %s index %d failed: %s', 0, 1, @compact_table_name, @compact_index_id, @error_message) WITH NOWAIT;
@@ -2040,7 +2307,18 @@ OPTION(RECOMPILE);';
 
         IF @report_only = 0
         BEGIN
-            RAISERROR('Compacting finished: %s MB given back inside Query Store', 0, 1, @compact_saved_text) WITH NOWAIT;
+            IF @compact_failed > 0
+            BEGIN
+                SELECT
+                    @compact_failed_text =
+                        N'. ' +
+                        CONVERT(nvarchar(20), @compact_failed) +
+                        N' of ' +
+                        CONVERT(nvarchar(20), @compact_indexes) +
+                        N' indexes failed to compact';
+            END;
+
+            RAISERROR('Compacting finished: %s MB given back inside Query Store%s', 0, 1, @compact_saved_text, @compact_failed_text) WITH NOWAIT;
         END;
     END;
 

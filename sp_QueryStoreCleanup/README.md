@@ -16,14 +16,14 @@ On SQL Server 2022 or later, a parameter sensitive plan (PSP) parent query canno
 
 | parameter_name | data_type | description | valid_inputs | defaults |
 |---|---|---|---|---|
-| @database_name | sysname | the database to clean query store in | a database name with query store enabled | NULL; current database if NULL |
+| @database_name | sysname | the database to clean query store in. The default is the current database, but with a three-part call (`tools.dbo.sp_QueryStoreCleanup`) that is the database that holds the procedure, so it is best to pass this | a database name with query store enabled | NULL; current database if NULL |
 | @cleanup_targets | varchar(100) | what to target for cleanup | all or none alone, or a comma-separated list of system, maintenance (or maint), custom | all |
 | @custom_query_filter | nvarchar(1024) | custom LIKE pattern for query text filtering; also applied when @cleanup_targets = all | a valid LIKE pattern | NULL |
 | @dedupe_by | varchar(50) | deduplication strategy | all, query_hash, plan_hash, none | all |
 | @min_age_days | integer | only remove queries whose last execution is older than this many days. The query and its plans are all checked. One that never finished a run has no last execution, so its compile time counts instead | a positive integer | NULL; no age filter |
-| @report_only | bit | report what would be removed without removing (see Report Mode). NULL is treated as 1. Removing queries (`@report_only = 0`) needs `ALTER` permission on the database; without it the procedure stops with one error | 0 or 1 | 0 |
+| @report_only | bit | report what would be removed without removing (see Report Mode). NULL is treated as 1. Removing queries (`@report_only = 0`) needs `ALTER` permission on the database; without it the procedure stops with one error. See Query Store States | 0 or 1 | 0 |
 | @sort_direction | varchar(10) | removal order by query_id; see Splitting a Long Removal | ASC, DESC | ASC |
-| @compact_tables | bit | afterwards, compact Query Store's internal tables; see Compacting Query Store's Tables. NULL is treated as 0 | 0 or 1 | 0 |
+| @compact_tables | bit | afterwards, compact Query Store's internal tables; see Compacting Query Store's Tables. NULL is treated as 0. Compacting also needs `sysadmin`, or `db_owner` or `db_ddladmin` in the database | 0 or 1 | 0 |
 | @debug | bit | prints dynamic sql and diagnostics | 0 or 1 | 0 |
 | @help | bit | how you got here | 0 or 1 | 0 |
 | @version | varchar(30) | OUTPUT; for support | none; OUTPUT | none; OUTPUT |
@@ -54,7 +54,7 @@ The `@dedupe_by` parameter controls how duplicates are identified after text fil
 | `all` | Both query_hash and plan_hash |
 | `none` | Skip hash deduplication entirely; send all text-matched queries directly to removal |
 
-**Note:** Hash deduplication removes all copies of duplicated hashes, not all-but-one. This is intentional, as the queries targeted are noise that will be recaptured by Query Store if they execute again.
+**Note:** Hash deduplication removes all copies of duplicated hashes, not all-but-one. This is intentional, as the queries targeted are noise that will be recaptured by Query Store if they execute again. The exception is the variant queries of a parameter sensitive or optional parameter query: they are not captured again until their plan is compiled again. `sp_recompile` on a table of the query does that. When a removal took variants, the procedure prints a line that says so.
 
 On SQL Server 2022 or later, a parameter sensitive plan (PSP) query, or an optional parameter plan query (SQL Server 2025), has one variant query per plan, each with its own `query_id` and the same `query_hash`. The variants of one parent count as one query, so a family of variants is not a duplicate of itself. It is still a duplicate when another query shares its hash, and then its variants are removed too.
 
@@ -66,16 +66,32 @@ With a text filter, deduplication only looks at queries that match the filter, a
 
 Run the same command in two sessions at the same time, one with `@sort_direction = 'ASC'` and one with `@sort_direction = 'DESC'`. Before each removal, the procedure checks that the query still exists, and it skips any query the other session already removed. Two sessions in the same order gain nothing, because they keep trying to remove the same queries.
 
+## Query Store States
+
+| State | Removal | Compaction |
+|---|---|---|
+| `READ_WRITE` | runs | runs |
+| `READ_ONLY` because Query Store is full or low on memory | runs, with a message that says why. Query Store does not go back to `READ_WRITE` before there is room | runs |
+| `READ_ONLY` because `OPERATION_MODE` was set to `READ_ONLY` | refused. Set it to `READ_WRITE` first | runs, without a removal |
+| Read-only database, snapshot, or secondary replica | refused. On a secondary, use the primary | refused |
+| `ERROR` | refused | refused |
+
+A report (`@report_only = 1`) runs in every state but `ERROR`.
+
+The procedure prints the name of the database that it cleans or reports on.
+
+Inside an open transaction, `@compact_tables = 1` is refused, and a removal prints a warning, since a rollback brings the queries back.
+
 ## Report Mode
 
 `@report_only = 1` removes nothing. A NULL `@report_only` counts as 1, so it never removes.
 
-A removal needs a Query Store in `READ_WRITE`. A report also runs when Query Store is `READ_ONLY` (for example, when it is full) or `READ_CAPTURE_SECONDARY` (a readable secondary), and prints a message that a removal would be refused in that state. With `@compact_tables = 1` on a `READ_ONLY` Query Store there is nothing to remove, so only the compaction is run or listed. A Query Store in `ERROR` is refused.
+A report also runs when a removal would be refused, and prints a message that says so. See Query Store States.
 
 It returns two result sets:
 
 1. One summary row for the whole removal list: the number of queries, distinct query hashes, query texts, plans and plan hashes, how many queries belong to modules, the oldest and newest last execution, and the share of all Query Store queries.
-2. One row per query_hash, biggest first: the same counts for that hash, the module name if there is one, the oldest and newest last execution, and a sample query_id with the first 200 characters of its text.
+2. One row per query_hash, biggest first: the same counts for that hash, the module name when exactly one module has the hash (`object_name`), the number of modules that have it (`modules`) and how many of its queries belong to them (`queries_in_modules`), the oldest and newest last execution, and a sample query_id with the first 200 characters of its text.
 
 With `@compact_tables = 1`, a third result set lists the Query Store indexes and their sizes. See Compacting Query Store's Tables.
 
@@ -89,7 +105,9 @@ Removing many queries leaves Query Store's internal tables (`sys.plan_persist_*`
 - Every page it moves is logged. In an availability group, that log goes to every secondary, so run it at a quiet time after a big removal.
 - It gives space back inside Query Store, which lowers `current_storage_size_mb`. It does not shrink the data file.
 - It runs even when there is nothing to remove. With `@cleanup_targets = 'none'` and `@dedupe_by = 'none'` it only compacts.
-- It runs when Query Store is READ_ONLY, for example after it hits `MAX_STORAGE_SIZE_MB`. Removal is skipped in that state, so only the compaction runs. The procedure still checks the other parameters first, and a bad value raises an error.
+- It runs when Query Store is READ_ONLY. After it hits `MAX_STORAGE_SIZE_MB`, the removal runs first. When `OPERATION_MODE` was set to `READ_ONLY`, only the compaction runs. The procedure still checks the other parameters first, and a bad value raises an error.
+- It needs `ALTER` on the database, and `sysadmin`, or `db_owner` or `db_ddladmin` in that database. It cannot run in a transaction.
+- The last line says how many indexes failed, if any.
 - Space freed inside LOB pages (plan XML and query text) can stay reserved to the table after compaction. Query Store reuses it for new plans and texts, but `current_storage_size_mb` may not drop by all of it.
 - In report mode it lists the indexes and their sizes without compacting them.
 
@@ -99,6 +117,7 @@ It returns one row per index. Each row has the table name, the index id, the siz
 
 ```sql
 -- Default: remove all system + maintenance duplicates from the current database
+-- (it is best to pass @database_name)
 EXECUTE dbo.sp_QueryStoreCleanup;
 
 -- Target a specific database
