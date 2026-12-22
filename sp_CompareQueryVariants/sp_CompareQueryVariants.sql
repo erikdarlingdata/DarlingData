@@ -1283,8 +1283,8 @@ BEGIN
             wrong while running the checks counts as not caught.
 
             A check is caught when any of the three statements sees it.
-            The counts one runs first, and the other two only if it did
-            not. The added row can only be seen by the counts.
+            The counts one runs first, and the whole comparison only if
+            it did not. The added row can only be seen by the counts.
             */
             IF @original_rows = 0
             BEGIN
