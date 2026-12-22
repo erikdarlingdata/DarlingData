@@ -8,7 +8,7 @@ This procedure identifies and removes duplicate and noisy queries from Query Sto
 
 By default, it targets system queries (`FROM sys.%`), maintenance operations (index rebuilds, statistics updates, DBCC commands, etc.), and removes all copies of duplicated query and plan hashes. You can customize what to target, how to deduplicate, and whether to just report or actually remove.
 
-Queries with forced plans are always protected from removal. On SQL Server 2022 or later, the same protection applies to a query with a forced Query Store hint.
+Queries with forced plans are always protected from removal. On SQL Server 2022 or later, the same protection applies to a query with a forced Query Store hint. Both are checked when the removal list is built and again just before each query is removed, so a plan forced or a hint set during a long removal still protects its query.
 
 On SQL Server 2022 or later, a parameter sensitive plan (PSP) parent query cannot be removed while any of its variant queries remain. The procedure removes parents after their variants, and leaves out a parent that has a variant not on the removal list, instead of failing on it.
 
@@ -17,10 +17,10 @@ On SQL Server 2022 or later, a parameter sensitive plan (PSP) parent query canno
 | parameter_name | data_type | description | valid_inputs | defaults |
 |---|---|---|---|---|
 | @database_name | sysname | the database to clean query store in | a database name with query store enabled | NULL; current database if NULL |
-| @cleanup_targets | varchar(100) | what to target for cleanup | all, system, maintenance (or maint), custom, none, or comma-separated combination | all |
+| @cleanup_targets | varchar(100) | what to target for cleanup | all or none alone, or a comma-separated list of system, maintenance (or maint), custom | all |
 | @custom_query_filter | nvarchar(1024) | custom LIKE pattern for query text filtering; also applied when @cleanup_targets = all | a valid LIKE pattern | NULL |
 | @dedupe_by | varchar(50) | deduplication strategy | all, query_hash, plan_hash, none | all |
-| @min_age_days | integer | only remove queries whose last execution is older than this many days. A plan that never finished a run has no last execution, so its compile time counts instead | a positive integer | NULL; no age filter |
+| @min_age_days | integer | only remove queries whose last execution is older than this many days. The query and its plans are all checked. One that never finished a run has no last execution, so its compile time counts instead | a positive integer | NULL; no age filter |
 | @report_only | bit | report what would be removed without removing (see Report Mode). NULL is treated as 1. Removing queries (`@report_only = 0`) needs `ALTER` permission on the database; without it the procedure stops with one error | 0 or 1 | 0 |
 | @sort_direction | varchar(10) | removal order by query_id; see Splitting a Long Removal | ASC, DESC | ASC |
 | @compact_tables | bit | afterwards, compact Query Store's internal tables; see Compacting Query Store's Tables. NULL is treated as 0 | 0 or 1 | 0 |
@@ -41,6 +41,8 @@ The `@cleanup_targets` parameter controls which queries are identified by text p
 | `all` | system + maintenance combined; also applies `@custom_query_filter` if provided |
 | `none` | No text filtering; deduplication is purely hash-based across all queries |
 
+`all` and `none` stand alone. Combine the others with commas; spaces and blank items are ignored. An item that is not in this table raises an error that names it, and so does `all` or `none` together with other items.
+
 ### Deduplication Strategy
 
 The `@dedupe_by` parameter controls how duplicates are identified after text filtering:
@@ -54,6 +56,8 @@ The `@dedupe_by` parameter controls how duplicates are identified after text fil
 
 **Note:** Hash deduplication removes all copies of duplicated hashes, not all-but-one. This is intentional, as the queries targeted are noise that will be recaptured by Query Store if they execute again.
 
+On SQL Server 2022 or later, a parameter sensitive plan (PSP) query, or an optional parameter plan query (SQL Server 2025), has one variant query per plan, each with its own `query_id` and the same `query_hash`. The variants of one parent count as one query, so a family of variants is not a duplicate of itself. It is still a duplicate when another query shares its hash, and then its variants are removed too.
+
 With a text filter, deduplication only looks at queries that match the filter, and only removes those. A query that does not match is never removed, even when it shares a hash with one that does. With `@cleanup_targets = 'none'` there is no text filter, so every copy of a duplicated hash is removed.
 
 ### Splitting a Long Removal
@@ -64,7 +68,11 @@ Run the same command in two sessions at the same time, one with `@sort_direction
 
 ## Report Mode
 
-`@report_only = 1` removes nothing. A NULL `@report_only` counts as 1, so it never removes. It returns two result sets:
+`@report_only = 1` removes nothing. A NULL `@report_only` counts as 1, so it never removes.
+
+A removal needs a Query Store in `READ_WRITE`. A report also runs when Query Store is `READ_ONLY` (for example, when it is full) or `READ_CAPTURE_SECONDARY` (a readable secondary), and prints a message that a removal would be refused in that state. With `@compact_tables = 1` on a `READ_ONLY` Query Store there is nothing to remove, so only the compaction is run or listed. A Query Store in `ERROR` is refused.
+
+It returns two result sets:
 
 1. One summary row for the whole removal list: the number of queries, distinct query hashes, query texts, plans and plan hashes, how many queries belong to modules, the oldest and newest last execution, and the share of all Query Store queries.
 2. One row per query_hash, biggest first: the same counts for that hash, the module name if there is one, the oldest and newest last execution, and a sample query_id with the first 200 characters of its text.

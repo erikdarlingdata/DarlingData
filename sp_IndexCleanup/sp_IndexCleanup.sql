@@ -307,6 +307,37 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 THEN 'true' /* Enterprise, Azure SQL DB, Managed Instance */
                 ELSE 'false'
             END,
+        /*
+        SQL Server 2016 and 2017 cannot rebuild a rowstore index online on a table that
+        has a clustered columnstore index (Msg 35352). 2019 and later can. Azure
+        SQL DB and Managed Instance report a 12.x version, so only a boxed
+        server at major version 13 or 14 is held back.
+        */
+        @cci_blocks_online_rebuild bit =
+            CASE
+                WHEN
+                    CONVERT
+                    (
+                        integer,
+                        SERVERPROPERTY('EngineEdition')
+                    ) NOT IN (5, 8)
+                    AND CONVERT
+                        (
+                            integer,
+                            SUBSTRING
+                            (
+                                CONVERT
+                                (
+                                    varchar(20),
+                                    SERVERPROPERTY('ProductVersion')
+                                ),
+                                1,
+                                2
+                            )
+                        ) IN (13, 14)
+                THEN 1
+                ELSE 0
+            END,
         /* Compression variables */
         @can_compress bit =
             CASE
@@ -6095,6 +6126,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       /* Both sides must have cleared @min_reads / @min_writes on their own */
       AND ia1.meets_usage_floor = 1
       AND ia2.meets_usage_floor = 1
+      AND ISNULL(ia1.filter_definition, '') COLLATE Latin1_General_BIN2 = ISNULL(ia2.filter_definition, '')  /* Matching filters */
     WHERE
         /* Leading columns match */
         EXISTS
@@ -7960,6 +7992,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         original_index_definition =
             CASE
                 WHEN id.is_primary_key = 1
+                OR   id.is_unique_constraint = 1
                 THEN
                     N'ALTER TABLE ' +
                     QUOTENAME(fo.database_name) +
@@ -7969,7 +8002,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     QUOTENAME(fo.table_name) +
                     N' ADD CONSTRAINT ' +
                     QUOTENAME(fo.index_name) +
-                    N' PRIMARY KEY ' +
+                    CASE
+                        WHEN id.is_primary_key = 1
+                        THEN N' PRIMARY KEY '
+                        ELSE N' UNIQUE '
+                    END +
                     CASE
                         WHEN ce.index_id = 1
                         THEN N'CLUSTERED'
@@ -8246,6 +8283,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             N' WITH (FILLFACTOR = 100, SORT_IN_TEMPDB = ON, ONLINE = ' +
             CASE
                 WHEN @online = 1
+                /* SQL Server 2016 and 2017 refuse this on a clustered columnstore table (Msg 35352) */
+                AND  NOT EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #filtered_objects AS fo_cci
+                    WHERE @cci_blocks_online_rebuild = 1
+                    AND   fo_cci.database_id = ia.database_id
+                    AND   fo_cci.object_id = ia.object_id
+                    AND   fo_cci.index_type = 5
+                )
                 THEN N'ON'
                 ELSE N'OFF'
             END +
@@ -8454,6 +8502,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             N' WITH (SORT_IN_TEMPDB = ON, ONLINE = ' +
             CASE
                 WHEN @online = 1
+                /* SQL Server 2016 and 2017 refuse this on a clustered columnstore table (Msg 35352) */
+                AND  NOT EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #filtered_objects AS fo_cci
+                    WHERE @cci_blocks_online_rebuild = 1
+                    AND   fo_cci.database_id = ia.database_id
+                    AND   fo_cci.object_id = ia.object_id
+                    AND   fo_cci.index_type = 5
+                )
                 THEN N'ON'
                 ELSE N'OFF'
             END +
@@ -8815,6 +8874,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N' WITH (FILLFACTOR = 100, SORT_IN_TEMPDB = ON, ONLINE = ' +
                     CASE
                         WHEN @online = 1
+                        /* SQL Server 2016 and 2017 refuse this on a clustered columnstore table (Msg 35352) */
+                        AND  NOT EXISTS
+                        (
+                            SELECT
+                                1/0
+                            FROM #filtered_objects AS fo_cci
+                            WHERE @cci_blocks_online_rebuild = 1
+                            AND   fo_cci.database_id = ia.database_id
+                            AND   fo_cci.object_id = ia.object_id
+                            AND   fo_cci.index_type = 5
+                        )
                         THEN N'ON'
                         ELSE N'OFF'
                     END +
@@ -9258,7 +9328,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     Table-level reporting statistics.
 
     All three reporting levels (TABLE, DATABASE, SUMMARY) are built bottom-up
-    from #index_analysis restricted to nonclustered indexes (index_id > 1) so
+    from #index_analysis restricted to index_id > 0 (the nonclustered indexes,
+    plus the clustered indexes added as compression candidates, never heaps) so
     the numbers reconcile exactly: SUM(TABLE) = DATABASE = SUMMARY. The
     analyzed_indexes spine produces one row per analyzed index with its
     metrics pre-aggregated, which avoids the partition and key-column fan-out
@@ -9406,7 +9477,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             SUM
             (
                 CASE
+                    /* An index that gets disabled gets no compression script */
                     WHEN ai.can_compress = 1
+                    AND  ISNULL(ai.action, N'') <> N'DISABLE'
                     THEN 1
                     ELSE 0
                 END
@@ -9808,6 +9881,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       AND ir.index_name = ia.index_name
     WHERE ir.rn = 1 /* Take only the first row for each index */
     ORDER BY
+        /* The summary row is first, whatever the database names sort like */
+        CASE WHEN ir.result_type = 'SUMMARY' THEN 0 ELSE 1 END,
         ir.database_name,
         /* Object mode: cluster by schema/table/index before script type */
         CASE WHEN @sort_order = N'object' THEN ir.schema_name END,

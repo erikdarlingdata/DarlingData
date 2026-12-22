@@ -26,7 +26,7 @@ the large surface it therefore does not cover.
 
 | Script | What it does |
 | --- | --- |
-| `run_tests.py` | Drives `dbo.sp_PerfCheck` over `sqlcmd`, parses the two result sets, and asserts **46** expectations across five groups: 11 structural/smoke, 12 forced server-configuration, 11 forced database-configuration, 5 inaccessible-database regression, 7 wait-floor (6001). Self-cleaning and idempotent. |
+| `run_tests.py` | Drives `dbo.sp_PerfCheck` over `sqlcmd`, parses the two result sets, and asserts in nine groups: structural/smoke, forced server-configuration, forced database-configuration, inaccessible-database regression, wait-floor (6001), low-permission login, wait text and signal ratio, long database name and Query Store zeros, and storage paths. Self-cleaning and idempotent. |
 
 ```
 cd sp_PerfCheck/tests
@@ -34,8 +34,14 @@ python run_tests.py --server SQL2022
 ```
 
 `--server` and `--password` default to `SQL2022` / the standard local `sa`
-password. Expect `46 passed, 0 failed`. The proc must be installed in `master`
-on the target instance (there is a preflight that fails fast if it is not).
+password. Every test should pass; SQL Server 2022 and later run a second
+low-permission case. The proc must be installed in `master` on the target
+instance (there is a preflight that fails fast if it is not).
+
+The last four groups create and drop a login (`perfcheck_test_lowperm`), a
+scratch copy of the procedure that reads made-up wait stats, and a database
+with a name of over 80 characters. The paths group runs the location and file
+name expressions from the source against Windows and Linux sample paths.
 
 ### What it covers
 

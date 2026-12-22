@@ -503,7 +503,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
         @create_sql nvarchar(max) = N'',
         @insert_sql nvarchar(max) = N'',
         @delete_sql nvarchar(max) = N'',
-        @log_database_schema nvarchar(1024);
+        @log_database_schema nvarchar(1024),
+        @print_position integer,
+        @history_sql nvarchar(max),
+        @history_level integer,
+        @history_tempdb_level integer,
+        @history_note nvarchar(4000),
+        @history_rows_xml xml;
 
     /* Validate logging parameters */
     IF @log_to_table = 1
@@ -1200,16 +1206,29 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 RAISERROR('Cleaning up log tables older than %i days', 0, 1, @log_retention_days) WITH NOWAIT;
             END;
 
+            /*
+            More days than the date range holds means keep everything
+            */
             SET @cleanup_date =
-                DATEADD
-                (
-                    DAY,
-                    -@log_retention_days,
-                    SYSDATETIME()
-                );
+                CASE
+                    WHEN @log_retention_days >
+                         DATEDIFF(DAY, CONVERT(datetime2(7), '00010101'), SYSDATETIME())
+                    THEN CONVERT(datetime2(7), '00010101')
+                    ELSE
+                        DATEADD
+                        (
+                            DAY,
+                            -@log_retention_days,
+                            SYSDATETIME()
+                        )
+                END;
 
-            /* Clean up each log table */
-            SET @delete_sql = N'
+            /*
+            Clean up each log table.
+            With long names the batch is longer than 4000 characters,
+            so the concatenation starts from nvarchar(max)
+            */
+            SET @delete_sql = CONVERT(nvarchar(max), N'') + N'
             DELETE FROM ' + @log_table_waits + '
             WHERE collection_time < @cleanup_date;
 
@@ -1237,7 +1256,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
             DELETE FROM ' + @log_table_cpu_events + '
             WHERE collection_time < @cleanup_date;';
 
-            IF @debug = 1 BEGIN PRINT @delete_sql; END;
+            IF @debug = 1
+            BEGIN
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@delete_sql) / 2
+                BEGIN
+                    PRINT SUBSTRING(@delete_sql, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
+            END;
 
             EXECUTE sys.sp_executesql
                 @delete_sql,
@@ -1835,7 +1863,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
                 IF @debug = 1
                 BEGIN
-                    PRINT @insert_sql;
+                    SET @print_position = 1;
+
+                    WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+                    BEGIN
+                        PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                        SET @print_position += 4000;
+                    END;
                 END;
 
                 EXECUTE sys.sp_executesql
@@ -2466,7 +2500,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
            IF @debug = 1
            BEGIN
-               PRINT @insert_sql;
+               SET @print_position = 1;
+
+               WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+               BEGIN
+                   PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                   SET @print_position += 4000;
+               END;
            END;
 
            EXECUTE sys.sp_executesql
@@ -2774,7 +2814,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
            IF @debug = 1
            BEGIN
-               PRINT @insert_sql;
+               SET @print_position = 1;
+
+               WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+               BEGIN
+                   PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                   SET @print_position += 4000;
+               END;
            END;
 
            EXECUTE sys.sp_executesql
@@ -2996,7 +3042,22 @@ OPTION(MAXDOP 1, RECOMPILE);',
                                     transaction_name =
                                         dtat.name,
                                     last_query =
-                                        dest.text
+                                        (
+                                            SELECT
+                                                [processing-instruction(query)] =
+                                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                                    REPLACE(
+                                                        dest.text COLLATE Latin1_General_BIN2,
+                                                    NCHAR(31), N'?'), NCHAR(30), N'?'), NCHAR(29), N'?'), NCHAR(28), N'?'), NCHAR(27), N'?'), NCHAR(26), N'?'), NCHAR(25), N'?'), NCHAR(24), N'?'), NCHAR(23), N'?'), NCHAR(22), N'?'),
+                                                    NCHAR(21), N'?'), NCHAR(20), N'?'), NCHAR(19), N'?'), NCHAR(18), N'?'), NCHAR(17), N'?'), NCHAR(16), N'?'), NCHAR(15), N'?'), NCHAR(14), N'?'), NCHAR(12), N'?'),
+                                                    NCHAR(11), N'?'), NCHAR(8), N'?'), NCHAR(7), N'?'), NCHAR(6), N'?'), NCHAR(5), N'?'), NCHAR(4), N'?'), NCHAR(3), N'?'), NCHAR(2), N'?'), NCHAR(1), N'?'), NCHAR(0), N''),
+                                                    N'<?', N'??'), N'?>', N'??')
+                                            FOR XML
+                                                PATH(''),
+                                                TYPE
+                                        )
                                 FROM sys.dm_tran_active_snapshot_database_transactions AS asdt
                                 JOIN sys.dm_exec_sessions AS ses
                                   ON ses.session_id = asdt.session_id
@@ -3180,7 +3241,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
             IF @debug = 1
             BEGIN
-                PRINT @insert_sql;
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+                BEGIN
+                    PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
             END;
 
             EXECUTE sys.sp_executesql
@@ -3452,8 +3519,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
         IF @health_history = 1
         BEGIN
-            EXECUTE sys.sp_executesql
-                N'
+            /*
+            OPENJSON needs compatibility level 130, and a statement compiles
+            at the level of the database it runs in. Below 130 the query runs
+            through tempdb, which is normally at the engine's own level.
+            */
+            SELECT
+                @history_level =
+                    MAX(CASE WHEN d.name = DB_NAME() THEN d.compatibility_level END),
+                @history_tempdb_level =
+                    MAX(CASE WHEN d.name = N'tempdb' THEN d.compatibility_level END)
+            FROM sys.databases AS d
+            WHERE d.name IN (DB_NAME(), N'tempdb')
+            OPTION(MAXDOP 1, RECOMPILE);
+
+            SET @history_sql = N'
                 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
                 SELECT
@@ -3483,9 +3563,91 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             PATH(''health_history''),
                             TYPE
                     );
-                ',
-                N'@health_history_xml xml OUTPUT',
-                @health_history_xml OUTPUT;
+                ';
+
+            /*
+            A failure here never ends the run
+            */
+            BEGIN TRY
+                IF @history_level >= 130
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @history_sql,
+                      N'@health_history_xml xml OUTPUT',
+                        @health_history_xml OUTPUT;
+                END;
+                ELSE IF @history_tempdb_level >= 130
+                BEGIN
+                    EXECUTE tempdb.sys.sp_executesql
+                        @history_sql,
+                      N'@health_history_xml xml OUTPUT',
+                        @health_history_xml OUTPUT;
+                END;
+                ELSE
+                BEGIN
+                    SET @history_note =
+                        N'Memory clerks are not shown: OPENJSON needs compatibility level 130, and neither this database nor tempdb is known to be there.';
+                END;
+            END TRY
+            BEGIN CATCH
+                SET @history_note =
+                    N'Memory clerks are not shown: ' + ERROR_MESSAGE();
+            END CATCH;
+
+            /*
+            The history without the memory clerks, and a line that says why
+            */
+            IF @history_note IS NOT NULL
+            BEGIN
+                SET @history_sql = N'
+                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+                SELECT
+                    @health_history_xml =
+                    (
+                        SELECT TOP (9223372036854775807)
+                            hh.snapshot_time,
+                            hh.severity_level,
+                            hh.allocation_potential_memory_mb,
+                            hh.reclaimable_cache_memory_mb
+                        FROM sys.dm_os_memory_health_history AS hh
+                        WHERE hh.severity_level > 1
+                        ORDER BY
+                            hh.snapshot_time DESC
+                        FOR XML
+                            PATH(''health_history''),
+                            TYPE
+                    );
+                ';
+
+                BEGIN TRY
+                    EXECUTE sys.sp_executesql
+                        @history_sql,
+                      N'@health_history_xml xml OUTPUT',
+                        @history_rows_xml OUTPUT;
+                END TRY
+                BEGIN CATCH
+                    SET @history_note =
+                        N'Memory health history could not be read: ' + ERROR_MESSAGE();
+                END CATCH;
+
+                SELECT
+                    @health_history_xml =
+                    (
+                        SELECT
+                            (
+                                SELECT
+                                    note = @history_note
+                                FOR XML
+                                    PATH(N'health_history'),
+                                    TYPE
+                            ),
+                            @history_rows_xml
+                        FOR XML
+                            PATH(N''),
+                            TYPE
+                    );
+            END;
         END;
 
         IF @health_history_xml IS NULL
@@ -3681,7 +3843,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
             IF @debug = 1
             BEGIN
-                PRINT @insert_sql;
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+                BEGIN
+                    PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
             END;
 
             EXECUTE sys.sp_executesql
@@ -3721,12 +3889,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
             [dd hh:mm:ss.mss] =
                 CASE
                     WHEN e.elapsed_time_ms < 0
-                    THEN RIGHT(REPLICATE(''0'', 2) + CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400), 2) +
+                    THEN CASE WHEN (-1 * e.elapsed_time_ms) / 86400 < 10 THEN ''0'' ELSE '''' END +
+                         CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400) +
                          '' '' +
                          RIGHT(CONVERT(varchar(30), DATEADD(second, (-1 * e.elapsed_time_ms), 0), 120), 9) +
                          ''.000''
-                    ELSE RIGHT(REPLICATE(''0'', 2) +
-                         CONVERT(varchar(10), e.elapsed_time_ms / 86400000), 2) +
+                    ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END +
+                         CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
                          '' '' +
                          RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms / 1000, 0), 120), 9) +
                          ''.'' +
@@ -3764,9 +3933,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                                 PATH(''''),
                                 TYPE
                 ),'
-            + CONVERT
-              (
-                  nvarchar(max),
+            /*
+            The pieces below add up to more than 4000 characters, so the
+            concatenation starts from nvarchar(max)
+            */
+            + CONVERT(nvarchar(max), N'') +
               CASE
                   WHEN @skip_plan_xml = 0
                   THEN N'
@@ -3840,7 +4011,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
             deqmg.plan_handle
         FROM sys.dm_exec_query_memory_grants AS deqmg
         LEFT JOIN sys.dm_exec_requests AS der
-          ON der.session_id = deqmg.session_id
+          ON  der.session_id = deqmg.session_id
+          AND der.request_id = deqmg.request_id
         OUTER APPLY
         (
             SELECT
@@ -3857,6 +4029,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 dowt.*
             FROM sys.dm_os_waiting_tasks AS dowt
             WHERE dowt.session_id = deqmg.session_id
+            AND   EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM sys.dm_os_tasks AS dot
+                      WHERE dot.task_address = dowt.waiting_task_address
+                      AND   dot.request_id = deqmg.request_id
+                  )
             ORDER BY
                 dowt.wait_duration_ms DESC
         ) AS waits
@@ -3870,7 +4050,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
             CASE
                 WHEN @live_plans = 1
                 THEN N'
-        OUTER APPLY sys.dm_exec_query_statistics_xml(deqmg.session_id) AS deqs'
+        OUTER APPLY
+        (
+            SELECT
+                qsx.query_plan
+            FROM sys.dm_exec_query_statistics_xml(deqmg.session_id) AS qsx
+            WHERE qsx.request_id = deqmg.request_id
+        ) AS deqs'
                 ELSE N''
             END +
        N'
@@ -3881,13 +4067,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
         OPTION(MAXDOP 1, RECOMPILE);
 
         SET LOCK_TIMEOUT -1;
-        '
-                  );
+        ';
 
         IF @debug = 1
         BEGIN
-            PRINT SUBSTRING(@mem_sql,    1, 4000);
-            PRINT SUBSTRING(@mem_sql, 4001, 4000);
+            SET @print_position = 1;
+
+            WHILE @print_position <= DATALENGTH(@mem_sql) / 2
+            BEGIN
+                PRINT SUBSTRING(@mem_sql, @print_position, 4000);
+                SET @print_position += 4000;
+            END;
         END;
 
         IF @log_to_table = 0
@@ -3975,7 +4165,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
             IF @debug = 1
             BEGIN
-                PRINT @insert_sql;
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+                BEGIN
+                    PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
             END;
 
             /*
@@ -4262,7 +4458,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
             IF @debug = 1
             BEGIN
-                PRINT @insert_sql;
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+                BEGIN
+                    PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
             END;
 
             EXECUTE sys.sp_executesql
@@ -4311,7 +4513,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
             IF @debug = 1
             BEGIN
-                PRINT @insert_sql;
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+                BEGIN
+                    PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
             END;
 
             EXECUTE sys.sp_executesql
@@ -4467,7 +4675,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
             IF @debug = 1
             BEGIN
-                PRINT @insert_sql;
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+                BEGIN
+                    PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
             END;
 
             EXECUTE sys.sp_executesql
@@ -4544,12 +4758,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 [dd hh:mm:ss.mss] =
                     CASE
                         WHEN e.elapsed_time_ms < 0
-                        THEN RIGHT(REPLICATE(''0'', 2) + CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400), 2) +
+                        THEN CASE WHEN (-1 * e.elapsed_time_ms) / 86400 < 10 THEN ''0'' ELSE '''' END +
+                             CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400) +
                              '' '' +
                              RIGHT(CONVERT(varchar(30), DATEADD(second, (-1 * e.elapsed_time_ms), 0), 120), 9) +
                              ''.000''
-                        ELSE RIGHT(REPLICATE(''0'', 2) +
-                             CONVERT(varchar(10), e.elapsed_time_ms / 86400000), 2) +
+                        ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END +
+                             CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
                              '' '' +
                              RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms / 1000, 0), 120), 9) +
                              ''.'' +
@@ -4724,7 +4939,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 CASE
                     WHEN @live_plans = 1
                     THEN N'
-            OUTER APPLY sys.dm_exec_query_statistics_xml(der.session_id) AS deqs'
+            OUTER APPLY
+            (
+                SELECT
+                    qsx.query_plan
+                FROM sys.dm_exec_query_statistics_xml(der.session_id) AS qsx
+                WHERE qsx.request_id = der.request_id
+            ) AS deqs'
                     ELSE N''
                 END +
             N'
@@ -4752,8 +4973,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
             IF @debug = 1
             BEGIN
-                PRINT SUBSTRING(@cpu_sql,    1, 4000);
-                PRINT SUBSTRING(@cpu_sql, 4001, 4000);
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@cpu_sql) / 2
+                BEGIN
+                    PRINT SUBSTRING(@cpu_sql, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
             END;
 
             IF @log_to_table = 0
@@ -4832,7 +5058,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
                 IF @debug = 1
                 BEGIN
-                    PRINT @insert_sql;
+                    SET @print_position = 1;
+
+                    WHILE @print_position <= DATALENGTH(@insert_sql) / 2
+                    BEGIN
+                        PRINT SUBSTRING(@insert_sql, @print_position, 4000);
+                        SET @print_position += 4000;
+                    END;
                 END;
 
                 /*
@@ -5058,7 +5290,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
             login_name,
             host_name,
             program_name,
-            login_time
+            login_time,
+            request_id,
+            session_row
         ) AS
         (
             /*
@@ -5097,7 +5331,22 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 login_name = sp.loginame,
                 host_name = sp.hostname,
                 program_name = sp.program_name,
-                sp.login_time
+                sp.login_time,
+                sp.request_id,
+                /*
+                A session with two blockers is in the chain twice.
+                Keep the row with the longest wait
+                */
+                session_row =
+                    ROW_NUMBER() OVER
+                        (
+                            PARTITION BY
+                                b.session_id
+                            ORDER BY
+                                ISNULL(w.waittime, sp.waittime) DESC,
+                                b.blocking_level,
+                                b.blocking_session_id
+                        )
             FROM blockers AS b
             /*
             Session details come from the main thread (ecid 0), which is the
@@ -5105,9 +5354,34 @@ OPTION(MAXDOP 1, RECOMPILE);',
             details come from the thread that is blocked by blocking_session_id,
             which for a parallel query is a worker thread, not ecid 0.
             */
-            JOIN sys.sysprocesses AS sp
-              ON  sp.spid = b.session_id
-              AND sp.ecid = 0
+            /*
+            A session with several active requests (MARS) has a main thread
+            for each one: take one request, the blocked one if there is one
+            */
+            CROSS APPLY
+            (
+                SELECT TOP (1)
+                    spm.*
+                FROM sys.sysprocesses AS spm
+                WHERE spm.spid = b.session_id
+                AND   spm.ecid = 0
+                ORDER BY
+                    CASE
+                        WHEN EXISTS
+                             (
+                                 SELECT
+                                     1/0
+                                 FROM sys.sysprocesses AS spb
+                                 WHERE spb.spid = spm.spid
+                                 AND   spb.request_id = spm.request_id
+                                 AND   spb.blocked = b.blocking_session_id
+                             )
+                        THEN 0
+                        ELSE 1
+                    END,
+                    spm.waittime DESC,
+                    spm.request_id
+            ) AS sp
             OUTER APPLY
             (
                 SELECT TOP (1)
@@ -5116,6 +5390,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     spw.waitresource
                 FROM sys.sysprocesses AS spw
                 WHERE spw.spid = b.session_id
+                AND   spw.request_id = sp.request_id
                 AND   spw.blocked = b.blocking_session_id
                 ORDER BY
                     spw.ecid
@@ -5129,12 +5404,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
             [dd hh:mm:ss.mss] =
                 CASE
                     WHEN e.elapsed_time_ms < 0
-                    THEN RIGHT(REPLICATE('0', 2) + CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400), 2) +
+                    THEN CASE WHEN (-1 * e.elapsed_time_ms) / 86400 < 10 THEN '0' ELSE '' END +
+                         CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400) +
                          ' ' +
                          RIGHT(CONVERT(varchar(30), DATEADD(SECOND, (-1 * e.elapsed_time_ms), 0), 120), 9) +
                          '.000'
-                    ELSE RIGHT(REPLICATE('0', 2) +
-                         CONVERT(varchar(10), e.elapsed_time_ms / 86400000), 2) +
+                    ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN '0' ELSE '' END +
+                         CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
                          ' ' +
                          RIGHT(CONVERT(varchar(30), DATEADD(SECOND, e.elapsed_time_ms / 1000, 0), 120), 9) +
                          '.' +
@@ -5198,9 +5474,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
             wait_time_ms = bi.wait_time,
             wait_type = NULLIF(bi.wait_type, N'MISCELLANEOUS'),
             bi.wait_resource,
-            reads = ISNULL(der.reads, 0),
-            writes = ISNULL(der.writes, 0),
-            logical_reads = ISNULL(der.logical_reads, bi.physical_io),
+            /*
+            With no active request these are the session's totals
+            */
+            reads = ISNULL(der.reads, ISNULL(ses.reads, 0)),
+            writes = ISNULL(der.writes, ISNULL(ses.writes, 0)),
+            logical_reads = ISNULL(der.logical_reads, ISNULL(ses.logical_reads, 0)),
             cpu_time = ISNULL(der.cpu_time, bi.cpu_time),
             used_memory = ISNULL(der.granted_query_memory, bi.memusage),
             bi.status,
@@ -5212,7 +5491,10 @@ OPTION(MAXDOP 1, RECOMPILE);',
             bi.login_time
         FROM blocking_info AS bi
         LEFT JOIN sys.dm_exec_requests AS der
-          ON der.session_id = bi.session_id
+          ON  der.session_id = bi.session_id
+          AND der.request_id = bi.request_id
+        LEFT JOIN sys.dm_exec_sessions AS ses
+          ON ses.session_id = bi.session_id
         OUTER APPLY
         (
             SELECT
@@ -5230,6 +5512,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             der.statement_start_offset,
             der.statement_end_offset
         ) AS deqp
+        WHERE bi.session_row = 1
         ORDER BY
             bi.top_level_blocker,
             bi.blocking_level,
