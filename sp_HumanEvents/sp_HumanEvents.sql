@@ -87,6 +87,7 @@ SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+SET ROWCOUNT 0; /*a caller's SET ROWCOUNT would cut results without a message*/
 
 SELECT
     @version = '8.0',
@@ -140,11 +141,11 @@ BEGIN
             CASE ap.name
                 WHEN N'@event_type' THEN N'used to pick which session you want to run'
                 WHEN N'@query_duration_ms' THEN N'(>=) used to set a minimum query duration (milliseconds) to collect data for; 0 removes the floor and collects every duration'
-                WHEN N'@query_sort_order' THEN 'when you use the "query" event, lets you choose which metrics to sort results by'
+                WHEN N'@query_sort_order' THEN 'when you use the "query" event, lets you choose which metrics to sort results by. "memory" needs actual plans, so with @skip_plans = 1 the results are sorted by cpu'
                 WHEN N'@skip_plans' THEN 'when you use the "query" event, lets you skip collecting actual execution plans'
-                WHEN N'@keep_prepare_rpc' THEN N'when you use the "query" event, adds a result set of the prepared-statement RPC calls (sp_prepare, sp_prepexec, sp_execute, sp_unprepare, anything matching sp_cursor%, and sp_describe_undeclared_parameters) that are normally filtered out; the only reliable way to tell whether a client driver is preparing and reusing statements, e.g. pyodbc''s fast_executemany. these calls almost always finish in well under a millisecond, so you have to lower @query_duration_ms (to 0, or a fractional value like 0.1) to get any rows back; at the default of 500 the event session filters them out before they are ever collected'
+                WHEN N'@keep_prepare_rpc' THEN N'when you use the "query" event, adds a result set of the prepared-statement RPC calls (sp_prepare, sp_prepexec, sp_execute, sp_unprepare, the sp_cursor procedures, and sp_describe_undeclared_parameters) that are normally filtered out; the only reliable way to tell whether a client driver is preparing and reusing statements, e.g. pyodbc''s fast_executemany. these calls almost always finish in well under a millisecond, so you have to lower @query_duration_ms (to 0, or a fractional value like 0.1) to get any rows back; at the default of 500 the event session filters them out before they are ever collected'
                 WHEN N'@blocking_duration_ms' THEN N'(>=) used to set a minimum blocking duration to collect data for'
-                WHEN N'@wait_type' THEN N'(inclusive) filter to only specific wait types'
+                WHEN N'@wait_type' THEN N'(inclusive) filter to only specific wait types. THREADPOOL, ASYNC_NETWORK_IO, and the HT hash waits are also taken under those names'
                 WHEN N'@wait_duration_ms' THEN N'(>=) used to set a minimum time per wait to collect data for'
                 WHEN N'@client_app_name' THEN N'(inclusive) filter to only specific app names'
                 WHEN N'@client_hostname' THEN N'(inclusive) filter to only specific host names'
@@ -152,7 +153,7 @@ BEGIN
                 WHEN N'@session_id' THEN N'(inclusive) filter to only a specific session id, or a sample of session ids'
                 WHEN N'@sample_divisor' THEN N'the divisor for session ids when sampling a workload, e.g. SPID % 5'
                 WHEN N'@username' THEN N'(inclusive) filter to only a specific user'
-                WHEN N'@object_name' THEN N'(inclusive) to only filter to a specific object name'
+                WHEN N'@object_name' THEN N'(inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. It does not apply to waits'
                 WHEN N'@object_schema' THEN N'(inclusive) the schema of the object you want to filter to; only needed with blocking events'
                 WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected. has no effect when @skip_plans = 1, and a warning says so'
                 WHEN N'@seconds_sample' THEN N'the duration in seconds to run the event session for'
@@ -283,7 +284,8 @@ BEGIN
     SELECT REPLICATE(N'-', 100) UNION ALL
     SELECT N'EXECUTE dbo.sp_HumanEvents @event_type = ''waits'', @wait_duration_ms = 10, @seconds_sample = 100, @wait_type = N''all'';' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
-    SELECT N'note that THREADPOOL is SOS_WORKER in xe-land. why? i dunno.' UNION ALL
+    SELECT N'note that xe-land has its own names for some waits, and @wait_type takes either name:' UNION ALL
+    SELECT N'THREADPOOL is SOS_WORKER, ASYNC_NETWORK_IO is NETWORK_IO, and HTBUILD and the other HT waits are HASH_TABLE_BUILD and so on.' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
     SELECT N'EXECUTE dbo.sp_HumanEvents @event_type = ''waits'', @wait_duration_ms = 10, @seconds_sample = 100, @wait_type = N''SOS_WORKER,RESOURCE_SEMAPHORE,YOUR_MOM'';' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
@@ -369,6 +371,14 @@ CREATE TABLE
 );
 
 CREATE TABLE
+    #old_sessions
+(
+    session_name sysname NOT NULL,
+    owner_spid integer NULL, /*from the end of the name, NULL for an older version's session*/
+    create_time datetime NULL /*when the session started, NULL when it is stopped*/
+);
+
+CREATE TABLE
     #user_waits
 (
     wait_type nvarchar(60)
@@ -415,6 +425,7 @@ CREATE TABLE
     is_loss_warned bit NOT NULL DEFAULT 0,
     last_seen_event_time datetime2(7) NULL, /*UTC time of the newest event the ring buffer held on the last pass*/
     is_target_warned bit NOT NULL DEFAULT 0,
+    is_skip_warned bit NOT NULL DEFAULT 0,
     output_database sysname NOT NULL,
     output_schema sysname NOT NULL,
     output_table nvarchar(400) NOT NULL,
@@ -519,12 +530,16 @@ DECLARE
     @parameterization_events bit = 0,
     @session_exists bit = 0,
     @session_created bit = 0, /*1 once this call's own CREATE EVENT SESSION has succeeded*/
+    @trial_name nvarchar(512) = N'',
+    @trial_sql nvarchar(max) = N'',
+    @errorlog nvarchar(4000),
+    @xel_pattern nvarchar(4000), /*the files of this call's one-shot event_file session*/
     @fully_formed_babby nvarchar(1000) = N'',
     @s_out integer,
     @s_sql nvarchar(max) = N'',
     @s_params nvarchar(max) = N'',
     @object_id sysname = N'',
-    @requested_memory_kb nvarchar(11) = N'',
+    @requested_memory_kb nvarchar(20) = N'',
     @the_sleeper_must_awaken nvarchar(max) = N'',
     @min_id integer,
     @max_id integer,
@@ -541,6 +556,10 @@ DECLARE
     @param_table_check nvarchar(1000) = N'',
     @table_sql nvarchar(max) = N'',
     @target_data nvarchar(max) = N'',
+    @ring_buffer_sql nvarchar(max),
+    @skipped_events bigint = 0,
+    @no_hash_events bigint = 0,
+    @no_hash_duration_ms nvarchar(30) = N'',
     @dropped_events bigint = 0,
     @events_lost bit = 0,
     @view_tracker bit,
@@ -612,110 +631,117 @@ IF NOT EXISTS
     END;
 
 /*
+A NULL gets the declared default, before anything uses the value.
+@event_type is trimmed here because it goes into the session name.
+*/
+SELECT
+    @event_type = LTRIM(RTRIM(@event_type)),
+    @seconds_sample = ISNULL(@seconds_sample, 10),
+    @sample_divisor = ISNULL(@sample_divisor, 5),
+    @target_output = ISNULL(@target_output, N'ring_buffer'),
+    @max_memory_kb = ISNULL(@max_memory_kb, 102400),
+    @keep_alive = ISNULL(@keep_alive, 0);
+
+/*
 Clean up any old/dormant sessions.
 
-The pattern is anchored to the prefix and the literal underscore is
-escaped with a bracket class. The old N'HumanEvents%' treated _ as a
-single-character wildcard and had nothing after the prefix, so a user
-session named HumanEventsAudit matched and got dropped on every run.
+Only the one-shot HumanEvents_<event_type>_<guid>_<spid> sessions belong
+here. The pattern is anchored and its underscore escaped, so a user session
+like HumanEventsAudit is not matched. keeper_HumanEvents_ sessions are left
+out: they exist to survive between runs, and @cleanup = 1 drops them.
 
-Only the one-shot HumanEvents_<event_type>_<guid> sessions belong here.
-keeper_HumanEvents_ sessions are deliberately left out: they exist to
-survive between runs when @keep_alive = 1, and the logging loop polls
-them. Dropping those is only correct under @cleanup = 1, which the
-cleanup label handles separately.
+The spid at the end of the name is the run that created the session. The
+session is kept while that spid has an active request, and a running session
+only when the request started before the session did: a later request on the
+same spid is someone else's. This run's own spid is always an orphan. A
+session from an older version has no spid: it is dropped when stopped, or
+after 10 minutes.
 
-A running one-shot session can belong to someone else's run that is
-still sampling. @seconds_sample is a tinyint, so a run lasts up to
-255 seconds plus the time to shred the results. The old one-minute
-cutoff dropped those live sessions, and the other run came back empty
-with Msg 15151. Stopped sessions are always orphans. A running one-shot
-session ends with the spid of the run that created it
-(HumanEvents_<event_type>_<guid>_<spid>): it is dropped when that spid is
-this run, or is not currently executing sp_HumanEvents. A run on a long
-shred and output phase therefore keeps its session no matter how long it
-takes. A running session from an older version has no spid in its name,
-so it is still treated as an orphan after 10 minutes.
+The request and session times of a live run can be milliseconds apart in
+either order, so the compare has a second of slack.
+
+The sessions are read first and the requests after them, so a run that
+creates its session in between is not mistaken for an orphan.
 */
 IF @azure = 0
 BEGIN
     INSERT
-        #drop_commands WITH(TABLOCK)
+        #old_sessions WITH(TABLOCK)
     (
-        drop_command
+        session_name,
+        owner_spid,
+        create_time
     )
     SELECT
-        N'DROP EVENT SESSION ' +
-        QUOTENAME(ses.name) +
-        N' ON SERVER;'
+        ses.name,
+        TRY_CONVERT
+        (
+            integer,
+            RIGHT(ses.name, NULLIF(CHARINDEX(N'_', REVERSE(ses.name)), 0) - 1)
+        ),
+        dxe.create_time
     FROM sys.server_event_sessions AS ses
     LEFT JOIN sys.dm_xe_sessions AS dxe
       ON dxe.name = ses.name
-    CROSS APPLY
-    (
-        SELECT
-            owner_spid =
-                TRY_CONVERT
-                (
-                    integer,
-                    RIGHT(ses.name, NULLIF(CHARINDEX(N'_', REVERSE(ses.name)), 0) - 1)
-                )
-    ) AS os
-    WHERE ses.name LIKE N'HumanEvents[_]%'
-    AND  (dxe.create_time IS NULL
-    OR    (os.owner_spid IS NULL AND dxe.create_time < DATEADD(MINUTE, -10, SYSDATETIME()))
-    OR    os.owner_spid = @@SPID
-    OR    (os.owner_spid IS NOT NULL
-           AND NOT EXISTS
-           (
-               SELECT
-                   1/0
-               FROM sys.dm_exec_requests AS r
-               CROSS APPLY sys.dm_exec_input_buffer(r.session_id, r.request_id) AS ib
-               WHERE r.session_id = os.owner_spid
-               AND   ib.event_info LIKE N'%sp[_]HumanEvents%'
-           )));
+    WHERE ses.name LIKE N'HumanEvents[_]%';
 END;
 
 IF @azure = 1
 BEGIN
     INSERT
-        #drop_commands WITH(TABLOCK)
+        #old_sessions WITH(TABLOCK)
     (
-        drop_command
+        session_name,
+        owner_spid,
+        create_time
     )
     SELECT
-        N'DROP EVENT SESSION ' +
-        QUOTENAME(ses.name) +
-        N' ON DATABASE;'
+        ses.name,
+        TRY_CONVERT
+        (
+            integer,
+            RIGHT(ses.name, NULLIF(CHARINDEX(N'_', REVERSE(ses.name)), 0) - 1)
+        ),
+        dxe.create_time
     FROM sys.database_event_sessions AS ses
     LEFT JOIN sys.dm_xe_database_sessions AS dxe
       ON dxe.name = ses.name
-    CROSS APPLY
-    (
-        SELECT
-            owner_spid =
-                TRY_CONVERT
-                (
-                    integer,
-                    RIGHT(ses.name, NULLIF(CHARINDEX(N'_', REVERSE(ses.name)), 0) - 1)
-                )
-    ) AS os
-    WHERE ses.name LIKE N'HumanEvents[_]%'
-    AND  (dxe.create_time IS NULL
-    OR    (os.owner_spid IS NULL AND dxe.create_time < DATEADD(MINUTE, -10, SYSDATETIME()))
-    OR    os.owner_spid = @@SPID
-    OR    (os.owner_spid IS NOT NULL
-           AND NOT EXISTS
-           (
-               SELECT
-                   1/0
-               FROM sys.dm_exec_requests AS r
-               CROSS APPLY sys.dm_exec_input_buffer(r.session_id, r.request_id) AS ib
-               WHERE r.session_id = os.owner_spid
-               AND   ib.event_info LIKE N'%sp[_]HumanEvents%'
-           )));
+    WHERE ses.name LIKE N'HumanEvents[_]%';
 END;
+
+INSERT
+    #drop_commands WITH(TABLOCK)
+(
+    drop_command
+)
+SELECT
+    N'DROP EVENT SESSION ' +
+    QUOTENAME(os.session_name) +
+    CASE
+        WHEN @azure = 1
+        THEN N' ON DATABASE;'
+        ELSE N' ON SERVER;'
+    END
+FROM #old_sessions AS os
+WHERE
+(
+      os.owner_spid IS NULL
+  AND (os.create_time IS NULL OR os.create_time < DATEADD(MINUTE, -10, SYSDATETIME()))
+)
+OR os.owner_spid = @@SPID
+OR
+(
+      os.owner_spid IS NOT NULL
+  AND NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM sys.dm_exec_requests AS r
+          WHERE r.session_id = os.owner_spid
+          AND   (os.create_time IS NULL OR r.start_time <= DATEADD(SECOND, 1, os.create_time))
+      )
+)
+OPTION(RECOMPILE);
 
 IF EXISTS
 (
@@ -750,7 +776,17 @@ BEGIN
     WHILE @@FETCH_STATUS = 0
     BEGIN
         PRINT @drop_old_sql;
-        EXECUTE (@drop_old_sql);
+
+        /* 15151: another run dropped it first */
+        BEGIN TRY
+            EXECUTE (@drop_old_sql);
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() <> 15151
+            BEGIN
+                THROW;
+            END;
+        END CATCH;
 
         FETCH NEXT
         FROM @drop_cursor
@@ -810,18 +846,18 @@ IF @azure = 1
 BEGIN
     SELECT TOP (1)
         @max_memory_kb =
-            CONVERT
-            (
-                bigint,
-                (rg.max_memory * .10) * 1024
-            )
+            CASE
+                WHEN CONVERT(bigint, (rg.max_memory * .10) * 1024) < @max_memory_kb
+                THEN CONVERT(bigint, (rg.max_memory * .10) * 1024)
+                ELSE @max_memory_kb
+            END
     FROM sys.dm_user_db_resource_governance AS rg
     WHERE UPPER(rg.database_name) = UPPER(@database_name)
     OR    @database_name = ''
     ORDER BY
         max_memory DESC;
 
-    IF @debug = 1 BEGIN RAISERROR(N'Setting lower max memory for ringbuffer due to Azure, setting to %I64d kb',  0, 1, @max_memory_kb) WITH NOWAIT; END;
+    IF @debug = 1 BEGIN RAISERROR(N'Ring buffer max memory on Azure is %I64d kb',  0, 1, @max_memory_kb) WITH NOWAIT; END;
 END;
 
 /*
@@ -964,6 +1000,7 @@ SET @username              = ISNULL(@username, N'');
 SET @object_name           = ISNULL(@object_name, N'');
 SET @object_schema         = ISNULL(@object_schema, N'');
 SET @custom_name           = ISNULL(@custom_name, N'');
+SET @wait_type             = ISNULL(@wait_type, N'ALL');
 SET @output_database_name  = ISNULL(@output_database_name, N'');
 SET @output_schema_name    = ISNULL(@output_schema_name, N'');
 
@@ -1041,18 +1078,11 @@ END;
 
 /*
 @seconds_sample drives the WAITFOR DELAY that controls how long the XE session
-samples before we shred results. When NULL it's treated as unset. When
-explicitly 0 the user is asking for no sampling, which would hit the
-unconditional WAITFOR below with an empty @waitfor string and raise a
-syntax error. Coerce NULL and 0 to 1 second — the minimum meaningful
-value — and warn if 0 was explicit.
+samples before we shred results. 0 would leave @waitfor empty and raise a
+syntax error, so it becomes 1 second, with a warning.
 */
 IF @debug = 1 BEGIN RAISERROR(N'Checking seconds_sample parameter', 0, 1) WITH NOWAIT; END;
-IF @seconds_sample IS NULL
-BEGIN
-    SET @seconds_sample = 1;
-END;
-ELSE IF @seconds_sample = 0
+IF @seconds_sample = 0
 BEGIN
     RAISERROR(N'@seconds_sample = 0 is not meaningful (nothing would be sampled). Using 1 second instead. Pass a larger value for real sampling.', 0, 1) WITH NOWAIT;
     SET @seconds_sample = 1;
@@ -1081,18 +1111,23 @@ BEGIN
    SET @query_sort_order = N'avg cpu';
 END;
 
+/* The memory grant comes from the actual plan event, which @skip_plans = 1 turns off */
+IF  @skip_plans = 1
+AND @query_sort_order IN (N'memory', N'avg memory')
+AND @event_type LIKE N'%quer%'
+BEGIN
+    RAISERROR(N'Warning: @query_sort_order = %s needs actual plans, and @skip_plans = 1 turns them off. Sorting by cpu.', 10, 1, @query_sort_order) WITH NOWAIT;
+
+    SET @query_sort_order =
+        CASE @query_sort_order
+             WHEN N'memory' THEN N'cpu'
+             ELSE N'avg cpu'
+        END;
+END;
+
 
 IF @debug = 1 BEGIN RAISERROR(N'Parsing any supplied waits', 0, 1) WITH NOWAIT; END;
 SET @wait_type = UPPER(@wait_type);
-
-/* There's no THREADPOOL in XE map values, it gets registered as SOS_WORKER */
-SET @wait_type =
-        REPLACE
-        (
-            @wait_type,
-            N'THREADPOOL',
-            N'SOS_WORKER'
-        );
 
 /* This will hold the CSV list of wait types someone passes in */
 
@@ -1141,6 +1176,76 @@ FROM
     CROSS APPLY wait_type.nodes(N'x') AS x(x)
 ) AS waits
 WHERE @wait_type <> N'ALL';
+
+
+/*
+Extended Events has its own name for some waits. Whole names only,
+and a name that Extended Events knows is left as it is. SQL Server
+2025 has two names each for HTBUILD and HTDELETE, so one wait can
+become two rows.
+*/
+SELECT
+    x.wait_type,
+    x.xe_wait_type
+INTO #wait_names
+FROM
+(
+    VALUES
+        (N'ASYNC_NETWORK_IO', N'NETWORK_IO'),
+        (N'THREADPOOL', N'SOS_WORKER'),
+        (N'HTBUILD', N'HASH_TABLE_BUILD'),
+        (N'HTBUILD', N'HASH_TABLE_BUILD_AGG'),
+        (N'HTBUILD', N'HASH_TABLE_BUILD_JOIN'),
+        (N'HTDELETE', N'HASH_TABLE_DELETE'),
+        (N'HTDELETE', N'HASH_TABLE_DELETE_AGG'),
+        (N'HTDELETE', N'HASH_TABLE_DELETE_JOIN'),
+        (N'HTMEMO', N'HASH_TABLE_MEMO'),
+        (N'HTREINIT', N'HASH_TABLE_REINIT'),
+        (N'HTREPARTITION', N'HASH_TABLE_REPARTITION')
+) AS x (wait_type, xe_wait_type)
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM #user_waits AS uw
+    WHERE uw.wait_type COLLATE Latin1_General_BIN2 = x.wait_type COLLATE Latin1_General_BIN2
+)
+AND   EXISTS
+(
+    SELECT
+        1/0
+    FROM sys.dm_xe_map_values AS dxmv
+    WHERE dxmv.name = N'wait_types'
+    AND   UPPER(dxmv.map_value) COLLATE Latin1_General_BIN2 = x.xe_wait_type COLLATE Latin1_General_BIN2
+)
+AND   NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM sys.dm_xe_map_values AS dxmv
+    WHERE dxmv.name = N'wait_types'
+    AND   UPPER(dxmv.map_value) COLLATE Latin1_General_BIN2 = x.wait_type COLLATE Latin1_General_BIN2
+);
+
+DELETE
+    uw
+FROM #user_waits AS uw
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM #wait_names AS wn
+    WHERE wn.wait_type COLLATE Latin1_General_BIN2 = uw.wait_type COLLATE Latin1_General_BIN2
+);
+
+INSERT
+    #user_waits WITH(TABLOCK)
+(
+    wait_type
+)
+SELECT
+    wn.xe_wait_type
+FROM #wait_names AS wn;
 
 
 /*
@@ -1263,6 +1368,12 @@ BEGIN
     RAISERROR(N'@session_id, @username, @client_app_name and @client_hostname do not apply to blocking, because a background task raises the blocked process report. sp_HumanEvents collects blocking from every session, user, app and host.', 0, 1) WITH NOWAIT;
 END;
 
+IF  @event_type LIKE N'%wait%'
+AND @object_name <> N''
+BEGIN
+    RAISERROR(N'@object_name does not apply to waits, because wait events have no object name. sp_HumanEvents collects waits for every object.', 0, 1) WITH NOWAIT;
+END;
+
 /*
 The report's object_id is the table's object_id only for OBJECT
 (table-level) lock waits. A sample collects every report and matches
@@ -1339,7 +1450,8 @@ END;
 
 /* check that the output schema exists */
 IF @debug = 1 BEGIN RAISERROR(N'Does the output schema exist?', 0, 1) WITH NOWAIT; END;
-IF @output_schema_name NOT IN (N'dbo', N'')
+IF  @output_schema_name NOT IN (N'dbo', N'')
+AND @output_database_name <> N'' /*without one, the next check raises*/
 BEGIN
     SELECT
         @s_sql = N'
@@ -1347,7 +1459,7 @@ BEGIN
         @is_out =
             COUNT_BIG(*)
     FROM ' + QUOTENAME(@output_database_name) + N'.sys.schemas AS s
-    WHERE s.name = ' + QUOTENAME(@output_schema_name, '''') + N';',
+    WHERE s.name = N' + QUOTENAME(@output_schema_name, N'''') + N';',
         @s_params  =
             N'@is_out integer OUTPUT';
 
@@ -1536,7 +1648,7 @@ BEGIN
         RAISERROR(N'Warning: @requested_memory_mb is ignored when @skip_plans = 1, because the memory grant is read from the actual execution plan event that @skip_plans = 1 turns off.', 10, 1) WITH NOWAIT;
     END;
 
-    SET @requested_memory_kb = @requested_memory_mb * 1024.;
+    SET @requested_memory_kb = CONVERT(nvarchar(20), CONVERT(bigint, @requested_memory_mb) * 1024);
     SET @requested_memory_mb_filter += N'     AND requested_memory_kb >= ' + @requested_memory_kb + @nc10;
 END;
 
@@ -1746,6 +1858,15 @@ SET @session_filter_waits +=
     );
 
 /*
+A one-shot sample leaves out the waits of this session, its own WAITFOR
+included. A permanent session does not, because its spid gets reused.
+*/
+IF @keep_alive = 0
+BEGIN
+    SET @session_filter_waits += N'     AND sqlserver.session_id <> ' + CONVERT(nvarchar(11), @@SPID) + @nc10;
+END;
+
+/*
 For query plans, which can also filter on memory required.
 The app and host filters belong here too: without them, actual plans
 were collected for every application, and their grants were added to
@@ -1829,11 +1950,20 @@ SET @session_sql +=
       ADD EVENT sqlserver.sp_statement_completed
         (SET collect_object_name = 1, collect_statement = 1
          ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
-         WHERE ( ' + @session_filter + N' )),
+         WHERE ( ' + @session_filter + N' ))'
+                   /*
+                   sql_statement_completed has no object name to filter on. A
+                   statement in a module raises sp_statement_completed.
+                   */
+                   + CASE
+                         WHEN @object_name = N''
+                         THEN N',
       ADD EVENT sqlserver.sql_statement_completed
         (SET collect_statement = 1
          ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
          WHERE ( ' + @session_filter_statement_completed + N' ))'
+                         ELSE N''
+                     END
                    + CASE
                          WHEN @skip_plans = 0
                          THEN N',
@@ -1856,7 +1986,7 @@ SET @session_sql +=
       ADD EVENT sqlos.wait_info
         (
          ACTION (sqlserver.database_name, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
-         WHERE ( ' + @session_filter_waits + N' ))'
+         WHERE ( ' + @session_filter_waits + N'            AND opcode = 1 ))'
             WHEN LOWER(@event_type) LIKE N'%recomp%'
             THEN CASE
                      WHEN @compile_events = 1
@@ -1880,11 +2010,17 @@ SET @session_sql +=
         (SET collect_object_name = 1, collect_statement = 1
          ACTION(sqlserver.database_name)
          WHERE ( ' + @session_filter + N' ))'
-                     ELSE N'
+                     ELSE
+                     /* this event has no object_name, so @object_name leaves it out */
+                     CASE
+                         WHEN @object_name = N''
+                         THEN N'
       ADD EVENT sqlserver.uncached_sql_batch_statistics
         (
          ACTION(sqlserver.database_name)
-         WHERE ( ' + @session_filter_recompile + N' )),
+         WHERE ( ' + @session_filter_recompile + N' )),'
+                         ELSE N''
+                     END + N'
       ADD EVENT sqlserver.sql_statement_recompile
         (SET collect_object_name = 1, collect_statement = 1
          ACTION(sqlserver.database_name)
@@ -1988,6 +2124,21 @@ BEGIN
     */
     IF @debug = 1 BEGIN RAISERROR(N'Make sure the session doesn''t exist already', 0, 1) WITH NOWAIT; END;
 
+    /*
+    CREATE EVENT SESSION can refuse a definition, for a tiny @max_memory_kb for
+    one. Create a keeper definition under a throwaway name first, so a refusal
+    leaves the old session and its events in place.
+    */
+    IF @keep_alive = 1
+    BEGIN
+        SET @trial_name = N'HumanEvents_trial_' + REPLACE(CONVERT(nvarchar(36), NEWID()), N'-', N'') + N'_' + CONVERT(nvarchar(11), @@SPID);
+        SET @trial_sql = REPLACE(@session_sql, N'CREATE EVENT SESSION ' + @session_name, N'CREATE EVENT SESSION ' + @trial_name);
+        EXECUTE (@trial_sql);
+
+        SET @trial_sql = REPLACE(@drop_sql, @session_name, @trial_name);
+        EXECUTE (@trial_sql);
+    END;
+
     IF @azure = 0
     BEGIN
         IF EXISTS
@@ -2033,6 +2184,21 @@ BEGIN
     */
     SET @session_created = 1;
 
+    /*
+    The folder of the error log is where a file name without a path goes.
+    The separator is a backslash on Windows and a slash on Linux.
+    */
+    IF  @keep_alive = 0
+    AND @azure = 0
+    AND LOWER(@target_output) = N'event_file'
+    BEGIN
+        SET @errorlog = CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'));
+        SET @xel_pattern =
+            LEFT(@errorlog, LEN(@errorlog) - CHARINDEX(N'\', REPLACE(REVERSE(@errorlog), N'/', N'\')) + 1) +
+            @session_name +
+            N'_0_*.xel';
+    END;
+
     /* This starts the event session */
     IF @debug = 1 BEGIN RAISERROR(@start_sql, 0, 1) WITH NOWAIT; END;
     EXECUTE (@start_sql);
@@ -2052,6 +2218,46 @@ BEGIN
     END;
     RETURN;
 END;
+
+/*
+xml holds 128 levels of nesting, and one deep actual plan is enough to stop the
+whole ring buffer document from converting. This takes out the events that don't
+convert and converts the rest. The logging loop below uses it too.
+*/
+SET @ring_buffer_sql = N'
+DECLARE
+    @event_start bigint,
+    @event_end bigint,
+    @copy_from bigint = 1,
+    @events nvarchar(max) = N'''';
+
+SET @skipped_events = 0;
+SET @event_start = CHARINDEX(N''<event '' COLLATE Latin1_General_BIN2, @target_data);
+
+WHILE @event_start > 0
+BEGIN
+    SET @event_end = CHARINDEX(N''</event>'' COLLATE Latin1_General_BIN2, @target_data, @event_start) + 8;
+
+    /* the wrapper keeps the event as deep as it is in the whole document */
+    IF TRY_CONVERT(xml, N''<RingBufferTarget>'' + SUBSTRING(@target_data, @event_start, @event_end - @event_start) + N''</RingBufferTarget>'') IS NULL
+    BEGIN
+        SELECT
+            @events += SUBSTRING(@target_data, @copy_from, @event_start - @copy_from),
+            @copy_from = @event_end,
+            @skipped_events += 1;
+    END;
+
+    SET @event_start = CHARINDEX(N''<event '' COLLATE Latin1_General_BIN2, @target_data, @event_end);
+END;
+
+SET @events += SUBSTRING(@target_data, @copy_from, DATALENGTH(@target_data) / 2);
+
+/* CONVERT, so a document that is broken in some other way still raises its error */
+UPDATE
+    x
+SET
+    x.x = CONVERT(xml, @events)
+FROM #x AS x;';
 
 /*
 If we're writing to a table, we don't want to do anything else
@@ -2093,18 +2299,15 @@ WAITFOR DELAY @waitfor;
 /* Dump whatever we got into a temp table */
 IF LOWER(@target_output) = N'ring_buffer'
 BEGIN
+    SET @target_data = NULL;
+
     IF @azure = 0
     BEGIN
-        INSERT
-            #x WITH(TABLOCK)
-        (
-            x
-        )
         SELECT
-            x =
+            @target_data =
                 CONVERT
                 (
-                    xml,
+                    nvarchar(max),
                     t.target_data
                 )
         FROM sys.dm_xe_session_targets AS t
@@ -2115,16 +2318,11 @@ BEGIN
     END;
     ELSE
     BEGIN
-        INSERT
-            #x WITH(TABLOCK)
-        (
-            x
-        )
         SELECT
-            x =
+            @target_data =
                 CONVERT
                 (
-                    xml,
+                    nvarchar(max),
                     t.target_data
                 )
         FROM sys.dm_xe_database_session_targets AS t
@@ -2132,6 +2330,35 @@ BEGIN
           ON s.address = t.event_session_address
         WHERE s.name = @session_name
         AND   t.target_name = N'ring_buffer';
+    END;
+
+    INSERT
+        #x WITH(TABLOCK)
+    (
+        x
+    )
+    SELECT
+        x =
+            TRY_CONVERT
+            (
+                xml,
+                @target_data
+            )
+    WHERE @target_data IS NOT NULL;
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #x AS x
+        WHERE x.x IS NULL
+    )
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @ring_buffer_sql,
+          N'@target_data nvarchar(max), @skipped_events bigint OUTPUT',
+            @target_data,
+            @skipped_events OUTPUT;
     END;
 END;
 ELSE IF LOWER(@target_output) = N'event_file'
@@ -2163,7 +2390,7 @@ BEGIN
     )
     SELECT
         x =
-            CONVERT
+            TRY_CONVERT
             (
                 xml,
                 f.event_data
@@ -2175,6 +2402,19 @@ BEGIN
         NULL,
         NULL
     ) AS f;
+
+    /* NULL is an event that xml can't hold, usually a deeply nested plan */
+    DELETE
+        x
+    FROM #x AS x
+    WHERE x.x IS NULL;
+
+    SET @skipped_events = ROWCOUNT_BIG();
+END;
+
+IF @skipped_events > 0
+BEGIN
+    RAISERROR(N'Warning: skipped %I64d events that can''t be converted to xml, usually an actual plan nested deeper than xml allows (128 levels). Use @skip_plans = 1 to not collect plans.', 10, 1, @skipped_events) WITH NOWAIT;
 END;
 
 
@@ -2291,6 +2531,7 @@ BEGIN
             event_type = oa.c.value('@name', 'sysname'),
             database_name = oa.c.value('(action[@name="database_name"]/value/text())[1]', 'sysname'),
             object_name = oa.c.value('(data[@name="object_name"]/value/text())[1]', 'sysname'),
+            object_id = oa.c.value('(data[@name="object_id"]/value/text())[1]', 'bigint'),
             sql_text = oa.c.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'),
             statement = oa.c.value('(data[@name="statement"]/value/text())[1]', 'nvarchar(max)'),
             showplan_xml = CASE WHEN @skip_plans = 0 THEN oa.c.query('(data[@name="showplan_xml"]/value/*)[1]') ELSE N'<skip>Skipped Plans</skip>' END,
@@ -2326,11 +2567,64 @@ BEGIN
         WHERE oa.c.exist('(action[@name="query_hash_signed"]/value[. != 0])') = 1
     )
     SELECT
-        q.*
+        q.*,
+        /*
+        The group key, next to the hashes. Ad hoc statements have no object
+        name in the statement events and "Dynamic SQL" in the plan events.
+        An object id tells same-named modules of two schemas apart; for ad
+        hoc text it differs from one text to the next, so it isn't used there.
+        */
+        group_database =
+            ISNULL(q.database_name, N''),
+        group_object =
+            ISNULL(NULLIF(q.object_name, N'Dynamic SQL'), N''),
+        group_object_id =
+            CASE
+                WHEN ISNULL(NULLIF(q.object_name, N'Dynamic SQL'), N'') = N''
+                THEN 0
+                ELSE ISNULL(q.object_id, 0)
+            END
     INTO #queries
     FROM queries AS q;
 
     IF @debug = 1 BEGIN SELECT N'#queries' AS table_name, q.* FROM #queries AS q; END;
+
+    /*
+    Events without a query hash can't be grouped, so say how many there were.
+    Plan events and module_end only repeat a statement or call that is counted.
+    EXECUTE and an RPC call that finished never have a hash either, but the
+    statements in them do, so counting them would say that work is missing.
+    SET, DECLARE and IF have no hash and take microseconds, hence the 1 ms.
+    */
+    SELECT
+        @no_hash_events = COUNT_BIG(*),
+        @no_hash_duration_ms =
+            CONVERT
+            (
+                nvarchar(30),
+                CONVERT
+                (
+                    decimal(19,0),
+                    SUM(oa.c.value('(data[@name="duration"]/value/text())[1]', 'bigint')) / 1000.
+                )
+            )
+    FROM #human_events_xml AS xet
+    CROSS APPLY xet.human_events_xml.nodes('//event') AS oa(c)
+    WHERE
+    (
+          oa.c.exist('@name[. = ("sp_statement_completed", "sql_statement_completed")]') = 1
+      AND UPPER(LEFT(LTRIM(ISNULL(oa.c.value('(data[@name="statement"]/value/text())[1]', 'nvarchar(max)'), N'')), 4)) <> N'EXEC'
+      OR  oa.c.exist('@name[. = "rpc_completed"]') = 1
+      AND oa.c.exist('(data[@name="result"]/text[. = "OK"])') = 0
+    )
+    AND   oa.c.exist('(action[@name="query_hash_signed"]/value[. != 0])') = 0
+    AND   oa.c.value('(data[@name="duration"]/value/text())[1]', 'bigint') >= 1000
+    AND   oa.c.exist('(data[@name="object_name"]/value[. = "sp_HumanEvents"])') = 0;
+
+    IF @no_hash_events > 0
+    BEGIN
+        RAISERROR(N'%I64d statements and RPC calls of 1 ms or longer had no query hash and are not in the results (%s ms in total). These can be cursor OPEN and FETCH, CREATE INDEX, WAITFOR, or RPC calls that timed out.', 10, 1, @no_hash_events, @no_hash_duration_ms) WITH NOWAIT;
+    END;
 
     /* Add attribute StatementId to query plan if it is missing (versions before 2019) */
     IF @skip_plans = 0
@@ -2350,6 +2644,9 @@ BEGIN
             FROM #queries AS q2
             WHERE q1.query_hash_signed = q2.query_hash_signed
             AND   q1.query_plan_hash_signed = q2.query_plan_hash_signed
+            AND   q1.group_database = q2.group_database
+            AND   q1.group_object = q2.group_object
+            AND   q1.group_object_id = q2.group_object_id
             AND   q2.statement IS NOT NULL
             ORDER BY
                 q2.event_time DESC
@@ -2372,6 +2669,9 @@ BEGIN
             FROM #queries AS q2
             WHERE q1.query_hash_signed = q2.query_hash_signed
             AND   q1.query_plan_hash_signed = q2.query_plan_hash_signed
+            AND   q1.group_database = q2.group_database
+            AND   q1.group_object = q2.group_object
+            AND   q1.group_object_id = q2.group_object_id
             AND   q2.statement IS NOT NULL
             ORDER BY
                 q2.event_time DESC
@@ -2386,6 +2686,9 @@ BEGIN
        SELECT
            q.query_plan_hash_signed,
            q.query_hash_signed,
+           q.group_database,
+           q.group_object,
+           q.group_object_id,
            plan_handle = q.plan_handle,
            /*
            Only this branch holds real execution events; the showplan
@@ -2414,7 +2717,7 @@ BEGIN
            avg_spills_mb = ISNULL(q.spills_mb, 0.),
            avg_used_memory_mb = NULL,
            avg_granted_memory_mb = NULL,
-           avg_rows = ISNULL(q.row_count, 0)
+           avg_rows = CONVERT(decimal(19,0), ISNULL(q.row_count, 0))
        FROM #queries AS q
        WHERE q.event_type <> N'query_post_execution_showplan'
 
@@ -2423,6 +2726,9 @@ BEGIN
        SELECT
            q.query_plan_hash_signed,
            q.query_hash_signed,
+           q.group_database,
+           q.group_object,
+           q.group_object_id,
            q.plan_handle,
            is_execution = 0,
            has_plan =
@@ -2457,6 +2763,10 @@ BEGIN
     SELECT
         qa.query_plan_hash_signed,
         qa.query_hash_signed,
+        qa.group_database,
+        qa.group_object,
+        qa.group_object_id,
+        has_plan = MAX(qa.has_plan),
         /*
         One hash pair can have several plan handles, and only some of them
         have a captured plan (@requested_memory_mb filters the plan events).
@@ -2523,7 +2833,10 @@ BEGIN
     FROM query_agg AS qa
     GROUP BY
         qa.query_plan_hash_signed,
-        qa.query_hash_signed;
+        qa.query_hash_signed,
+        qa.group_database,
+        qa.group_object,
+        qa.group_object_id;
 
     IF @debug = 1 BEGIN SELECT N'#totals' AS table_name, * FROM #totals AS t; END;
 
@@ -2536,7 +2849,12 @@ BEGIN
             q.object_name,
             q2.statement_text,
             q.sql_text,
-            q.showplan_xml,
+            showplan_xml =
+                CASE
+                    WHEN @skip_plans = 1
+                    OR   q.showplan_xml.exist('*') = 1
+                    THEN q.showplan_xml
+                END,
             t.executions,
             t.total_cpu_ms,
             t.avg_cpu_ms,
@@ -2565,11 +2883,11 @@ BEGIN
             q.query_hash_signed,
             q.plan_handle,
             /*
-            #totals is one row per hash pair. With @skip_plans = 1 the
-            join lets every plan handle of that pair through, so the
-            plan handle stays out of the partition there; otherwise each
-            plan handle came back as its own row carrying the whole
-            pair's totals.
+            #totals is one row per group. With @skip_plans = 1 the join
+            lets every plan handle of that group through, so the plan
+            handle stays out of the partition there; otherwise each plan
+            handle came back as its own row carrying the whole group's
+            totals.
             */
             n =
                 ROW_NUMBER() OVER
@@ -2577,6 +2895,9 @@ BEGIN
                     PARTITION BY
                         q.query_plan_hash_signed,
                         q.query_hash_signed,
+                        q.group_database,
+                        q.group_object,
+                        q.group_object_id,
                         CASE
                             WHEN @skip_plans = 0
                             THEN q.plan_handle
@@ -2588,6 +2909,9 @@ BEGIN
         JOIN #totals AS t
           ON  q.query_hash_signed = t.query_hash_signed
           AND q.query_plan_hash_signed = t.query_plan_hash_signed
+          AND q.group_database = t.group_database
+          AND q.group_object = t.group_object
+          AND q.group_object_id = t.group_object_id
           AND (q.plan_handle = t.plan_handle OR @skip_plans = 1)
         CROSS APPLY
         (
@@ -2597,12 +2921,25 @@ BEGIN
             FROM #queries AS q2
             WHERE q.query_hash_signed = q2.query_hash_signed
             AND   q.query_plan_hash_signed = q2.query_plan_hash_signed
+            AND   q.group_database = q2.group_database
+            AND   q.group_object = q2.group_object
+            AND   q.group_object_id = q2.group_object_id
             AND   q2.statement IS NOT NULL
             ORDER BY
                 q2.event_time DESC
         ) AS q2
+        /*
+        A group can have no plan at all: the plan event leaves out time in
+        triggers, so it can be under @query_duration_ms when the statement
+        isn't. @requested_memory_mb needs the plan to tell the grant.
+        */
         WHERE q.showplan_xml.exist('*') = 1
         OR    @skip_plans = 1
+        OR
+        (
+              t.has_plan = 0
+          AND ISNULL(@requested_memory_mb, 0) = 0
+        )
     )
     SELECT
         q.event_time,
@@ -2779,16 +3116,14 @@ BEGIN
             pr.writes_mb,
             pr.row_count
         FROM prepare_rpc AS pr
-        WHERE
+        /* object_name is the procedure the RPC called; the statement text can mention anything */
+        WHERE pr.object_name IN
         (
-             pr.statement LIKE N'%sp[_]prepare%'
-          OR pr.statement LIKE N'%sp[_]prepexec%'
-          OR pr.statement LIKE N'%sp[_]execute%'
-          OR pr.statement LIKE N'%sp[_]unprepare%'
-          OR pr.statement LIKE N'%sp[_]cursor%'
-          OR pr.statement LIKE N'%sp[_]describe[_]undeclared[_]parameters%'
+            N'sp_prepare', N'sp_prepexec', N'sp_prepexecrpc', N'sp_execute', N'sp_unprepare',
+            N'sp_cursor', N'sp_cursoropen', N'sp_cursorfetch', N'sp_cursoroption', N'sp_cursorclose',
+            N'sp_cursorprepare', N'sp_cursorexecute', N'sp_cursorprepexec', N'sp_cursorunprepare',
+            N'sp_describe_undeclared_parameters'
         )
-        AND   pr.statement NOT LIKE N'%sp[_]executesql%'
         ORDER BY
             pr.event_time
         OPTION(RECOMPILE);
@@ -2827,30 +3162,36 @@ BEGIN
         ORDER BY
             event_time;
 
-        ALTER TABLE #compiles_1 ADD statement_text_checksum AS CHECKSUM(database_name + statement_text) PERSISTED;
-
         IF @debug = 1 BEGIN SELECT N'#compiles_1' AS table_name, c.* FROM #compiles_1 AS c; END;
 
+        /*
+        One row per database, object and statement text. The text is compared
+        as it is: a checksum of it repeats for texts that differ in small literals.
+        */
         WITH
             cbq AS
         (
             SELECT
-                statement_text_checksum,
+                c.database_name,
+                object_name = c.object_name COLLATE Latin1_General_BIN2,
+                statement_text = c.statement_text COLLATE Latin1_General_BIN2,
                 total_compiles = COUNT_BIG(*),
                 total_compile_cpu_ms = SUM(c.compile_cpu_ms),
-                avg_compile_cpu_ms = AVG(c.compile_cpu_ms),
+                avg_compile_cpu_ms = CONVERT(decimal(38,2), AVG(c.compile_cpu_ms * 1.0)),
                 max_compile_cpu_ms = MAX(c.compile_cpu_ms),
                 total_compile_duration_ms = SUM(c.compile_duration_ms),
-                avg_compile_duration_ms = AVG(c.compile_duration_ms),
+                avg_compile_duration_ms = CONVERT(decimal(38,2), AVG(c.compile_duration_ms * 1.0)),
                 max_compile_duration_ms = MAX(c.compile_duration_ms)
             FROM #compiles_1 AS c
             GROUP BY
-                c.statement_text_checksum
+                c.database_name,
+                c.object_name COLLATE Latin1_General_BIN2,
+                c.statement_text COLLATE Latin1_General_BIN2
         )
         SELECT
             pattern = N'total compiles',
-            k.database_name,
-            k.object_name,
+            c.database_name,
+            c.object_name,
             statement_text =
                 (
                     SELECT
@@ -2858,7 +3199,7 @@ BEGIN
                             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                k.statement_text COLLATE Latin1_General_BIN2,
+                                c.statement_text,
                             NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
                             NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
                             NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'?')
@@ -2874,15 +3215,6 @@ BEGIN
             c.avg_compile_duration_ms,
             c.max_compile_duration_ms
         FROM cbq AS c
-        CROSS APPLY
-        (
-            SELECT TOP (1)
-                k.*
-            FROM #compiles_1 AS k
-            WHERE c.statement_text_checksum = k.statement_text_checksum
-            ORDER BY
-                k.event_time DESC
-        ) AS k
         ORDER BY
             c.total_compiles DESC;
 
@@ -3040,6 +3372,11 @@ BEGIN
                    k.*
                FROM #parameterization AS k
                WHERE k.query_hash = c.query_hash
+               AND
+               (
+                     k.database_name = c.database_name
+                 OR  (k.database_name IS NULL AND c.database_name IS NULL)
+               )
                ORDER BY
                    k.event_time DESC
            ) AS k
@@ -3079,33 +3416,35 @@ IF @compile_events = 1
         ORDER BY
             event_time;
 
-        ALTER TABLE #recompiles_1 ADD statement_text_checksum AS CHECKSUM(database_name + statement_text) PERSISTED;
-
         IF @debug = 1 BEGIN SELECT N'#recompiles_1' AS table_name, r.* FROM #recompiles_1 AS r ORDER BY r.event_time; END;
 
         WITH
             cbq AS
         (
             SELECT
-                statement_text_checksum,
-                recompile_cause,
+                r.recompile_cause,
+                r.database_name,
+                object_name = r.object_name COLLATE Latin1_General_BIN2,
+                statement_text = r.statement_text COLLATE Latin1_General_BIN2,
                 total_recompiles = COUNT_BIG(*),
                 total_recompile_cpu_ms = SUM(r.recompile_cpu_ms),
-                avg_recompile_cpu_ms = AVG(r.recompile_cpu_ms),
+                avg_recompile_cpu_ms = CONVERT(decimal(38,2), AVG(r.recompile_cpu_ms * 1.0)),
                 max_recompile_cpu_ms = MAX(r.recompile_cpu_ms),
                 total_recompile_duration_ms = SUM(r.recompile_duration_ms),
-                avg_recompile_duration_ms = AVG(r.recompile_duration_ms),
+                avg_recompile_duration_ms = CONVERT(decimal(38,2), AVG(r.recompile_duration_ms * 1.0)),
                 max_recompile_duration_ms = MAX(r.recompile_duration_ms)
             FROM #recompiles_1 AS r
             GROUP BY
-                r.statement_text_checksum,
-                r.recompile_cause
+                r.recompile_cause,
+                r.database_name,
+                r.object_name COLLATE Latin1_General_BIN2,
+                r.statement_text COLLATE Latin1_General_BIN2
         )
         SELECT
             pattern = N'total recompiles',
-            k.recompile_cause,
-            k.database_name,
-            k.object_name,
+            c.recompile_cause,
+            c.database_name,
+            c.object_name,
             statement_text =
                 (
                     SELECT
@@ -3113,7 +3452,7 @@ IF @compile_events = 1
                             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                k.statement_text COLLATE Latin1_General_BIN2,
+                                c.statement_text,
                             NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
                             NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
                             NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'?')
@@ -3129,24 +3468,6 @@ IF @compile_events = 1
             c.avg_recompile_duration_ms,
             c.max_recompile_duration_ms
         FROM cbq AS c
-        CROSS APPLY
-        (
-            SELECT
-                k.*,
-                n =
-                ROW_NUMBER() OVER
-                (
-                    PARTITION BY
-                        k.statement_text_checksum,
-                        k.recompile_cause
-                    ORDER BY
-                        k.event_time DESC
-                )
-            FROM #recompiles_1 AS k
-            WHERE c.statement_text_checksum = k.statement_text_checksum
-            AND   c.recompile_cause = k.recompile_cause
-        ) AS k
-        WHERE k.n = 1
         ORDER BY
             c.total_recompiles DESC;
 
@@ -4539,22 +4860,13 @@ BEGIN
     it wants one absolute path pattern. Where it does not exist, say
     where the file was left rather than leaving it silently.
     */
-    IF  @azure = 0
-    AND LOWER(@target_output) = N'event_file'
+    IF @xel_pattern IS NOT NULL
     BEGIN
-        DECLARE
-            @xel_pattern nvarchar(4000) =
-                LEFT
-                (
-                    CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName')),
-                    LEN(CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'))) -
-                    CHARINDEX(N'\', REVERSE(CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'))))
-                ) +
-                N'\' +
-                @session_name +
-                N'_0_*.xel';
-
-        IF EXISTS
+        IF ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0) = 0
+        BEGIN
+            RAISERROR(N'Only sysadmin can delete files from T-SQL; session files matching %s were left behind.', 10, 1, @xel_pattern) WITH NOWAIT;
+        END;
+        ELSE IF EXISTS
         (
             SELECT
                 1/0
@@ -5242,29 +5554,29 @@ BEGIN
         INSERT #view_check (view_name, view_definition)
         SELECT N'HumanEvents_Blocking', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0042006C006F0063006B0069006E0067000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400370029000D000A0020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A0020002000200020006B006800650062002E00640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002F002A000D000A00200020002000200054006800650020007400610062006C00650027007300200063006F006D0070007500740065006400200063006F006C0075006D006E0020006900730020007200690067006800740020006F006E006C007900200066006F00720020004F0042004A004500430054003A002000770061006900740073002E00200042006F0074006800200072006F00770073000D000A0020002000200020006F0066002000610020007200650070006F00720074002000740061006B0065002000740068006500200062006C006F0063006B0065006400200072006F00770027007300200077006100690074005F007200650073006F0075007200630065002E000D000A0020002000200020002A002F000D000A00200020002000200063006F006E00740065006E00740069006F00750073005F006F0062006A0065006300740020003D000D000A002000200020002000200020002000200043004100530045000D000A002000200020002000200020002000200020002000200020005700480045004E0020004D00410058002800430041005300450020005700480045004E0020006B006800650062002E006100630074006900760069007400790020003D002000270062006C006F0063006B0065006400270020005400480045004E002000490053004E0055004C004C0028006B006800650062002E0077006100690074005F007200650073006F0075007200630065002C0020004E00270027002900200045004C005300450020004E0027002700200045004E004400290020004F005600450052000D000A002000200020002000200020002000200020002000200020002000200020002000200028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200050004100520054004900540049004F004E002000420059000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E006D006F006E00690074006F0072005F006C006F006F0070002C000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F00690064002C000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E00640061007400610062006100730065005F00690064002C000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200020006B006800650062002E006F0062006A006500630074005F00690064000D000A0020002000200020002000200020002000200020002000200020002000200020002000290020004C0049004B00450020004E0027004F0042004A004500430054003A002000250027000D000A002000200020002000200020002000200020002000200020005400480045004E0020006B006800650062002E0063006F006E00740065006E00740069006F00750073005F006F0062006A006500630074000D000A0020002000200020002000200020002000200020002000200045004C005300450020004E00270055006E007200650073006F006C007600650064003A002000640061007400610062006100730065003A002000270020002B000D000A0020002000200020002000200020002000200020002000200020002000200020002000490053004E0055004C004C0028006B006800650062002E00640061007400610062006100730065005F006E0061006D0065002C0020004E00270075006E006B006E006F0077006E002700290020002B000D000A00200020002000200020002000200020002000200020002000200020002000200020004E00270020006F0062006A006500630074005F00690064003A002000270020002B000D000A0020002000200020002000200020002000200020002000200020002000200020002000490053004E0055004C004C00280043004F004E00560045005200540028006E00760061007200630068006100720028003200300029002C0020006B006800650062002E006F0062006A006500630074005F006900640029002C0020004E00270075006E006B006E006F0077006E00270029000D000A002000200020002000200020002000200045004E0044002C000D000A0020002000200020006B006800650062002E00610063007400690076006900740079002C000D000A0020002000200020006B006800650062002E0073007000690064002C000D000A0020002000200020006B006800650062002E00710075006500720079005F0074006500780074002C000D000A0020002000200020006B006800650062002E0077006100690074005F00740069006D0065002C000D000A0020002000200020006B006800650062002E007300740061007400750073002C000D000A0020002000200020006B006800650062002E00690073006F006C006100740069006F006E005F006C006500760065006C002C000D000A0020002000200020006B006800650062002E006C006100730074005F007400720061006E00730061006300740069006F006E005F0073007400610072007400650064002C000D000A0020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E006C006F0063006B005F006D006F00640065002C000D000A0020002000200020006B006800650062002E007000720069006F0072006900740079002C000D000A0020002000200020006B006800650062002E007400720061006E00730061006300740069006F006E005F0063006F0075006E0074002C000D000A0020002000200020006B006800650062002E0063006C00690065006E0074005F006100700070002C000D000A0020002000200020006B006800650062002E0068006F00730074005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E006C006F00670069006E005F006E0061006D0065002C000D000A0020002000200020006B006800650062002E0062006C006F0063006B00650064005F00700072006F0063006500730073005F007200650070006F00720074000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B006800650062000D000A004F0052004400450052002000420059000D000A0020002000200020006B006800650062002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200043004100530045000D000A00200020002000200020002000200020005700480045004E0020006B006800650062002E006100630074006900760069007400790020003D002000270062006C006F0063006B0069006E00670027000D000A00200020002000200020002000200020005400480045004E00200031000D000A002000200020002000200020002000200045004C005300450020003900390039000D000A00200020002000200045004E0044003B00;
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_CompilesByDatabaseAndObject', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0043006F006D00700069006C0065007300420079004400610074006100620061007300650041006E0064004F0062006A006500630074000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006D0069006E005F006500760065006E0074005F00740069006D00650020003D0020004D0049004E0028006500760065006E0074005F00740069006D00650029002C000D000A0020002000200020006D00610078005F006500760065006E0074005F00740069006D00650020003D0020004D004100580028006500760065006E0074005F00740069006D00650029002C000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D00650020003D0020000D000A002000200020002000200020002000200043004100530045000D000A002000200020002000200020002000200020002000200020005700480045004E0020006F0062006A006500630074005F006E0061006D00650020003D0020004E00270027000D000A002000200020002000200020002000200020002000200020005400480045004E0020004E0027004E002F00410027000D000A0020002000200020002000200020002000200020002000200045004C005300450020006F0062006A006500630074005F006E0061006D0065000D000A002000200020002000200020002000200045004E0044002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A00470052004F00550050002000420059000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D0065000D000A004F00520044004500520020004200590020000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
+        SELECT N'HumanEvents_CompilesByDatabaseAndObject', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0043006F006D00700069006C0065007300420079004400610074006100620061007300650041006E0064004F0062006A006500630074000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006D0069006E005F006500760065006E0074005F00740069006D00650020003D0020004D0049004E0028006500760065006E0074005F00740069006D00650029002C000D000A0020002000200020006D00610078005F006500760065006E0074005F00740069006D00650020003D0020004D004100580028006500760065006E0074005F00740069006D00650029002C000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D00650020003D0020000D000A002000200020002000200020002000200043004100530045000D000A002000200020002000200020002000200020002000200020005700480045004E0020006F0062006A006500630074005F006E0061006D00650020003D0020004E00270027000D000A002000200020002000200020002000200020002000200020005400480045004E0020004E0027004E002F00410027000D000A0020002000200020002000200020002000200020002000200045004C005300450020006F0062006A006500630074005F006E0061006D0065000D000A002000200020002000200020002000200045004E0044002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730020002A00200031002E003000290029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730020002A00200031002E003000290029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A00470052004F00550050002000420059000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D0065000D000A004F00520044004500520020004200590020000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
         WHERE @compile_events = 1;
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_CompilesByDuration', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0043006F006D00700069006C0065007300420079004400750072006100740069006F006E000D000A00410053000D000A0057004900540048000D000A0020002000200020006300620071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F005500500020004200590020000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D000D000A00200020002000200048004100560049004E00470020000D000A0020002000200020002000200020002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D007300290020003E00200031003000300030000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006B002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020006B002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C00650073002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E000D000A00460052004F004D002000630062007100200041005300200063000D000A00430052004F005300530020004100500050004C0059000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020006B002E002A000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A00200020002000200057004800450052004500200063002E00730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D0020003D0020006B002E00730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D000D000A0020002000200020004F00520044004500520020004200590020000D000A00200020002000200020002000200020006B002E0069006400200044004500530043000D000A00290020004100530020006B000D000A004F00520044004500520020004200590020000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E00200044004500530043003B00
+        SELECT N'HumanEvents_CompilesByDuration', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0043006F006D00700069006C0065007300420079004400750072006100740069006F006E000D000A00410053000D000A0057004900540048000D000A0020002000200020006300620071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A00200020002000200020002000200020006900640020003D0020004D004100580028006900640029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730020002A00200031002E003000290029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730020002A00200031002E003000290029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F00550050002000420059000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A00200020002000200020002000200020006F0062006A006500630074005F006E0061006D006500200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032000D000A00200020002000200048004100560049004E00470020000D000A0020002000200020002000200020002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D007300290020003E00200031003000300030000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006B002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020006B002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C00650073002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E000D000A00460052004F004D002000630062007100200041005300200063000D000A004A004F0049004E0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A00200020004F004E0020006B002E006900640020003D00200063002E00690064000D000A004F00520044004500520020004200590020000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E00200044004500530043003B00
         WHERE @compile_events = 1;
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_CompilesByQuery', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0043006F006D00700069006C006500730042007900510075006500720079000D000A00410053000D000A0057004900540048000D000A0020002000200020006300620071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F005500500020004200590020000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D000D000A00200020002000200048004100560049004E00470020000D000A002000200020002000200020002000200043004F0055004E0054005F0042004900470028002A00290020003E003D002000310030000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006B002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020006B002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C00650073002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E000D000A00460052004F004D002000630062007100200041005300200063000D000A00430052004F005300530020004100500050004C0059000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020006B002E002A000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A00200020002000200057004800450052004500200063002E00730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D0020003D0020006B002E00730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D000D000A0020002000200020004F00520044004500520020004200590020006B002E0069006400200044004500530043000D000A00290020004100530020006B000D000A004F00520044004500520020004200590020000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
+        SELECT N'HumanEvents_CompilesByQuery', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0043006F006D00700069006C006500730042007900510075006500720079000D000A00410053000D000A0057004900540048000D000A0020002000200020006300620071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A00200020002000200020002000200020006900640020003D0020004D004100580028006900640029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730020002A00200031002E003000290029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730020002A00200031002E003000290029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F00550050002000420059000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A00200020002000200020002000200020006F0062006A006500630074005F006E0061006D006500200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032000D000A00200020002000200048004100560049004E00470020000D000A002000200020002000200020002000200043004F0055004E0054005F0042004900470028002A00290020003E003D002000310030000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006B002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020006B002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C00650073002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E000D000A00460052004F004D002000630062007100200041005300200063000D000A004A004F0049004E0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A00200020004F004E0020006B002E006900640020003D00200063002E00690064000D000A004F00520044004500520020004200590020000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
         WHERE @compile_events = 1;
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_Parameterization', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0050006100720061006D00650074006500720069007A006100740069006F006E000D000A00410053000D000A0057004900540048000D000A0020002000200020006300700071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002000200020002000710075006500720079005F0068006100730068002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200070006C0061006E005F0063006F0075006E00740020003D00200043004F0055004E0054002800440049005300540049004E00430054002000710075006500720079005F0070006C0061006E005F00680061007300680029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F00740069006D0065005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F00740069006D0065005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F00740069006D0065005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F00550050002000420059000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002000200020002000710075006500720079005F0068006100730068000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A00200020002000200063002E00640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006B002E00730071006C005F0074006500780074002C000D000A0020002000200020006B002E00690073005F0070006100720061006D00650074006500720069007A00610062006C0065002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C00650073002C000D000A00200020002000200063002E0070006C0061006E005F0063006F0075006E0074002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A0020002000200020006B002E00710075006500720079005F0070006100720061006D005F0074007900700065002C000D000A0020002000200020006B002E00690073005F006300610063006800650064002C000D000A0020002000200020006B002E00690073005F007200650063006F006D00700069006C00650064002C000D000A0020002000200020006B002E0063006F006D00700069006C0065005F0063006F00640065002C000D000A0020002000200020006B002E006800610073005F006C00690074006500720061006C0073002C000D000A0020002000200020006B002E0070006100720061006D00650074006500720069007A00650064005F00760061006C007500650073005F0063006F0075006E0074000D000A00460052004F004D002000630070007100200041005300200063000D000A00430052004F005300530020004100500050004C0059000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020006B002E002A000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A0020002000200020005700480045005200450020006B002E00710075006500720079005F00680061007300680020003D00200063002E00710075006500720079005F0068006100730068000D000A0020002000200020004F00520044004500520020004200590020006B002E0069006400200044004500530043000D000A00290020004100530020006B000D000A004F00520044004500520020004200590020000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
+        SELECT N'HumanEvents_Parameterization', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0050006100720061006D00650074006500720069007A006100740069006F006E000D000A00410053000D000A0057004900540048000D000A0020002000200020006300700071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002000200020002000710075006500720079005F0068006100730068002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200070006C0061006E005F0063006F0075006E00740020003D00200043004F0055004E0054002800440049005300540049004E00430054002000710075006500720079005F0070006C0061006E005F00680061007300680029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F00740069006D0065005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F00740069006D0065005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F00740069006D0065005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F00550050002000420059000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002000200020002000710075006500720079005F0068006100730068000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A00200020002000200063002E00640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006B002E00730071006C005F0074006500780074002C000D000A0020002000200020006B002E00690073005F0070006100720061006D00650074006500720069007A00610062006C0065002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C00650073002C000D000A00200020002000200063002E0070006C0061006E005F0063006F0075006E0074002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A0020002000200020006B002E00710075006500720079005F0070006100720061006D005F0074007900700065002C000D000A0020002000200020006B002E00690073005F006300610063006800650064002C000D000A0020002000200020006B002E00690073005F007200650063006F006D00700069006C00650064002C000D000A0020002000200020006B002E0063006F006D00700069006C0065005F0063006F00640065002C000D000A0020002000200020006B002E006800610073005F006C00690074006500720061006C0073002C000D000A0020002000200020006B002E0070006100720061006D00650074006500720069007A00650064005F00760061006C007500650073005F0063006F0075006E0074000D000A00460052004F004D002000630070007100200041005300200063000D000A00430052004F005300530020004100500050004C0059000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020006B002E002A000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A0020002000200020005700480045005200450020006B002E00710075006500720079005F00680061007300680020003D00200063002E00710075006500720079005F0068006100730068000D000A00200020002000200041004E0044000D000A00200020002000200028000D000A0020002000200020002000200020002000200020006B002E00640061007400610062006100730065005F006E0061006D00650020003D00200063002E00640061007400610062006100730065005F006E0061006D0065000D000A002000200020002000200020004F0052002000200028006B002E00640061007400610062006100730065005F006E0061006D00650020004900530020004E0055004C004C00200041004E004400200063002E00640061007400610062006100730065005F006E0061006D00650020004900530020004E0055004C004C0029000D000A00200020002000200029000D000A0020002000200020004F00520044004500520020004200590020006B002E0069006400200044004500530043000D000A00290020004100530020006B000D000A004F00520044004500520020004200590020000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
         WHERE @parameterization_events = 1;
         INSERT #view_check (view_name, view_definition)
         SELECT N'HumanEvents_Queries', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0051007500650072006900650073000D000A00410053000D000A0057004900540048000D000A002000200020002000710075006500720079005F006100670067002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A0020002000200020002000200020002000690073005F0065007800650063007500740069006F006E0020003D00200031002C000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C002000300029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A00200020002000200057004800450052004500200071002E006500760065006E0074005F00740079007000650020003C003E0020004E002700710075006500720079005F0070006F00730074005F0065007800650063007500740069006F006E005F00730068006F00770070006C0061006E0027000D000A0020002000200020000D000A00200020002000200055004E0049004F004E00200041004C004C000D000A0020002000200020000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A0020002000200020002000200020002000690073005F0065007800650063007500740069006F006E0020003D00200030002C000D000A00200020002000200020002000200020002F002A0074006F00740061006C0073002A002F000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0077007200690074006500730020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020002F002A00610076006500720061006700650073002A002F000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F007700720069007400650073005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000490053004E0055004C004C00280071002E006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D0020004E0055004C004C000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A00200020002000200057004800450052004500200071002E006500760065006E0074005F00740079007000650020003D0020004E002700710075006500720079005F0070006F00730074005F0065007800650063007500740069006F006E005F00730068006F00770070006C0061006E0027000D000A0029002C000D000A00200020002000200074006F00740061006C0073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A002000200020002000200020002000200065007800650063007500740069006F006E00730020003D0020000D000A00200020002000200020002000200020002000200020002000530055004D00280043004F004E005600450052005400280062006900670069006E0074002C00200071002E00690073005F0065007800650063007500740069006F006E00290029002C000D000A00200020002000200020002000200020002F002A0074006F00740061006C0073002A002F000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006300700075005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0077007200690074006500730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007700720069007400650073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0072006F00770073002C00200030002E00290029002C000D000A00200020002000200020002000200020002F002A00610076006500720061006700650073002A002F000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D002000410056004700280071002E006100760067005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D002000410056004700280071002E006100760067005F006C006F0067006900630061006C005F007200650061006400730029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D002000410056004700280071002E006100760067005F0070006800790073006900630061006C005F007200650061006400730029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D002000410056004700280071002E006100760067005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0077007200690074006500730020003D002000410056004700280071002E006100760067005F007700720069007400650073005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D002000410056004700280071002E006100760067005F007300700069006C006C0073005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000410056004700280071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000410056004700280071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620029002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D002000410056004700280071002E006100760067005F0072006F007700730029000D000A002000200020002000460052004F004D002000710075006500720079005F00610067006700200041005300200071000D000A002000200020002000470052004F00550050002000420059000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A0029002C000D000A002000200020002000710075006500720079005F0072006500730075006C00740073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A002000200020002000200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000200020002000200071002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020002000200020002000710032002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730071006C005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730068006F00770070006C0061006E005F0078006D006C002C000D000A002000200020002000200020002000200074002E0065007800650063007500740069006F006E0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E006100760067005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0072006F00770073002C000D000A002000200020002000200020002000200074002E006100760067005F0072006F00770073002C000D000A002000200020002000200020002000200071002E00730065007200690061006C005F0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E007200650071007500650073007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0065007300740069006D0061007400650064005F0072006F00770073002C000D000A002000200020002000200020002000200071002E0064006F0070002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A00200020002000200020002000200020006E0020003D00200052004F0057005F004E0055004D004200450052002800290020004F0056004500520020000D000A0020002000200020002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000200020002000200050004100520054004900540049004F004E002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A0020002000200020002000200020002000200020002000200020002000200020004F0052004400450052002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A0020002000200020002000200020002000200020002000200029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A0020002000200020004A004F0049004E00200074006F00740061006C007300200041005300200074000D000A00200020002000200020002000200020004F004E002000200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E004400200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E004400200071002E0070006C0061006E005F00680061006E0064006C00650020003D00200074002E0070006C0061006E005F00680061006E0064006C0065000D000A002000200020002000430052004F005300530020004100500050004C0059000D000A00200020002000200028000D000A0020002000200020002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D002000710032002E00730074006100740065006D0065006E0074000D000A0020002000200020002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D002000410053002000710032000D000A002000200020002000200020002000200057004800450052004500200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E00440020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E00440020002000200071002E0070006C0061006E005F00680061006E0064006C00650020003D002000710032002E0070006C0061006E005F00680061006E0064006C0065000D000A002000200020002000200020002000200041004E004400200020002000710032002E00730074006100740065006D0065006E00740020004900530020004E004F00540020004E0055004C004C000D000A00200020002000200020002000200020004F00520044004500520020004200590020000D000A00200020002000200020002000200020002000200020002000710032002E006500760065006E0074005F00740069006D006500200044004500530043000D000A00200020002000200029002000410053002000710032000D000A00200020002000200057004800450052004500200071002E00730068006F00770070006C0061006E005F0078006D006C002E0065007800690073007400280027002A002700290020003D00200031000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A00200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A00200020002000200071002E006F0062006A006500630074005F006E0061006D0065002C000D000A002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D000D000A002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000200020002000200020002000200020005B00700072006F00630065007300730069006E0067002D0069006E0073007400720075006300740069006F006E002800730074006100740065006D0065006E0074005F00740065007800740029005D0020003D000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00730074006100740065006D0065006E0074005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003300310029002C004E0027003F00270029002C004E00430048004100520028003300300029002C004E0027003F00270029002C004E00430048004100520028003200390029002C004E0027003F00270029002C004E00430048004100520028003200380029002C004E0027003F00270029002C004E00430048004100520028003200370029002C004E0027003F00270029002C004E00430048004100520028003200360029002C004E0027003F00270029002C004E00430048004100520028003200350029002C004E0027003F00270029002C004E00430048004100520028003200340029002C004E0027003F00270029002C004E00430048004100520028003200330029002C004E0027003F00270029002C004E00430048004100520028003200320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003200310029002C004E0027003F00270029002C004E00430048004100520028003200300029002C004E0027003F00270029002C004E00430048004100520028003100390029002C004E0027003F00270029002C004E00430048004100520028003100380029002C004E0027003F00270029002C004E00430048004100520028003100370029002C004E0027003F00270029002C004E00430048004100520028003100360029002C004E0027003F00270029002C004E00430048004100520028003100350029002C004E0027003F00270029002C004E00430048004100520028003100340029002C004E0027003F00270029002C004E00430048004100520028003100320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003100310029002C004E0027003F00270029002C004E0043004800410052002800380029002C004E0027003F00270029002C004E0043004800410052002800370029002C004E0027003F00270029002C004E0043004800410052002800360029002C004E0027003F00270029002C004E0043004800410052002800350029002C004E0027003F00270029002C004E0043004800410052002800340029002C004E0027003F00270029002C004E0043004800410052002800330029002C004E0027003F00270029002C004E0043004800410052002800320029002C004E0027003F00270029002C004E0043004800410052002800310029002C004E0027003F00270029002C004E0043004800410052002800300029002C004E0027003F00270029000D000A0020002000200020002000200020002000200020002000200046004F005200200058004D004C000D000A002000200020002000200020002000200020002000200020002000200020002000500041005400480028004E002700270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200054005900500045000D000A002000200020002000200020002000200029002C000D000A002000200020002000730071006C005F00740065007800740020003D000D000A002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000200020002000200020002000200020005B00700072006F00630065007300730069006E0067002D0069006E0073007400720075006300740069006F006E002800730071006C005F00740065007800740029005D0020003D000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00730071006C005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003300310029002C004E0027003F00270029002C004E00430048004100520028003300300029002C004E0027003F00270029002C004E00430048004100520028003200390029002C004E0027003F00270029002C004E00430048004100520028003200380029002C004E0027003F00270029002C004E00430048004100520028003200370029002C004E0027003F00270029002C004E00430048004100520028003200360029002C004E0027003F00270029002C004E00430048004100520028003200350029002C004E0027003F00270029002C004E00430048004100520028003200340029002C004E0027003F00270029002C004E00430048004100520028003200330029002C004E0027003F00270029002C004E00430048004100520028003200320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003200310029002C004E0027003F00270029002C004E00430048004100520028003200300029002C004E0027003F00270029002C004E00430048004100520028003100390029002C004E0027003F00270029002C004E00430048004100520028003100380029002C004E0027003F00270029002C004E00430048004100520028003100370029002C004E0027003F00270029002C004E00430048004100520028003100360029002C004E0027003F00270029002C004E00430048004100520028003100350029002C004E0027003F00270029002C004E00430048004100520028003100340029002C004E0027003F00270029002C004E00430048004100520028003100320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003100310029002C004E0027003F00270029002C004E0043004800410052002800380029002C004E0027003F00270029002C004E0043004800410052002800370029002C004E0027003F00270029002C004E0043004800410052002800360029002C004E0027003F00270029002C004E0043004800410052002800350029002C004E0027003F00270029002C004E0043004800410052002800340029002C004E0027003F00270029002C004E0043004800410052002800330029002C004E0027003F00270029002C004E0043004800410052002800320029002C004E0027003F00270029002C004E0043004800410052002800310029002C004E0027003F00270029002C004E0043004800410052002800300029002C004E0027003F00270029000D000A0020002000200020002000200020002000200020002000200046004F005200200058004D004C000D000A002000200020002000200020002000200020002000200020002000200020002000500041005400480028004E002700270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200054005900500045000D000A002000200020002000200020002000200029002C000D000A00200020002000200071002E00730068006F00770070006C0061006E005F0078006D006C002C000D000A00200020002000200071002E0065007800650063007500740069006F006E0073002C000D000A00200020002000200071002E0074006F00740061006C005F006300700075005F006D0073002C000D000A00200020002000200071002E006100760067005F006300700075005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F007700720069007400650073002C000D000A00200020002000200071002E006100760067005F007700720069007400650073002C000D000A00200020002000200071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0072006F00770073002C000D000A00200020002000200071002E006100760067005F0072006F00770073002C000D000A00200020002000200071002E00730065007200690061006C005F0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E007200650071007500650073007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0065007300740069006D0061007400650064005F0072006F00770073002C000D000A00200020002000200071002E0064006F0070002C000D000A00200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A00460052004F004D002000710075006500720079005F0072006500730075006C0074007300200041005300200071000D000A0057004800450052004500200071002E006E0020003D00200031003B00;
         INSERT #view_check (view_name, view_definition)
         SELECT N'HumanEvents_Queries_np', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F0051007500650072006900650073005F006E0070000D000A00410053000D000A0057004900540048000D000A002000200020002000710075006500720079005F006100670067002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A0020002000200020002000200020002000690073005F0065007800650063007500740069006F006E0020003D00200031002C000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D002000490053004E0055004C004C00280071002E006300700075005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E006C006F0067006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D002000490053004E0055004C004C00280071002E0070006800790073006900630061006C005F00720065006100640073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D002000490053004E0055004C004C00280071002E006400750072006100740069006F006E005F006D0073002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007700720069007400650073005F006D00620020003D002000490053004E0055004C004C00280071002E007700720069007400650073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D002000490053004E0055004C004C00280071002E007300700069006C006C0073005F006D0062002C00200030002E0029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004E0055004C004C002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D002000490053004E0055004C004C00280071002E0072006F0077005F0063006F0075006E0074002C002000300029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A00200020002000200057004800450052004500200071002E006500760065006E0074005F00740079007000650020003C003E0020004E002700710075006500720079005F0070006F00730074005F0065007800650063007500740069006F006E005F00730068006F00770070006C0061006E0027000D000A0029002C000D000A00200020002000200074006F00740061006C0073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200065007800650063007500740069006F006E00730020003D0020000D000A00200020002000200020002000200020002000200020002000530055004D00280043004F004E005600450052005400280062006900670069006E0074002C00200071002E00690073005F0065007800650063007500740069006F006E00290029002C000D000A00200020002000200020002000200020002F002A0074006F00740061006C0073002A002F000D000A002000200020002000200020002000200074006F00740061006C005F006300700075005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006300700075005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006C006F0067006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0070006800790073006900630061006C005F007200650061006400730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006400750072006100740069006F006E005F006D00730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0077007200690074006500730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007700720069007400650073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F007300700069006C006C0073005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A002000200020002000200020002000200074006F00740061006C005F0072006F007700730020003D002000530055004D002800490053004E0055004C004C00280071002E0074006F00740061006C005F0072006F00770073002C00200030002E00290029002C000D000A00200020002000200020002000200020002F002A00610076006500720061006700650073002A002F000D000A00200020002000200020002000200020006100760067005F006300700075005F006D00730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006300700075005F006D0073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F006C006F0067006900630061006C005F007200650061006400730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0070006800790073006900630061006C005F007200650061006400730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F006400750072006100740069006F006E005F006D00730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006400750072006100740069006F006E005F006D0073002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0077007200690074006500730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F007700720069007400650073005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F007300700069006C006C0073005F006D00620020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F007300700069006C006C0073005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0075007300650064005F006D0065006D006F00720079005F006D00620020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D00620020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C00200030002E00290029002C000D000A00200020002000200020002000200020006100760067005F0072006F007700730020003D0020004100560047002800490053004E0055004C004C00280071002E006100760067005F0072006F00770073002C0020003000290029000D000A002000200020002000460052004F004D002000710075006500720079005F00610067006700200041005300200071000D000A002000200020002000470052004F00550050002000420059000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A0029002C000D000A002000200020002000710075006500720079005F0072006500730075006C00740073002000410053000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A002000200020002000200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000200020002000200071002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020002000200020002000710032002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730071006C005F0074006500780074002C000D000A002000200020002000200020002000200071002E00730068006F00770070006C0061006E005F0078006D006C002C000D000A002000200020002000200020002000200074002E0065007800650063007500740069006F006E0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006300700075005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E006100760067005F007700720069007400650073002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200074002E0074006F00740061006C005F0072006F00770073002C000D000A002000200020002000200020002000200074002E006100760067005F0072006F00770073002C000D000A002000200020002000200020002000200071002E00730065007200690061006C005F0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E007200650071007500650073007400650064005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0069006400650061006C005F006D0065006D006F00720079005F006D0062002C000D000A002000200020002000200020002000200071002E0065007300740069006D0061007400650064005F0072006F00770073002C000D000A002000200020002000200020002000200071002E0064006F0070002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200071002E0070006C0061006E005F00680061006E0064006C0065002C000D000A00200020002000200020002000200020006E0020003D00200052004F0057005F004E0055004D004200450052002800290020004F0056004500520020000D000A0020002000200020002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000200020002000200050004100520054004900540049004F004E002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A0020002000200020002000200020002000200020002000200020002000200020004F0052004400450052002000420059000D000A002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E006500760065006E0074005F00740069006D006500200044004500530043000D000A0020002000200020002000200020002000200020002000200029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D00200041005300200071000D000A0020002000200020004A004F0049004E00200074006F00740061006C007300200041005300200074000D000A002000200020002000200020004F004E002000200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A0020002000200020002000200041004E004400200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D00200074002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A0020002000200020004F00550054004500520020004100500050004C0059000D000A00200020002000200028000D000A0020002000200020002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D002000710032002E00730074006100740065006D0065006E0074000D000A0020002000200020002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D002000410053002000710032000D000A002000200020002000200020002000200057004800450052004500200071002E00710075006500720079005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E00440020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E006500640020003D002000710032002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064000D000A002000200020002000200020002000200041004E004400200020002000710032002E00730074006100740065006D0065006E00740020004900530020004E004F00540020004E0055004C004C000D000A00200020002000200020002000200020004F00520044004500520020004200590020000D000A00200020002000200020002000200020002000200020002000710032002E006500760065006E0074005F00740069006D006500200044004500530043000D000A00200020002000200029002000410053002000710032000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A00200020002000200071002E006500760065006E0074005F00740069006D0065002C000D000A00200020002000200071002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000730074006100740065006D0065006E0074005F00740065007800740020003D000D000A002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000200020002000200020002000200020005B00700072006F00630065007300730069006E0067002D0069006E0073007400720075006300740069006F006E002800730074006100740065006D0065006E0074005F00740065007800740029005D0020003D000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00730074006100740065006D0065006E0074005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003300310029002C004E0027003F00270029002C004E00430048004100520028003300300029002C004E0027003F00270029002C004E00430048004100520028003200390029002C004E0027003F00270029002C004E00430048004100520028003200380029002C004E0027003F00270029002C004E00430048004100520028003200370029002C004E0027003F00270029002C004E00430048004100520028003200360029002C004E0027003F00270029002C004E00430048004100520028003200350029002C004E0027003F00270029002C004E00430048004100520028003200340029002C004E0027003F00270029002C004E00430048004100520028003200330029002C004E0027003F00270029002C004E00430048004100520028003200320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003200310029002C004E0027003F00270029002C004E00430048004100520028003200300029002C004E0027003F00270029002C004E00430048004100520028003100390029002C004E0027003F00270029002C004E00430048004100520028003100380029002C004E0027003F00270029002C004E00430048004100520028003100370029002C004E0027003F00270029002C004E00430048004100520028003100360029002C004E0027003F00270029002C004E00430048004100520028003100350029002C004E0027003F00270029002C004E00430048004100520028003100340029002C004E0027003F00270029002C004E00430048004100520028003100320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003100310029002C004E0027003F00270029002C004E0043004800410052002800380029002C004E0027003F00270029002C004E0043004800410052002800370029002C004E0027003F00270029002C004E0043004800410052002800360029002C004E0027003F00270029002C004E0043004800410052002800350029002C004E0027003F00270029002C004E0043004800410052002800340029002C004E0027003F00270029002C004E0043004800410052002800330029002C004E0027003F00270029002C004E0043004800410052002800320029002C004E0027003F00270029002C004E0043004800410052002800310029002C004E0027003F00270029002C004E0043004800410052002800300029002C004E0027003F00270029000D000A0020002000200020002000200020002000200020002000200046004F005200200058004D004C000D000A002000200020002000200020002000200020002000200020002000200020002000500041005400480028004E002700270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200054005900500045000D000A002000200020002000200020002000200029002C000D000A002000200020002000730071006C005F00740065007800740020003D000D000A002000200020002000200020002000200028000D000A00200020002000200020002000200020002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000200020002000200020002000200020005B00700072006F00630065007300730069006E0067002D0069006E0073007400720075006300740069006F006E002800730071006C005F00740065007800740029005D0020003D000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028005200450050004C0041004300450028000D000A0020002000200020002000200020002000200020002000200020002000200020002000200020002000200020002000200071002E00730071006C005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003300310029002C004E0027003F00270029002C004E00430048004100520028003300300029002C004E0027003F00270029002C004E00430048004100520028003200390029002C004E0027003F00270029002C004E00430048004100520028003200380029002C004E0027003F00270029002C004E00430048004100520028003200370029002C004E0027003F00270029002C004E00430048004100520028003200360029002C004E0027003F00270029002C004E00430048004100520028003200350029002C004E0027003F00270029002C004E00430048004100520028003200340029002C004E0027003F00270029002C004E00430048004100520028003200330029002C004E0027003F00270029002C004E00430048004100520028003200320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003200310029002C004E0027003F00270029002C004E00430048004100520028003200300029002C004E0027003F00270029002C004E00430048004100520028003100390029002C004E0027003F00270029002C004E00430048004100520028003100380029002C004E0027003F00270029002C004E00430048004100520028003100370029002C004E0027003F00270029002C004E00430048004100520028003100360029002C004E0027003F00270029002C004E00430048004100520028003100350029002C004E0027003F00270029002C004E00430048004100520028003100340029002C004E0027003F00270029002C004E00430048004100520028003100320029002C004E0027003F00270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200020002000200020004E00430048004100520028003100310029002C004E0027003F00270029002C004E0043004800410052002800380029002C004E0027003F00270029002C004E0043004800410052002800370029002C004E0027003F00270029002C004E0043004800410052002800360029002C004E0027003F00270029002C004E0043004800410052002800350029002C004E0027003F00270029002C004E0043004800410052002800340029002C004E0027003F00270029002C004E0043004800410052002800330029002C004E0027003F00270029002C004E0043004800410052002800320029002C004E0027003F00270029002C004E0043004800410052002800310029002C004E0027003F00270029002C004E0043004800410052002800300029002C004E0027003F00270029000D000A0020002000200020002000200020002000200020002000200046004F005200200058004D004C000D000A002000200020002000200020002000200020002000200020002000200020002000500041005400480028004E002700270029002C000D000A00200020002000200020002000200020002000200020002000200020002000200054005900500045000D000A002000200020002000200020002000200029002C000D000A00200020002000200071002E0065007800650063007500740069006F006E0073002C000D000A00200020002000200071002E0074006F00740061006C005F006300700075005F006D0073002C000D000A00200020002000200071002E006100760067005F006300700075005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F006C006F0067006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E006100760067005F0070006800790073006900630061006C005F00720065006100640073002C000D000A00200020002000200071002E0074006F00740061006C005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E006100760067005F006400750072006100740069006F006E005F006D0073002C000D000A00200020002000200071002E0074006F00740061006C005F007700720069007400650073002C000D000A00200020002000200071002E006100760067005F007700720069007400650073002C000D000A00200020002000200071002E0074006F00740061006C005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E006100760067005F007300700069006C006C0073005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F0075007300650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E006100760067005F006700720061006E007400650064005F006D0065006D006F00720079005F006D0062002C000D000A00200020002000200071002E0074006F00740061006C005F0072006F00770073002C000D000A00200020002000200071002E006100760067005F0072006F00770073002C000D000A00200020002000200071002E00710075006500720079005F0070006C0061006E005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E00710075006500720079005F0068006100730068005F007300690067006E00650064002C000D000A00200020002000200071002E0070006C0061006E005F00680061006E0064006C0065000D000A00460052004F004D002000710075006500720079005F0072006500730075006C0074007300200041005300200071000D000A0057004800450052004500200071002E006E0020003D00200031003B00;
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_RecompilesByDatabaseAndObject', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F005200650063006F006D00700069006C0065007300420079004400610074006100620061007300650041006E0064004F0062006A006500630074000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006D0069006E005F006500760065006E0074005F00740069006D00650020003D0020004D0049004E0028006500760065006E0074005F00740069006D00650029002C000D000A0020002000200020006D00610078005F006500760065006E0074005F00740069006D00650020003D0020004D004100580028006500760065006E0074005F00740069006D00650029002C000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D00650020003D0020000D000A002000200020002000200020002000200043004100530045000D000A002000200020002000200020002000200020002000200020005700480045004E0020006F0062006A006500630074005F006E0061006D00650020003D0020004E00270027000D000A002000200020002000200020002000200020002000200020005400480045004E0020004E0027004E002F00410027000D000A0020002000200020002000200020002000200020002000200045004C005300450020006F0062006A006500630074005F006E0061006D0065000D000A002000200020002000200020002000200045004E0044002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A00470052004F00550050002000420059000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D0065000D000A004F005200440045005200200042005900200074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
+        SELECT N'HumanEvents_RecompilesByDatabaseAndObject', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F005200650063006F006D00700069006C0065007300420079004400610074006100620061007300650041006E0064004F0062006A006500630074000D000A00410053000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006D0069006E005F006500760065006E0074005F00740069006D00650020003D0020004D0049004E0028006500760065006E0074005F00740069006D00650029002C000D000A0020002000200020006D00610078005F006500760065006E0074005F00740069006D00650020003D0020004D004100580028006500760065006E0074005F00740069006D00650029002C000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D00650020003D0020000D000A002000200020002000200020002000200043004100530045000D000A002000200020002000200020002000200020002000200020005700480045004E0020006F0062006A006500630074005F006E0061006D00650020003D0020004E00270027000D000A002000200020002000200020002000200020002000200020005400480045004E0020004E0027004E002F00410027000D000A0020002000200020002000200020002000200020002000200045004C005300450020006F0062006A006500630074005F006E0061006D0065000D000A002000200020002000200020002000200045004E0044002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730020002A00200031002E003000290029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730020002A00200031002E003000290029002C000D000A0020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A00460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A00470052004F00550050002000420059000D000A002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020006F0062006A006500630074005F006E0061006D0065000D000A004F005200440045005200200042005900200074006F00740061006C005F0063006F006D00700069006C0065007300200044004500530043003B00
         WHERE @compile_events = 1;
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_RecompilesByDuration', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F005200650063006F006D00700069006C0065007300420079004400750072006100740069006F006E000D000A00410053000D000A0057004900540048000D000A0020002000200020006300620071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F005500500020004200590020000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D000D000A00200020002000200048004100560049004E00470020000D000A0020002000200020002000200020002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D007300290020003E00200031003000300030000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006B002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020006B002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C00650073002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E000D000A00460052004F004D002000630062007100200041005300200063000D000A00430052004F005300530020004100500050004C0059000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020006B002E002A000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A00200020002000200057004800450052004500200063002E00730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D0020003D0020006B002E00730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D000D000A0020002000200020004F00520044004500520020004200590020006B002E0069006400200044004500530043000D000A00290020004100530020006B000D000A004F00520044004500520020004200590020000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E00200044004500530043003B00
+        SELECT N'HumanEvents_RecompilesByDuration', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F005200650063006F006D00700069006C0065007300420079004400750072006100740069006F006E000D000A00410053000D000A0057004900540048000D000A0020002000200020006300620071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A00200020002000200020002000200020006900640020003D0020004D004100580028006900640029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730020002A00200031002E003000290029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730020002A00200031002E003000290029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F00550050002000420059000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A00200020002000200020002000200020006F0062006A006500630074005F006E0061006D006500200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032000D000A00200020002000200048004100560049004E00470020000D000A0020002000200020002000200020002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D007300290020003E00200031003000300030000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006B002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020006B002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C00650073002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E000D000A00460052004F004D002000630062007100200041005300200063000D000A004A004F0049004E0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A00200020004F004E0020006B002E006900640020003D00200063002E00690064000D000A004F00520044004500520020004200590020000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E00200044004500530043003B00
         WHERE @compile_events = 1;
         INSERT #view_check (view_name, view_definition)
-        SELECT N'HumanEvents_RecompilesByQuery', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F005200650063006F006D00700069006C006500730042007900510075006500720079000D000A00410053000D000A0057004900540048000D000A0020002000200020006300620071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D002C000D000A002000200020002000200020002000200074006F00740061006C005F007200650063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F005500500020004200590020000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D000D000A00200020002000200048004100560049004E00470020000D000A002000200020002000200020002000200043004F0055004E0054005F0042004900470028002A00290020003E003D002000310030000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006B002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020006B002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A00200020002000200063002E0074006F00740061006C005F007200650063006F006D00700069006C00650073002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E000D000A00460052004F004D002000630062007100200041005300200063000D000A00430052004F005300530020004100500050004C0059000D000A0028000D000A002000200020002000530045004C00450043005400200054004F00500020002800310029000D000A00200020002000200020002000200020006B002E002A000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A00200020002000200057004800450052004500200063002E00730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D0020003D0020006B002E00730074006100740065006D0065006E0074005F0074006500780074005F0063006800650063006B00730075006D000D000A0020002000200020004F00520044004500520020004200590020006B002E0069006400200044004500530043000D000A00290020004100530020006B000D000A004F005200440045005200200042005900200063002E0074006F00740061006C005F007200650063006F006D00700069006C0065007300200044004500530043003B000D000A00
+        SELECT N'HumanEvents_RecompilesByQuery', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F005200650063006F006D00700069006C006500730042007900510075006500720079000D000A00410053000D000A0057004900540048000D000A0020002000200020006300620071002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A00200020002000200020002000200020006900640020003D0020004D004100580028006900640029002C000D000A002000200020002000200020002000200074006F00740061006C005F007200650063006F006D00700069006C006500730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F0063007000750020003D002000530055004D00280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F0063007000750020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006300700075005F006D00730020002A00200031002E003000290029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F0063007000750020003D0020004D0041005800280063006F006D00700069006C0065005F006300700075005F006D00730029002C000D000A002000200020002000200020002000200074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D002000530055004D00280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000410056004700280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730020002A00200031002E003000290029002C000D000A00200020002000200020002000200020006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E0020003D0020004D0041005800280063006F006D00700069006C0065005F006400750072006100740069006F006E005F006D00730029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D000D000A002000200020002000470052004F00550050002000420059000D000A0020002000200020002000200020002000640061007400610062006100730065005F006E0061006D0065002C000D000A00200020002000200020002000200020006F0062006A006500630074005F006E0061006D006500200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032002C000D000A0020002000200020002000200020002000730074006100740065006D0065006E0074005F007400650078007400200043004F004C004C0041005400450020004C006100740069006E0031005F00470065006E006500720061006C005F00420049004E0032000D000A00200020002000200048004100560049004E00470020000D000A002000200020002000200020002000200043004F0055004E0054005F0042004900470028002A00290020003E003D002000310030000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A0020002000200020006B002E006F0062006A006500630074005F006E0061006D0065002C000D000A0020002000200020006B002E00730074006100740065006D0065006E0074005F0074006500780074002C000D000A00200020002000200063002E0074006F00740061006C005F007200650063006F006D00700069006C00650073002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006300700075002C000D000A00200020002000200063002E0074006F00740061006C005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006100760067005F0063006F006D00700069006C0065005F006400750072006100740069006F006E002C000D000A00200020002000200063002E006D00610078005F0063006F006D00700069006C0065005F006400750072006100740069006F006E000D000A00460052004F004D002000630062007100200041005300200063000D000A004A004F0049004E0020005B007200650070006C006100630065005F006D0065005D0020004100530020006B000D000A00200020004F004E0020006B002E006900640020003D00200063002E00690064000D000A004F005200440045005200200042005900200063002E0074006F00740061006C005F007200650063006F006D00700069006C0065007300200044004500530043003B000D000A00
         WHERE @compile_events = 1;
         INSERT #view_check (view_name, view_definition)
         SELECT N'HumanEvents_WaitsByDatabase', 0x430052004500410054004500200056004900450057002000640062006F002E00480075006D0061006E004500760065006E00740073005F005700610069007400730042007900440061007400610062006100730065000D000A00410053000D000A0057004900540048000D000A002000200020002000770061006900740073002000410053000D000A0028000D000A002000200020002000530045004C004500430054000D000A002000200020002000200020002000200077006100690074005F007000610074007400650072006E0020003D0020004E00270074006F00740061006C0020007700610069007400730020006200790020006400610074006100620061007300650027002C000D000A00200020002000200020002000200020006D0069006E005F006500760065006E0074005F00740069006D00650020003D0020004D0049004E002800770061002E006500760065006E0074005F00740069006D00650029002C000D000A00200020002000200020002000200020006D00610078005F006500760065006E0074005F00740069006D00650020003D0020004D00410058002800770061002E006500760065006E0074005F00740069006D00650029002C000D000A0020002000200020002000200020002000770061002E00640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002000200020002000770061002E0077006100690074005F0074007900700065002C000D000A002000200020002000200020002000200074006F00740061006C005F007700610069007400730020003D00200043004F0055004E0054005F0042004900470028002A0029002C000D000A0020002000200020002000200020002000730075006D005F006400750072006100740069006F006E005F006D00730020003D002000530055004D002800770061002E006400750072006100740069006F006E005F006D00730029002C000D000A0020002000200020002000200020002000730075006D005F007300690067006E0061006C005F006400750072006100740069006F006E005F006D00730020003D002000530055004D002800770061002E007300690067006E0061006C005F006400750072006100740069006F006E005F006D00730029002C000D000A00200020002000200020002000200020006100760067005F006D0073005F007000650072005F00770061006900740020003D00200043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000530055004D002800770061002E006400750072006100740069006F006E005F006D007300290020002A00200031002E00300020002F00200043004F0055004E0054005F0042004900470028002A00290029000D000A002000200020002000460052004F004D0020005B007200650070006C006100630065005F006D0065005D002000410053002000770061000D000A002000200020002000470052004F00550050002000420059000D000A0020002000200020002000200020002000770061002E00640061007400610062006100730065005F006E0061006D0065002C000D000A0020002000200020002000200020002000770061002E0077006100690074005F0074007900700065000D000A0029000D000A00530045004C00450043005400200054004F00500020002800320031003400370034003800330036003400380029000D000A002000200020002000770061006900740073002E0077006100690074005F007000610074007400650072006E002C000D000A002000200020002000770061006900740073002E006D0069006E005F006500760065006E0074005F00740069006D0065002C000D000A002000200020002000770061006900740073002E006D00610078005F006500760065006E0074005F00740069006D0065002C000D000A002000200020002000770061006900740073002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000770061006900740073002E0077006100690074005F0074007900700065002C000D000A002000200020002000770061006900740073002E0074006F00740061006C005F00770061006900740073002C000D000A002000200020002000770061006900740073002E00730075006D005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000770061006900740073002E00730075006D005F007300690067006E0061006C005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000770061006900740073002E006100760067005F006D0073005F007000650072005F0077006100690074002C000D000A002000200020002000770061006900740073005F007000650072005F007300650063006F006E00640020003D0020000D000A0020002000200020002000200020002000490053004E0055004C004C00280043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000770061006900740073002E0074006F00740061006C005F007700610069007400730020002A00200031002E00300020002F0020004E0055004C004C004900460028004400410054004500440049004600460028005300450043004F004E0044002C002000770061006900740073002E006D0069006E005F006500760065006E0074005F00740069006D0065002C002000770061006900740073002E006D00610078005F006500760065006E0074005F00740069006D00650029002C0020003000290029002C002000300029002C000D000A002000200020002000770061006900740073005F007000650072005F0068006F007500720020003D0020000D000A0020002000200020002000200020002000490053004E0055004C004C00280043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000770061006900740073002E0074006F00740061006C005F007700610069007400730020002A00200033003600300030002E00300020002F0020004E0055004C004C004900460028004400410054004500440049004600460028005300450043004F004E0044002C002000770061006900740073002E006D0069006E005F006500760065006E0074005F00740069006D0065002C002000770061006900740073002E006D00610078005F006500760065006E0074005F00740069006D00650029002C0020003000290029002C002000300029002C000D000A002000200020002000770061006900740073005F007000650072005F0064006100790020003D0020000D000A0020002000200020002000200020002000490053004E0055004C004C00280043004F004E005600450052005400280064006500630069006D0061006C002800330038002C00320029002C002000770061006900740073002E0074006F00740061006C005F007700610069007400730020002A002000380036003400300030002E00300020002F0020004E0055004C004C004900460028004400410054004500440049004600460028005300450043004F004E0044002C002000770061006900740073002E006D0069006E005F006500760065006E0074005F00740069006D0065002C002000770061006900740073002E006D00610078005F006500760065006E0074005F00740069006D00650029002C0020003000290029002C002000300029000D000A00460052004F004D002000770061006900740073000D000A00470052004F00550050002000420059000D000A002000200020002000770061006900740073002E0077006100690074005F007000610074007400650072006E002C000D000A002000200020002000770061006900740073002E006D0069006E005F006500760065006E0074005F00740069006D0065002C000D000A002000200020002000770061006900740073002E006D00610078005F006500760065006E0074005F00740069006D0065002C000D000A002000200020002000770061006900740073002E00640061007400610062006100730065005F006E0061006D0065002C000D000A002000200020002000770061006900740073002E0077006100690074005F0074007900700065002C000D000A002000200020002000770061006900740073002E0074006F00740061006C005F00770061006900740073002C000D000A002000200020002000770061006900740073002E00730075006D005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000770061006900740073002E00730075006D005F007300690067006E0061006C005F006400750072006100740069006F006E005F006D0073002C000D000A002000200020002000770061006900740073002E006100760067005F006D0073005F007000650072005F0077006100690074000D000A004F00520044004500520020004200590020000D000A002000200020002000770061006900740073002E00730075006D005F006400750072006100740069006F006E005F006D007300200044004500530043003B00;
@@ -6504,20 +6816,19 @@ ORDER BY
             END;
 
             /* this table is only used for the inserts, hence the "internal" in the name */
+            SET @skipped_events = 0;
+
             IF @session_target = N'ring_buffer'
             BEGIN
+                SET @target_data = NULL;
+
                 IF @azure = 0
                 BEGIN
-                    INSERT
-                        #x WITH(TABLOCK)
-                    (
-                        x
-                    )
                     SELECT
-                        x =
+                        @target_data =
                             CONVERT
                             (
-                                xml,
+                                nvarchar(max),
                                 t.target_data
                             )
                     FROM sys.dm_xe_session_targets AS t
@@ -6528,16 +6839,11 @@ ORDER BY
                 END;
                 ELSE
                 BEGIN
-                    INSERT
-                        #x WITH(TABLOCK)
-                    (
-                        x
-                    )
                     SELECT
-                        x =
+                        @target_data =
                             CONVERT
                             (
-                                xml,
+                                nvarchar(max),
                                 t.target_data
                             )
                     FROM sys.dm_xe_database_session_targets AS t
@@ -6545,6 +6851,35 @@ ORDER BY
                       ON s.address = t.event_session_address
                     WHERE s.name = @event_type_check
                     AND   t.target_name = N'ring_buffer';
+                END;
+
+                INSERT
+                    #x WITH(TABLOCK)
+                (
+                    x
+                )
+                SELECT
+                    x =
+                        TRY_CONVERT
+                        (
+                            xml,
+                            @target_data
+                        )
+                WHERE @target_data IS NOT NULL;
+
+                IF EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #x AS x
+                    WHERE x.x IS NULL
+                )
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @ring_buffer_sql,
+                      N'@target_data nvarchar(max), @skipped_events bigint OUTPUT',
+                        @target_data,
+                        @skipped_events OUTPUT;
                 END;
             END;
             ELSE IF @session_target = N'event_file'
@@ -6592,7 +6927,7 @@ ORDER BY
                 )
                 SELECT
                     x =
-                        CONVERT
+                        TRY_CONVERT
                         (
                             xml,
                             f.event_data
@@ -6605,6 +6940,34 @@ ORDER BY
                     NULL
                 ) AS f
                 WHERE f.file_name NOT LIKE N'%' + @xel_name_like + N'[_]0[_]%[^0-9]%.xel';
+
+                DELETE
+                    x
+                FROM #x AS x
+                WHERE x.x IS NULL;
+
+                SET @skipped_events = ROWCOUNT_BIG();
+            END;
+
+            /* once per session: a skipped event is read again on later passes */
+            IF  @skipped_events > 0
+            AND EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #human_events_worker AS hew
+                WHERE hew.id = @min_id
+                AND   hew.is_skip_warned = 0
+            )
+            BEGIN
+                RAISERROR(N'Warning: session %s has events that can''t be converted to xml, usually an actual plan nested deeper than xml allows (128 levels). They are not logged. Recreate the session with @skip_plans = 1 to not collect plans.', 10, 1, @event_type_check) WITH NOWAIT;
+
+                UPDATE
+                    hew
+                SET
+                    hew.is_skip_warned = 1
+                FROM #human_events_worker AS hew
+                WHERE hew.id = @min_id;
             END;
 
             /*
@@ -7193,6 +7556,25 @@ BEGIN CATCH
                         RAISERROR(N'Could not drop the event session while cleaning up. The original error follows.', 0, 1) WITH NOWAIT;
                     END CATCH;
                 END;
+            END;
+
+            /*An error must not leave the one-shot session's files behind*/
+            IF @xel_pattern IS NOT NULL
+            BEGIN
+                BEGIN TRY
+                    IF IS_SRVROLEMEMBER(N'sysadmin') = 1
+                    BEGIN
+                        EXECUTE sys.xp_delete_files
+                            @xel_pattern;
+                    END;
+                    ELSE
+                    BEGIN
+                        RAISERROR(N'Only sysadmin can delete files from T-SQL; session files matching %s were left behind.', 10, 1, @xel_pattern) WITH NOWAIT;
+                    END;
+                END TRY
+                BEGIN CATCH
+                    RAISERROR(N'Could not delete session files matching %s; clean them up manually.', 10, 1, @xel_pattern) WITH NOWAIT;
+                END CATCH;
             END;
 
             THROW;
