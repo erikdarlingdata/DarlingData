@@ -908,7 +908,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         /* Target index to merge with or use instead of this one */
         target_index_name sysname NULL,
         /* When this is a target, the index which points to it as a supersedes in consolidation */
-        superseded_by nvarchar(4000) NULL,
+        superseded_by nvarchar(max) NULL,
         /*
         Whether this index cleared @min_reads / @min_writes on its own. Defaults
         to 1 and only drops to 0 when a caller sets a floor and this index misses
@@ -1078,25 +1078,50 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     );
 
     /*
-    What Rule 7.5 overwrote when it promoted an index to MAKE UNIQUE: the rule,
-    action and target the index held just before. A row whose action was DISABLE
-    and whose target was a winner means a loser has been taken away from that
-    winner, so the winner is unwound with the winners the foreign key guard
-    leaves behind. Every row Rule 7.5 promotes is written here and the reader
-    filters on the previous action, because an OUTPUT clause cannot.
-
-    Accumulates across databases like #foreign_key_kept does. The reader matches
-    on database_id and object_id, so a row cannot match an index in another
-    database.
+    The indexes the dedupe rules work on, one row each, for one database.
     */
     CREATE TABLE
-        #promoted_losers
+        #dedupe_index
     (
-        database_id integer NOT NULL,
+        scope_hash varbinary(32) NOT NULL,
+        index_hash varbinary(32) NOT NULL,
+        index_name sysname NOT NULL,
+        key_columns nvarchar(max) NOT NULL,
+        filter_definition nvarchar(max) NOT NULL,
+        key_filter_hash varbinary(32) NOT NULL,
+        exact_match_hash varbinary(32) NOT NULL,
+        included_columns nvarchar(max) NULL,
+        index_priority decimal(10,6) NULL,
+        key_count integer NOT NULL,
+        is_unique bit NOT NULL,
+        is_unique_constraint bit NOT NULL,
+        is_foreign_key_backing bit NOT NULL,
+        ignore_dup_key bit NOT NULL,
+        can_be_unique bit NOT NULL,
+        /* The index that stands for those on the same keys and filter */
+        head_hash varbinary(32) NULL,
+        /* This head takes over the unique constraints on its keys */
+        replaces_constraint bit NOT NULL DEFAULT 0,
+        /* Nothing takes this head's place */
+        stays bit NOT NULL DEFAULT 0,
+        /* The index that takes this one's place */
+        target_hash varbinary(32) NULL,
+        PRIMARY KEY CLUSTERED
+            (scope_hash, index_hash)
+    );
+
+    /*
+    How old each table is, and whether each index was built lately, for one database.
+    */
+    CREATE TABLE
+        #index_ages
+    (
         object_id integer NOT NULL,
-        previous_action nvarchar(100) NULL,
-        previous_rule nvarchar(256) NULL,
-        previous_target sysname NULL
+        index_id integer NOT NULL,
+        table_age_days integer NOT NULL,
+        built_lately bit NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (object_id, index_id)
     );
 
     /*
@@ -1128,18 +1153,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         a primary or unique constraint". So a constraint keeper cannot be given the
         option after the fact, and no script may be written for one.
 
-        No shape reaches that today, and the term above is why: a constraint keeper
-        only arises in Rule 7.5b, which pairs two constraints, and there the one
-        with IGNORE_DUP_KEY outranks the strict one (450 against 50 plus whatever
-        usage it has, which caps at 400). The only term that could lift a strict
-        constraint over it is the foreign key one, and the rules exclude a column a
-        foreign key references from that pairing anyway - tested, a pair of unique
-        constraints on a referenced column reaches no dedupe rule and gets only a
-        compression row.
-
-        Carried as a column rather than trusted to stay unreachable, because it is
-        the ordering of two magic numbers that makes it so, and the cost of being
-        wrong is a generated script that fails. The filter is one predicate.
+        No shape reaches that today: the rules leave a constraint with
+        IGNORE_DUP_KEY in place when the constraint that would stay lacks it. The
+        column is carried anyway, because the cost of being wrong is a generated
+        script that fails, and the filter is one predicate.
         */
         keeper_is_unique_constraint bit NOT NULL
     );
@@ -1156,7 +1173,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         script_type nvarchar(60) NULL, /* Type of script (e.g., MERGE SCRIPT, DISABLE SCRIPT, etc.) */
         consolidation_rule nvarchar(256) NULL, /* Reason for action (e.g., Exact Duplicate, Key Subset) */
         target_index_name sysname NULL, /* If this index is a duplicate, indicates which index is the preferred one */
-        superseded_info nvarchar(4000) NULL, /* If this is a kept index, indicates which indexes it supersedes */
+        superseded_info nvarchar(max) NULL, /* If this is a kept index, indicates which indexes it supersedes */
         additional_info nvarchar(max) NULL, /* Additional information about the action */
         original_index_definition nvarchar(max) NULL, /* Original statement to create the index */
         index_size_gb decimal(38, 4) NULL, /* Size of the index in GB */
@@ -1165,65 +1182,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_writes bigint NULL, /* Total writes */
         partition_number integer NULL, /* Set only on per-partition compression rows, which share everything else */
         script nvarchar(max) NULL /* Script to execute the action */
-    );
-
-    CREATE TABLE
-        #key_duplicate_dedupe
-    (
-        database_id integer NOT NULL,
-        object_id integer NOT NULL,
-        database_name sysname NOT NULL,
-        schema_name sysname NOT NULL,
-        table_name sysname NOT NULL,
-        base_key_columns nvarchar(max) NULL,
-        filter_definition nvarchar(max) NULL,
-        winning_index_name sysname NULL,
-        /* Hash columns for optimized matching */
-        scope_hash AS
-            CONVERT
-            (
-                varbinary(32),
-                HASHBYTES
-                (
-                    'SHA2_256',
-                    CONVERT(varbinary(8), database_id) +
-                    CONVERT(varbinary(8), object_id)
-                )
-            ) PERSISTED,
-        key_filter_hash AS
-            CONVERT
-            (
-                varbinary(32),
-                HASHBYTES
-                (
-                    'SHA2_256',
-                    ISNULL(base_key_columns, N'') + N'|' +
-                    ISNULL(filter_definition, N'')
-                )
-            ) PERSISTED
-    );
-
-    CREATE TABLE
-        #include_subset_dedupe
-    (
-        database_id integer NOT NULL,
-        object_id integer NOT NULL,
-        subset_index_name sysname NULL,
-        superset_index_name sysname NULL,
-        subset_included_columns nvarchar(max) NULL,
-        superset_included_columns nvarchar(max) NULL,
-        /* Hash column for optimized matching */
-        scope_hash AS
-            CONVERT
-            (
-                varbinary(32),
-                HASHBYTES
-                (
-                    'SHA2_256',
-                    CONVERT(varbinary(8), database_id) +
-                    CONVERT(varbinary(8), object_id)
-                )
-            ) PERSISTED
     );
 
     /* Create a new temp table for detailed reporting statistics */
@@ -1430,16 +1388,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         c
     ON #filtered_index_columns_analysis
         (database_id, schema_id, object_id, index_id);
-
-    CREATE TABLE
-        #merged_includes
-    (
-        scope_hash varbinary(32) NOT NULL,
-        index_name sysname NOT NULL,
-        key_columns nvarchar(max) NOT NULL,
-        merged_includes nvarchar(max) NULL,
-        PRIMARY KEY (scope_hash, index_name)
-    );
 
     /* Parse @include_databases comma-separated list */
     IF  @get_all_databases = 1
@@ -2429,7 +2377,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     #index_analysis is NOT truncated between iterations - it accumulates every
     database's rows because the final result set is built from it after the
     cursor finishes. Every OTHER working temp table (#index_details,
-    #partition_stats, #compression_eligibility, #merged_includes and the rest,
+    #partition_stats, #compression_eligibility, #dedupe_index and the rest,
     reset just below) holds only the CURRENT database.
 
     So any statement in this loop that reads or writes #index_analysis must
@@ -2472,11 +2420,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         TRUNCATE TABLE
             #compression_eligibility;
         TRUNCATE TABLE
-            #key_duplicate_dedupe;
+            #dedupe_index;
         TRUNCATE TABLE
-            #include_subset_dedupe;
-        TRUNCATE TABLE
-            #merged_includes;
+            #index_ages;
 
         /*
         #computed_columns_analysis, #check_constraints_analysis and
@@ -3481,7 +3427,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     along with it.
 
     Primary keys are ineligible for dedupe. UNIQUE constraints deliberately
-    are NOT: they stay eligible because Rule 7 and Rule 7.5 exist to replace
+    are NOT: they stay eligible because the unique constraint rules replace
     a unique constraint with an equivalent nonclustered index, and they need
     the row to do it. A primary key has no such replacement path - nothing
     should ever drop one - so it is excluded here instead.
@@ -4821,23 +4767,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         also moves: either no usage row, or a disabled index beside it with the
         same first key column, which is what a merge leaves.
         */
-        IF OBJECT_ID(N'tempdb..#index_ages') IS NOT NULL
-        BEGIN
-            TRUNCATE TABLE #index_ages;
-        END;
-        ELSE
-        BEGIN
-            CREATE TABLE
-                #index_ages
-            (
-                object_id integer NOT NULL,
-                index_id integer NOT NULL,
-                table_age_days integer NOT NULL,
-                built_lately bit NOT NULL,
-                PRIMARY KEY CLUSTERED (object_id, index_id)
-            );
-        END;
-
         SELECT
             @sql = CONVERT(nvarchar(max), N'') + N'
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
@@ -5206,471 +5135,774 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       N'@current_database_id integer',
         @current_database_id;
 
-    /* Rule 2: Exact duplicates - matching key columns and includes */
-    UPDATE
-        ia1
-    SET
-        ia1.consolidation_rule = N'Exact Duplicate',
-        ia1.target_index_name =
+    /*
+    Rules 2 to 7: duplicates, subsets and unique constraints.
+
+    Every index gets its final target in one pass, so that one run finds all
+    there is to find. An index can take the place of another on the same table
+    and filter when its keys start with the other's keys, in the same
+    directions. A unique index only gives way to a unique index on the same
+    keys. A unique constraint is never a target for another kind of index.
+
+    1. Of the indexes on the same keys and filter, one is the head.
+    2. The head stays when nothing wider can take its place.
+    3. Every other index points at an index that stays, so there are no chains.
+    4. Unique constraints go to the head on their keys, or to one constraint.
+    */
+    INSERT INTO
+        #dedupe_index
+    WITH
+        (TABLOCK)
+    (
+        scope_hash,
+        index_hash,
+        index_name,
+        key_columns,
+        filter_definition,
+        key_filter_hash,
+        exact_match_hash,
+        included_columns,
+        index_priority,
+        key_count,
+        is_unique,
+        is_unique_constraint,
+        is_foreign_key_backing,
+        ignore_dup_key,
+        can_be_unique
+    )
+    SELECT
+        ia.scope_hash,
+        ia.index_hash,
+        ia.index_name,
+        key_columns = ISNULL(ia.key_columns, N''),
+        filter_definition = ISNULL(ia.filter_definition, N''),
+        ia.key_filter_hash,
+        ia.exact_match_hash,
+        ia.included_columns,
+        ia.index_priority,
+        id.key_count,
+        is_unique = ISNULL(ia.is_unique, 0),
+        id.is_unique_constraint,
+        id.is_foreign_key_backing,
+        id.ignore_dup_key,
+        /*
+        A filtered index only enforces uniqueness inside its predicate, and a
+        partitioned index can only be unique when its partitioning column is in
+        its key (Msg 1908). Neither can replace a unique constraint otherwise.
+        */
+        can_be_unique =
             CASE
-                WHEN ia1.index_name = winner.index_name
-                THEN NULL  /* This index is the keeper */
-                ELSE winner.index_name  /* The keeper replaces this index */
-            END,
-        ia1.action =
-            CASE
-                WHEN ia1.index_name = winner.index_name
-                THEN N'KEEP'  /* This index is the keeper */
-                ELSE N'DISABLE'  /* Other index gets disabled */
+                WHEN ia.filter_definition IS NULL
+                AND  NOT EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #partition_stats AS ps_uq
+                         WHERE ps_uq.index_hash = ia.index_hash
+                         AND   ps_uq.partition_columns IS NOT NULL
+                         AND   CHARINDEX(ps_uq.partition_columns, ia.key_columns) = 0
+                     )
+                THEN 1
+                ELSE 0
             END
-    FROM #index_analysis AS ia1
+    FROM #index_analysis AS ia
     CROSS APPLY
     (
-        /*
-        The one index of the group that stays: the highest priority, then the
-        first name. Every other member points at it, however many there are.
-        Comparing with one partner at a time let a third duplicate survive, or
-        name an index that was also being disabled.
-        */
-        SELECT TOP (1)
-            ia2.index_name,
-            group_size =
-                COUNT_BIG(*) OVER ()
-        FROM #index_analysis AS ia2
-        WHERE ia2.scope_hash = ia1.scope_hash  /* Same database and object */
-        AND   ia2.exact_match_hash = ia1.exact_match_hash  /* Exact match: keys + includes + filter */
-        AND   ia2.consolidation_rule IS NULL  /* Not already processed */
-        AND   ia2.meets_usage_floor = 1
-        AND NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #index_details AS id2_uc
-            WHERE id2_uc.index_hash = ia2.index_hash
-            AND   id2_uc.is_unique_constraint = 1
-        )
-        AND EXISTS
-        (
-            SELECT
-                1/0
-            FROM #index_details AS id2
-            WHERE id2.index_hash = ia2.index_hash
-            AND   id2.is_eligible_for_dedupe = 1
-        )
-        AND NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #index_details AS id1
-            JOIN #index_details AS id2
-              ON id2.column_position_hash = id1.column_position_hash  /* Same table + column + position */
-            WHERE id1.index_hash = ia1.index_hash  /* Specific index from ia1 */
-            AND   id2.index_hash = ia2.index_hash  /* Specific index from ia2 */
-            AND   id1.is_descending_key <> id2.is_descending_key  /* Different sort direction */
-        )
-        ORDER BY
-            ia2.index_priority DESC,
-            ia2.index_name
-    ) AS winner
-    WHERE winner.group_size > 1
-    AND   ia1.consolidation_rule IS NULL  /* Not already processed */
+        SELECT
+            key_count =
+                SUM
+                (
+                    CASE
+                        WHEN id.is_included_column = 0
+                        AND  id.key_ordinal > 0
+                        THEN 1
+                        ELSE 0
+                    END
+                ),
+            is_unique_constraint = MAX(CONVERT(integer, id.is_unique_constraint)),
+            is_foreign_key_backing = MAX(CONVERT(integer, id.is_foreign_key_backing)),
+            ignore_dup_key = MAX(CONVERT(integer, id.ignore_dup_key)),
+            is_eligible_for_dedupe = MAX(CONVERT(integer, id.is_eligible_for_dedupe))
+        FROM #index_details AS id
+        WHERE id.index_hash = ia.index_hash
+    ) AS id
+    WHERE ia.database_id = @current_database_id
+    /* Not already claimed by Rule 1 */
+    AND   ia.consolidation_rule IS NULL
     /* Must have cleared @min_reads / @min_writes on its own */
-    AND   ia1.meets_usage_floor = 1
-    /* Exclude unique constraints - we'll handle those separately in Rule 7 */
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id1_uc
-        WHERE id1_uc.index_hash = ia1.index_hash
-        AND   id1_uc.is_unique_constraint = 1
-    )
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id1
-        WHERE id1.index_hash = ia1.index_hash
-        AND   id1.is_eligible_for_dedupe = 1
-    )
-    AND   ia1.database_id = @current_database_id
+    AND   ia.meets_usage_floor = 1
+    AND   id.is_eligible_for_dedupe = 1
     OPTION(RECOMPILE);
 
-    IF @debug = 1
-    BEGIN
-        SELECT
-            table_name = '#index_analysis after rule 2',
-            ia.*
-        FROM #index_analysis AS ia
-        OPTION(RECOMPILE);
-    END;
-
-    UPDATE
-        ia1
-    SET
-        ia1.consolidation_rule = N'Key Subset',
-        ia1.target_index_name =
-        (
-            /* Select the closest superset (fewest extra columns) for deterministic results */
-            SELECT TOP (1)
-                ia2_inner.index_name
-            FROM #index_analysis AS ia2_inner
-            WHERE ia2_inner.scope_hash = ia1.scope_hash
-            AND   ia2_inner.index_name <> ia1.index_name
-            AND   ia2_inner.key_columns COLLATE Latin1_General_BIN2 LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'
-            AND   ISNULL(ia2_inner.filter_definition, N'') COLLATE Latin1_General_BIN2 = ISNULL(ia1.filter_definition, N'')
-            AND   NOT (ia1.is_unique = 1 AND ia2_inner.is_unique = 0)
-            AND   ia2_inner.consolidation_rule IS NULL
-            /* Same usage floor as the outer join below: an index that missed
-               @min_reads / @min_writes cannot serve as the merge target. */
-            AND   ia2_inner.meets_usage_floor = 1
-            AND EXISTS
-            (
-                SELECT
-                    1/0
-                FROM #index_details AS id2_inner
-                WHERE id2_inner.index_hash = ia2_inner.index_hash
-                AND   id2_inner.is_eligible_for_dedupe = 1
-            )
-            /* Same constraint exclusion as the outer join below: a
-               unique constraint cannot serve as the merge target. */
-            AND NOT EXISTS
-            (
-                SELECT
-                    1/0
-                FROM #index_details AS id2_uc_inner
-                WHERE id2_uc_inner.index_hash = ia2_inner.index_hash
-                AND   id2_uc_inner.is_unique_constraint = 1
-            )
-            AND NOT EXISTS
-            (
-                SELECT
-                    1/0
-                FROM #index_details AS id1_check
-                JOIN #index_details AS id2_check
-                  ON id2_check.column_position_hash = id1_check.column_position_hash  /* Same table + column + position */
-                WHERE id1_check.index_hash = ia1.index_hash  /* Specific index from ia1 */
-                AND   id2_check.index_hash = ia2_inner.index_hash  /* Specific index from ia2_inner */
-                AND   id1_check.is_descending_key <> id2_check.is_descending_key  /* Different sort direction */
-            )
-            ORDER BY
-                LEN(ia2_inner.key_columns),  /* Prefer shorter key columns (closest superset) */
-                ia2_inner.index_name  /* Then alphabetically for stability */
-        ),
-        ia1.action = N'DISABLE'  /* The narrower index gets disabled */
-    FROM #index_analysis AS ia1
-    JOIN #index_analysis AS ia2
-      ON  ia1.scope_hash = ia2.scope_hash  /* Same database and object */
-      AND ia1.index_name <> ia2.index_name
-      AND ia2.key_columns COLLATE Latin1_General_BIN2 LIKE (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ia1.key_columns, '~', '~~'), '[', '~['), ']', '~]'), '_', '~_'), '%', '~%') + N', %') ESCAPE '~'  /* ia2 has wider key that starts with ia1's key */
-      AND ISNULL(ia1.filter_definition, '') COLLATE Latin1_General_BIN2 = ISNULL(ia2.filter_definition, '')  /* Matching filters */
-      /* Never disable a unique narrower index via supersession.
-         A unique index on (A) enforces "A is unique" — a wider index on
-         (A, B) only enforces "(A, B) is unique", which is a weaker guarantee.
-         This applies whether the wider index is unique or not. */
-      AND ia1.is_unique = 0
-    WHERE ia1.consolidation_rule IS NULL  /* Not already processed */
-    AND   ia2.consolidation_rule IS NULL  /* Not already processed */
-    /* Both sides must have cleared @min_reads / @min_writes on their own */
-    AND   ia1.meets_usage_floor = 1
-    AND   ia2.meets_usage_floor = 1
-    /* Don't disable unique constraints */
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id1_uc
-        WHERE id1_uc.index_hash = ia1.index_hash
-        AND   id1_uc.is_unique_constraint = 1
-    )
     /*
-    And don't pick one as the wider TARGET either. Merging a subset's
-    includes into a constraint-backed index emits CREATE INDEX ... WITH
-    (DROP_EXISTING = ON) against the constraint's index, which SQL
-    Server refuses outright (Msg 1907) — while the paired DISABLE of
-    the subset still runs, silently losing a covering index the
-    constraint never absorbed. Passing on the dedupe entirely is the
-    safe trade: the subset survives, the constraint stays untouched.
+    The head of each group of indexes on the same keys and filter: a unique one
+    first, then the highest priority (a foreign key's index and IGNORE_DUP_KEY
+    weigh most there), then the most includes, then the name. Where the head
+    replaces a unique constraint, an index that can be unique comes before the
+    priority. Elsewhere that must not count: it would pick a nonaligned index
+    over an aligned one.
     */
-    AND NOT EXISTS
+    UPDATE
+        g
+    SET
+        g.head_hash = g.first_hash
+    FROM
     (
         SELECT
-            1/0
-        FROM #index_details AS id2_uc
-        WHERE id2_uc.index_hash = ia2.index_hash
-        AND   id2_uc.is_unique_constraint = 1
-    )
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id1
-        WHERE id1.index_hash = ia1.index_hash
-        AND   id1.is_eligible_for_dedupe = 1
-    )
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id2
-        WHERE id2.index_hash = ia2.index_hash
-        AND   id2.is_eligible_for_dedupe = 1
-    )
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id1
-        JOIN #index_details AS id2
-          ON id2.column_position_hash = id1.column_position_hash  /* Same table + column + position */
-        WHERE id1.index_hash = ia1.index_hash  /* Specific index from ia1 */
-        AND   id2.index_hash = ia2.index_hash  /* Specific index from ia2 */
-        AND   id1.is_descending_key <> id2.is_descending_key  /* Different sort direction */
-    )
-    AND   ia1.database_id = @current_database_id
+            di.head_hash,
+            first_hash =
+                FIRST_VALUE(di.index_hash) OVER
+                    (
+                        PARTITION BY
+                            di.scope_hash,
+                            di.key_filter_hash
+                        ORDER BY
+                            di.is_unique DESC,
+                            CASE
+                                WHEN uc.has_constraint = 1
+                                AND  uc.has_foreign_key = 0
+                                THEN di.can_be_unique
+                                ELSE 0
+                            END DESC,
+                            di.index_priority DESC,
+                            LEN(ISNULL(di.included_columns, N'')) DESC,
+                            di.index_name
+                        ROWS UNBOUNDED PRECEDING
+                    )
+        FROM #dedupe_index AS di
+        CROSS APPLY
+        (
+            SELECT
+                has_constraint = MAX(CONVERT(integer, c.is_unique_constraint)),
+                has_foreign_key =
+                    MAX
+                    (
+                        CASE
+                            WHEN c.is_unique_constraint = 1
+                            THEN CONVERT(integer, c.is_foreign_key_backing)
+                            ELSE 0
+                        END
+                    )
+            FROM #dedupe_index AS c
+            WHERE c.scope_hash = di.scope_hash
+            AND   c.key_filter_hash = di.key_filter_hash
+        ) AS uc
+        WHERE di.is_unique_constraint = 0
+    ) AS g
     OPTION(RECOMPILE);
 
-    DECLARE @rule3_rowcount bigint = ROWCOUNT_BIG();
-
-    IF @debug = 1
-    BEGIN
-        RAISERROR('Rule 3 UPDATE completed - rows affected: %I64d', 0, 0, @rule3_rowcount) WITH NOWAIT;
-
-        SELECT
-            table_name = '#index_analysis after rule 3',
-            ia.*
-        FROM #index_analysis AS ia
-        OPTION(RECOMPILE);
-    END;
-
-    /* Resolve subset chains: if A -> B -> C, flatten so A -> C directly.
-       Without this, includes from transitive subsets are lost because
-       Rule 6 only collects includes from direct subsets of the final superset. */
-    DECLARE @chains_resolved bigint = 1;
-
-    WHILE @chains_resolved > 0
-    BEGIN
-        UPDATE
-            ia1
-        SET
-            ia1.target_index_name = ia2.target_index_name
-        FROM #index_analysis AS ia1
-        JOIN #index_analysis AS ia2
-          ON  ia1.scope_hash = ia2.scope_hash
-          AND ia1.target_index_name = ia2.index_name
-        WHERE ia1.consolidation_rule = N'Key Subset'
-        AND   ia1.action = N'DISABLE'
-        AND   ia2.consolidation_rule = N'Key Subset'
-        AND   ia2.action = N'DISABLE'
-        AND   ia2.target_index_name IS NOT NULL
-        AND   ia1.target_index_name <> ia2.target_index_name
-        AND   ia1.database_id = @current_database_id;
-
-        SET @chains_resolved = ROWCOUNT_BIG();
-    END;
-
-    IF @debug = 1
-    BEGIN
-        RAISERROR('Subset chain resolution completed', 0, 0) WITH NOWAIT;
-
-        SELECT
-            table_name = '#index_analysis after chain resolution',
-            ia.*
-        FROM #index_analysis AS ia
-        WHERE ia.consolidation_rule = N'Key Subset'
-        OPTION(RECOMPILE);
-    END;
-
-    /* Rule 4: Mark superset indexes for merging with includes from subset */
+    /*
+    A head replaces the unique constraints on its keys, unless a foreign key
+    uses one of those constraints. Then that constraint is the one that stays.
+    */
     UPDATE
-        ia2
+        di
     SET
-        ia2.consolidation_rule = N'Key Superset',
-        ia2.action = N'MERGE INCLUDES',  /* The wider index gets merged with includes */
-        ia2.superseded_by =
-            ISNULL
-            (
-                ia2.superseded_by +
-                ', ',
-                ''
-            ) +
-            N'Supersedes ' +
-            ia1.index_name
-    FROM #index_analysis AS ia1
-    JOIN #index_analysis AS ia2
-      ON  ia1.scope_hash = ia2.scope_hash  /* Same database and object */
-      AND ia1.target_index_name = ia2.index_name  /* Link from Rule 3 */
-    WHERE ia1.consolidation_rule = N'Key Subset'
-    AND   ia1.action = N'DISABLE'
-    AND   ia2.consolidation_rule IS NULL  /* Not already processed */
-    AND   ia2.database_id = @current_database_id
+        di.replaces_constraint = 1
+    FROM #dedupe_index AS di
+    WHERE di.index_hash = di.head_hash
+    AND   di.can_be_unique = 1
+    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #dedupe_index AS uc
+        WHERE uc.scope_hash = di.scope_hash
+        AND   uc.key_filter_hash = di.key_filter_hash
+        AND   uc.is_unique_constraint = 1
+    )
+    AND   NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #dedupe_index AS uc
+        WHERE uc.scope_hash = di.scope_hash
+        AND   uc.key_filter_hash = di.key_filter_hash
+        AND   uc.is_unique_constraint = 1
+        AND   uc.is_foreign_key_backing = 1
+    )
     OPTION(RECOMPILE);
 
-    IF @debug = 1
-    BEGIN
-        SELECT
-            table_name = '#index_analysis after rule 4',
-            ia.*
-        FROM #index_analysis AS ia
-        OPTION(RECOMPILE);
-    END;
-
-    /* Rule 5: Key duplicates - matching key columns, different includes */
+    /*
+    A head stays when it has to stay unique, or when no index on the same filter
+    has wider keys that start with its keys.
+    */
     UPDATE
-        ia1
+        di
     SET
-        ia1.consolidation_rule = N'Key Duplicate',
-        ia1.target_index_name =
+        di.stays = 1
+    FROM #dedupe_index AS di
+    WHERE di.index_hash = di.head_hash
+    AND
+    (
+         di.is_unique = 1
+      OR di.replaces_constraint = 1
+      OR NOT EXISTS
+         (
+             SELECT
+                 1/0
+             FROM #dedupe_index AS w
+             WHERE w.scope_hash = di.scope_hash
+             AND   w.is_unique_constraint = 0
+             AND   w.filter_definition COLLATE Latin1_General_BIN2 = di.filter_definition
+             AND   LEFT(w.key_columns, LEN(di.key_columns) + 2) COLLATE Latin1_General_BIN2 = di.key_columns + N', '
+         )
+    )
+    OPTION(RECOMPILE);
+
+    /*
+    Where the head of a group stays, the rest of the group points at it. Where it
+    does not, the whole group points at a wider index that stays: the one with
+    the fewest key columns, then the fewest of this index's includes missing,
+    then the name. A group like that holds no unique index.
+    */
+    UPDATE
+        di
+    SET
+        di.target_hash =
             CASE
-                /* If one is unique and the other isn't, prefer the unique one */
-                WHEN ia1.is_unique = 1
-                AND  ia2.is_unique = 0
-                THEN NULL
-                WHEN ia1.is_unique = 0
-                AND  ia2.is_unique = 1
-                THEN ia2.index_name
-                /* Otherwise use priority */
-                WHEN ia1.index_priority >= ia2.index_priority
-                THEN NULL
-                ELSE ia2.index_name
-            END,
-        ia1.action =
-            CASE
-                WHEN (ia1.is_unique = 1 AND ia2.is_unique = 0)
-                OR
-                (
-                    ia1.index_priority >= ia2.index_priority
-                  AND NOT (ia1.is_unique = 0 AND ia2.is_unique = 1)
-                )
-                AND ISNULL(ia1.included_columns, N'') <> ISNULL(ia2.included_columns, N'')
-                THEN N'MERGE INCLUDES'  /* Keep this index but merge includes */
-                ELSE N'DISABLE'  /* Other index is keeper, disable this one */
-            END,
-        /* For the winning index, set clear superseded_by text for the report */
-        ia1.superseded_by =
-            CASE
-                WHEN (ia1.is_unique = 1 AND ia2.is_unique = 0)
-                OR
-                (
-                    ia1.index_priority >= ia2.index_priority
-                  AND NOT (ia1.is_unique = 0 AND ia2.is_unique = 1)
-                )
-                THEN N'Supersedes ' +
-                     ia2.index_name
+                WHEN head.stays = 0
+                THEN wider.index_hash
+                WHEN di.index_hash <> di.head_hash
+                THEN di.head_hash
                 ELSE NULL
             END
-    FROM #index_analysis AS ia1
-    JOIN #index_analysis AS ia2
-      ON  ia1.scope_hash = ia2.scope_hash  /* Same database and object */
-      AND ia1.index_name <> ia2.index_name
-      AND ia1.key_filter_hash = ia2.key_filter_hash  /* Same keys and filter */
-      AND ISNULL(ia1.included_columns, '') <> ISNULL(ia2.included_columns, '')  /* Different includes */
-    WHERE ia1.consolidation_rule IS NULL  /* Not already processed */
-    AND   ia2.consolidation_rule IS NULL  /* Not already processed */
-    /* Both sides must have cleared @min_reads / @min_writes on their own */
-    AND   ia1.meets_usage_floor = 1
-    AND   ia2.meets_usage_floor = 1
-    /* Exclude pairs where either one is a unique constraint (we'll handle those separately in Rule 7) */
-    AND NOT EXISTS
+    FROM #dedupe_index AS di
+    JOIN #dedupe_index AS head
+      ON  head.scope_hash = di.scope_hash
+      AND head.index_hash = di.head_hash
+    OUTER APPLY
     (
-        SELECT
-            1/0
-        FROM #index_details AS id1_uc
-        WHERE id1_uc.index_hash = ia1.index_hash
-        AND   id1_uc.is_unique_constraint = 1
-    )
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id2_uc
-        WHERE id2_uc.index_hash = ia2.index_hash
-        AND   id2_uc.is_unique_constraint = 1
-    )
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id1
-        WHERE id1.index_hash = ia1.index_hash
-        AND   id1.is_eligible_for_dedupe = 1
-    )
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id2
-        WHERE id2.index_hash = ia2.index_hash
-        AND   id2.is_eligible_for_dedupe = 1
-    )
-    AND   ia1.database_id = @current_database_id
+        SELECT TOP (1)
+            w.index_hash
+        FROM #dedupe_index AS w
+        CROSS APPLY
+        (
+            SELECT
+                missing_includes = COUNT_BIG(*)
+            FROM #index_details AS mine
+            WHERE mine.index_hash = di.index_hash
+            AND   mine.is_included_column = 1
+            AND   NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #index_details AS theirs
+                WHERE theirs.index_hash = w.index_hash
+                AND   theirs.column_name = mine.column_name
+            )
+        ) AS m
+        WHERE head.stays = 0
+        AND   w.scope_hash = di.scope_hash
+        AND   w.stays = 1
+        AND   w.filter_definition COLLATE Latin1_General_BIN2 = di.filter_definition
+        AND   LEFT(w.key_columns, LEN(di.key_columns) + 2) COLLATE Latin1_General_BIN2 = di.key_columns + N', '
+        ORDER BY
+            w.key_count,
+            m.missing_includes,
+            w.index_name
+    ) AS wider
     OPTION(RECOMPILE);
 
-    DECLARE @rule5_rowcount bigint = ROWCOUNT_BIG();
+    /*
+    A unique constraint goes to the index that replaces it. With none, the
+    constraints on the same keys go to one of them: the one a foreign key uses,
+    then the highest priority, then the name. A constraint a foreign key uses
+    stays. So does one that has IGNORE_DUP_KEY when the constraint that would
+    remain does not, because a constraint cannot be given that option.
+    */
+    UPDATE
+        uc
+    SET
+        uc.target_hash = ISNULL(replacement.index_hash, keeper.index_hash)
+    FROM #dedupe_index AS uc
+    OUTER APPLY
+    (
+        SELECT
+            r.index_hash
+        FROM #dedupe_index AS r
+        WHERE r.scope_hash = uc.scope_hash
+        AND   r.key_filter_hash = uc.key_filter_hash
+        AND   r.replaces_constraint = 1
+    ) AS replacement
+    CROSS APPLY
+    (
+        SELECT TOP (1)
+            k.index_hash,
+            k.ignore_dup_key
+        FROM #dedupe_index AS k
+        WHERE k.scope_hash = uc.scope_hash
+        AND   k.key_filter_hash = uc.key_filter_hash
+        AND   k.is_unique_constraint = 1
+        ORDER BY
+            k.is_foreign_key_backing DESC,
+            k.index_priority DESC,
+            k.index_name
+    ) AS keeper
+    WHERE uc.is_unique_constraint = 1
+    AND   uc.is_foreign_key_backing = 0
+    AND
+    (
+         replacement.index_hash IS NOT NULL
+      OR
+      (
+            keeper.index_hash <> uc.index_hash
+        AND NOT (uc.ignore_dup_key = 1 AND keeper.ignore_dup_key = 0)
+      )
+    )
+    OPTION(RECOMPILE);
+
+    /* Mark every index that goes, with the index that takes its place */
+    UPDATE
+        ia
+    SET
+        ia.consolidation_rule =
+            CASE
+                WHEN di.is_unique_constraint = 1
+                THEN N'Unique Constraint Replacement'
+                WHEN di.key_filter_hash <> t.key_filter_hash
+                THEN N'Key Subset'
+                WHEN di.exact_match_hash = t.exact_match_hash
+                THEN N'Exact Duplicate'
+                ELSE N'Key Duplicate'
+            END,
+        ia.action = N'DISABLE',
+        ia.target_index_name = t.index_name
+    FROM #index_analysis AS ia
+    JOIN #dedupe_index AS di
+      ON  di.scope_hash = ia.scope_hash
+      AND di.index_hash = ia.index_hash
+    JOIN #dedupe_index AS t
+      ON  t.scope_hash = di.scope_hash
+      AND t.index_hash = di.target_hash
+    WHERE ia.database_id = @current_database_id
+    OPTION(RECOMPILE);
+
+    /* Mark the indexes that take the place of others */
+    UPDATE
+        ia
+    SET
+        ia.consolidation_rule =
+            CASE
+                WHEN di.replaces_constraint = 1
+                THEN N'Unique Constraint Replacement'
+                WHEN losers.has_subset = 1
+                THEN N'Key Superset'
+                WHEN losers.has_duplicate = 1
+                THEN N'Key Duplicate'
+                ELSE N'Exact Duplicate'
+            END,
+        ia.action =
+            CASE
+                WHEN di.replaces_constraint = 1
+                THEN N'MAKE UNIQUE'
+                WHEN losers.has_subset = 1
+                OR   losers.has_duplicate = 1
+                THEN N'MERGE INCLUDES'
+                ELSE N'KEEP'
+            END
+    FROM #index_analysis AS ia
+    JOIN #dedupe_index AS di
+      ON  di.scope_hash = ia.scope_hash
+      AND di.index_hash = ia.index_hash
+    CROSS APPLY
+    (
+        SELECT
+            loser_count = COUNT_BIG(*),
+            has_subset = MAX(x.is_subset),
+            has_duplicate = MAX(x.is_duplicate)
+        FROM
+        (
+            SELECT
+                is_subset =
+                    CASE
+                        WHEN l.is_unique_constraint = 0
+                        AND  l.key_filter_hash <> di.key_filter_hash
+                        THEN 1
+                        ELSE 0
+                    END,
+                is_duplicate =
+                    CASE
+                        WHEN l.is_unique_constraint = 0
+                        AND  l.key_filter_hash = di.key_filter_hash
+                        AND  l.exact_match_hash <> di.exact_match_hash
+                        THEN 1
+                        ELSE 0
+                    END
+            FROM #dedupe_index AS l
+            WHERE l.scope_hash = di.scope_hash
+            AND   l.target_hash = di.index_hash
+        ) AS x
+    ) AS losers
+    WHERE di.is_unique_constraint = 0
+    AND
+    (
+         losers.loser_count > 0
+      OR di.replaces_constraint = 1
+    )
+    AND   ia.database_id = @current_database_id
+    OPTION(RECOMPILE);
+
+    /* A constraint that stays beside others on the same keys */
+    UPDATE
+        ia
+    SET
+        ia.consolidation_rule = N'Unique Constraint Replacement',
+        ia.action = N'KEEP'
+    FROM #index_analysis AS ia
+    JOIN #dedupe_index AS di
+      ON  di.scope_hash = ia.scope_hash
+      AND di.index_hash = ia.index_hash
+    WHERE di.is_unique_constraint = 1
+    AND   di.target_hash IS NULL
+    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #dedupe_index AS other
+        WHERE other.scope_hash = di.scope_hash
+        AND   other.key_filter_hash = di.key_filter_hash
+        AND   other.is_unique_constraint = 1
+        AND   other.index_hash <> di.index_hash
+    )
+    AND   ia.database_id = @current_database_id
+    OPTION(RECOMPILE);
 
     IF @debug = 1
     BEGIN
-        RAISERROR('Rule 5 UPDATE completed - rows affected: %I64d', 0, 0, @rule5_rowcount) WITH NOWAIT;
+        SELECT
+            table_name = '#dedupe_index',
+            di.*
+        FROM #dedupe_index AS di
+        OPTION(RECOMPILE);
 
         SELECT
-            table_name = '#index_analysis after rule 5',
+            table_name = '#index_analysis after rules 2 to 7',
             ia.*
         FROM #index_analysis AS ia
         OPTION(RECOMPILE);
     END;
 
-    /* Rule 6: Merge includes from subset to superset indexes */
-    /* Pre-compute merged includes in a temp table to handle multiple subsets per superset */
+    /*
+    Never disable an index that a foreign key is backed by.
+
+    A foreign key names its backing index in sys.foreign_keys.key_index_id, and
+    ALTER INDEX ... DISABLE against that index disables the foreign key too. SQL
+    Server only prints a warning, so the cleanup script looks like it worked
+    while the key stops being enforced: measured on 2022 CU27, the key is left
+    is_disabled = 1 and is_not_trusted = 1, and an INSERT naming a parent row
+    that does not exist succeeds from then on.
+
+    The per-column is_foreign_key_reference flag cannot answer this. It says a
+    key points at the COLUMN, so with two unique
+    indexes on the same column it is 1 for both and tells us nothing about which
+    one the key depends on. That is the pair in the repro: the key is backed by
+    the index the rules disabled.
+
+    This sits after every rule rather than inside each one. The rules pick a
+    loser in nine places, by priority, by width and by name, and a guard in each
+    is a guard the tenth rule can be written without.
+
+    Clearing superseded_by on the LOSER row below changes nothing, because a
+    loser's superseded_by is already NULL: the claim "Supersedes <index>" and the
+    merged include list both live on the WINNER's row, which still carries them
+    after this statement. The statement after it unwinds the winners, so no
+    keeper is left claiming it supersedes an index that is staying, or getting a
+    MERGE SCRIPT that adds the includes of an index that is staying.
+
+    consolidation_rule and target_index_name are deliberately LEFT ALONE. The
+    rule still matched, and the reporting insert below reads both to say which
+    index this one duplicates, so a reader learns the pair exists instead of
+    seeing the index pass silently. The action is what decides what happens to
+    it, and that is now KEEP.
+
+    Both indexes are kept when the loser backs a key. Promoting the other one
+    instead is not safe to do blindly: when both back keys there is no loser to
+    pick at all, and that is the case this would get wrong.
+
+    Only DISABLE is reverted. MERGE INCLUDES rebuilds its index through
+    DROP_EXISTING with the key columns intact, so the key keeps its backing
+    index and the foreign key is never touched.
+    */
+    UPDATE
+        ia
+    SET
+        ia.action = N'KEEP',
+        ia.superseded_by = NULL
+    OUTPUT
+        inserted.index_hash
+    INTO #foreign_key_kept
+        (index_hash)
+    FROM #index_analysis AS ia
+    WHERE ia.action = N'DISABLE'
+    AND   ia.database_id = @current_database_id
+    AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #index_details AS id_fkb
+        WHERE id_fkb.index_hash = ia.index_hash
+        AND   id_fkb.is_foreign_key_backing = 1
+    )
+    OPTION(RECOMPILE);
+
+    SET @rc = ROWCOUNT_BIG();
+
     IF @debug = 1
     BEGIN
-        SELECT
-            debug_label = 'Subsets for Rule 6 merge',
-            superset_name = superset.index_name,
-            subset_name = subset.index_name,
-            subset_includes = subset.included_columns
-        FROM #index_analysis AS superset
-        JOIN #index_analysis AS subset
-          ON  subset.scope_hash = superset.scope_hash
-          AND subset.target_index_name = superset.index_name
-          AND subset.action = N'DISABLE'
-          AND subset.consolidation_rule = N'Key Subset'
-        WHERE superset.action = N'MERGE INCLUDES'
-        AND   superset.consolidation_rule = N'Key Superset'
-        OPTION(RECOMPILE);
+        RAISERROR('Kept %I64d index(es) a foreign key is backed by', 0, 0, @rc) WITH NOWAIT;
     END;
 
-    /* Gather all supersets that need include merging */
+    /*
+    Work out the row of each index that takes columns from the ones it replaces:
+    its own, theirs and the clustering key, each column once. Without
+    compression the row has 8060 bytes less its overhead, which depends on the
+    clustering key (a uniquifier or a RID). Page compression takes about 4 more
+    bytes per column, and an index that is already compressed stays so.
+    */
+    TRUNCATE TABLE
+        #wide_merges;
+
     INSERT INTO
-        #merged_includes
+        #wide_merges
     WITH
         (TABLOCK)
     (
         scope_hash,
         index_name,
-        key_columns,
-        merged_includes
+        row_too_wide
     )
     SELECT
-        superset.scope_hash,
-        superset.index_name,
-        superset.key_columns,
-        /*
-        Merge the superset's own includes with those of every subset it
-        supersedes.
+        ia.scope_hash,
+        ia.index_name,
+        row_too_wide =
+            CASE
+                WHEN w.row_bytes + w.column_count / 8 + o.overhead > 8060
+                THEN 1
+                WHEN w.row_bytes + 4 * w.column_count + 20 > 8060
+                AND  EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #partition_stats AS ps
+                         WHERE ps.index_hash = ia.index_hash
+                         AND   ps.data_compression_desc <> N'NONE'
+                     )
+                THEN 1
+                ELSE 0
+            END
+    FROM #index_analysis AS ia
+    CROSS APPLY
+    (
+        SELECT
+            row_bytes = SUM(c.column_bytes),
+            column_count = COUNT_BIG(*)
+        FROM
+        (
+            SELECT
+                id.column_id,
+                column_bytes = MAX(id.column_bytes)
+            FROM #index_details AS id
+            WHERE id.database_id = ia.database_id
+            AND   id.object_id = ia.object_id
+            AND
+            (
+                 id.index_hash = ia.index_hash
+              OR (id.index_id = 1 AND id.key_ordinal > 0)
+              OR EXISTS
+                 (
+                     SELECT
+                         1/0
+                     FROM #index_analysis AS loser
+                     WHERE loser.scope_hash = ia.scope_hash
+                     AND   loser.target_index_name = ia.index_name
+                     AND   loser.action = N'DISABLE'
+                     AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
+                     AND   loser.index_hash = id.index_hash
+                 )
+            )
+            GROUP BY
+                id.column_id
+        ) AS c
+    ) AS w
+    CROSS APPLY
+    (
+        SELECT
+            overhead =
+                CASE
+                    WHEN COUNT_BIG(*) = 0
+                    THEN 13 /* Heap */
+                    WHEN MIN(CONVERT(integer, id.is_unique)) = 1
+                    THEN 5
+                    ELSE 13 /* Uniquifier */
+                END
+        FROM #index_details AS id
+        WHERE id.database_id = ia.database_id
+        AND   id.object_id = ia.object_id
+        AND   id.index_id = 1
+    ) AS o
+    WHERE ia.action IN (N'MERGE INCLUDES', N'MAKE UNIQUE')
+    AND   ia.target_index_name IS NULL
+    AND   ia.database_id = @current_database_id
+    AND
+    (
+         w.row_bytes + w.column_count / 8 + o.overhead > 8060
+      OR w.row_bytes + 4 * w.column_count + 20 > 8060
+    )
+    /* Only where a replaced index brings a column the keeper does not have */
+    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #index_analysis AS loser
+        JOIN #index_details AS id_loser
+          ON id_loser.index_hash = loser.index_hash
+        WHERE loser.scope_hash = ia.scope_hash
+        AND   loser.target_index_name = ia.index_name
+        AND   loser.action = N'DISABLE'
+        AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id_own
+            WHERE id_own.index_hash = ia.index_hash
+            AND   id_own.column_id = id_loser.column_id
+        )
+    )
+    OPTION(RECOMPILE);
 
-        This reads #index_details, one row per column, instead of splitting the
-        included_columns strings on ', '. A column name may legally contain a
-        comma and a space, so that delimiter could tear [Last, First] into two
-        fragments and the DISTINCT sort could then slot another column between
-        them, emitting a broken INCLUDE list while the paired DISABLE still ran.
-        Reading the columns directly also removes the need to escape entities for
-        the XML round-trip.
+    /* The merged row fits only without page compression */
+    UPDATE
+        ce
+    SET
+        ce.can_compress = 0,
+        ce.reason = N'Merged index row is too wide for page compression'
+    FROM #compression_eligibility AS ce
+    JOIN #index_analysis AS ia
+      ON ia.index_hash = ce.index_hash
+    JOIN #wide_merges AS wm
+      ON  wm.scope_hash = ia.scope_hash
+      AND wm.index_name = ia.index_name
+    WHERE wm.row_too_wide = 0
+    AND   ce.can_compress = 1
+    OPTION(RECOMPILE);
 
-        The no-op check before the MERGE SCRIPT compares this list with one it
-        builds the same way: QUOTENAME(column_name), joined with ', ', in
-        column_name order. Change the format here and it has to change there.
-        */
-        merged_includes =
+    /*
+    The merged row does not fit at all: every replaced index that brings a new
+    column stays, and the keeper keeps its own include list.
+    */
+    UPDATE
+        loser
+    SET
+        loser.action = N'KEEP',
+        loser.consolidation_rule = NULL,
+        loser.target_index_name = NULL,
+        loser.superseded_by = NULL
+    FROM #index_analysis AS loser
+    JOIN #wide_merges AS wm
+      ON  wm.scope_hash = loser.scope_hash
+      AND wm.index_name = loser.target_index_name
+    JOIN #index_analysis AS ia
+      ON  ia.scope_hash = wm.scope_hash
+      AND ia.index_name = wm.index_name
+    WHERE wm.row_too_wide = 1
+    AND   loser.action = N'DISABLE'
+    AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
+    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #index_details AS id_loser
+        WHERE id_loser.index_hash = loser.index_hash
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id_own
+            WHERE id_own.index_hash = ia.index_hash
+            AND   id_own.column_id = id_loser.column_id
+        )
+    )
+    OPTION(RECOMPILE);
+
+    /*
+    Record the keepers that have to take over IGNORE_DUP_KEY from a loser (#916).
+
+    Two unique structures on the same keys can differ in IGNORE_DUP_KEY, and
+    removing the one that has it changes what an insert of a duplicate key does:
+    measured on 2022 CU27, SQL Server skips the row while either structure skips
+    it, and raises 2601 once the last one is gone. The term above makes the
+    skipper win its own pair, so the common case needs nothing carried. Two
+    things still reach here:
+
+      - A pair the skipper LOSES, which today means a foreign key is backed by
+        the other structure. That term outranks this one on purpose - keeping the
+        index the key depends on and giving it IGNORE_DUP_KEY is the one outcome
+        where nothing changes, measured in both directions.
+      - A unique constraint replaced by an index, which drops the constraint
+        whichever of them skips.
+
+    Collected after the foreign key guard and the wide row check have put back
+    the losers that stay, and consumed in two places: the WITH list of a keeper
+    that is being rebuilt anyway, and an ALTER INDEX ... SET for one that is not.
+    */
+    INSERT INTO
+        #ignore_dup_key_carried
+    WITH
+        (TABLOCK)
+    (
+        index_hash,
+        loser_index_name,
+        keeper_is_unique_constraint
+    )
+    SELECT
+        ia_keep.index_hash,
+        loser_index_name =
+            MIN(ia_loser.index_name),
+        keeper_is_unique_constraint =
+            MAX(CONVERT(integer, id_keep.is_unique_constraint))
+    FROM #index_analysis AS ia_keep
+    JOIN #index_details AS id_keep
+      ON id_keep.index_hash = ia_keep.index_hash
+    JOIN #index_analysis AS ia_loser
+      ON  ia_loser.scope_hash = ia_keep.scope_hash
+      AND ia_loser.target_index_name = ia_keep.index_name
+      AND ia_loser.index_name <> ia_keep.index_name
+    JOIN #index_details AS id_loser
+      ON id_loser.index_hash = ia_loser.index_hash
+    WHERE ia_keep.database_id = @current_database_id
+    AND   ia_loser.action = N'DISABLE'
+    /* The loser skips duplicates and the keeper does not, so the behaviour would change */
+    AND   id_loser.ignore_dup_key = 1
+    AND   id_keep.ignore_dup_key = 0
+    GROUP BY
+        ia_keep.index_hash
+    OPTION(RECOMPILE);
+
+    SET @rc = ROWCOUNT_BIG();
+
+    IF @debug = 1
+    BEGIN
+        RAISERROR('%I64d keeper(s) have to take over IGNORE_DUP_KEY', 0, 0, @rc) WITH NOWAIT;
+    END;
+
+    /*
+    Give each index that stays the includes of the indexes it replaces, and name
+    them. This runs after the foreign key guard, so only the indexes still being
+    disabled count. A MERGE INCLUDES row left with none goes back to KEEP, and a
+    MAKE UNIQUE row stays: it still replaces its constraint.
+
+    The include list reads #index_details, one row per column, instead of
+    splitting included_columns on ', ': a column name may hold a comma and a
+    space. A column in the winner's own key is left out (Msg 1909). The list is
+    QUOTENAME(column_name), joined with ', ', in column_name order, and the
+    no-change check before the MERGE SCRIPT builds it the same way.
+    */
+    UPDATE
+        ia
+    SET
+        ia.included_columns =
             STUFF
             (
                 (
@@ -5679,34 +5911,29 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         QUOTENAME(idc.column_name)
                     FROM #index_details AS idc
                     WHERE idc.is_included_column = 1
+                    AND   idc.scope_hash = ia.scope_hash
                     AND
                     (
-                        /* The superset's own includes */
-                        idc.index_hash = superset.index_hash
-                        /* Plus those of every subset it supersedes */
+                        /* The winner's own includes */
+                        idc.index_hash = ia.index_hash
+                        /* Plus those of every index being disabled in its favor */
                         OR EXISTS
                            (
                                SELECT
                                    1/0
-                               FROM #index_analysis AS subset
-                               WHERE subset.scope_hash = superset.scope_hash
-                               AND   subset.target_index_name = superset.index_name
-                               AND   subset.action = N'DISABLE'
-                               AND   subset.consolidation_rule = N'Key Subset'
-                               AND   subset.index_hash = idc.index_hash
+                               FROM #index_analysis AS ia_loser
+                               WHERE ia_loser.scope_hash = ia.scope_hash
+                               AND   ia_loser.action = N'DISABLE'
+                               AND   ia_loser.target_index_name = ia.index_name
+                               AND   ia_loser.index_hash = idc.index_hash
                            )
                     )
-                    /*
-                    A column already in the superset's key doesn't need
-                    including. Matching column names exactly beats searching the
-                    key_columns string for one.
-                    */
                     AND NOT EXISTS
                     (
                         SELECT
                             1/0
                         FROM #index_details AS idk
-                        WHERE idk.index_hash = superset.index_hash
+                        WHERE idk.index_hash = ia.index_hash
                         AND   idk.is_included_column = 0
                         AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
                     )
@@ -5714,63 +5941,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         idc.column_name
                     ORDER BY
                         idc.column_name
-                    FOR
-                        XML
-                        PATH(''),
-                        TYPE
-                ).value('text()[1]', 'nvarchar(max)'),
-                1,
-                2,
-                ''
-            )
-    FROM #index_analysis AS superset
-    WHERE superset.action = N'MERGE INCLUDES'
-    AND   superset.consolidation_rule = N'Key Superset'
-    AND   superset.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /* Apply the pre-computed merged includes */
-    UPDATE
-        ia
-    SET
-        ia.included_columns = mi.merged_includes
-    FROM #index_analysis AS ia
-    JOIN #merged_includes AS mi
-      ON  mi.scope_hash = ia.scope_hash
-      AND mi.index_name = ia.index_name
-    WHERE ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    IF @debug = 1
-    BEGIN
-        SELECT
-            table_name = '#index_analysis after rule 6',
-            ia.*
-        FROM #index_analysis AS ia
-        OPTION(RECOMPILE);
-    END;
-
-    /* Update the superseded_by column for the wider index in a separate statement.
-       Uses FOR XML PATH to aggregate all subset names when multiple subsets target
-       the same superset (e.g., after chain resolution flattens A -> B -> C). */
-    UPDATE
-        ia2
-    SET
-        ia2.superseded_by =
-            N'Supersedes ' +
-            STUFF
-            (
-                (
-                    SELECT
-                        N', ' +
-                        ia1_inner.index_name
-                    FROM #index_analysis AS ia1_inner
-                    WHERE ia1_inner.scope_hash = ia2.scope_hash
-                    AND   ia1_inner.target_index_name = ia2.index_name
-                    AND   ia1_inner.consolidation_rule = N'Key Subset'
-                    AND   ia1_inner.action = N'DISABLE'
-                    ORDER BY
-                        ia1_inner.index_name
                     FOR
                         XML
                         PATH(''),
@@ -5779,701 +5949,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 1,
                 2,
                 N''
-            )
-    FROM #index_analysis AS ia2
-    WHERE ia2.consolidation_rule = N'Key Superset'
-    AND   ia2.action = N'MERGE INCLUDES'
-    AND   EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_analysis AS ia1_check
-        WHERE ia1_check.scope_hash = ia2.scope_hash
-        AND   ia1_check.target_index_name = ia2.index_name
-        AND   ia1_check.consolidation_rule = N'Key Subset'
-        AND   ia1_check.action = N'DISABLE'
-    )
-    AND   ia2.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    IF @debug = 1
-    BEGIN
-        SELECT
-            table_name = '#index_analysis after update superseded',
-            ia.*
-        FROM #index_analysis AS ia
-        OPTION(RECOMPILE);
-    END;
-
-    /* Rule 7: Unique constraint vs. nonclustered index handling */
-    UPDATE
-        ia1
-    SET
-        ia1.consolidation_rule = N'Unique Constraint Replacement',
-        ia1.action =
-            CASE
-                WHEN ia1.is_unique = 0
-                THEN 'MAKE UNIQUE'  /* Convert to unique index */
-                ELSE 'KEEP'  /* Already unique, so just keep it */
-            END
-    FROM #index_analysis AS ia1
-    WHERE ia1.consolidation_rule IS NULL /* Not already processed */
-    AND   ia1.action IS NULL /* Not already processed by earlier rules */
-    /* Must have cleared @min_reads / @min_writes on its own */
-    AND   ia1.meets_usage_floor = 1
-    /*
-    A filtered index can never stand in for a unique constraint: the
-    constraint enforces uniqueness over EVERY row, the filtered index
-    only over rows matching its predicate. Promoting one and dropping
-    the constraint silently un-enforced uniqueness outside the filter.
-    */
-    AND   ia1.filter_definition IS NULL
-    /*
-    A partitioned index can only be made UNIQUE if its partitioning
-    column is part of its key — SQL Server rejects anything else with
-    Msg 1908. The key list correctly excludes a partition column that is
-    not a real key, but the ON clause still partitions by it, so
-    promoting such an index emits a CREATE UNIQUE that can never run
-    while the paired DROP CONSTRAINT runs fine: the constraint goes and
-    nothing replaces it. Pass on the recommendation entirely.
-    */
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #partition_stats AS ps_uq
-        WHERE ps_uq.index_hash = ia1.index_hash
-        AND   ps_uq.partition_columns IS NOT NULL
-        AND   CHARINDEX(ps_uq.partition_columns, ia1.key_columns) = 0
-    )
-    AND EXISTS
-    (
-        /* Find nonclustered indexes */
-        SELECT
-            1/0
-        FROM #index_details AS id1
-        WHERE id1.index_hash = ia1.index_hash
-        AND   id1.is_eligible_for_dedupe = 1
-    )
-    AND EXISTS
-    (
-        /* Find unique constraints with matching key columns */
-        SELECT
-            1/0
-        FROM #index_details AS id2
-        WHERE id2.scope_hash = ia1.scope_hash
-        AND   id2.is_unique_constraint = 1
-        /*
-        The constraint has to be a different index from ia1. ia1 can itself be
-        a unique constraint, and without this it matched its own index: the
-        two key sets are identical by definition, so every unique constraint in
-        the database qualified, and was reported KEPT as a replacement when no
-        other index shared its keys. Two constraints with the same keys still
-        match each other, which is what Rule 7.5b needs.
-        */
-        AND   id2.index_hash <> ia1.index_hash
-        AND NOT EXISTS
-        (
-            /* Verify key columns match between index and unique constraint,
-               in order and sort direction, as Rule 7.5 does: a unique index on
-               the same columns in another order replaces nothing.
-               Both directions of EXCEPT must be empty so the two key-column
-               lists are identical — otherwise an index with extra key columns
-               (e.g. NC (A,B,C) vs UC (A,B)) would be treated as equivalent
-               and the wider index would get promoted as a MAKE UNIQUE
-               replacement that cannot actually back the same FK references.
-            */
-            SELECT
-                id2_inner.column_name COLLATE Latin1_General_BIN2,
-                id2_inner.key_ordinal,
-                id2_inner.is_descending_key
-            FROM #index_details AS id2_inner
-            WHERE id2_inner.index_hash = id2.index_hash
-            AND   id2_inner.is_included_column = 0
-            AND   id2_inner.key_ordinal > 0
-
-            EXCEPT
-
-            SELECT
-                id1_inner.column_name COLLATE Latin1_General_BIN2,
-                id1_inner.key_ordinal,
-                id1_inner.is_descending_key
-            FROM #index_details AS id1_inner
-            WHERE id1_inner.index_hash = ia1.index_hash
-            AND   id1_inner.is_included_column = 0
-            AND   id1_inner.key_ordinal > 0
-        )
-        AND NOT EXISTS
-        (
-            SELECT
-                id1_inner.column_name COLLATE Latin1_General_BIN2,
-                id1_inner.key_ordinal,
-                id1_inner.is_descending_key
-            FROM #index_details AS id1_inner
-            WHERE id1_inner.index_hash = ia1.index_hash
-            AND   id1_inner.is_included_column = 0
-            AND   id1_inner.key_ordinal > 0
-
-            EXCEPT
-
-            SELECT
-                id2_inner.column_name COLLATE Latin1_General_BIN2,
-                id2_inner.key_ordinal,
-                id2_inner.is_descending_key
-            FROM #index_details AS id2_inner
-            WHERE id2_inner.index_hash = id2.index_hash
-            AND   id2_inner.is_included_column = 0
-            AND   id2_inner.key_ordinal > 0
-        )
-    )
-    AND   ia1.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    IF @debug = 1
-    BEGIN
-        SELECT
-            table_name = '#index_analysis after rule 7',
-            ia.*
-        FROM #index_analysis AS ia
-        OPTION(RECOMPILE);
-    END;
-
-    /* Rule 7.5: Mark unique constraints that have matching nonclustered indexes for disabling */
-    /* First, mark unique constraints for disabling */
-    UPDATE
-        ia_uc
-    SET
-        ia_uc.consolidation_rule = N'Unique Constraint Replacement',
-        ia_uc.action = N'DISABLE', /* Mark unique constraint for disabling */
-        ia_uc.target_index_name = replacement.index_name /* Point to the nonclustered index that will replace it */
-    FROM #index_analysis AS ia_uc /* Unique constraint */
-    JOIN #index_details AS id_uc /* Join to get unique constraint details */
-      ON  id_uc.index_hash = ia_uc.index_hash
-      AND id_uc.is_unique_constraint = 1 /* This is a unique constraint */
-    CROSS APPLY
-    (
-        /*
-        One replacement, picked in a fixed order: the index that already takes
-        a subset's includes (Key Superset), then unique, then priority, then
-        name. A plain join took whichever row it read first, which could follow
-        the order the indexes were created in.
-        */
-        SELECT TOP (1)
-            ia_nc.index_name
-        FROM #index_analysis AS ia_nc /* Find nonclustered index */
-        WHERE ia_nc.scope_hash = ia_uc.scope_hash  /* Same database and object */
-        AND   ia_nc.index_name <> ia_uc.index_name /* Different index */
-        AND   ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia_nc.key_columns  /* Verify key columns EXACT match */
-        /* A filtered index only enforces uniqueness inside its predicate;
-           it can never replace a full-table unique constraint. */
-        AND   ia_nc.filter_definition IS NULL
-        /* Same Msg 1908 guard as Rule 7: a partitioned index whose
-           partition column is not in its key cannot be made unique. */
-        AND NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #partition_stats AS ps_uq
-            WHERE ps_uq.index_hash = ia_nc.index_hash
-            AND   ps_uq.partition_columns IS NOT NULL
-            AND   CHARINDEX(ps_uq.partition_columns, ia_nc.key_columns) = 0
-        )
-        AND   ia_nc.meets_usage_floor = 1
-        /* ia_nc must be a true nonclustered index, not another unique constraint.
-           Without this, two UCs with identical keys both match each other and
-           both get action = DISABLE pointing at the other, with neither getting
-           MAKE UNIQUE in the next step — so every UC in the group ends up
-           dropped. UC-vs-UC duplicates are handled in Rule 7.5b below. */
-        AND NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #index_details AS id_nc
-            WHERE id_nc.index_hash = ia_nc.index_hash
-            AND   id_nc.is_unique_constraint = 1
-        )
-        ORDER BY
-            CASE
-                WHEN ia_nc.consolidation_rule = N'Key Superset'
-                THEN 0
-                ELSE 1
-            END,
-            ia_nc.is_unique DESC,
-            ia_nc.index_priority DESC,
-            ia_nc.index_name
-    ) AS replacement
-    /* Both sides must have cleared @min_reads / @min_writes on their own */
-    WHERE ia_uc.meets_usage_floor = 1
-    AND NOT EXISTS
-    (
-        /* Don't propose replacing a unique constraint that backs an inbound
-           foreign key. Dropping it would be blocked by SQL Server, and
-           ALTER INDEX ... DISABLE on its backing index silently disables
-           every FK referencing it (leaving orphan rows possible). The user's
-           cleanup script would either error mid-execution or break
-           referential integrity without warning. */
-        SELECT
-            1/0
-        FROM #index_details AS id_fk
-        WHERE id_fk.index_hash = ia_uc.index_hash
-        AND   id_fk.is_foreign_key_reference = 1
-        AND   id_fk.is_included_column = 0
-    )
-    AND   ia_uc.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /* Second, mark nonclustered indexes to be made unique */
-    UPDATE
-        ia_nc
-    SET
-        ia_nc.consolidation_rule = N'Unique Constraint Replacement',
-        ia_nc.action = N'MAKE UNIQUE', /* Mark nonclustered index to be made unique */
-        /* CRITICAL: Set target_index_name to NULL to ensure it gets a MERGE script */
-        ia_nc.target_index_name = NULL
-    OUTPUT
-        deleted.database_id,
-        deleted.object_id,
-        deleted.action,
-        deleted.consolidation_rule,
-        deleted.target_index_name
-    INTO #promoted_losers
-        (
-            database_id,
-            object_id,
-            previous_action,
-            previous_rule,
-            previous_target
-        )
-    FROM #index_analysis AS ia_nc /* Nonclustered index */
-    JOIN #index_details AS id_nc /* Join to get nonclustered index details */
-      ON  id_nc.index_hash = ia_nc.index_hash
-      AND id_nc.is_unique_constraint = 0 /* This is not a unique constraint */
-    /* Same filtered-index guard as the DISABLE marking above. */
-    WHERE ia_nc.filter_definition IS NULL
-    /* Same usage floor as the DISABLE marking above: this index is the one
-       being rewritten as unique, so it must have cleared @min_reads /
-       @min_writes on its own. */
-    AND   ia_nc.meets_usage_floor = 1
-    /* Same Msg 1908 guard as the DISABLE marking above. */
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #partition_stats AS ps_uq
-        WHERE ps_uq.index_hash = ia_nc.index_hash
-        AND   ps_uq.partition_columns IS NOT NULL
-        AND   CHARINDEX(ps_uq.partition_columns, ia_nc.key_columns) = 0
-    )
-    /* Two conditions for matching:
-       1. Index key columns exactly match a unique constraint's key columns
-       2. A unique constraint is already marked for DISABLE and has this index as target
-       An index that replaces no constraint keeps what an earlier rule gave it,
-       such as the MERGE INCLUDES that takes a subset's includes. */
-    AND EXISTS
-    (
-        /* Find unique constraint with matching keys that should be disabled */
-        SELECT
-            1/0
-        FROM #index_analysis AS ia_uc
-        JOIN #index_details AS id_uc
-          ON  id_uc.index_hash = ia_uc.index_hash
-          AND id_uc.is_unique_constraint = 1
-        WHERE ia_uc.scope_hash = ia_nc.scope_hash
-        /* And the constraint has to clear the floor too. The DISABLE marking
-           above passed on any that didn't, so promoting this index would
-           leave a MAKE UNIQUE with no constraint to replace. */
-        AND   ia_uc.meets_usage_floor = 1
-        /* Check that both indexes have EXACTLY the same key columns */
-        AND   ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia_nc.key_columns
-        /* And that the constraint is being replaced, by this index */
-        AND   ia_uc.action = N'DISABLE'
-        AND   ia_uc.target_index_name = ia_nc.index_name
-    )
-    AND   ia_nc.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /* CRITICAL: Ensure that only the unique constraints that exactly match get this treatment */
-    /* And remove the marks Rule 7 left on indexes that replace no constraint */
-    UPDATE
-        ia
-    SET
-        action = NULL,
-        consolidation_rule = NULL,
-        target_index_name = NULL
-    FROM #index_analysis AS ia
-    WHERE ia.consolidation_rule = N'Unique Constraint Replacement'
-    AND   ia.action IN (N'MAKE UNIQUE', N'KEEP')
-    /* A constraint's own KEEP stays: Rule 7.5b reads it */
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_own
-        WHERE id_own.index_hash = ia.index_hash
-        AND   id_own.is_unique_constraint = 1
-    )
-    AND NOT EXISTS
-    (
-        /* Check if there's a unique constraint with matching keys that points to this index */
-        SELECT
-            1/0
-        FROM #index_analysis AS ia_uc
-        WHERE ia_uc.scope_hash = ia.scope_hash
-        AND   ia_uc.key_columns COLLATE Latin1_General_BIN2 = ia.key_columns
-        AND   ia_uc.action = N'DISABLE'
-        AND   ia_uc.target_index_name = ia.index_name
-    )
-    AND   ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /* Make sure the nonclustered index has the superseded_by field set correctly */
-    UPDATE
-        ia_nc
-    SET
-        ia_nc.superseded_by =
-            CASE
-                WHEN ia_nc.superseded_by IS NULL
-                THEN N'Will replace constraint ' +
-                     ia_uc.index_name
-                ELSE ia_nc.superseded_by +
-                     N', will replace constraint ' + ia_uc.index_name
-            END
-    FROM #index_analysis AS ia_nc
-    JOIN #index_analysis AS ia_uc
-      ON  ia_uc.scope_hash = ia_nc.scope_hash  /* Same database and object */
-      AND ia_uc.action = N'DISABLE'
-      AND ia_uc.target_index_name = ia_nc.index_name
-    WHERE ia_nc.action = N'MAKE UNIQUE'
-    AND   ia_nc.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    IF @debug = 1
-    BEGIN
-        SELECT
-            table_name = '#index_analysis after rule 7.5',
-            ia.*
-        FROM #index_analysis AS ia
-        OPTION(RECOMPILE);
-    END;
-
-    /* Rule 7.5b: Duplicate unique constraints with no replacement nonclustered
-       index. Rule 7 marks every UC with a matching-key sibling as KEEP under
-       'Unique Constraint Replacement'. When two or more UCs share identical
-       keys and there is no separate nonclustered index to promote (Rule 7.5
-       would otherwise fold them in), we still need to drop all but one.
-       Demote the loser(s) to DISABLE so the existing DISABLE CONSTRAINT
-       SCRIPT path emits a single DROP CONSTRAINT for the duplicates while
-       the keeper stays silent. */
-    UPDATE
-        ia_loser
-    SET
-        ia_loser.action = N'DISABLE',
-        ia_loser.target_index_name = ia_keeper.index_name
-    FROM #index_analysis AS ia_loser
-    JOIN #index_analysis AS ia_keeper
-      ON  ia_keeper.scope_hash = ia_loser.scope_hash
-      AND ia_keeper.index_name <> ia_loser.index_name
-      AND ia_keeper.key_columns COLLATE Latin1_General_BIN2 = ia_loser.key_columns
-      AND ISNULL(ia_keeper.filter_definition, N'') COLLATE Latin1_General_BIN2 = ISNULL(ia_loser.filter_definition, N'')
-    WHERE ia_loser.action = N'KEEP'
-    AND   ia_loser.consolidation_rule = N'Unique Constraint Replacement'
-    AND   ia_keeper.action = N'KEEP'
-    AND   ia_keeper.consolidation_rule = N'Unique Constraint Replacement'
-    /* Both sides must have cleared @min_reads / @min_writes on their own */
-    AND   ia_loser.meets_usage_floor = 1
-    AND   ia_keeper.meets_usage_floor = 1
-    /* Both rows must be unique constraints (not regular nonclustered indexes
-       that Rule 7 also marked KEEP for some reason) */
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_loser
-        WHERE id_loser.index_hash = ia_loser.index_hash
-        AND   id_loser.is_unique_constraint = 1
-    )
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_keeper
-        WHERE id_keeper.index_hash = ia_keeper.index_hash
-        AND   id_keeper.is_unique_constraint = 1
-    )
-    /* Demote the loser deterministically: lower priority, or alphabetically
-       later when tied. Mirrors the keep/drop tiebreak used by Rule 2. */
-    AND
-    (
-        ia_loser.index_priority < ia_keeper.index_priority
-        OR
-        (
-            ia_loser.index_priority = ia_keeper.index_priority
-            AND ia_loser.index_name > ia_keeper.index_name
-        )
-    )
-    /* When 3+ UCs are duplicates, ensure ia_keeper is the single overall
-       winner (no other UC beats it). This makes target_index_name
-       deterministic and points every loser at the same surviving UC. */
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_analysis AS ia_better
-        WHERE ia_better.scope_hash = ia_keeper.scope_hash
-        AND   ia_better.index_name <> ia_keeper.index_name
-        AND   ia_better.key_columns COLLATE Latin1_General_BIN2 = ia_keeper.key_columns
-        AND   ISNULL(ia_better.filter_definition, N'') COLLATE Latin1_General_BIN2 = ISNULL(ia_keeper.filter_definition, N'')
-        AND   ia_better.action = N'KEEP'
-        AND   ia_better.consolidation_rule = N'Unique Constraint Replacement'
-        AND EXISTS
-        (
-            SELECT
-                1/0
-            FROM #index_details AS id_better
-            WHERE id_better.index_hash = ia_better.index_hash
-            AND   id_better.is_unique_constraint = 1
-        )
-        AND
-        (
-            ia_better.index_priority > ia_keeper.index_priority
-            OR
-            (
-                ia_better.index_priority = ia_keeper.index_priority
-                AND ia_better.index_name < ia_keeper.index_name
-            )
-        )
-    )
-    /* Don't propose dropping a UC that backs an inbound foreign key */
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_fk
-        WHERE id_fk.index_hash = ia_loser.index_hash
-        AND   id_fk.is_foreign_key_reference = 1
-        AND   id_fk.is_included_column = 0
-    )
-    AND   ia_loser.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    IF @debug = 1
-    BEGIN
-        SELECT
-            table_name = '#index_analysis after rule 7.5b',
-            ia.*
-        FROM #index_analysis AS ia
-        OPTION(RECOMPILE);
-    END;
-
-    /* Rule 7.6: Handle Key Duplicates of MAKE UNIQUE indexes */
-    /* After a unique constraint is replaced, other indexes with same keys should be disabled */
-    /* and their includes should be merged into the MAKE UNIQUE index */
-    UPDATE
-        ia_dup
-    SET
-        ia_dup.consolidation_rule = N'Key Duplicate',
-        ia_dup.action = N'DISABLE',
-        ia_dup.target_index_name = ia_winner.index_name,
-        /* A loser claims to supersede nothing. Rule 5 wrote a "Supersedes" note on both sides of the pair, and Rule 7.5 reset this row without clearing it */
-        ia_dup.superseded_by = NULL
-    FROM #index_analysis AS ia_dup
-    JOIN #index_analysis AS ia_winner
-      ON  ia_winner.scope_hash = ia_dup.scope_hash
-      AND ia_winner.key_filter_hash = ia_dup.key_filter_hash
-      AND ia_winner.index_name <> ia_dup.index_name
-      AND ia_winner.action = N'MAKE UNIQUE'
-      AND ia_winner.consolidation_rule = N'Unique Constraint Replacement'
-    WHERE
-    (
-        (
-              ia_dup.consolidation_rule IS NULL
-          AND ia_dup.action IS NULL
-        )
-        /*
-        Rule 7.5 promotes only the replacement, so the other indexes on these
-        keys still hold what an earlier rule gave them
-        */
-        OR ia_dup.consolidation_rule IN
-           (
-               N'Key Duplicate',
-               N'Exact Duplicate',
-               N'Key Superset'
-           )
-    )
-    /* Both sides must have cleared @min_reads / @min_writes on their own */
-    AND   ia_dup.meets_usage_floor = 1
-    AND   ia_winner.meets_usage_floor = 1
-    /* Exclude unique constraints (they're handled separately) */
-    AND NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_uc
-        WHERE id_uc.index_hash = ia_dup.index_hash
-        AND   id_uc.is_unique_constraint = 1
-    )
-    /*
-    Both sides must be present in #index_details and eligible for dedupe, the
-    same check Rules 2, 3, 5 and 7 make: a row still in #index_analysis whose
-    index is a primary key or is otherwise ineligible must not be picked up here.
-    Cross-database staleness is handled by the @current_database_id scope below,
-    not by this predicate.
-    */
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_dup
-        WHERE id_dup.index_hash = ia_dup.index_hash
-        AND   id_dup.is_eligible_for_dedupe = 1
-    )
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_win
-        WHERE id_win.index_hash = ia_winner.index_hash
-        AND   id_win.is_eligible_for_dedupe = 1
-    )
-    /*
-    Only rows for the database being processed. #index_analysis accumulates
-    across the whole cursor for the final output, so without this every rule
-    re-runs over already-processed databases whose per-database context tables
-    (#index_details and the rest) have since been truncated - which produced
-    silent, wrong DDL. See the note at the top of the cursor loop.
-    */
-    AND   ia_dup.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /*
-    No loser may name an index this run disables. Rule 7.6 can disable an index
-    that Key Subset or Key Duplicate losers point at, so move each of them to
-    that index's own target, until nothing moves. This has to happen before the
-    includes are merged: the merge finds a winner's losers by target_index_name,
-    so a subset left behind would have its includes in no index.
-    */
-    DECLARE @targets_moved bigint = 1;
-
-    WHILE @targets_moved > 0
-    BEGIN
-        UPDATE
-            ia
-        SET
-            ia.target_index_name = ia_target.target_index_name
-        FROM #index_analysis AS ia
-        JOIN #index_analysis AS ia_target
-          ON  ia_target.scope_hash = ia.scope_hash
-          AND ia_target.index_name = ia.target_index_name
-        WHERE ia.action = N'DISABLE'
-        AND   ia.consolidation_rule IN
-              (
-                  N'Key Subset',
-                  N'Key Duplicate'
-              )
-        AND   ia_target.action = N'DISABLE'
-        AND   ia_target.target_index_name <> ia.index_name
-        AND   ia.database_id = @current_database_id
-        OPTION(RECOMPILE);
-
-        SET @targets_moved = ROWCOUNT_BIG();
-    END;
-
-    /* Merge includes from the disabled Key Duplicates into the MAKE UNIQUE index */
-    UPDATE
-        ia_winner
-    SET
-        /*
-        Merge the includes of every index being disabled in this winner's favor
-        into the index being made unique.
-
-        Sourced from #index_details, one row per column, rather than splitting
-        included_columns on ', '. A column name may legally contain a comma and
-        a space, which made that delimiter ambiguous: [Last, First] tore into two
-        fragments the DISTINCT sort could separate, producing a broken INCLUDE
-        list on a script whose paired DISABLE still ran.
-
-        Both loser rules matter, and missing one is not a cosmetic error. Rule 7.5
-        can rewrite a row Rule 6 already processed as a Key Superset into MAKE
-        UNIQUE, so a winner arriving here may own Key SUBSET losers as well as Key
-        DUPLICATE ones. Reading only Key Duplicates discarded the subsets'
-        includes that Rule 6 had already merged in, while their DISABLE still
-        ran - a covering column silently gone, on a script that executes cleanly.
-        The old string-splitting code survived this by accident: it read the
-        accumulated included_columns, so an earlier merge carried forward.
-        Re-deriving from disk does not, which is why every loser has to be
-        gathered here explicitly.
-
-        Key duplicates share the winner's keys, but key subsets do not, so losers
-        are matched on target_index_name rather than key_filter_hash, and a column
-        already in the winner's key is excluded - SQL Server rejects an index that
-        includes its own key column (Msg 1909).
-        */
-        ia_winner.included_columns =
-            STUFF
-            (
-                (
-                    SELECT
-                        N', ' +
-                        QUOTENAME(idc.column_name)
-                    FROM #index_details AS idc
-                    WHERE idc.is_included_column = 1
-                    AND   idc.scope_hash = ia_winner.scope_hash
-                    AND
-                    (
-                        /* The winner's own includes */
-                        idc.index_hash = ia_winner.index_hash
-                        /* Plus those of every index being disabled in its favor */
-                        OR EXISTS
-                           (
-                               SELECT
-                                   1/0
-                               FROM #index_analysis AS ia_loser
-                               WHERE ia_loser.scope_hash = ia_winner.scope_hash
-                               AND   ia_loser.action = N'DISABLE'
-                               AND   ia_loser.target_index_name = ia_winner.index_name
-                               AND   ia_loser.consolidation_rule IN
-                                     (
-                                         N'Key Duplicate',
-                                         N'Key Subset'
-                                     )
-                               AND   ia_loser.index_hash = idc.index_hash
-                           )
-                    )
-                    /* A column already in the winner's key doesn't need including */
-                    AND NOT EXISTS
-                    (
-                        SELECT
-                            1/0
-                        FROM #index_details AS idk
-                        WHERE idk.index_hash = ia_winner.index_hash
-                        AND   idk.is_included_column = 0
-                        AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
-                    )
-                    GROUP BY
-                        idc.column_name
-                    ORDER BY
-                        idc.column_name
-                    FOR
-                        XML
-                        PATH(''),
-                        TYPE
-                ).value('text()[1]', 'nvarchar(max)'),
-                1,
-                2,
-                ''
             ),
-        /*
-        Rebuild the winner's note from the rows that point at it, the way the
-        unwind after the foreign key guard does, rather than appending to the
-        note an earlier rule left. Appending produced two defects: the
-        duplicates were listed without the word "Supersedes", and a duplicate
-        an earlier rule had already named (Rule 5 writes a note on both sides
-        of a key duplicate pair) was named twice.
-        */
-        ia_winner.superseded_by =
+        ia.superseded_by =
             NULLIF
             (
-                ISNULL(sp.constraint_part, N'') +
+                ISNULL(N'Will replace constraint ' + sp.constraint_part, N'') +
                 CASE
                     WHEN sp.constraint_part IS NOT NULL
                     AND  sp.loser_part IS NOT NULL
@@ -6482,8 +5962,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 END +
                 ISNULL(N'Supersedes ' + sp.loser_part, N''),
                 N''
-            )
-    FROM #index_analysis AS ia_winner
+            ),
+        ia.action =
+            CASE
+                WHEN ia.action = N'MERGE INCLUDES'
+                AND  sp.loser_part IS NULL
+                THEN N'KEEP'
+                ELSE ia.action
+            END
+    FROM #index_analysis AS ia
     CROSS APPLY
     (
         SELECT
@@ -6495,14 +5982,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             N', ' +
                             ia_loser.index_name
                         FROM #index_analysis AS ia_loser
-                        WHERE ia_loser.scope_hash = ia_winner.scope_hash
+                        WHERE ia_loser.scope_hash = ia.scope_hash
                         AND   ia_loser.action = N'DISABLE'
-                        AND   ia_loser.target_index_name = ia_winner.index_name
-                        AND   ia_loser.consolidation_rule IN
-                              (
-                                  N'Key Subset',
-                                  N'Key Duplicate'
-                              )
+                        AND   ia_loser.target_index_name = ia.index_name
+                        AND   ia_loser.consolidation_rule <> N'Unique Constraint Replacement'
                         ORDER BY
                             ia_loser.index_name
                         /* TYPE plus .value() so an index named [a&b] isn't reported as [a&amp;b] */
@@ -6516,7 +5999,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N''
                 ),
             constraint_part =
-                N'Will replace constraint ' +
                 STUFF
                 (
                     (
@@ -6524,10 +6006,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             N', ' +
                             ia_uc.index_name
                         FROM #index_analysis AS ia_uc
-                        WHERE ia_uc.scope_hash = ia_winner.scope_hash
+                        WHERE ia_uc.scope_hash = ia.scope_hash
                         AND   ia_uc.action = N'DISABLE'
+                        AND   ia_uc.target_index_name = ia.index_name
                         AND   ia_uc.consolidation_rule = N'Unique Constraint Replacement'
-                        AND   ia_uc.target_index_name = ia_winner.index_name
                         ORDER BY
                             ia_uc.index_name
                         FOR
@@ -6540,26 +6022,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N''
                 )
     ) AS sp
-    WHERE ia_winner.action = N'MAKE UNIQUE'
-    AND   ia_winner.consolidation_rule = N'Unique Constraint Replacement'
-    AND EXISTS
+    WHERE ia.database_id = @current_database_id
+    AND   EXISTS
     (
         SELECT
             1/0
-        FROM #index_analysis AS ia_loser
-        WHERE ia_loser.scope_hash = ia_winner.scope_hash
-        AND   ia_loser.key_filter_hash = ia_winner.key_filter_hash
-        AND   ia_loser.action = N'DISABLE'
-        AND   ia_loser.consolidation_rule = N'Key Duplicate'
-        AND   ia_loser.target_index_name = ia_winner.index_name
+        FROM #dedupe_index AS di
+        WHERE di.scope_hash = ia.scope_hash
+        AND   di.target_hash = ia.index_hash
     )
-    AND   ia_winner.database_id = @current_database_id
     OPTION(RECOMPILE);
 
     IF @debug = 1
     BEGIN
         SELECT
-            table_name = '#index_analysis after rule 7.6',
+            table_name = '#index_analysis after merging includes',
             ia.*
         FROM #index_analysis AS ia
         OPTION(RECOMPILE);
@@ -6789,1141 +6266,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     OPTION(RECOMPILE);
 
 
-    /* Identify key duplicates where both indexes have MERGE INCLUDES action */
-    IF @debug = 1
-    BEGIN
-        RAISERROR('Generating #key_duplicate_dedupe insert', 0, 0) WITH NOWAIT;
-    END;
-
-    INSERT INTO
-        #key_duplicate_dedupe
-    WITH
-        (TABLOCK)
-    (
-        database_id,
-        object_id,
-        database_name,
-        schema_name,
-        table_name,
-        base_key_columns,
-        filter_definition,
-        winning_index_name
-    )
-    SELECT
-        ia.database_id,
-        ia.object_id,
-        database_name = MAX(ia.database_name),
-        schema_name = MAX(ia.schema_name),
-        table_name = MAX(ia.table_name),
-        base_key_columns = ia.key_columns,
-        filter_definition = ISNULL(ia.filter_definition, N''),
-        /* Choose a unique index first, then one a foreign key or IGNORE_DUP_KEY depends on, then the most included columns, then the first alphabetically */
-        winning_index_name =
-            (
-                SELECT TOP (1)
-                    candidate.index_name
-                FROM #index_analysis AS candidate
-                WHERE candidate.scope_hash = ia.scope_hash
-                AND   candidate.key_filter_hash = ia.key_filter_hash
-                AND   candidate.action = N'MERGE INCLUDES'
-                AND   candidate.consolidation_rule = N'Key Duplicate'
-                ORDER BY
-                    /*
-                    A unique index first. Rule 5 leaves more than one candidate
-                    when an index's arbitrary partner was not the unique one, and
-                    disabling the unique index for a non-unique duplicate drops
-                    the uniqueness with nothing in the output to say so (#918)
-                    */
-                    candidate.is_unique DESC,
-                    /*
-                    Then the index a foreign key is backed by, then the one that
-                    skips duplicate keys: the two terms index_priority gained in
-                    #917 and #916, in the same order. Rule 5 leaves this step more
-                    than one candidate when three or more indexes share a key, and
-                    without them a plain unique index with more includes won here.
-                    The guard then kept the foreign key's index and the keeper took
-                    over IGNORE_DUP_KEY, so nothing broke, but the wrong index was
-                    rebuilt and the right one was reported as a duplicate.
-                    */
-                    CASE
-                        WHEN EXISTS
-                        (
-                            SELECT
-                                1/0
-                            FROM #index_details AS id_fkb
-                            WHERE id_fkb.index_hash = candidate.index_hash
-                            AND   id_fkb.is_foreign_key_backing = 1
-                        )
-                        THEN 1
-                        ELSE 0
-                    END DESC,
-                    CASE
-                        WHEN EXISTS
-                        (
-                            SELECT
-                                1/0
-                            FROM #index_details AS id_idk
-                            WHERE id_idk.index_hash = candidate.index_hash
-                            AND   id_idk.ignore_dup_key = 1
-                        )
-                        THEN 1
-                        ELSE 0
-                    END DESC,
-                    /* Then prefer indexes with more included columns (by length as a proxy) */
-                    LEN(ISNULL(candidate.included_columns, '')) DESC,
-                    /* Then alphabetically for stability */
-                    candidate.index_name
-            )
-    FROM #index_analysis AS ia
-    WHERE ia.action = N'MERGE INCLUDES'
-      AND ia.consolidation_rule = N'Key Duplicate'
-      AND ia.database_id = @current_database_id
-    GROUP BY
-        ia.database_id,
-        ia.object_id,
-        ia.key_columns,
-        ia.filter_definition,
-        ia.scope_hash,
-        ia.key_filter_hash
-    HAVING
-        COUNT_BIG(*) > 1
-    OPTION(RECOMPILE); /* Only groups with multiple MERGE INCLUDES */
-
-    /* Update the index_analysis table to make only one index the winner in each group */
-    IF @debug = 1
-    BEGIN
-        RAISERROR('Generating #index_analysis updates', 0, 0) WITH NOWAIT;
-    END;
-
-    UPDATE
-        ia
-    SET
-        ia.action = N'DISABLE',
-        ia.target_index_name = kdd.winning_index_name,
-        ia.superseded_by = NULL
-    FROM #index_analysis AS ia
-    JOIN #key_duplicate_dedupe AS kdd
-      ON  ia.scope_hash = kdd.scope_hash
-      AND ia.key_filter_hash = kdd.key_filter_hash
-    WHERE ia.index_name <> kdd.winning_index_name
-    AND   ia.action = N'MERGE INCLUDES'
-    AND   ia.consolidation_rule = N'Key Duplicate'
-    AND   ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /*
-    Point every key duplicate loser at its group's winner.
-
-    Rule 5 updates each index through a join to all of its duplicates, so each
-    index takes its action and its target from one partner, whichever row the
-    join applied. A loser can therefore point at an index that is itself being
-    disabled: a partner Rule 5 disabled in favor of a third index, or a
-    candidate the statement above just disabled. The single-winner merge below
-    and the unwind after the foreign key guard both find a winner's losers by
-    target_index_name, so a loser pointing at another loser could have its
-    includes merged into no index, and the report named an index that is going
-    away as its replacement.
-
-    After the statement above, each group holds one MERGE INCLUDES row, its
-    winner. Only a loser whose target is another key duplicate loser moves, so
-    a Rule 7.6 duplicate that points at its MAKE UNIQUE winner stays put.
-    */
-    UPDATE
-        ia
-    SET
-        ia.target_index_name = winner.index_name
-    FROM #index_analysis AS ia
-    JOIN #index_analysis AS target_loser
-      ON  target_loser.scope_hash = ia.scope_hash
-      AND target_loser.index_name = ia.target_index_name
-    JOIN #index_analysis AS winner
-      ON  winner.scope_hash = ia.scope_hash
-      AND winner.key_filter_hash = ia.key_filter_hash
-    WHERE ia.action = N'DISABLE'
-    AND   ia.consolidation_rule = N'Key Duplicate'
-    AND   target_loser.action = N'DISABLE'
-    AND   target_loser.consolidation_rule = N'Key Duplicate'
-    AND   winner.action = N'MERGE INCLUDES'
-    AND   winner.consolidation_rule = N'Key Duplicate'
-    AND   ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /*
-    Write each winner's "Supersedes <index>" text from the losers that now
-    point at it, so it names every index the winner replaces and never the
-    winner itself. Editing a list of the group's candidates with REPLACE left
-    the winner in its own list when its name sorted last, and Rule 5's text
-    names only the one partner each index was paired with.
-
-    Built from #index_analysis rows rather than by editing text, like the
-    unwind after the foreign key guard, so a name that contains another
-    index's name cannot be cut in the wrong place.
-    */
-    UPDATE
-        ia
-    SET
-        ia.superseded_by =
-            N'Supersedes ' +
-            sp.loser_part
-    FROM #index_analysis AS ia
-    CROSS APPLY
-    (
-        SELECT
-            loser_part =
-                STUFF
-                (
-                    (
-                        SELECT
-                            N', ' +
-                            ia_loser.index_name
-                        FROM #index_analysis AS ia_loser
-                        WHERE ia_loser.scope_hash = ia.scope_hash
-                        AND   ia_loser.key_filter_hash = ia.key_filter_hash
-                        AND   ia_loser.action = N'DISABLE'
-                        AND   ia_loser.consolidation_rule = N'Key Duplicate'
-                        AND   ia_loser.target_index_name = ia.index_name
-                        ORDER BY
-                            ia_loser.index_name
-                        FOR
-                            XML
-                            PATH(''),
-                            TYPE
-                    ).value('text()[1]', 'nvarchar(max)'),
-                    1,
-                    2,
-                    N''
-                )
-    ) AS sp
-    WHERE ia.action = N'MERGE INCLUDES'
-    AND   ia.consolidation_rule = N'Key Duplicate'
-    AND   sp.loser_part IS NOT NULL
-    AND   ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /* Merge all included columns from Key Duplicate indexes into the winning index */
-    IF @debug = 1
-    BEGIN
-        RAISERROR('Merging included columns from Key Duplicate indexes', 0, 0) WITH NOWAIT;
-    END;
-
-    /*
-    Merge every disabled duplicate's includes into the winner.
-
-    This reads #index_details rather than splitting the winner's and losers'
-    included_columns strings apart on ', '. That delimiter is ambiguous: a column
-    name is allowed to contain a comma and a space, so [Last, First] used to tear
-    into [Last and First], and the DISTINCT sort could then slot another column
-    between the halves - emitting INCLUDE ([col_b], [Last, [zzz], First]), which
-    fails with Msg 102 while the paired DISABLE of the loser still runs.
-
-    #index_details already holds one row per column, so there is nothing to parse
-    and nothing to re-escape. Winner and losers share key_filter_hash, meaning
-    identical keys, and SQL Server will not let a key column also be an include,
-    so no key-column exclusion is needed here.
-    */
-    UPDATE
-        ia
-    SET
-        ia.included_columns =
-            STUFF
-            (
-                (
-                    SELECT
-                        N', ' +
-                        QUOTENAME(idc.column_name)
-                    FROM #index_details AS idc
-                    WHERE idc.is_included_column = 1
-                    AND   idc.scope_hash = ia.scope_hash
-                    AND
-                    (
-                        /* The winner's own includes */
-                        idc.index_hash = ia.index_hash
-                        /* Plus every duplicate it is about to disable */
-                        OR EXISTS
-                           (
-                               SELECT
-                                   1/0
-                               FROM #index_analysis AS loser
-                               WHERE loser.scope_hash = ia.scope_hash
-                               AND   loser.key_filter_hash = ia.key_filter_hash
-                               AND   loser.index_name <> ia.index_name
-                               AND   loser.action = N'DISABLE'
-                               AND   loser.consolidation_rule = N'Key Duplicate'
-                               AND   loser.index_hash = idc.index_hash
-                           )
-                    )
-                    GROUP BY
-                        idc.column_name
-                    ORDER BY
-                        idc.column_name
-                    FOR
-                        XML
-                        PATH(''),
-                        TYPE
-                ).value('text()[1]', 'nvarchar(max)'),
-                1,
-                2,
-                N''
-            )
-    FROM #index_analysis AS ia
-    WHERE ia.action = N'MERGE INCLUDES'
-    AND   ia.consolidation_rule = N'Key Duplicate'
-    AND   EXISTS
-    (
-        SELECT
-            1/0
-        FROM #key_duplicate_dedupe AS kdd
-        WHERE kdd.scope_hash = ia.scope_hash
-        AND   kdd.winning_index_name = ia.index_name
-    )
-    AND   ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /* Insert Key Duplicate winners into #merged_includes so they get MERGE scripts */
-    INSERT INTO
-        #merged_includes
-    WITH
-        (TABLOCK)
-    (
-        scope_hash,
-        index_name,
-        key_columns,
-        merged_includes
-    )
-    SELECT
-        ia.scope_hash,
-        ia.index_name,
-        ia.key_columns,
-        ia.included_columns
-    FROM #index_analysis AS ia
-    WHERE ia.action = N'MERGE INCLUDES'
-    AND   ia.consolidation_rule = N'Key Duplicate'
-    AND   EXISTS
-    (
-        SELECT
-            1/0
-        FROM #key_duplicate_dedupe AS kdd
-        WHERE kdd.scope_hash = ia.scope_hash
-        AND   kdd.winning_index_name = ia.index_name
-    )
-    /* Only insert if there were actually losers with different includes */
-    AND   EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_analysis AS loser
-        WHERE loser.scope_hash = ia.scope_hash
-        AND   loser.key_filter_hash = ia.key_filter_hash
-        AND   loser.action = N'DISABLE'
-        AND   loser.consolidation_rule = N'Key Duplicate'
-        AND   loser.included_columns IS NOT NULL
-        AND   ISNULL(loser.included_columns, N'') <> ISNULL(ia.included_columns, N'')
-    )
-    AND   ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /*
-    Rule 5 settles a unique-vs-non-unique key duplicate in a single pass: the
-    unique index is marked MERGE INCLUDES and the non-unique loser is marked
-    DISABLE immediately. That leaves the group holding exactly one MERGE INCLUDES
-    row, and #key_duplicate_dedupe above only collects groups holding more than
-    one (HAVING COUNT_BIG(*) > 1), so nothing ever merged the loser's includes
-    into the winner. The winner was then downgraded to KEEP further down for
-    having no merged includes, while the loser's DISABLE still ran: any include
-    the winner did not already carry was silently dropped.
-
-    Rule 5 excludes unique constraints on both sides, so a winner reaching here
-    is always a plain unique index. Unlike a constraint-backed index (Msg 1907),
-    that accepts CREATE UNIQUE INDEX ... INCLUDE (...) WITH (DROP_EXISTING = ON),
-    so the merge is safe to emit.
-
-    Includes come from #index_details, one row per column, rather than from
-    splitting included_columns on ', ' - a column name may legally contain a
-    comma and a space, which made that delimiter ambiguous.
-
-    Only rows whose merged list actually differs from what the winner already
-    covers are recorded. When a loser's includes are a subset of the winner's,
-    the existing KEEP plus the loser's DISABLE is already correct, and emitting a
-    rebuild that changes nothing would be noise.
-    */
-    INSERT INTO
-        #merged_includes
-    WITH
-        (TABLOCK)
-    (
-        scope_hash,
-        index_name,
-        key_columns,
-        merged_includes
-    )
-    SELECT
-        kd.scope_hash,
-        kd.index_name,
-        kd.key_columns,
-        kd.merged_includes
-    FROM
-    (
-        SELECT
-            ia.scope_hash,
-            ia.index_name,
-            ia.key_columns,
-            original_includes = ia.included_columns,
-            merged_includes =
-                STUFF
-                (
-                    (
-                        SELECT
-                            N', ' +
-                            QUOTENAME(idc.column_name)
-                        FROM #index_details AS idc
-                        WHERE idc.is_included_column = 1
-                        AND   idc.scope_hash = ia.scope_hash
-                        AND
-                        (
-                            /* The winner's own includes */
-                            idc.index_hash = ia.index_hash
-                            /* Plus every duplicate it is about to disable */
-                            OR EXISTS
-                               (
-                                   SELECT
-                                       1/0
-                                   FROM #index_analysis AS loser
-                                   WHERE loser.scope_hash = ia.scope_hash
-                                   AND   loser.key_filter_hash = ia.key_filter_hash
-                                   AND   loser.target_index_name = ia.index_name
-                                   AND   loser.action = N'DISABLE'
-                                   AND   loser.consolidation_rule = N'Key Duplicate'
-                                   AND   loser.index_hash = idc.index_hash
-                               )
-                        )
-                        GROUP BY
-                            idc.column_name
-                        ORDER BY
-                            idc.column_name
-                        FOR
-                            XML
-                            PATH(''),
-                            TYPE
-                    ).value('text()[1]', 'nvarchar(max)'),
-                    1,
-                    2,
-                    N''
-                )
-        FROM #index_analysis AS ia
-        WHERE ia.action = N'MERGE INCLUDES'
-        AND   ia.consolidation_rule = N'Key Duplicate'
-        /* Leave the multi-winner groups handled above alone */
-        AND   NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #merged_includes AS mi
-            WHERE mi.scope_hash = ia.scope_hash
-            AND   mi.index_name = ia.index_name
-        )
-        AND   EXISTS
-        (
-            SELECT
-                1/0
-            FROM #index_analysis AS loser_check
-            WHERE loser_check.scope_hash = ia.scope_hash
-            AND   loser_check.key_filter_hash = ia.key_filter_hash
-            AND   loser_check.target_index_name = ia.index_name
-            AND   loser_check.action = N'DISABLE'
-            AND   loser_check.consolidation_rule = N'Key Duplicate'
-            AND   loser_check.included_columns IS NOT NULL
-        )
-        AND   ia.database_id = @current_database_id
-    ) AS kd
-    WHERE ISNULL(kd.merged_includes, N'') <> ISNULL(kd.original_includes, N'')
-    OPTION(RECOMPILE);
-
-    /*
-    Apply them. Winners handled by the multi-winner path above already carry
-    their merged list, so this only moves the single-winner rows just recorded.
-    */
-    UPDATE
-        ia
-    SET
-        ia.included_columns = mi.merged_includes
-    FROM #index_analysis AS ia
-    JOIN #merged_includes AS mi
-      ON  mi.scope_hash = ia.scope_hash
-      AND mi.index_name = ia.index_name
-    WHERE ia.action = N'MERGE INCLUDES'
-    AND   ia.consolidation_rule = N'Key Duplicate'
-    AND   ISNULL(ia.included_columns, N'') <> ISNULL(mi.merged_includes, N'')
-    AND   ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    IF @debug = 1
-    BEGIN
-        SELECT
-            table_name = '#index_analysis after single-winner key duplicate merge',
-            ia.*
-        FROM #index_analysis AS ia
-        OPTION(RECOMPILE);
-    END;
-
-    /* Find indexes with same key columns where one has includes that are a subset of another */
-    IF @debug = 1
-    BEGIN
-        RAISERROR('Generating #include_subset_dedupe insert', 0, 0) WITH NOWAIT;
-    END;
-
-    INSERT INTO
-        #include_subset_dedupe
-    WITH
-        (TABLOCK)
-    (
-        database_id,
-        object_id,
-        subset_index_name,
-        superset_index_name,
-        subset_included_columns,
-        superset_included_columns
-    )
-    SELECT
-        ia1.database_id,
-        ia1.object_id,
-        ia1.index_name AS subset_index_name,
-        ia2.index_name AS superset_index_name,
-        ia1.included_columns AS subset_included_columns,
-        ia2.included_columns AS superset_included_columns
-    FROM #index_analysis AS ia1
-    JOIN #index_analysis AS ia2
-      ON  ia1.scope_hash = ia2.scope_hash  /* Same database and object */
-      AND ia1.key_filter_hash = ia2.key_filter_hash  /* Same keys and filter */
-      AND ia1.index_name <> ia2.index_name
-      AND ia1.action = N'MERGE INCLUDES'
-      AND ia2.action = N'MERGE INCLUDES'
-      AND ia1.consolidation_rule = N'Key Duplicate'
-      AND ia2.consolidation_rule = N'Key Duplicate'
-      /* Find where subset's includes are contained within superset's includes */
-      AND
-      (
-           ia1.included_columns IS NULL
-        OR CHARINDEX(ia1.included_columns, ia2.included_columns) > 0
-      )
-      /* Don't match if lengths are the same (would be exact duplicates) */
-      AND
-      (
-           ia1.included_columns IS NULL
-        OR ia2.included_columns IS NULL
-        OR LEN(ia1.included_columns) < LEN(ia2.included_columns)
-      )
-    WHERE ia1.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /* Update the subset indexes to be disabled, since supersets already contain their columns */
-    IF @debug = 1
-    BEGIN
-        RAISERROR('Generating #index_analysis updates', 0, 0) WITH NOWAIT;
-    END;
-
-    UPDATE
-        ia
-    SET
-        ia.action = N'DISABLE',
-        ia.target_index_name = isd.superset_index_name,
-        ia.superseded_by = NULL
-    FROM #index_analysis AS ia
-    JOIN #include_subset_dedupe AS isd
-      ON  ia.scope_hash = isd.scope_hash
-      AND ia.index_name = isd.subset_index_name
-    WHERE ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /* Update the superset indexes to indicate they supersede the subset indexes */
-    UPDATE
-        ia
-    SET
-        ia.superseded_by =
-            CASE
-                WHEN ia.superseded_by IS NULL
-                THEN N'Supersedes ' +
-                     isd.subset_index_name
-                ELSE ia.superseded_by +
-                     N', ' +
-                     isd.subset_index_name
-            END
-    FROM #index_analysis AS ia
-    JOIN #include_subset_dedupe AS isd
-      ON  ia.scope_hash = isd.scope_hash
-      AND ia.index_name = isd.superset_index_name
-    WHERE ia.database_id = @current_database_id
-    OPTION(RECOMPILE);
-
-    /*
-    Work out the row of each index that takes columns from the ones it replaces:
-    its own, theirs and the clustering key, each column once. Without
-    compression the row has 8060 bytes less its overhead, which depends on the
-    clustering key (a uniquifier or a RID). Page compression takes about 4 more
-    bytes per column, and an index that is already compressed stays so.
-    */
-    TRUNCATE TABLE
-        #wide_merges;
-
-    INSERT INTO
-        #wide_merges
-    WITH
-        (TABLOCK)
-    (
-        scope_hash,
-        index_name,
-        row_too_wide
-    )
-    SELECT
-        ia.scope_hash,
-        ia.index_name,
-        row_too_wide =
-            CASE
-                WHEN w.row_bytes + w.column_count / 8 + o.overhead > 8060
-                THEN 1
-                WHEN w.row_bytes + 4 * w.column_count + 20 > 8060
-                AND  EXISTS
-                     (
-                         SELECT
-                             1/0
-                         FROM #partition_stats AS ps
-                         WHERE ps.index_hash = ia.index_hash
-                         AND   ps.data_compression_desc <> N'NONE'
-                     )
-                THEN 1
-                ELSE 0
-            END
-    FROM #index_analysis AS ia
-    CROSS APPLY
-    (
-        SELECT
-            row_bytes = SUM(c.column_bytes),
-            column_count = COUNT_BIG(*)
-        FROM
-        (
-            SELECT
-                id.column_id,
-                column_bytes = MAX(id.column_bytes)
-            FROM #index_details AS id
-            WHERE id.database_id = ia.database_id
-            AND   id.object_id = ia.object_id
-            AND
-            (
-                 id.index_hash = ia.index_hash
-              OR (id.index_id = 1 AND id.key_ordinal > 0)
-              OR EXISTS
-                 (
-                     SELECT
-                         1/0
-                     FROM #index_analysis AS loser
-                     WHERE loser.scope_hash = ia.scope_hash
-                     AND   loser.target_index_name = ia.index_name
-                     AND   loser.action = N'DISABLE'
-                     AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
-                     AND   loser.index_hash = id.index_hash
-                 )
-            )
-            GROUP BY
-                id.column_id
-        ) AS c
-    ) AS w
-    CROSS APPLY
-    (
-        SELECT
-            overhead =
-                CASE
-                    WHEN COUNT_BIG(*) = 0
-                    THEN 13 /* Heap */
-                    WHEN MIN(CONVERT(integer, id.is_unique)) = 1
-                    THEN 5
-                    ELSE 13 /* Uniquifier */
-                END
-        FROM #index_details AS id
-        WHERE id.database_id = ia.database_id
-        AND   id.object_id = ia.object_id
-        AND   id.index_id = 1
-    ) AS o
-    WHERE ia.action IN (N'MERGE INCLUDES', N'MAKE UNIQUE')
-    AND   ia.target_index_name IS NULL
-    AND   ia.database_id = @current_database_id
-    AND
-    (
-         w.row_bytes + w.column_count / 8 + o.overhead > 8060
-      OR w.row_bytes + 4 * w.column_count + 20 > 8060
-    )
-    /* Only where a replaced index brings a column the keeper does not have */
-    AND   EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_analysis AS loser
-        JOIN #index_details AS id_loser
-          ON id_loser.index_hash = loser.index_hash
-        WHERE loser.scope_hash = ia.scope_hash
-        AND   loser.target_index_name = ia.index_name
-        AND   loser.action = N'DISABLE'
-        AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
-        AND   NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #index_details AS id_own
-            WHERE id_own.index_hash = ia.index_hash
-            AND   id_own.column_id = id_loser.column_id
-        )
-    )
-    OPTION(RECOMPILE);
-
-    /* The merged row fits only without page compression */
-    UPDATE
-        ce
-    SET
-        ce.can_compress = 0,
-        ce.reason = N'Merged index row is too wide for page compression'
-    FROM #compression_eligibility AS ce
-    JOIN #index_analysis AS ia
-      ON ia.index_hash = ce.index_hash
-    JOIN #wide_merges AS wm
-      ON  wm.scope_hash = ia.scope_hash
-      AND wm.index_name = ia.index_name
-    WHERE wm.row_too_wide = 0
-    AND   ce.can_compress = 1
-    OPTION(RECOMPILE);
-
-    /*
-    The merged row does not fit at all: every replaced index that brings a new
-    column stays, and the keeper keeps its own include list.
-    */
-    UPDATE
-        loser
-    SET
-        loser.action = N'KEEP',
-        loser.consolidation_rule = NULL,
-        loser.target_index_name = NULL,
-        loser.superseded_by = NULL
-    FROM #index_analysis AS loser
-    JOIN #wide_merges AS wm
-      ON  wm.scope_hash = loser.scope_hash
-      AND wm.index_name = loser.target_index_name
-    JOIN #index_analysis AS ia
-      ON  ia.scope_hash = wm.scope_hash
-      AND ia.index_name = wm.index_name
-    WHERE wm.row_too_wide = 1
-    AND   loser.action = N'DISABLE'
-    AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
-    AND   EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_loser
-        WHERE id_loser.index_hash = loser.index_hash
-        AND   NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #index_details AS id_own
-            WHERE id_own.index_hash = ia.index_hash
-            AND   id_own.column_id = id_loser.column_id
-        )
-    )
-    OPTION(RECOMPILE);
-
-    UPDATE
-        ia
-    SET
-        ia.included_columns =
-            STUFF
-            (
-                (
-                    SELECT
-                        N', ' +
-                        QUOTENAME(idc.column_name)
-                    FROM #index_details AS idc
-                    WHERE idc.index_hash = ia.index_hash
-                    AND   idc.is_included_column = 1
-                    GROUP BY
-                        idc.column_name
-                    ORDER BY
-                        idc.column_name
-                    FOR
-                        XML
-                        PATH(''),
-                        TYPE
-                ).value('text()[1]', 'nvarchar(max)'),
-                1,
-                2,
-                N''
-            ),
-        ia.superseded_by =
-            N'Supersedes ' +
-            STUFF
-            (
-                (
-                    SELECT
-                        N', ' +
-                        loser.index_name
-                    FROM #index_analysis AS loser
-                    WHERE loser.scope_hash = ia.scope_hash
-                    AND   loser.target_index_name = ia.index_name
-                    AND   loser.action = N'DISABLE'
-                    ORDER BY
-                        loser.index_name
-                    FOR
-                        XML
-                        PATH(''),
-                        TYPE
-                ).value('text()[1]', 'nvarchar(max)'),
-                1,
-                2,
-                N''
-            )
-    FROM #index_analysis AS ia
-    JOIN #wide_merges AS wm
-      ON  wm.scope_hash = ia.scope_hash
-      AND wm.index_name = ia.index_name
-    WHERE wm.row_too_wide = 1
-    OPTION(RECOMPILE);
-
-    /* A keeper left with nothing to replace is an ordinary kept index */
-    UPDATE
-        ia
-    SET
-        ia.action = N'KEEP',
-        ia.consolidation_rule = NULL
-    FROM #index_analysis AS ia
-    JOIN #wide_merges AS wm
-      ON  wm.scope_hash = ia.scope_hash
-      AND wm.index_name = ia.index_name
-    WHERE wm.row_too_wide = 1
-    AND   ia.action = N'MERGE INCLUDES'
-    AND   ia.superseded_by IS NULL
-    OPTION(RECOMPILE);
-
-    /*
-    Record the keepers that have to take over IGNORE_DUP_KEY from a loser (#916).
-
-    Two unique structures on the same keys can differ in IGNORE_DUP_KEY, and
-    removing the one that has it changes what an insert of a duplicate key does:
-    measured on 2022 CU27, SQL Server skips the row while either structure skips
-    it, and raises 2601 once the last one is gone. The term above makes the
-    skipper win its own pair, so the common case needs nothing carried. Two
-    things still reach here:
-
-      - A pair the skipper LOSES, which today means a foreign key is backed by
-        the other structure. That term outranks this one on purpose - keeping the
-        index the key depends on and giving it IGNORE_DUP_KEY is the one outcome
-        where nothing changes, measured in both directions.
-      - Rule 7, which does not read index_priority at all: it keeps the
-        nonclustered index and drops the constraint whichever of them skips.
-
-    Collected here, before the rules' losers are read by anything else, and
-    consumed in two places: the WITH list of a keeper that is being rebuilt
-    anyway, and an ALTER INDEX ... SET for one that is not.
-    */
-    INSERT INTO
-        #ignore_dup_key_carried
-    WITH
-        (TABLOCK)
-    (
-        index_hash,
-        loser_index_name,
-        keeper_is_unique_constraint
-    )
-    SELECT
-        ia_keep.index_hash,
-        loser_index_name =
-            MIN(ia_loser.index_name),
-        keeper_is_unique_constraint =
-            MAX(CONVERT(integer, id_keep.is_unique_constraint))
-    FROM #index_analysis AS ia_keep
-    JOIN #index_details AS id_keep
-      ON id_keep.index_hash = ia_keep.index_hash
-    JOIN #index_analysis AS ia_loser
-      ON  ia_loser.scope_hash = ia_keep.scope_hash
-      AND ia_loser.target_index_name = ia_keep.index_name
-      AND ia_loser.index_name <> ia_keep.index_name
-    JOIN #index_details AS id_loser
-      ON id_loser.index_hash = ia_loser.index_hash
-    WHERE ia_keep.database_id = @current_database_id
-    AND   ia_loser.action = N'DISABLE'
-    /* The loser skips duplicates and the keeper does not, so the behaviour would change */
-    AND   id_loser.ignore_dup_key = 1
-    AND   id_keep.ignore_dup_key = 0
-    GROUP BY
-        ia_keep.index_hash
-    OPTION(RECOMPILE);
-
-    SET @rc = ROWCOUNT_BIG();
-
-    IF @debug = 1
-    BEGIN
-        RAISERROR('%I64d keeper(s) have to take over IGNORE_DUP_KEY', 0, 0, @rc) WITH NOWAIT;
-    END;
-
-    /*
-    Never disable an index that a foreign key is backed by.
-
-    A foreign key names its backing index in sys.foreign_keys.key_index_id, and
-    ALTER INDEX ... DISABLE against that index disables the foreign key too. SQL
-    Server only prints a warning, so the cleanup script looks like it worked
-    while the key stops being enforced: measured on 2022 CU27, the key is left
-    is_disabled = 1 and is_not_trusted = 1, and an INSERT naming a parent row
-    that does not exist succeeds from then on.
-
-    The per-column is_foreign_key_reference flag the dedupe rules already check
-    cannot answer this. It says a key points at the COLUMN, so with two unique
-    indexes on the same column it is 1 for both and tells us nothing about which
-    one the key depends on. That is the pair in the repro: the key is backed by
-    the index the rules disabled.
-
-    This sits after every rule rather than inside each one. The rules pick a
-    loser in nine places, by priority, by width and by name, and a guard in each
-    is a guard the tenth rule can be written without.
-
-    Clearing superseded_by on the LOSER row below changes nothing, because a
-    loser's superseded_by is already NULL: the claim "Supersedes <index>" and the
-    merged include list both live on the WINNER's row, which still carries them
-    after this statement. The statement after it unwinds the winners, so no
-    keeper is left claiming it supersedes an index that is staying, or getting a
-    MERGE SCRIPT that adds the includes of an index that is staying.
-
-    consolidation_rule and target_index_name are deliberately LEFT ALONE. The
-    rule still matched, and the reporting insert below reads both to say which
-    index this one duplicates, so a reader learns the pair exists instead of
-    seeing the index pass silently. The action is what decides what happens to
-    it, and that is now KEEP.
-
-    Both indexes are kept when the loser backs a key. Promoting the other one
-    instead is not safe to do blindly: when both back keys there is no loser to
-    pick at all, and that is the case this would get wrong.
-
-    Only DISABLE is reverted. MERGE INCLUDES rebuilds its index through
-    DROP_EXISTING with the key columns intact, so the key keeps its backing
-    index and the foreign key is never touched.
-    */
-    UPDATE
-        ia
-    SET
-        ia.action = N'KEEP',
-        ia.superseded_by = NULL
-    OUTPUT
-        inserted.index_hash
-    INTO #foreign_key_kept
-        (index_hash)
-    FROM #index_analysis AS ia
-    WHERE ia.action = N'DISABLE'
-    AND   ia.database_id = @current_database_id
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #index_details AS id_fkb
-        WHERE id_fkb.index_hash = ia.index_hash
-        AND   id_fkb.is_foreign_key_backing = 1
-    )
-    OPTION(RECOMPILE);
-
-    SET @rc = ROWCOUNT_BIG();
-
-    IF @debug = 1
-    BEGIN
-        RAISERROR('Kept %I64d index(es) a foreign key is backed by', 0, 0, @rc) WITH NOWAIT;
-    END;
-
-    /*
-    Unwind the winners of the indexes the guard just kept.
-
-    A winner's include list and its "Supersedes <index>" text were built while
-    the loser was still going to be disabled. With the loser staying, a winner
-    left alone would be rebuilt with includes it has no reason to absorb, and its
-    report would claim it supersedes an index that is staying.
-
-    Each affected winner gets its include list rebuilt from its own includes plus
-    those of the losers still being disabled, and its superseded_by rebuilt from
-    the same losers. A MERGE INCLUDES winner left with no loser goes back to KEEP.
-    A MAKE UNIQUE winner is not reverted: it still replaces its constraint.
-
-    The same unwind covers the winner of an index Rule 7.5 promoted to MAKE
-    UNIQUE. That index was a Key Subset or Key Duplicate loser until Rule 7.5
-    rewrote its action and cleared its target, so the winner's include list and
-    "Supersedes <index>" text still count it as a loser, and the winner would be
-    rebuilt to take the includes of an index that is staying. The row Rule 7.5
-    left in #promoted_losers names the winner, since the loser's own target is
-    gone.
-
-    Both strings come from #index_details and #index_analysis rows rather than
-    from editing the old text, so a name that contains another index's name, or a
-    comma, cannot be cut in the wrong place.
-    */
-    UPDATE
-        ia
-    SET
-        ia.included_columns =
-            STUFF
-            (
-                (
-                    SELECT
-                        N', ' +
-                        QUOTENAME(idc.column_name)
-                    FROM #index_details AS idc
-                    WHERE idc.is_included_column = 1
-                    AND   idc.scope_hash = ia.scope_hash
-                    AND
-                    (
-                        /* The winner's own includes */
-                        idc.index_hash = ia.index_hash
-                        /* Plus those of the losers still being disabled */
-                        OR EXISTS
-                           (
-                               SELECT
-                                   1/0
-                               FROM #index_analysis AS ia_loser
-                               WHERE ia_loser.scope_hash = ia.scope_hash
-                               AND   ia_loser.action = N'DISABLE'
-                               AND   ia_loser.target_index_name = ia.index_name
-                               AND   ia_loser.consolidation_rule IN
-                                     (
-                                         N'Key Subset',
-                                         N'Key Duplicate'
-                                     )
-                               AND   ia_loser.index_hash = idc.index_hash
-                           )
-                    )
-                    /* A column already in the winner's key doesn't need including */
-                    AND NOT EXISTS
-                    (
-                        SELECT
-                            1/0
-                        FROM #index_details AS idk
-                        WHERE idk.index_hash = ia.index_hash
-                        AND   idk.is_included_column = 0
-                        AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
-                    )
-                    GROUP BY
-                        idc.column_name
-                    ORDER BY
-                        idc.column_name
-                    FOR
-                        XML
-                        PATH(''),
-                        TYPE
-                ).value('text()[1]', 'nvarchar(max)'),
-                1,
-                2,
-                N''
-            ),
-        ia.superseded_by =
-            NULLIF
-            (
-                ISNULL(sp.constraint_part, N'') +
-                CASE
-                    WHEN sp.constraint_part IS NOT NULL
-                    AND  sp.loser_part IS NOT NULL
-                    THEN N', '
-                    ELSE N''
-                END +
-                ISNULL(N'Supersedes ' + sp.loser_part, N''),
-                N''
-            ),
-        ia.action =
-            CASE
-                WHEN ia.action = N'MERGE INCLUDES'
-                AND  sp.loser_part IS NULL
-                THEN N'KEEP'
-                ELSE ia.action
-            END
-    FROM #index_analysis AS ia
-    CROSS APPLY
-    (
-        SELECT
-            loser_part =
-                STUFF
-                (
-                    (
-                        SELECT
-                            N', ' +
-                            ia_loser.index_name
-                        FROM #index_analysis AS ia_loser
-                        WHERE ia_loser.scope_hash = ia.scope_hash
-                        AND   ia_loser.action = N'DISABLE'
-                        AND   ia_loser.target_index_name = ia.index_name
-                        AND   ia_loser.consolidation_rule IN
-                              (
-                                  N'Key Subset',
-                                  N'Key Duplicate'
-                              )
-                        ORDER BY
-                            ia_loser.index_name
-                        FOR
-                            XML
-                            PATH(''),
-                            TYPE
-                    ).value('text()[1]', 'nvarchar(max)'),
-                    1,
-                    2,
-                    N''
-                ),
-            constraint_part =
-                N'Will replace constraint ' +
-                STUFF
-                (
-                    (
-                        SELECT
-                            N', ' +
-                            ia_uc.index_name
-                        FROM #index_analysis AS ia_uc
-                        WHERE ia_uc.scope_hash = ia.scope_hash
-                        AND   ia_uc.action = N'DISABLE'
-                        AND   ia_uc.consolidation_rule = N'Unique Constraint Replacement'
-                        AND   ia_uc.target_index_name = ia.index_name
-                        ORDER BY
-                            ia_uc.index_name
-                        FOR
-                            XML
-                            PATH(''),
-                            TYPE
-                    ).value('text()[1]', 'nvarchar(max)'),
-                    1,
-                    2,
-                    N''
-                )
-    ) AS sp
-    WHERE ia.action IN (N'MERGE INCLUDES', N'MAKE UNIQUE')
-    AND   ia.database_id = @current_database_id
-    AND
-    (
-        EXISTS
-        (
-            SELECT
-                1/0
-            FROM #index_analysis AS ia_kept
-            JOIN #foreign_key_kept AS fkk
-              ON fkk.index_hash = ia_kept.index_hash
-            WHERE ia_kept.scope_hash = ia.scope_hash
-            AND   ia_kept.target_index_name = ia.index_name
-            AND   ia_kept.consolidation_rule IN
-                  (
-                      N'Key Subset',
-                      N'Key Duplicate'
-                  )
-        )
-        OR EXISTS
-        (
-            SELECT
-                1/0
-            FROM #promoted_losers AS pl
-            WHERE pl.database_id = ia.database_id
-            AND   pl.object_id = ia.object_id
-            AND   pl.previous_target = ia.index_name
-            AND   pl.previous_action = N'DISABLE'
-            AND   pl.previous_rule IN
-                  (
-                      N'Key Subset',
-                      N'Key Duplicate'
-                  )
-        )
-    )
-    OPTION(RECOMPILE);
-
     /*
     Update winning indexes that don't actually need changes to have action = N'KEEP'.
 
@@ -7935,18 +6277,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     once it is KEEP, so no compression advice is lost.
 
     The merged list is compared with the index's own includes, rebuilt from
-    #index_details in the same order the list was built in. The check this
-    replaces asked whether Rule 6 had recorded merged includes for the index, but
-    Rule 6 records a row for every Key Superset winner whether or not the list
-    changed, and the check only ever looked at MERGE INCLUDES rows, so it missed
-    both a superset that already covers its subset and a unique index that
-    already replaces its constraint.
-
-    Every statement that writes included_columns builds the list the same way:
-    QUOTENAME(column_name), joined with ', ', in column_name order. That covers
-    Rule 6, the other merges, and the winner unwind above. If one of them ever
-    orders the list differently, an unchanged list stops matching here, and the
-    index gets a MERGE SCRIPT that changes nothing again. Keep them in step.
+    #index_details in the same order the list was built in: QUOTENAME(column_name),
+    joined with ', ', in column_name order. Keep the two in step, or an index
+    gets a MERGE SCRIPT that changes nothing.
     */
     UPDATE
         ia
