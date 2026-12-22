@@ -415,6 +415,7 @@ CREATE TABLE
     is_loss_warned bit NOT NULL DEFAULT 0,
     last_seen_event_time datetime2(7) NULL, /*UTC time of the newest event the ring buffer held on the last pass*/
     is_target_warned bit NOT NULL DEFAULT 0,
+    is_skip_warned bit NOT NULL DEFAULT 0,
     output_database sysname NOT NULL,
     output_schema sysname NOT NULL,
     output_table nvarchar(400) NOT NULL,
@@ -541,6 +542,10 @@ DECLARE
     @param_table_check nvarchar(1000) = N'',
     @table_sql nvarchar(max) = N'',
     @target_data nvarchar(max) = N'',
+    @ring_buffer_sql nvarchar(max),
+    @skipped_events bigint = 0,
+    @no_hash_events bigint = 0,
+    @no_hash_duration_ms nvarchar(30) = N'',
     @dropped_events bigint = 0,
     @events_lost bit = 0,
     @view_tracker bit,
@@ -1079,6 +1084,20 @@ IF @query_sort_order NOT IN
 BEGIN
    RAISERROR(N'That sort order (%s) you chose is so out of this world that i''m ignoring it', 0, 1, @query_sort_order) WITH NOWAIT;
    SET @query_sort_order = N'avg cpu';
+END;
+
+/* The memory grant comes from the actual plan event, which @skip_plans = 1 turns off */
+IF  @skip_plans = 1
+AND @query_sort_order IN (N'memory', N'avg memory')
+AND @event_type LIKE N'%quer%'
+BEGIN
+    RAISERROR(N'Warning: @query_sort_order = %s needs actual plans, and @skip_plans = 1 turns them off. Sorting by cpu.', 10, 1, @query_sort_order) WITH NOWAIT;
+
+    SET @query_sort_order =
+        CASE @query_sort_order
+             WHEN N'memory' THEN N'cpu'
+             ELSE N'avg cpu'
+        END;
 END;
 
 
@@ -1817,11 +1836,20 @@ SET @session_sql +=
       ADD EVENT sqlserver.sp_statement_completed
         (SET collect_object_name = 1, collect_statement = 1
          ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
-         WHERE ( ' + @session_filter + N' )),
+         WHERE ( ' + @session_filter + N' ))'
+                   /*
+                   sql_statement_completed has no object name to filter on. A
+                   statement in a module raises sp_statement_completed.
+                   */
+                   + CASE
+                         WHEN @object_name = N''
+                         THEN N',
       ADD EVENT sqlserver.sql_statement_completed
         (SET collect_statement = 1
          ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
          WHERE ( ' + @session_filter_statement_completed + N' ))'
+                         ELSE N''
+                     END
                    + CASE
                          WHEN @skip_plans = 0
                          THEN N',
@@ -2042,6 +2070,46 @@ BEGIN
 END;
 
 /*
+xml holds 128 levels of nesting, and one deep actual plan is enough to stop the
+whole ring buffer document from converting. This takes out the events that don't
+convert and converts the rest. The logging loop below uses it too.
+*/
+SET @ring_buffer_sql = N'
+DECLARE
+    @event_start bigint,
+    @event_end bigint,
+    @copy_from bigint = 1,
+    @events nvarchar(max) = N'''';
+
+SET @skipped_events = 0;
+SET @event_start = CHARINDEX(N''<event '' COLLATE Latin1_General_BIN2, @target_data);
+
+WHILE @event_start > 0
+BEGIN
+    SET @event_end = CHARINDEX(N''</event>'' COLLATE Latin1_General_BIN2, @target_data, @event_start) + 8;
+
+    /* the wrapper keeps the event as deep as it is in the whole document */
+    IF TRY_CONVERT(xml, N''<RingBufferTarget>'' + SUBSTRING(@target_data, @event_start, @event_end - @event_start) + N''</RingBufferTarget>'') IS NULL
+    BEGIN
+        SELECT
+            @events += SUBSTRING(@target_data, @copy_from, @event_start - @copy_from),
+            @copy_from = @event_end,
+            @skipped_events += 1;
+    END;
+
+    SET @event_start = CHARINDEX(N''<event '' COLLATE Latin1_General_BIN2, @target_data, @event_end);
+END;
+
+SET @events += SUBSTRING(@target_data, @copy_from, DATALENGTH(@target_data) / 2);
+
+/* CONVERT, so a document that is broken in some other way still raises its error */
+UPDATE
+    x
+SET
+    x.x = CONVERT(xml, @events)
+FROM #x AS x;';
+
+/*
 If we're writing to a table, we don't want to do anything else
 Or anything else after this, really
 We want the session to get set up
@@ -2081,18 +2149,15 @@ WAITFOR DELAY @waitfor;
 /* Dump whatever we got into a temp table */
 IF LOWER(@target_output) = N'ring_buffer'
 BEGIN
+    SET @target_data = NULL;
+
     IF @azure = 0
     BEGIN
-        INSERT
-            #x WITH(TABLOCK)
-        (
-            x
-        )
         SELECT
-            x =
+            @target_data =
                 CONVERT
                 (
-                    xml,
+                    nvarchar(max),
                     t.target_data
                 )
         FROM sys.dm_xe_session_targets AS t
@@ -2103,16 +2168,11 @@ BEGIN
     END;
     ELSE
     BEGIN
-        INSERT
-            #x WITH(TABLOCK)
-        (
-            x
-        )
         SELECT
-            x =
+            @target_data =
                 CONVERT
                 (
-                    xml,
+                    nvarchar(max),
                     t.target_data
                 )
         FROM sys.dm_xe_database_session_targets AS t
@@ -2120,6 +2180,35 @@ BEGIN
           ON s.address = t.event_session_address
         WHERE s.name = @session_name
         AND   t.target_name = N'ring_buffer';
+    END;
+
+    INSERT
+        #x WITH(TABLOCK)
+    (
+        x
+    )
+    SELECT
+        x =
+            TRY_CONVERT
+            (
+                xml,
+                @target_data
+            )
+    WHERE @target_data IS NOT NULL;
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #x AS x
+        WHERE x.x IS NULL
+    )
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @ring_buffer_sql,
+          N'@target_data nvarchar(max), @skipped_events bigint OUTPUT',
+            @target_data,
+            @skipped_events OUTPUT;
     END;
 END;
 ELSE IF LOWER(@target_output) = N'event_file'
@@ -2151,7 +2240,7 @@ BEGIN
     )
     SELECT
         x =
-            CONVERT
+            TRY_CONVERT
             (
                 xml,
                 f.event_data
@@ -2163,6 +2252,19 @@ BEGIN
         NULL,
         NULL
     ) AS f;
+
+    /* NULL is an event that xml can't hold, usually a deeply nested plan */
+    DELETE
+        x
+    FROM #x AS x
+    WHERE x.x IS NULL;
+
+    SET @skipped_events = ROWCOUNT_BIG();
+END;
+
+IF @skipped_events > 0
+BEGIN
+    RAISERROR(N'Warning: skipped %I64d events that can''t be converted to xml, usually an actual plan nested deeper than xml allows (128 levels). Use @skip_plans = 1 to not collect plans.', 10, 1, @skipped_events) WITH NOWAIT;
 END;
 
 
@@ -2279,6 +2381,7 @@ BEGIN
             event_type = oa.c.value('@name', 'sysname'),
             database_name = oa.c.value('(action[@name="database_name"]/value/text())[1]', 'sysname'),
             object_name = oa.c.value('(data[@name="object_name"]/value/text())[1]', 'sysname'),
+            object_id = oa.c.value('(data[@name="object_id"]/value/text())[1]', 'bigint'),
             sql_text = oa.c.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'),
             statement = oa.c.value('(data[@name="statement"]/value/text())[1]', 'nvarchar(max)'),
             showplan_xml = CASE WHEN @skip_plans = 0 THEN oa.c.query('(data[@name="showplan_xml"]/value/*)[1]') ELSE N'<skip>Skipped Plans</skip>' END,
@@ -2314,11 +2417,54 @@ BEGIN
         WHERE oa.c.exist('(action[@name="query_hash_signed"]/value[. != 0])') = 1
     )
     SELECT
-        q.*
+        q.*,
+        /*
+        The group key, next to the hashes. Ad hoc statements have no object
+        name in the statement events and "Dynamic SQL" in the plan events.
+        An object id tells same-named modules of two schemas apart; for ad
+        hoc text it differs from one text to the next, so it isn't used there.
+        */
+        group_database =
+            ISNULL(q.database_name, N''),
+        group_object =
+            ISNULL(NULLIF(q.object_name, N'Dynamic SQL'), N''),
+        group_object_id =
+            CASE
+                WHEN ISNULL(NULLIF(q.object_name, N'Dynamic SQL'), N'') = N''
+                THEN 0
+                ELSE ISNULL(q.object_id, 0)
+            END
     INTO #queries
     FROM queries AS q;
 
     IF @debug = 1 BEGIN SELECT N'#queries' AS table_name, q.* FROM #queries AS q; END;
+
+    /*
+    Events without a query hash can't be grouped, so say how many there were.
+    Plan events and module_end only repeat a statement or call that is counted.
+    */
+    SELECT
+        @no_hash_events = COUNT_BIG(*),
+        @no_hash_duration_ms =
+            CONVERT
+            (
+                nvarchar(30),
+                CONVERT
+                (
+                    decimal(19,0),
+                    SUM(oa.c.value('(data[@name="duration"]/value/text())[1]', 'bigint')) / 1000.
+                )
+            )
+    FROM #human_events_xml AS xet
+    CROSS APPLY xet.human_events_xml.nodes('//event') AS oa(c)
+    WHERE oa.c.exist('@name[. = ("rpc_completed", "sp_statement_completed", "sql_statement_completed")]') = 1
+    AND   oa.c.exist('(action[@name="query_hash_signed"]/value[. != 0])') = 0
+    AND   oa.c.exist('(data[@name="object_name"]/value[. = "sp_HumanEvents"])') = 0;
+
+    IF @no_hash_events > 0
+    BEGIN
+        RAISERROR(N'%I64d statements and RPC calls had no query hash and are not in the results (%s ms in total, and the time of a call includes the statements in it). These can be EXECUTE statements, procedure and prepared-statement RPC calls (also ones that timed out), cursor OPEN and FETCH, CREATE INDEX, or WAITFOR.', 10, 1, @no_hash_events, @no_hash_duration_ms) WITH NOWAIT;
+    END;
 
     /* Add attribute StatementId to query plan if it is missing (versions before 2019) */
     IF @skip_plans = 0
@@ -2338,6 +2484,9 @@ BEGIN
             FROM #queries AS q2
             WHERE q1.query_hash_signed = q2.query_hash_signed
             AND   q1.query_plan_hash_signed = q2.query_plan_hash_signed
+            AND   q1.group_database = q2.group_database
+            AND   q1.group_object = q2.group_object
+            AND   q1.group_object_id = q2.group_object_id
             AND   q2.statement IS NOT NULL
             ORDER BY
                 q2.event_time DESC
@@ -2360,6 +2509,9 @@ BEGIN
             FROM #queries AS q2
             WHERE q1.query_hash_signed = q2.query_hash_signed
             AND   q1.query_plan_hash_signed = q2.query_plan_hash_signed
+            AND   q1.group_database = q2.group_database
+            AND   q1.group_object = q2.group_object
+            AND   q1.group_object_id = q2.group_object_id
             AND   q2.statement IS NOT NULL
             ORDER BY
                 q2.event_time DESC
@@ -2374,6 +2526,9 @@ BEGIN
        SELECT
            q.query_plan_hash_signed,
            q.query_hash_signed,
+           q.group_database,
+           q.group_object,
+           q.group_object_id,
            plan_handle = q.plan_handle,
            /*
            Only this branch holds real execution events; the showplan
@@ -2402,7 +2557,7 @@ BEGIN
            avg_spills_mb = ISNULL(q.spills_mb, 0.),
            avg_used_memory_mb = NULL,
            avg_granted_memory_mb = NULL,
-           avg_rows = ISNULL(q.row_count, 0)
+           avg_rows = CONVERT(decimal(19,0), ISNULL(q.row_count, 0))
        FROM #queries AS q
        WHERE q.event_type <> N'query_post_execution_showplan'
 
@@ -2411,6 +2566,9 @@ BEGIN
        SELECT
            q.query_plan_hash_signed,
            q.query_hash_signed,
+           q.group_database,
+           q.group_object,
+           q.group_object_id,
            q.plan_handle,
            is_execution = 0,
            has_plan =
@@ -2445,6 +2603,10 @@ BEGIN
     SELECT
         qa.query_plan_hash_signed,
         qa.query_hash_signed,
+        qa.group_database,
+        qa.group_object,
+        qa.group_object_id,
+        has_plan = MAX(qa.has_plan),
         /*
         One hash pair can have several plan handles, and only some of them
         have a captured plan (@requested_memory_mb filters the plan events).
@@ -2511,7 +2673,10 @@ BEGIN
     FROM query_agg AS qa
     GROUP BY
         qa.query_plan_hash_signed,
-        qa.query_hash_signed;
+        qa.query_hash_signed,
+        qa.group_database,
+        qa.group_object,
+        qa.group_object_id;
 
     IF @debug = 1 BEGIN SELECT N'#totals' AS table_name, * FROM #totals AS t; END;
 
@@ -2524,7 +2689,12 @@ BEGIN
             q.object_name,
             q2.statement_text,
             q.sql_text,
-            q.showplan_xml,
+            showplan_xml =
+                CASE
+                    WHEN @skip_plans = 1
+                    OR   q.showplan_xml.exist('*') = 1
+                    THEN q.showplan_xml
+                END,
             t.executions,
             t.total_cpu_ms,
             t.avg_cpu_ms,
@@ -2553,11 +2723,11 @@ BEGIN
             q.query_hash_signed,
             q.plan_handle,
             /*
-            #totals is one row per hash pair. With @skip_plans = 1 the
-            join lets every plan handle of that pair through, so the
-            plan handle stays out of the partition there; otherwise each
-            plan handle came back as its own row carrying the whole
-            pair's totals.
+            #totals is one row per group. With @skip_plans = 1 the join
+            lets every plan handle of that group through, so the plan
+            handle stays out of the partition there; otherwise each plan
+            handle came back as its own row carrying the whole group's
+            totals.
             */
             n =
                 ROW_NUMBER() OVER
@@ -2565,6 +2735,9 @@ BEGIN
                     PARTITION BY
                         q.query_plan_hash_signed,
                         q.query_hash_signed,
+                        q.group_database,
+                        q.group_object,
+                        q.group_object_id,
                         CASE
                             WHEN @skip_plans = 0
                             THEN q.plan_handle
@@ -2576,6 +2749,9 @@ BEGIN
         JOIN #totals AS t
           ON  q.query_hash_signed = t.query_hash_signed
           AND q.query_plan_hash_signed = t.query_plan_hash_signed
+          AND q.group_database = t.group_database
+          AND q.group_object = t.group_object
+          AND q.group_object_id = t.group_object_id
           AND (q.plan_handle = t.plan_handle OR @skip_plans = 1)
         CROSS APPLY
         (
@@ -2585,12 +2761,25 @@ BEGIN
             FROM #queries AS q2
             WHERE q.query_hash_signed = q2.query_hash_signed
             AND   q.query_plan_hash_signed = q2.query_plan_hash_signed
+            AND   q.group_database = q2.group_database
+            AND   q.group_object = q2.group_object
+            AND   q.group_object_id = q2.group_object_id
             AND   q2.statement IS NOT NULL
             ORDER BY
                 q2.event_time DESC
         ) AS q2
+        /*
+        A group can have no plan at all: the plan event leaves out time in
+        triggers, so it can be under @query_duration_ms when the statement
+        isn't. @requested_memory_mb needs the plan to tell the grant.
+        */
         WHERE q.showplan_xml.exist('*') = 1
         OR    @skip_plans = 1
+        OR
+        (
+              t.has_plan = 0
+          AND ISNULL(@requested_memory_mb, 0) = 0
+        )
     )
     SELECT
         q.event_time,
@@ -2767,16 +2956,14 @@ BEGIN
             pr.writes_mb,
             pr.row_count
         FROM prepare_rpc AS pr
-        WHERE
+        /* object_name is the procedure the RPC called; the statement text can mention anything */
+        WHERE pr.object_name IN
         (
-             pr.statement LIKE N'%sp[_]prepare%'
-          OR pr.statement LIKE N'%sp[_]prepexec%'
-          OR pr.statement LIKE N'%sp[_]execute%'
-          OR pr.statement LIKE N'%sp[_]unprepare%'
-          OR pr.statement LIKE N'%sp[_]cursor%'
-          OR pr.statement LIKE N'%sp[_]describe[_]undeclared[_]parameters%'
+            N'sp_prepare', N'sp_prepexec', N'sp_prepexecrpc', N'sp_execute', N'sp_unprepare',
+            N'sp_cursor', N'sp_cursoropen', N'sp_cursorfetch', N'sp_cursoroption', N'sp_cursorclose',
+            N'sp_cursorprepare', N'sp_cursorexecute', N'sp_cursorprepexec', N'sp_cursorunprepare',
+            N'sp_describe_undeclared_parameters'
         )
-        AND   pr.statement NOT LIKE N'%sp[_]executesql%'
         ORDER BY
             pr.event_time
         OPTION(RECOMPILE);
@@ -6348,20 +6535,19 @@ ORDER BY
             END;
 
             /* this table is only used for the inserts, hence the "internal" in the name */
+            SET @skipped_events = 0;
+
             IF @session_target = N'ring_buffer'
             BEGIN
+                SET @target_data = NULL;
+
                 IF @azure = 0
                 BEGIN
-                    INSERT
-                        #x WITH(TABLOCK)
-                    (
-                        x
-                    )
                     SELECT
-                        x =
+                        @target_data =
                             CONVERT
                             (
-                                xml,
+                                nvarchar(max),
                                 t.target_data
                             )
                     FROM sys.dm_xe_session_targets AS t
@@ -6372,16 +6558,11 @@ ORDER BY
                 END;
                 ELSE
                 BEGIN
-                    INSERT
-                        #x WITH(TABLOCK)
-                    (
-                        x
-                    )
                     SELECT
-                        x =
+                        @target_data =
                             CONVERT
                             (
-                                xml,
+                                nvarchar(max),
                                 t.target_data
                             )
                     FROM sys.dm_xe_database_session_targets AS t
@@ -6389,6 +6570,35 @@ ORDER BY
                       ON s.address = t.event_session_address
                     WHERE s.name = @event_type_check
                     AND   t.target_name = N'ring_buffer';
+                END;
+
+                INSERT
+                    #x WITH(TABLOCK)
+                (
+                    x
+                )
+                SELECT
+                    x =
+                        TRY_CONVERT
+                        (
+                            xml,
+                            @target_data
+                        )
+                WHERE @target_data IS NOT NULL;
+
+                IF EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #x AS x
+                    WHERE x.x IS NULL
+                )
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @ring_buffer_sql,
+                      N'@target_data nvarchar(max), @skipped_events bigint OUTPUT',
+                        @target_data,
+                        @skipped_events OUTPUT;
                 END;
             END;
             ELSE IF @session_target = N'event_file'
@@ -6436,7 +6646,7 @@ ORDER BY
                 )
                 SELECT
                     x =
-                        CONVERT
+                        TRY_CONVERT
                         (
                             xml,
                             f.event_data
@@ -6449,6 +6659,34 @@ ORDER BY
                     NULL
                 ) AS f
                 WHERE f.file_name NOT LIKE N'%' + @xel_name_like + N'[_]0[_]%[^0-9]%.xel';
+
+                DELETE
+                    x
+                FROM #x AS x
+                WHERE x.x IS NULL;
+
+                SET @skipped_events = ROWCOUNT_BIG();
+            END;
+
+            /* once per session: a skipped event is read again on later passes */
+            IF  @skipped_events > 0
+            AND EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #human_events_worker AS hew
+                WHERE hew.id = @min_id
+                AND   hew.is_skip_warned = 0
+            )
+            BEGIN
+                RAISERROR(N'Warning: session %s has events that can''t be converted to xml, usually an actual plan nested deeper than xml allows (128 levels). They are not logged. Recreate the session with @skip_plans = 1 to not collect plans.', 10, 1, @event_type_check) WITH NOWAIT;
+
+                UPDATE
+                    hew
+                SET
+                    hew.is_skip_warned = 1
+                FROM #human_events_worker AS hew
+                WHERE hew.id = @min_id;
             END;
 
             /*
