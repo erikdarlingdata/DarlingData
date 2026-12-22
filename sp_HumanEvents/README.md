@@ -230,6 +230,8 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @version              | varchar   | OUTPUT; for support                                | none; OUTPUT                                                                                     | none; OUTPUT                       |
 | @version_date         | datetime  | OUTPUT; for support                                | none; OUTPUT                                                                                     | none; OUTPUT                       |
 
+When logging with @log_retention_days above 0, a run never reads blocking older than the retention period, so rows that the cleanup deleted are not logged again.
+
 ## Usage Examples
 
 ```sql
