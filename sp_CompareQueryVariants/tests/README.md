@@ -49,6 +49,9 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | Polish collation `varchar` against its ASCII-folded text | `NO` (the characters survive the capture) |
 | `ANSI_PADDING OFF` in the caller's session | runs, and a trailing space still counts |
 | an original with only NULLs | `control_caught` is `could not run` |
+| `numeric` against `decimal`, described, from `@result_columns` and inside `sql_variant` | the same precision and scale is `yes`; another scale is not |
+| `json` and `vector` rewrites (SQL Server 2025, skipped elsewhere) | equal values are `yes`, different ones `NO`, vectors that differ past 8 digits included; `control_caught` is `yes` |
+| `json` without `@result_columns` | the procedure stops and says to pass the column as `json` (the harness's `sqlcmd` is not told about the type) |
 | `@help = 1` and the version outputs | help works and describes the result columns, `@version` comes back |
 | no cache clearing | the procedure source has no `DBCC DROPCLEANBUFFERS`, `FREEPROCCACHE` and the like |
 
