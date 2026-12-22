@@ -1284,6 +1284,325 @@ def high_impact_tests(server, password, R):
             hi_detail_rows(out) == 0, "got %d rows" % hi_detail_rows(out))
 
 
+HF_DB = "fix_dd_1093_score"
+HF_WORK_DB = "fix_dd_1093_work"
+
+HF_CREATE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET RECOVERY SIMPLE;
+"""
+
+HF_QS_SQL = """
+ALTER DATABASE CURRENT SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 60,
+     QUERY_CAPTURE_MODE = ALL);
+"""
+
+HF_SCORE_TABLES_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.n (i integer NOT NULL PRIMARY KEY CLUSTERED);
+INSERT dbo.n (i)
+SELECT TOP (3000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL))
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+CREATE TABLE dbo.p (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, recompile_count integer NOT NULL);
+INSERT dbo.p (a, b, recompile_count) SELECT n.i % 100, n.i % 100, 0 FROM dbo.n AS n;
+CREATE TABLE dbo.lock_t (id integer NOT NULL PRIMARY KEY, v integer NOT NULL);
+INSERT dbo.lock_t (id, v) VALUES (1, 0);
+"""
+
+HF_WORK_TABLES_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.n (i integer NOT NULL PRIMARY KEY CLUSTERED);
+INSERT dbo.n (i)
+SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL))
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+CREATE TABLE dbo.src (id integer NOT NULL PRIMARY KEY, filler char(8000) NOT NULL, IsDeleted bit NOT NULL, [update] bit NOT NULL);
+INSERT dbo.src (id, filler, IsDeleted, [update]) SELECT n.i, 'x', 0, 0 FROM dbo.n AS n WHERE n.i <= 1200;
+CREATE TABLE dbo.sink (c bigint NOT NULL);
+CREATE TABLE dbo.big (id integer NOT NULL PRIMARY KEY, filler char(8000) NOT NULL);
+INSERT dbo.big (id, filler) SELECT n.i * 16 + v.k, 'x' FROM dbo.n AS n CROSS JOIN (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14), (15)) AS v (k);
+CREATE TABLE dbo.lock_t (id integer NOT NULL PRIMARY KEY, v integer NOT NULL);
+INSERT dbo.lock_t (id, v) VALUES (1, 0);
+CREATE TABLE dbo.skew (id integer IDENTITY PRIMARY KEY, grp integer NOT NULL, filler char(100) NOT NULL);
+INSERT dbo.skew (grp, filler) SELECT TOP (100000) 1, 'x' FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+INSERT dbo.skew (grp, filler) SELECT n.i, 'x' FROM dbo.n AS n WHERE n.i BETWEEN 2 AND 1000;
+CREATE INDEX grp ON dbo.skew (grp);
+CHECKPOINT;
+"""
+
+HF_HEAVY_SQL = ("select heavy_1093 = count_big(*) from dbo.n as a join dbo.n as b on b.i <= a.i "
+                "option (maxdop 1, loop join);")
+
+
+def hf_score_workload():
+    """One query with most of the CPU that runs once and returns one row, small
+    queries that run more often and return more rows, 30 texts with one plan
+    shape and one query with two plan shapes.
+    The index is created while Query Store is read only, so it is not captured."""
+    small = "".join(
+        "select top (5) small_1093_%d = n.i from dbo.n as n where n.i > %d order by n.i desc "
+        "option (min_grant_percent = 0.2);\n" % (k, k) for k in range(6))
+    texts = "".join(
+        "select inst_1093 = count_big(*) from dbo.p as p join dbo.n as n on n.i = p.id where p.b = %d;\n" % k
+        for k in range(1, 31))
+    shapes = ("select recomp_1093 = count_big(*) from dbo.p as p join dbo.n as n on n.i = p.id "
+              "where p.a = 7 and p.recompile_count = 0;")
+    return [
+        HF_HEAVY_SQL,
+        small * 4,
+        texts,
+        shapes * 4,
+        "alter database current set query_store (operation_mode = read_only);",
+        "create index pa on dbo.p (a) include (recompile_count);",
+        "alter database current set query_store (operation_mode = read_write);",
+        shapes * 4,
+    ]
+
+
+HF_SPILL_SQL = (
+    "select spill_1093 = max(x.rn), d = max(x.d) from (select rn = row_number() over "
+    "(order by s.filler, v.k, s.id), d = convert(integer, s.IsDeleted) + convert(integer, s.[update]) "
+    "from dbo.src as s cross join (values (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), "
+    "(13), (14), (15), (16)) as v (k)) as x option (maxdop 1, max_grant_percent = 3);")
+
+HF_DML_SPILL_SQL = (
+    "insert dbo.sink (c) select max(x.rn) from (select rn = row_number() over (order by s.filler, v.k, s.id) "
+    "from dbo.src as s cross join (values (1), (2), (3), (4)) as v (k)) as x "
+    "option (maxdop 1, max_grant_percent = 0.5);")
+
+HF_ONE_ROW = ("execute sys.sp_executesql N'select rows_1093 = n.i from dbo.n as n where n.i = @x;', "
+              "N'@x integer', @x = ")
+
+# 49 executions that return one row in all
+HF_ONE_ROW_SQL = [
+    "declare @i integer = 0; while @i < 48 begin %s-1; set @i += 1; end;" % HF_ONE_ROW,
+    HF_ONE_ROW + "1;",
+]
+
+HF_ROWS_SQL = [
+    # CPU does not change: the count is the same work for any @x
+    "create or alter procedure dbo.hf_flat_cpu @x integer as select flat_1093 = t.i from "
+    "(select c = count_big(*) from dbo.n as a cross join dbo.n as b) as c cross apply "
+    "(select top (@x) n.i from dbo.n as n where c.c > 0 order by n.i) as t option (maxdop 1);",
+    # CPU follows the rows
+    "create or alter procedure dbo.hf_row_cpu @x integer as select driven_1093 = a.i from dbo.n as a "
+    "cross join (select top (50) n.i from dbo.n as n order by n.i) as b where a.i <= @x option (maxdop 1);",
+    "create or alter procedure dbo.hf_psp @g integer as select psp_1093 = count_big(*), "
+    "f = max(s.filler) from dbo.skew as s where s.grp = @g;",
+]
+
+
+def hf_batches(server, password, db, batches):
+    errs = []
+    for sql in batches:
+        out, err = _sqlcmd(server, password, sql, database=db)
+        errs += find_sql_errors(out + "\n" + err)
+    return errs
+
+
+def hf_blocked_workload(server, password, database, select, fast_runs):
+    """A cheap query that runs, and then runs once more while blocked."""
+    errs = hf_batches(server, password, database,
+                      ["set nocount on; declare @i integer = 0; while @i < %d begin %s set @i += 1; end;"
+                       % (fast_runs, select)])
+    blocker = subprocess.Popen(
+        _sqlcmd_prefix() + [
+            "-S", server, "-U", "sa", "-P", password, "-d", database, "-Q",
+            "set nocount on; begin transaction; update dbo.lock_t set v = v + 1; "
+            "waitfor delay '00:00:04'; commit;"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    errs += hf_batches(server, password, database, [select])
+    blocker.wait(timeout=60)
+    return errs
+
+
+def high_impact_fix_tests(server, password, R):
+    """Issue 1093: who @find_high_impact shows and what its diagnostics say,
+    and the signals of @find_parameter_sensitive."""
+    G = "HighImpactFixes"
+
+    def diagnostics(rows, marker, column="diagnostics"):
+        return [r[column] for r in rows if marker in r["query_sql_text"]]
+
+    try:
+        version = sm_query(server, password, "master",
+                           "SELECT CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));")
+        version = int(version[0][0])
+        errs = []
+        for db, tables in ((HF_DB, HF_SCORE_TABLES_SQL), (HF_WORK_DB, HF_WORK_TABLES_SQL)):
+            errs += hf_batches(server, password, "master", [HF_CREATE_SQL.format(db=db)])
+            errs += hf_batches(server, password, db, [tables, HF_QS_SQL])
+        errs += hf_batches(server, password, HF_DB, hf_score_workload())
+        # A query that waits longer than the heavy query runs, so the heavy
+        # query is not first for duration.
+        errs += hf_blocked_workload(
+            server, password, HF_DB,
+            "select waits_1093 = l.v from dbo.lock_t as l where l.id = 1;", 3)
+        errs += hf_batches(server, password, HF_DB, [
+            "execute sys.sp_query_store_flush_db;",
+            "alter database current set query_store (operation_mode = read_only);"])
+        R.check(G, "score workload runs", not errs, str(errs[:2]))
+
+        out, combined = sm_run(server, password, HF_DB, ", @find_high_impact = 1")
+        errs = find_sql_errors(combined)
+        rows = sm_table(out, "impact_score")
+        summary = sm_table(out, "workload_profile")
+        R.check(G, "high impact runs cleanly",
+                not errs and bool(rows) and len(summary) == 1, str(errs[:2]))
+        if not (rows and summary):
+            return
+        summary = summary[0]
+
+        heavy = [r for r in rows if "heavy_1093" in r["query_sql_text"]]
+        R.check(G, "a query with 10% or more of all CPU is shown with a score under 0.50",
+                len(heavy) == 1 and float(heavy[0]["cpu_share"]) >= 10
+                and float(heavy[0]["impact_score"]) < 0.50,
+                str([(r["cpu_share"], r["impact_score"]) for r in heavy]))
+
+        found = diagnostics(rows, "inst_1093")
+        R.check(G, "30 texts with one plan shape are not plan instability",
+                len(found) == 1 and "plan instability" not in found[0], str(found))
+        found = diagnostics(rows, "recomp_1093")
+        R.check(G, "two plan shapes are plan instability, and a column named recompile_count "
+                   "is not the word RECOMPILE",
+                len(found) == 1 and "plan instability (2 plans)" in found[0], str(found))
+
+        # The summary: the unrounded numbers added up, rounded once.
+        totals = sm_query(
+            server, password, HF_DB,
+            "SELECT SUM(qsrs.count_executions), "
+            "SUM(qsrs.avg_cpu_time / 1000.0 * qsrs.count_executions) "
+            "FROM sys.query_store_runtime_stats AS qsrs;")
+        executions, cpu = float(totals[0][0]), float(totals[0][1])
+        for name, column, total in (("executions", "total_executions", executions),
+                                    ("cpu", "total_cpu_ms", cpu)):
+            want = 100.0 * sum(float(r[column]) for r in rows) / total
+            got = float(summary["top_n_%s_pct" % name])
+            R.check(G, "top_n_%s_pct is the share of the rows shown, rounded once" % name,
+                    abs(got - want) <= 0.0501 and got <= 100.0,
+                    "summary=%s want=%.4f" % (got, want))
+
+        if heavy:
+            out, combined = sm_run(server, password, HF_DB,
+                                   ", @find_high_impact = 1, @ignore_query_hashes = '%s'"
+                                   % heavy[0]["query_hash"])
+            s = sm_table(out, "workload_profile")
+            text = s[0]["recommendation"] if s else ""
+            R.check(G, "with an ignore list the summary says what it is based on",
+                    "based only on the rows shown" in text
+                    and "No dominant queries." not in text, text)
+
+        # Work hours, around the hour in which the heavy query ran.
+        hour = sm_query(
+            server, password, HF_DB,
+            "SELECT TOP (1) DATEPART(HOUR, SWITCHOFFSET(qsrsi.start_time, "
+            "DATENAME(TZOFFSET, SYSDATETIMEOFFSET()))), DATEDIFF(DAY, 0, CONVERT(datetime, "
+            "SWITCHOFFSET(qsrsi.start_time, DATENAME(TZOFFSET, SYSDATETIMEOFFSET())))) % 7 "
+            "FROM sys.query_store_runtime_stats_interval AS qsrsi "
+            "ORDER BY qsrsi.start_time;")
+        hour, weekday = int(hour[0][0]), int(hour[0][1])
+        in_hours = "Weekend" if weekday >= 5 else "Business"
+
+        def window(parameters):
+            out, combined = sm_run(server, password, HF_DB,
+                                   ", @find_high_impact = 1" + parameters)
+            found = diagnostics(sm_table(out, "impact_score"), "heavy_1093", "primary_window")
+            return found[0] if found else ""
+
+        for label, parameters in (
+                ("equal work hours mean all day",
+                 ", @work_start = '%02d:00', @work_end = '%02d:00'" % ((hour + 3) % 24, (hour + 3) % 24)),
+                ("a NULL @work_end is 8 hours after @work_start",
+                 ", @work_start = '%02d:00', @work_end = NULL" % ((hour - 1) % 24)),
+                ("a NULL @work_start is 8 hours before @work_end",
+                 ", @work_start = NULL, @work_end = '%02d:00'" % ((hour + 2) % 24))):
+            got = window(parameters)
+            R.check(G, label, got.startswith(in_hours), "got %r" % got)
+        got, want = window(", @work_start = NULL, @work_end = NULL"), window("")
+        R.check(G, "two NULL work hours are 09:00 to 17:00", got == want and got != "",
+                "got %r want %r" % (got, want))
+
+        # Spills, scans, waits, row counts and variants.
+        errs = hf_batches(server, password, HF_WORK_DB, HF_ROWS_SQL)
+        errs += hf_batches(server, password, HF_WORK_DB, [
+            HF_SPILL_SQL, HF_DML_SPILL_SQL] + HF_ONE_ROW_SQL + [
+            "execute dbo.hf_flat_cpu @x = 1; execute dbo.hf_flat_cpu @x = 2000;",
+            "execute dbo.hf_row_cpu @x = 1; execute dbo.hf_row_cpu @x = 1000;",
+            "execute dbo.hf_psp @g = 1; execute dbo.hf_psp @g = 5; execute dbo.hf_psp @g = 1; execute dbo.hf_psp @g = 5;",
+        ])
+        errs += hf_blocked_workload(
+            server, password, HF_WORK_DB,
+            "select blocked_1093 = l.v from dbo.lock_t as l where l.id = 1;", 30)
+        # Offline and online empties the cache of this database only.
+        errs += hf_batches(server, password, "master", [
+            "ALTER DATABASE {db} SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE {db} SET ONLINE;".format(
+                db=HF_WORK_DB)])
+        errs += hf_batches(server, password, HF_WORK_DB, [
+            "select scan_1093 = count_big(*) from dbo.big as b where b.filler like '%q%' option (maxdop 1);",
+            "execute sys.sp_query_store_flush_db;",
+            "alter database current set query_store (operation_mode = read_only);"])
+        R.check(G, "work workload runs", not errs, str(errs[:2]))
+
+        out, combined = sm_run(server, password, HF_WORK_DB,
+                               ", @find_high_impact = 1, @top = 100")
+        errs = find_sql_errors(combined)
+        rows = sm_table(out, "impact_score")
+        R.check(G, "high impact runs cleanly on the work database",
+                not errs and bool(rows), str(errs[:2]))
+
+        if version >= 14:
+            found = diagnostics(rows, "spill_1093")
+            R.check(G, "a sort that spills to tempdb is spills/spools, and IsDeleted and "
+                       "[update] are not DML words",
+                    len(found) == 1 and "spills/spools" in found[0], str(found))
+            R.check(G, "the reads of spilled data are not scan heavy",
+                    len(found) == 1 and "scan heavy" not in found[0], str(found))
+        found = diagnostics(rows, "rows_1093", "total_rows")
+        R.check(G, "49 executions that return 1 row in all show total_rows 1",
+                found == ["1"], str(found))
+        found = diagnostics(rows, "insert dbo.sink")
+        R.check(G, "an INSERT that spills is not spills/spools",
+                len(found) == 1 and "spills/spools" not in found[0], str(found))
+        found = diagnostics(rows, "scan_1093")
+        R.check(G, "a cold scan of more than 50 MB is scan heavy (positive control)",
+                len(found) == 1 and "scan heavy" in found[0], str(found))
+        found = diagnostics(rows, "blocked_1093")
+        R.check(G, "high impact: a cheap query that was blocked has intermittent waits, cpu flat",
+                len(found) == 1 and "intermittent waits" in found[0] and "cpu flat" in found[0],
+                str(found))
+
+        out, combined = sm_run(server, password, HF_WORK_DB,
+                               ", @find_parameter_sensitive = 1, @execution_count = 1, "
+                               "@duration_ms = 0, @top = 100")
+        errs = find_sql_errors(combined)
+        rows = sm_table(out, "volatility_score")
+        R.check(G, "parameter sensitive runs cleanly", not errs and bool(rows), str(errs[:2]))
+        found = diagnostics(rows, "blocked_1093", "signals")
+        R.check(G, "parameter sensitive: a cheap query that was blocked has intermittent waits, cpu flat",
+                any("intermittent waits" in f and "cpu flat" in f for f in found), str(found))
+        found = diagnostics(rows, "flat_1093", "signals")
+        R.check(G, "rows that swing with flat CPU are not row driven",
+                len(found) == 1 and "row driven" not in found[0], str(found))
+        found = diagnostics(rows, "driven_1093", "signals")
+        R.check(G, "rows and CPU that swing together are row driven (positive control)",
+                len(found) == 1 and "row driven" in found[0], str(found))
+        if version >= 16:
+            found = [r["object_name"] for r in rows
+                     if "psp_1093" in r["query_sql_text"] and "PLAN PER VALUE" in r["query_sql_text"]]
+            R.check(G, "a parameter sensitive plan variant shows the procedure of its parent",
+                    bool(found) and all("hf_psp" in f for f in found), str(found))
+    finally:
+        for db in (HF_DB, HF_WORK_DB):
+            _sqlcmd(server, password, CLEANUP_SQL.replace(TEST_DB, db))
+
+
 def ps_detail_rows(stdout):
     """Detail rows from @find_parameter_sensitive output: one per plan shape,
     each beginning with the analyzed database name."""
@@ -4787,7 +5106,7 @@ def special_modes_tests(server, password, R):
             int(summary["surfaced_query_hashes"]) == len(detail),
             "summary=%s detail=%d" % (summary["surfaced_query_hashes"], len(detail)))
     R.check(G, "top_n_cpu_pct is the sum of the detail cpu_share",
-            abs(float(summary["top_n_cpu_pct"]) - cpu) < 0.05,
+            abs(float(summary["top_n_cpu_pct"]) - cpu) <= 0.05 * (len(detail) + 1),
             "summary=%s detail=%.1f" % (summary["top_n_cpu_pct"], cpu))
 
     shown = [r["primary_window"].split(" ")[0] for r in detail]
@@ -5250,6 +5569,7 @@ GROUPS = (
     (hash_totals_tests, 2, True),
     (parameter_sensitive_tests, 2, True),
     (high_impact_tests, 2, True),
+    (high_impact_fix_tests, 2, True),
     (regression_window_tests, 2, False),
     # The next groups create databases and run many procedure calls, so they
     # go after the regression window tests, which read plan cache data.
