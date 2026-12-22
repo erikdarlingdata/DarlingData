@@ -167,7 +167,7 @@ BEGIN
                 WHEN N'@output_schema_name' THEN N'the schema you want to log data to'
                 WHEN N'@delete_retention_days' THEN N'how many days of logged data you want to keep'
                 WHEN N'@cleanup' THEN N'deletes all sessions, tables, and views. requires output database and schema.'
-                WHEN N'@max_memory_kb' THEN N'set a max ring buffer size to log data to'
+                WHEN N'@max_memory_kb' THEN N'set a max ring buffer size to log data to. on Amazon RDS, at most 4096'
                 WHEN N'@target_output' THEN N'choose between ring_buffer or event_file (not available for Azure SQL DB or Managed Instance) for the session being created; a logging run reads each session from its own target'
                 WHEN N'@help' THEN N'well you''re here so you figured this one out'
                 WHEN N'@version' THEN N'to make sure you have the most recent bits'
@@ -516,6 +516,12 @@ DECLARE
             THEN 1
             ELSE 0
         END,
+    @rds bit =
+        CASE
+            WHEN DB_ID(N'rdsadmin') IS NOT NULL
+            THEN 1
+            ELSE 0
+        END,
     @drop_old_sql nvarchar(1000) = N'',
     @waitfor nvarchar(20) = N'',
     @session_name nvarchar(512) = N'',
@@ -555,6 +561,10 @@ DECLARE
     @trial_sql nvarchar(max) = N'',
     @errorlog nvarchar(4000),
     @xel_pattern nvarchar(4000), /*the files of this call's one-shot event_file session*/
+    @rds_log_folder nvarchar(4000) = N'', /*where event_file files go on Amazon RDS, empty elsewhere*/
+    @rds_requested_memory_kb bigint, /*@max_memory_kb before the Amazon RDS cap, NULL when it was not lowered*/
+    @rds_file_note nvarchar(200) = N'',
+    @rds_ring_note nvarchar(200) = N'',
     @fully_formed_babby nvarchar(1000) = N'',
     @s_out integer,
     @s_sql nvarchar(max) = N'',
@@ -882,6 +892,32 @@ BEGIN
 END;
 
 /*
+Amazon RDS refuses a CREATE EVENT SESSION with more than 4 MB of memory
+(the floor of its settings, so every instance takes it), with a file size
+over 100 MB, or with event files outside the folder of the error log.
+*/
+IF @rds = 1
+BEGIN
+    SET @errorlog = CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'));
+    SELECT
+        @rds_log_folder =
+            LEFT(@errorlog, LEN(@errorlog) - CHARINDEX(N'\', REPLACE(REVERSE(@errorlog), N'/', N'\')) + 1),
+        @rds_file_note = N' Amazon RDS removes them after a few days (xe_file_retention, at most 7).';
+
+    IF LOWER(@target_output) = N'ring_buffer'
+    BEGIN
+        SET @rds_ring_note = N' Amazon RDS limits the ring buffer to 4 MB, so it fills up fast.';
+    END;
+
+    IF @max_memory_kb > 4096
+    BEGIN
+        SELECT
+            @rds_requested_memory_kb = @max_memory_kb,
+            @max_memory_kb = 4096;
+    END;
+END;
+
+/*
 session create options
 
 The ring buffer keeps 1,000 events unless it is told otherwise, so a busy
@@ -903,15 +939,31 @@ ADD TARGET ' +
         END + N' )'
         WHEN LOWER(@target_output) = N'event_file'
         THEN N'package0.event_file
-        ( SET filename = N''' + @session_name + N'.xel'', max_file_size = 1024, max_rollover_files = 5 )'
+        ( SET filename = N''' + @rds_log_folder + @session_name + N'.xel'', max_file_size = ' +
+            CASE
+                WHEN @rds = 1
+                THEN N'100'
+                ELSE N'1024'
+            END + N', max_rollover_files = 5 )'
     END + N'
 WITH
         (
             MAX_MEMORY = ' + RTRIM(@max_memory_kb) + N'KB,
             EVENT_RETENTION_MODE = ALLOW_SINGLE_EVENT_LOSS,
             MAX_DISPATCH_LATENCY = 5 SECONDS,
-            MAX_EVENT_SIZE = 0KB,
-            MEMORY_PARTITION_MODE = PER_CPU,
+            MAX_EVENT_SIZE = ' +
+    /* on RDS, lets a plan of up to about 2 MB into the 4 MB session */
+    CASE
+        WHEN @rds = 1
+        THEN N'4096'
+        ELSE N'0'
+    END + N'KB,
+            MEMORY_PARTITION_MODE = ' +
+    CASE
+        WHEN @rds = 1
+        THEN N'NONE'
+        ELSE N'PER_CPU'
+    END + N',
             TRACK_CAUSALITY = OFF,
             STARTUP_STATE = OFF
         );' + @nc10;
@@ -2149,6 +2201,15 @@ BEGIN
                 @print_pos += @print_take + CASE WHEN @print_break > 0 THEN 1 ELSE 0 END;
         END;
     END;
+    IF @rds_requested_memory_kb = 102400
+    BEGIN
+        RAISERROR(N'Amazon RDS allows 4 MB of session memory.', 0, 1) WITH NOWAIT;
+    END;
+    ELSE IF @rds_requested_memory_kb IS NOT NULL
+    BEGIN
+        RAISERROR(N'Amazon RDS allows 4 MB of session memory, so @max_memory_kb was lowered from %I64d to 4096.', 10, 1, @rds_requested_memory_kb) WITH NOWAIT;
+    END;
+
     /*
     An existing session with the same name is dropped here, right before
     this run creates its replacement, and not during the checks above.
@@ -2440,7 +2501,7 @@ BEGIN
             )
     FROM sys.fn_xe_file_target_read_file
     (
-        @session_name + N'_0_*.xel',
+        @rds_log_folder + @session_name + N'_0_*.xel',
         NULL,
         NULL,
         NULL
@@ -2476,7 +2537,7 @@ AND EXISTS
     WHERE x.x.exist('/RingBufferTarget[@truncated = "1"]') = 1
 )
 BEGIN
-    RAISERROR(N'Warning: the ring buffer XML for session %s was truncated, so the newest events are missing and counts and totals are not complete. Use @target_output = N''event_file'' (not on Azure SQL Database or Managed Instance), a shorter @seconds_sample, tighter filters, or @skip_plans = 1.', 10, 1, @session_name) WITH NOWAIT;
+    RAISERROR(N'Warning: the ring buffer XML for session %s was truncated, so the newest events are missing and counts and totals are not complete. Use @target_output = N''event_file'' (not on Azure SQL Database or Managed Instance), a shorter @seconds_sample, tighter filters, or @skip_plans = 1.%s', 10, 1, @session_name, @rds_ring_note) WITH NOWAIT;
 END;
 
 /*
@@ -2510,7 +2571,7 @@ OR  EXISTS
           x.x.value('(/RingBufferTarget/@eventCount)[1]', 'bigint')
 )
 BEGIN
-    RAISERROR(N'Warning: session %s dropped events, so counts and totals are not complete. Use @target_output = N''event_file'' (not on Azure SQL Database or Managed Instance), a shorter @seconds_sample, or tighter filters.', 10, 1, @session_name) WITH NOWAIT;
+    RAISERROR(N'Warning: session %s dropped events, so counts and totals are not complete. Use @target_output = N''event_file'' (not on Azure SQL Database or Managed Instance), a shorter @seconds_sample, or tighter filters.%s', 10, 1, @session_name, @rds_ring_note) WITH NOWAIT;
 END;
 
 
@@ -4907,7 +4968,7 @@ BEGIN
     BEGIN
         IF ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0) = 0
         BEGIN
-            RAISERROR(N'Only sysadmin can delete files from T-SQL; session files matching %s were left behind.', 10, 1, @xel_pattern) WITH NOWAIT;
+            RAISERROR(N'Only sysadmin can delete files from T-SQL; session files matching %s were left behind.%s', 10, 1, @xel_pattern, @rds_file_note) WITH NOWAIT;
         END;
         ELSE IF EXISTS
         (
@@ -7720,7 +7781,7 @@ BEGIN CATCH
                     END;
                     ELSE
                     BEGIN
-                        RAISERROR(N'Only sysadmin can delete files from T-SQL; session files matching %s were left behind.', 10, 1, @xel_pattern) WITH NOWAIT;
+                        RAISERROR(N'Only sysadmin can delete files from T-SQL; session files matching %s were left behind.%s', 10, 1, @xel_pattern, @rds_file_note) WITH NOWAIT;
                     END;
                 END TRY
                 BEGIN CATCH
