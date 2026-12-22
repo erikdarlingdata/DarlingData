@@ -520,6 +520,61 @@ def build_cases():
                              '<Const ConstValue="(42)"/></ScalarOperator></Predicate></IndexScan>'),
         {"must_exec": True})
 
+    # ---------- Issue 1029 -------------------------------------------------
+    for tag, op, body in (
+        ("table_scan", "Table Scan",
+         '<TableScan><Predicate><ScalarOperator><Const ConstValue="(4271)"/></ScalarOperator></Predicate></TableScan>'),
+        ("filter", "Filter",
+         '<Filter><Predicate><ScalarOperator><Const ConstValue="(4271)"/></ScalarOperator></Predicate></Filter>'),
+    ):
+        plan = make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac option (recompile)",
+                         body_extra=body).replace('PhysicalOp="Clustered Index Scan"', 'PhysicalOp="%s"' % op)
+        add("const:" + tag, plan, {"must_exec": True, "raw_contains": "4271"})
+
+    cond = ('<StmtCond StatementText="IF EXISTS (SELECT 1)"><Condition><QueryPlan>'
+            '<ParameterList><ColumnReference Column="@x" ParameterDataType="int" ParameterCompiledValue="(1)"/>'
+            '</ParameterList></QueryPlan></Condition></StmtCond>')
+    add("cond:params_of_the_statement",
+        make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
+                  params=[("@p", "int", "(1)")], stmt_pre=cond),
+        {"must_exec": True, "decls_contain": ["@p int"], "stmt_contains": "multiple statements"
+         if False else "statements that have a query plan"})
+
+    for tag, decl in (
+        ("decimal_output", "@p decimal(18,2) output,@id int"),
+        ("leading_space", " @p int,@id int"),
+        ("leading_line_break", "\r\n@p int,@id int"),
+        ("tabs", "@p\tint,\t@id\tint"),
+        ("line_break", "@p int,\r\n    @id int"),
+        ("default_and_comment", "@p AS int = 2 /* ), x */,@id varchar (10) = 'a,b)' -- ,)\n"),
+    ):
+        add("decl:" + tag,
+            make_plan("(" + decl + ")SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac",
+                      params=None),
+            {"expect_qmark": True, "values_present": ["?, ?"], "values_absent": ["could not be read"]})
+
+    runtime = make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
+                        params=[("@p", "int", "(7)")]).replace("ParameterCompiledValue", "ParameterRuntimeValue")
+    add("runtime:value_when_not_sniffed", runtime,
+        {"must_exec": True, "decls_contain": ["@p int"], "stmt_contains": "uses its runtime value"})
+
+    add("cut:long_statement",
+        make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac /*%s*/" % ("x" * 4000)),
+        {"must_exec": True, "stmt_contains": "3,999 characters or more"})
+
+    for tag, lead in (
+        ("block", "BEGIN\r\n    BEGIN\r\n    "),
+        ("try", "BEGIN TRY\n    "),
+        ("catch", "-- c\nBEGIN /* c */ CATCH\n    "),
+    ):
+        add("begin:" + tag,
+            make_plan(lead + "SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac"),
+            {"must_exec": True, "values_absent": ["BEGIN"]})
+
+    add("begin:transaction_stays",
+        make_plan("BEGIN TRANSACTION SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac COMMIT"),
+        {"stmt_contains": "BEGIN TRANSACTION"})
+
     # ---------- Non-SELECT (UPDATE) against a real user table -------------
     # Needs a real table (cannot UPDATE a sys view). The harness creates
     # tempdb.dbo.qrb_repro_fixture at startup and drops it at the end; the repro
@@ -834,6 +889,10 @@ def check_case(case, gen, ex):
     if checks.get("min_repro_len"):
         ck(len(repro) >= checks["min_repro_len"],
            "repro length >= %d" % checks["min_repro_len"], "len=%d" % len(repro))
+
+    if checks.get("raw_contains"):
+        ck(checks["raw_contains"] in gen["raw"].replace(repro, ""), "output outside the repro has the value",
+           "missing %r" % checks["raw_contains"])
 
     if checks.get("stmt_contains"):
         ck(checks["stmt_contains"] in repro, "statement text preserved",
@@ -1239,6 +1298,24 @@ PROCNAME_CASES = [
         "expect_no_text": ["PROC_ERROR", "current dynamic sql"],
         "note": "a 127 character database name is bracketed in full: it lost its closing bracket "
                 "(Msg 103) in a sysname variable",
+    },
+    {
+        "name": "textsearch:brackets_are_wildcards",
+        "db": PN_DB,
+        "args": ("@database_name = 'qrb_pn_db',\n"
+                 "        @query_text_search = 'FROM dbo.qrb[_]pn[_]table AS q',\n"
+                 "        @escape_brackets = 0"),
+        "expect_repro": True,
+        "note": "without @escape_brackets, [_] is a character class that matches _",
+    },
+    {
+        "name": "textsearch:escaped_brackets_are_literal",
+        "db": PN_DB,
+        "args": ("@database_name = 'qrb_pn_db',\n"
+                 "        @query_text_search = 'FROM dbo.qrb[_]pn[_]table AS q',\n"
+                 "        @escape_brackets = 1"),
+        "expect_repro": False,
+        "note": "with @escape_brackets, [_] is those three characters",
     },
     {
         "name": "textsearch:other_case_matches",
