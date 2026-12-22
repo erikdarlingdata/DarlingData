@@ -453,6 +453,234 @@ def filter_matrix(server, password, R):
                 not errs, str(errs[:2]))
 
 
+PF_DB = "fix_dd_1091_a"
+
+PF_DROP_SQL = """
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;""".format(db=PF_DB)
+
+PF_TABLES_SQL = """
+CREATE TABLE dbo.x (id integer NOT NULL IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, c varchar(20) NOT NULL);
+INSERT dbo.x WITH (TABLOCK) (a, b, c)
+SELECT TOP (20000) n.n % 2000, n.n % 2000, 'v' + CONVERT(varchar(10), n.n % 10)
+FROM (SELECT n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b) AS n;
+CREATE INDEX ix_a ON dbo.x (a);
+CREATE TABLE dbo.l (id integer NOT NULL PRIMARY KEY, v integer NOT NULL);
+INSERT dbo.l (id, v) VALUES (1, 0);"""
+
+PF_FORCED_RUN = ("EXECUTE sys.sp_executesql N'SELECT /*pf_forced*/ c = MAX(x.c) FROM dbo.x AS x "
+                 "WHERE x.a = @a;', N'@a integer', @a = 1;")
+
+PF_WAIT_RUN = ("EXECUTE sys.sp_executesql N'SELECT /*pf_wait*/ v = l.v FROM dbo.l AS l "
+               "WHERE l.id = @i;', N'@i integer', @i = 1;")
+
+PF_TOP = "SELECT TOP (10) x.id FROM dbo.x AS x WHERE "
+
+
+def plan_filter_tests(server, password, R):
+    """Filters that choose plans (#1091): forced plans, @execution_count,
+    'plan count by hashes', parent queries and dispatcher plans, and
+    @wait_filter with @execution_type_desc."""
+    G = "PlanFilters"
+
+    def sql(text, database=PF_DB):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + text, database=database)
+        return out, re.findall(r"Msg \d+, Level 1[1-9][^\n]*", out + "\n" + err)
+
+    def values(text):
+        out, _ = sql(text)
+        return [m.strip() for m in re.findall(r"PF\|([^\r\n]*)", out)]
+
+    def plans_of(marker):
+        return [int(v) for v in values(
+            "SELECT 'PF|' + CONVERT(varchar(20), qsp.plan_id) "
+            "FROM sys.query_store_plan AS qsp "
+            "JOIN sys.query_store_query AS qsq ON qsq.query_id = qsp.query_id "
+            "JOIN sys.query_store_query_text AS qsqt ON qsqt.query_text_id = qsq.query_text_id "
+            "WHERE qsqt.query_sql_text LIKE N'%%%s%%' ORDER BY qsp.plan_id;"
+            % marker.replace("_", "[_]"))]
+
+    def qs(extra, marker):
+        out, combined = run_qs(server, password, ", @format_output = 0, @top = 100" + extra,
+                               database_name=PF_DB)
+        errs = find_sql_errors(combined)
+        if not completed(out):
+            errs.append("no footer")
+        rows = [r for r in source_rows(out, "runtime_stats")
+                if marker in r.get("query_sql_text", "")]
+        return rows, errs
+
+    def check(name, extra, marker, expected):
+        rows, errs = qs(extra, marker)
+        got = sorted(int(r["plan_id"]) for r in rows)
+        R.check(G, name, not errs and got == sorted(expected),
+                "expected %s got %s %s" % (sorted(expected), got, errs[:2]))
+
+    def check_hash(name, extra, marker, count, text):
+        rows, errs = qs(", @sort_order = 'plan count by hashes'" + extra, marker)
+        row = rows[0] if len(rows) == 1 else {}
+        counts = [row.get(c) for c in ("plan_id_count_for_query_hash",
+                                       "query_id_count_for_query_hash",
+                                       "query_text_id_count_for_query_hash")]
+        R.check(G, "%s: one row, counts of every plan" % name,
+                not errs and counts == [str(count)] * 3,
+                "rows=%d counts=%s %s" % (len(rows), counts, errs[:2]))
+        R.check(G, "%s: reason" % name, text in row.get("plan_count_reasons", ""),
+                row.get("plan_count_reasons", "no row"))
+        return row
+
+    try:
+        out, errs = sql(PF_DROP_SQL + " CREATE DATABASE %s; ALTER DATABASE %s SET QUERY_STORE = ON "
+                        "(OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1, "
+                        "QUERY_CAPTURE_MODE = ALL);" % (PF_DB, PF_DB), database="master")
+        _, more = sql(PF_TABLES_SQL)
+        errs += more
+
+        # A forced plan that fails: 5 runs, then 2 on another plan
+        _, more = sql(PF_FORCED_RUN * 5 + "EXECUTE sys.sp_query_store_flush_db;")
+        errs += more
+        first = plans_of("pf_forced")
+        _, more = sql("DECLARE @q bigint, @p bigint; SELECT @q = qsp.query_id, @p = qsp.plan_id "
+                      "FROM sys.query_store_plan AS qsp WHERE qsp.plan_id = %d; "
+                      "EXECUTE sys.sp_query_store_force_plan @q, @p;" % (first[0] if first else 0))
+        errs += more
+        split = (values("WAITFOR DELAY '00:00:01'; SELECT 'PF|' + "
+                        "CONVERT(varchar(40), SYSDATETIMEOFFSET(), 121); WAITFOR DELAY '00:00:01';")
+                 + [""])[0]
+        _, more = sql("DROP INDEX ix_a ON dbo.x;")
+        errs += more
+        _, more = sql(PF_FORCED_RUN * 2)
+        errs += more
+
+        # Literal texts, parameterized texts, and one hash with both kinds
+        literal = [PF_TOP + "x.c = 'pf_%s' ORDER BY x.id;" % n for n in ("alpha", "beta", "gamma")]
+        param = ["EXECUTE sys.sp_executesql N'" + PF_TOP + "x.b = 1 AND x.c = @p ORDER BY x.id;', "
+                 "N'@p varchar(%d)', @p = 'v1';" % n for n in (11, 12, 13)]
+        mixed = ["EXECUTE sys.sp_executesql N'" + PF_TOP + "x.a = 1 AND x.c = @p AND x.b = @q "
+                 "ORDER BY x.id;', N'@p varchar(9), @q integer', @p = 'v1', @q = 1;",
+                 PF_TOP + "x.a = 1 AND x.c = 'v1' AND x.b = 1 ORDER BY x.id;"]
+        for statement in literal + param + mixed:
+            _, more = sql(statement)
+            errs += more
+
+        # A lock wait that only an execution that failed had
+        _, more = sql(PF_WAIT_RUN * 3)
+        errs += more
+        holder = subprocess.Popen(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", PF_DB, "-Q",
+                                "BEGIN TRANSACTION; UPDATE dbo.l SET v = 1 WHERE id = 1; "
+                                "WAITFOR DELAY '00:00:05'; ROLLBACK;"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            sql("DECLARE @i integer = 0; WHILE @i < 40 AND NOT EXISTS (SELECT 1/0 FROM sys.dm_tran_locks "
+                "AS t WHERE t.resource_database_id = DB_ID() AND t.request_mode = N'X' AND t.resource_type = N'KEY') "
+                "BEGIN WAITFOR DELAY '00:00:00.100'; SELECT @i += 1; END;")
+            sql("SET LOCK_TIMEOUT 2000; " + PF_WAIT_RUN)
+        finally:
+            holder.communicate(timeout=60)
+        _, more = sql("EXECUTE sys.sp_query_store_flush_db;")
+        errs += more
+
+        forced = plans_of("pf_forced")
+        failed = values("SELECT 'PF|' + CONVERT(varchar(20), COUNT_BIG(*)) FROM sys.query_store_plan AS qsp "
+                        "WHERE qsp.is_forced_plan = 1 AND qsp.last_force_failure_reason > 0;")
+        R.check(G, "fixture: a forced plan that failed, and a second plan",
+                len(forced) == 2 and failed == ["1"] and not errs,
+                "plans=%s failed=%s %s" % (forced, failed, errs[:2]))
+        if len(forced) != 2:
+            return
+        new_plan = [p for p in forced if p != first[0]]
+
+        check("@only_queries_with_forced_plans returns every plan of the query",
+              ", @only_queries_with_forced_plans = 1", "pf_forced", forced)
+        check("@only_queries_with_forced_plan_failures returns every plan of the query",
+              ", @only_queries_with_forced_plan_failures = 1", "pf_forced", forced)
+        check("forced plan failures after the failure show the plan that ran",
+              ", @only_queries_with_forced_plan_failures = 1, @start_date = '%s'" % split,
+              "pf_forced", new_plan)
+        only_new = ", @include_plan_ids = '%d'" % new_plan[0]
+        check("@execution_count counts the plans that the other filters leave out",
+              only_new + ", @execution_count = 7", "pf_forced", new_plan)
+        check("@execution_count still leaves out a query with too few executions",
+              only_new + ", @execution_count = 8", "pf_forced", [])
+
+        row = check_hash("plan count by hashes with a text search",
+                         ", @query_text_search = 'pf_gamma'", "pf_", 3,
+                         "3 query texts differ only in literal values. Parameterize them")
+        R.check(G, "the representative plan passes the filters",
+                "pf_gamma" in row.get("query_sql_text", ""), row.get("query_sql_text", "no row"))
+        check_hash("texts that differ in a declared length",
+                   ", @query_text_search = 'x.b = 1 AND x.c = @p'", "x.b = 1", 3,
+                   "3 query texts are parameterized already. They differ in the declared parameters")
+        mixed_hashes = values("SELECT 'PF|' + CONVERT(varchar(20), COUNT_BIG(DISTINCT qsq.query_hash)) "
+                              "FROM sys.query_store_query AS qsq JOIN sys.query_store_query_text AS qsqt "
+                              "ON qsqt.query_text_id = qsq.query_text_id "
+                              "WHERE qsqt.query_sql_text LIKE N'%x.a = 1 AND x.c = %' AND qsqt.query_sql_text LIKE N'%x.id%' "
+                              "AND qsqt.query_sql_text NOT LIKE N'%query[_]store%';")
+        R.check(G, "fixture: a text with and without a parameter list has one query hash",
+                mixed_hashes == ["1"], str(mixed_hashes))
+        check_hash("one hash with both kinds of text", ", @query_text_search = 'x.a = 1 AND x.c = @p'",
+                   "x.a = 1", 2, "2 query texts are parameterized already.")
+
+        check("@wait_filter without an execution type has the failed run",
+              ", @wait_filter = 'lock'", "pf_wait", plans_of("pf_wait"))
+        check("@wait_filter with failed executions has the plan",
+              ", @wait_filter = 'lock', @execution_type_desc = 'failed'", "pf_wait", plans_of("pf_wait"))
+        check("@wait_filter leaves out waits of another execution type",
+              ", @wait_filter = 'lock', @execution_type_desc = 'regular'", "pf_wait", [])
+
+        major = values("SELECT 'PF|' + CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
+        if int((major + ["0"])[0]) < 16:
+            return
+
+        # Parameter Sensitive Plan: a parent query, its dispatcher plan, and two variants
+        _, errs = sql("""
+            CREATE TABLE dbo.skew (k integer NOT NULL, filler char(50) NOT NULL);
+            INSERT dbo.skew WITH (TABLOCK) (k, filler)
+            SELECT TOP (300000) 1, 'x' FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+            INSERT dbo.skew (k, filler)
+            SELECT TOP (99) 1 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 'x' FROM sys.all_columns;
+            CREATE INDEX k ON dbo.skew (k);
+            UPDATE STATISTICS dbo.skew WITH FULLSCAN;""")
+        _, more = sql("EXECUTE(N'CREATE PROCEDURE dbo.pf_psp @k integer AS SELECT m = MAX(s.filler) "
+                      "FROM dbo.skew AS s WHERE s.k = @k;');")
+        errs += more
+        _, more = sql("EXECUTE dbo.pf_psp @k = 1; EXECUTE dbo.pf_psp @k = 5; "
+                      "EXECUTE sys.sp_query_store_flush_db;")
+        errs += more
+        variants = [tuple(int(n) for n in v.split(",")) for v in values(
+            "SELECT 'PF|' + CONCAT(v.parent_query_id, ',', v.dispatcher_plan_id, ',', "
+            "v.query_variant_query_id, ',', p.plan_id) FROM sys.query_store_query_variant AS v "
+            "JOIN sys.query_store_plan AS p ON p.query_id = v.query_variant_query_id "
+            "ORDER BY p.plan_id;")]
+        R.check(G, "fixture: a parent query with two plan variants",
+                len(variants) == 2 and not errs, "%s %s" % (variants, errs[:2]))
+        if len(variants) != 2:
+            return
+        parent, dispatcher = variants[0][0], variants[0][1]
+        both = [v[3] for v in variants]
+        psp = ", @procedure_name = 'pf_psp'"
+
+        check("a parent query id covers its variants",
+              ", @include_query_ids = '%d'" % parent, "MAX(s.filler)", both)
+        check("a parent query id in @ignore_query_ids covers its variants",
+              psp + ", @ignore_query_ids = '%d'" % parent, "MAX(s.filler)", [])
+        check("a variant query id is that variant only",
+              ", @include_query_ids = '%d'" % variants[0][2], "MAX(s.filler)", both[:1])
+        check("a dispatcher plan id covers the plans of its variants",
+              ", @include_plan_ids = '%d'" % dispatcher, "MAX(s.filler)", both)
+        check("a dispatcher plan id in @ignore_plan_ids covers the plans of its variants",
+              psp + ", @ignore_plan_ids = '%d'" % dispatcher, "MAX(s.filler)", [])
+        _, errs = sql("EXECUTE sys.sp_query_store_force_plan %d, %d;" % (parent, dispatcher))
+        check("a forced dispatcher plan brings in its variants",
+              ", @only_queries_with_forced_plans = 1" + psp, "MAX(s.filler)", both)
+    finally:
+        sql(PF_DROP_SQL, database="master")
+
+
 def bidirectional_tests(server, password, R):
     """Prove the filters actually filter, rather than being silently ignored.
     Each presence assertion is paired with an absence assertion on the same
@@ -5245,6 +5473,7 @@ GROUPS = (
     (sort_order_matrix, 2, True),
     (mode_matrix, 2, True),
     (filter_matrix, 2, True),
+    (plan_filter_tests, 2, True),
     (bidirectional_tests, 2, True),
     (case_sensitive_search_tests, 2, True),
     (hash_totals_tests, 2, True),
