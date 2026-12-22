@@ -143,6 +143,8 @@ A ring_buffer keeper session keeps at most 1,000 events, so it can lose events u
 
 A one-shot sample with the ring_buffer target is limited by `@max_memory_kb`, not by a number of events. SQL Server returns about 4 MB of the buffer as XML, oldest events first, and the procedure warns when events are missing from the results. Use `@target_output = 'event_file'` or a shorter sample then.
 
+A one-shot sample with the event_file target deletes its .xel files when it is done. Deleting them needs sysadmin, so for other logins the procedure says which files it left.
+
 ### Logging views
 
 Logging also creates views over the log tables, in the output database and schema. Each keeper session has its own table, but there is one set of views, so each view reads one table:

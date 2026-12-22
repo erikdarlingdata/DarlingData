@@ -2833,6 +2833,163 @@ def group_logging_views(server, password, R, caps):
         run(drop_db)
 
 
+def group_startup(server, password, R, caps):
+    """How a run starts, reads its settings and cleans up (issue 1061)."""
+    def sql(text, database="master"):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + text, database=database)
+        return out + "\n" + err
+
+    def check(name, cond, detail=""):
+        R.check("Startup", name, cond, detail[-600:])
+
+    def done(p):
+        out, err = p.communicate(timeout=90)
+        return (out + err).decode("utf-8", errors="replace")
+
+    exists = ("SELECT line = 'RESULT|%s|' + CONVERT(varchar(20), ISNULL(MAX(s.event_session_id), 0)) "
+              "FROM sys.server_event_sessions AS s WHERE s.name = N'%s';")
+
+    def session_id(name):
+        m = re.search(r"RESULT\|id\|(\d+)", sql(exists % ("id", name)))
+        return int(m.group(1)) if m else -1
+
+    sample = "EXECUTE dbo.sp_HumanEvents @event_type = N'compiles', @seconds_sample = 1; SELECT 'B_DONE';"
+    sweep_he_sessions(server, password)
+
+    # The caller's input buffer does not name the procedure, as with a wrapper.
+    first = _sqlcmd_popen(server, password,
+                          "SET NOCOUNT ON; DECLARE @p sysname = N'dbo.sp_Human' + N'Events'; "
+                          "EXECUTE @p @event_type = N'waits', @seconds_sample = 8; SELECT 'A_DONE';")
+    time.sleep(4)
+    b = sql(sample)
+    a = done(first)
+    check("a second run leaves a sample started through another caller alone",
+          "A_DONE" in a and "Msg " not in a and "B_DONE" in b, a + b)
+
+    runs = [_sqlcmd_popen(server, password, "SET NOCOUNT ON; " + sample) for _ in range(6)]
+    outs = [done(p) for p in runs]
+    check("6 runs started at the same moment do not drop each other's sessions",
+          all("B_DONE" in o and "Msg " not in o for o in outs),
+          "".join(o for o in outs if "Msg " in o))
+
+    # One connection: a session made by an earlier batch is an orphan (the spid
+    # was reused), one made by the batch that is still running is not.
+    old = "HumanEvents_waits_cccccccccccccccccccccccccccccccc_"
+    live = "HumanEvents_waits_dddddddddddddddddddddddddddddddd_"
+    make = ("DECLARE @s nvarchar(max) = N'CREATE EVENT SESSION %s' + CONVERT(nvarchar(11), @@SPID) + "
+            "N' ON SERVER ADD EVENT sqlos.wait_info ADD TARGET package0.ring_buffer; "
+            "ALTER EVENT SESSION %s' + CONVERT(nvarchar(11), @@SPID) + N' ON SERVER STATE = START;'; "
+            "EXECUTE (@s);")
+    holder = subprocess.Popen(
+        _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    holder.stdin.write((make % (old, old) + " WAITFOR DELAY '00:00:00.100';\nGO\n" +
+                        make % (live, live) + " WAITFOR DELAY '00:00:10';\nGO\n").encode())
+    holder.stdin.close()
+    holder.stdin = None
+    time.sleep(3)
+    sql(sample)
+    names = sql("SELECT s.name FROM sys.server_event_sessions AS s WHERE s.name LIKE N'HumanEvents[_]%';")
+    done(holder)
+    check("a session is dropped when its spid now runs a later request", old not in names, names)
+    check("a session is kept while the request that made it is running", live in names, names)
+    sweep_he_sessions(server, password)
+
+    keep = "EXECUTE dbo.sp_HumanEvents @event_type = N'waits', @keep_alive = 1"
+    sql(keep + ";")
+    before = session_id("keeper_HumanEvents_waits")
+    o = sql(keep + ", @max_memory_kb = 512;")
+    after = session_id("keeper_HumanEvents_waits")
+    check("a definition CREATE EVENT SESSION refuses leaves the keeper session in place",
+          "25632" in o and before > 0 and after == before, "before=%s after=%s %s" % (before, after, o))
+    sweep_he_sessions(server, password)
+
+    o = sql("DECLARE @t datetime2 = SYSDATETIME(); "
+            "EXECUTE dbo.sp_HumanEvents @event_type = N'waits', @seconds_sample = NULL, @sample_divisor = NULL, "
+            "@session_id = N'sample', @target_output = NULL, @max_memory_kb = NULL, @keep_alive = NULL; "
+            "SELECT 'MS=' + CONVERT(varchar(11), DATEDIFF(MILLISECOND, @t, SYSDATETIME()));")
+    m = re.search(r"MS=(\d+)", o)
+    check("NULL settings get their defaults", "Msg " not in o and m is not None and int(m.group(1)) >= 9500, o)
+
+    for name, args in (("a trailing space in @event_type", "@event_type = N'waits '"),
+                       ("the largest @requested_memory_mb", "@requested_memory_mb = 2147483647")):
+        o = sql("EXECUTE dbo.sp_HumanEvents " + args + ", @seconds_sample = 1; SELECT 'OK_DONE';")
+        check(name + " runs", "OK_DONE" in o and "Msg " not in o, o)
+
+    o = sql("EXECUTE dbo.sp_HumanEvents @output_schema_name = N'nope';")
+    check("a schema without a database gets the written message",
+          "@output_database_name can" in o and "Msg 1038" not in o, o)
+
+    schema = u"\u0416\u0443\u043a"
+    sql(u"IF SCHEMA_ID(N'%s') IS NULL EXECUTE (N'CREATE SCHEMA [%s];');" % (schema, schema), "tempdb")
+    o = sql(u"EXECUTE dbo.sp_HumanEvents @output_database_name = N'tempdb', "
+            u"@output_schema_name = N'%s', @cleanup = 1; SELECT 'OK_DONE';" % schema)
+    check("an output schema outside the code page is found", "OK_DONE" in o and "Msg " not in o, o)
+    sql(u"DROP SCHEMA [%s];" % schema, "tempdb")
+
+    # Two different waits from another connection: two rows by query.
+    load = _sqlcmd_popen(server, password,
+                         "SET NOCOUNT ON; WAITFOR DELAY '00:00:02'; WAITFOR DELAY '00:00:01'; "
+                         "EXEC (N'WAITFOR DELAY ''00:00:01'';');")
+    o = sql("SET ROWCOUNT 1; EXECUTE dbo.sp_HumanEvents @event_type = N'waits', @wait_type = N'WAITFOR', "
+            "@wait_duration_ms = 100, @seconds_sample = 5;")
+    done(load)
+    check("the caller's SET ROWCOUNT does not cut the results",
+          o.count("total waits by query and database") >= 2, o)
+
+    # .xel files: none left after a sample, or after a sample that fails.
+    count = ("DECLARE @e nvarchar(4000) = CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName')), @n bigint = 0; "
+             "IF OBJECT_ID(N'sys.dm_os_enumerate_filesystem') IS NOT NULL "
+             "BEGIN SET @e = LEFT(@e, LEN(@e) - CHARINDEX(N'\\', REPLACE(REVERSE(@e), N'/', N'\\')) + 1); "
+             "EXEC sys.sp_executesql N'SELECT @n = COUNT_BIG(*) FROM "
+             "sys.dm_os_enumerate_filesystem(@e, N''HumanEvents_waits_*.xel'');', "
+             "N'@e nvarchar(4000), @n bigint OUTPUT', @e, @n OUTPUT; END; "
+             "SELECT 'FILES=' + CONVERT(varchar(11), @n);")
+
+    def files():
+        m = re.search(r"FILES=(\d+)", sql(count))
+        return int(m.group(1)) if m else -1
+
+    event_file = "EXECUTE dbo.sp_HumanEvents @event_type = N'waits', @target_output = N'event_file', @seconds_sample = %d"
+    if caps["v"] >= 14:
+        start = files()
+        o = sql(event_file % 1 + ";")
+        check("an event_file sample deletes its files", files() == start and "Msg " not in o, o)
+
+        start = files()
+        p = _sqlcmd_popen(server, password, "SET NOCOUNT ON; " + event_file % 6 + ";")
+        time.sleep(3)
+        sweep_he_sessions(server, password)
+        o = done(p)
+        check("an event_file sample that fails deletes its files", "15151" in o and files() == start, o)
+
+    low = ("IF SUSER_ID(N'he_low_1061') IS NULL BEGIN DECLARE @c nvarchar(400) = "
+           "N'CREATE LOGIN he_low_1061 WITH PASSWORD = ''aA1!' + CONVERT(nvarchar(36), NEWID()) + N''';'; "
+           "EXECUTE (@c); END; GRANT VIEW SERVER STATE TO he_low_1061; GRANT ALTER ANY EVENT SESSION TO he_low_1061; "
+           "IF USER_ID(N'he_low_1061') IS NULL CREATE USER he_low_1061 FOR LOGIN he_low_1061; "
+           "GRANT EXECUTE ON dbo.sp_HumanEvents TO he_low_1061;")
+    sql(low)
+    o = sql("EXECUTE AS LOGIN = N'he_low_1061'; " + event_file % 1 + "; REVERT;")
+    check("a caller without sysadmin is told which files stay",
+          "left behind" in o and "Permission denied" not in o, o)
+    sql("DROP USER he_low_1061; DROP LOGIN he_low_1061;")
+
+    # The installer, the way the README runs it (:r paths work on Linux too).
+    db = "he_install_1061"
+    drop = "IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE %s; END;" % (db, db, db)
+    sql(drop + " CREATE DATABASE " + db + ";")
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    r = subprocess.run(
+        _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-b",
+                            "-i", "./install-human-events.sql", "-v", "TargetDB=" + db],
+        cwd=folder, capture_output=True, timeout=120)
+    o = (r.stdout + r.stderr).decode("utf-8", errors="replace")
+    check("install-human-events.sql installs both procedures",
+          r.returncode == 0 and o.count("has been successfully installed") == 2, o)
+    sql(drop)
+    sweep_he_sessions(server, password)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -2888,6 +3045,7 @@ def main():
         group_debug_ddl(args.server, args.password, R, caps)
         group_live_sample(args.server, args.password, R, caps)
         group_orphan_cleanup(args.server, args.password, R, caps)
+        group_startup(args.server, args.password, R, caps)
         group_collector(args.server, args.password, R, caps)
         group_collector_fixes(args.server, args.password, R, caps)
         group_collector_blocking(args.server, args.password, R, caps)
