@@ -4254,13 +4254,116 @@ def plan_rules_tests(server, password, R):
                 not find_sql_errors(out + "\n" + err), "cleanup failed")
 
 
+# Parameter, date and Query Store state checks (#1026)
+SU_DB = TEST_DB + "_su"
+SU_DB2 = TEST_DB + "_su2"
+SU_LOG_DB = TEST_DB + "_sulog"
+SU_DBS = (SU_DB, SU_DB2, SU_LOG_DB)
+
+
+def setup_cleanup(server, password):
+    for db in SU_DBS:
+        _sqlcmd(server, password, CLEANUP_SQL.replace(TEST_DB, db))
+
+
+def setup_tests(server, password, R):
+    """A Query Store that is meant to be READ_WRITE and is READ_ONLY gets a
+    warning, far-off dates do not overflow, database lists can have one name
+    per line, a blank @execution_type_desc is no filter, and a log table with
+    the narrow readonly_reason column is widened."""
+    G = "Setup"
+    setup_cleanup(server, password)
+    _sqlcmd(server, password, "CREATE DATABASE %s;" % SU_LOG_DB)
+    for db in (SU_DB, SU_DB2):
+        _sqlcmd(server, password,
+                "CREATE DATABASE %s; ALTER DATABASE %s SET QUERY_STORE = ON "
+                "(OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);" % (db, db))
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM sys.all_columns; "
+            "EXECUTE sys.sp_query_store_flush_db;", database=db)
+        R.check(G, "%s created and loaded" % db,
+                not find_sql_errors(out + "\n" + err), str(find_sql_errors(out + err)[:2]))
+
+    # A database set to READ_ONLY leaves Query Store wanting READ_WRITE while
+    # being READ_ONLY, the same pair of states as one that reached its size limit
+    warning = "Query Store may be in a disagreeable state"
+    out, combined = run_qs(server, password, "", database_name=SU_DB)
+    R.check(G, "a healthy Query Store has no state warning",
+            completed(out) and warning not in out, str(find_sql_errors(combined)[:2]))
+    _sqlcmd(server, password,
+            "ALTER DATABASE %s SET READ_ONLY WITH ROLLBACK IMMEDIATE;" % SU_DB)
+    out, combined = run_qs(server, password, "", database_name=SU_DB)
+    R.check(G, "a Query Store that is READ_ONLY instead of READ_WRITE has a state warning",
+            completed(out) and warning in out and "Database is read-only" in out,
+            str(find_sql_errors(combined)[:2]))
+    _sqlcmd(server, password, "ALTER DATABASE %s SET READ_WRITE;" % SU_DB)
+
+    for label, extra in (
+        ("@end_date of 9999-12-31", ", @end_date = '99991231'"),
+        ("@start_date of 9999-12-31", ", @start_date = '99991231'"),
+        ("@start_date after today", ", @start_date = '29990101'"),
+        ("regression dates of 9999-12-31",
+         ", @regression_baseline_start_date = '99991231'"),
+        ("@regression_baseline_end_date of 9999-12-31",
+         ", @regression_baseline_start_date = '20200101', "
+         "@regression_baseline_end_date = '99991231'"),
+        ("a blank @execution_type_desc", ", @execution_type_desc = ''"),
+    ):
+        out, combined = run_qs(server, password, extra, database_name=SU_DB)
+        R.check(G, "%s runs to the end" % label,
+                completed(out) and not find_sql_errors(combined),
+                str(find_sql_errors(combined)[:2]))
+
+    # One name per line: CR LF, LF and a tab
+    for label, separator in (("CR LF", "NCHAR(13) + NCHAR(10)"),
+                             ("LF", "NCHAR(10)"), ("tab", "NCHAR(9)")):
+        names = "N'%s' + %s + N'%s'" % (SU_DB, separator, SU_DB2)
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; DECLARE @l nvarchar(max) = %s; EXECUTE dbo.sp_QuickieStore "
+            "@get_all_databases = 1, @include_databases = @l;" % names)
+        R.check(G, "@include_databases split by %s reads both databases" % label,
+                completed(out) and SU_DB in out and SU_DB2 in out
+                and "does not exist" not in out + err,
+                str(find_sql_errors(out + "\n" + err)[:2]))
+        # A name in both lists is an error that names it, so this shows the
+        # exclude list was split without reading the server's other databases
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; DECLARE @l nvarchar(max) = %s; EXECUTE dbo.sp_QuickieStore "
+            "@get_all_databases = 1, @include_databases = N'%s,%s', "
+            "@exclude_databases = @l;" % (names, SU_DB, SU_DB2))
+        R.check(G, "@exclude_databases split by %s has both names" % label,
+                re.search(r"appear in both.*\b%s\b" % SU_DB, out + err) is not None
+                and re.search(r"appear in both.*\b%s\b" % SU_DB2, out + err) is not None,
+                str(find_sql_errors(out + "\n" + err)[:2]))
+
+    # A log table from before the column was widened
+    log = (", @log_to_table = 1, @log_database_name = '%s'" % SU_LOG_DB)
+    length_sql = ("SET NOCOUNT ON; SELECT 'LEN=' + CONVERT(varchar(10), "
+                  "COL_LENGTH(N'dbo.QuickieStore_QueryStoreOptions', N'readonly_reason'));")
+    out, combined = run_qs(server, password, log, database_name=SU_DB)
+    out, _ = _sqlcmd(server, password, length_sql, database=SU_LOG_DB)
+    R.check(G, "a new log table has readonly_reason nvarchar(1000)",
+            "LEN=2000" in out, "%s %s" % (out.strip(), find_sql_errors(combined)[:2]))
+    _sqlcmd(server, password,
+            "ALTER TABLE dbo.QuickieStore_QueryStoreOptions "
+            "ALTER COLUMN readonly_reason nvarchar(100) NULL;", database=SU_LOG_DB)
+    out, combined = run_qs(server, password, log, database_name=SU_DB)
+    out, _ = _sqlcmd(server, password, length_sql, database=SU_LOG_DB)
+    R.check(G, "a narrower log table column is widened to nvarchar(1000)",
+            "LEN=2000" in out and not find_sql_errors(combined),
+            "%s %s" % (out.strip(), find_sql_errors(combined)[:2]))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
     ap.add_argument("--password", default="L!nt0044")
-    ap.add_argument("--only", choices=["multidb", "plan_parsing"],
+    ap.add_argument("--only", choices=["multidb", "plan_parsing", "setup"],
                     help="run one group by itself (multidb: the MultiDb group, "
-                         "plan_parsing: the PlanParsing group)")
+                         "plan_parsing: the PlanParsing group, setup: the Setup group)")
     args = ap.parse_args()
 
     print("Running sp_QuickieStore assertion tests against %s..." % args.server)
@@ -4278,6 +4381,16 @@ def main():
     R = Results()
     if args.only == "plan_parsing":
         plan_parsing_tests(args.server, args.password, R)
+        for item in R.items:
+            print("  [%s] %s: %s  (%s)" % ("PASS" if item["passed"] else "FAIL",
+                                           item["group"], item["name"], item["detail"]))
+        print("Total: %d passed, %d failed" % (R.passed, R.failed))
+        sys.exit(1 if R.failed else 0)
+    if args.only == "setup":
+        try:
+            setup_tests(args.server, args.password, R)
+        finally:
+            setup_cleanup(args.server, args.password)
         for item in R.items:
             print("  [%s] %s: %s  (%s)" % ("PASS" if item["passed"] else "FAIL",
                                            item["group"], item["name"], item["detail"]))
@@ -4323,7 +4436,9 @@ def main():
         misc_fix_tests(args.server, args.password, R)
         plan_parsing_tests(args.server, args.password, R)
         plan_rules_tests(args.server, args.password, R)
+        setup_tests(args.server, args.password, R)
     finally:
+        setup_cleanup(args.server, args.password)
         out, err = _sqlcmd(args.server, args.password, CLEANUP_SQL + RM_CLEANUP_SQL + LV_CLEANUP_SQL + QM_CLEANUP_SQL)
         R.check("Fixture", "scratch databases dropped",
                 not find_sql_errors(out + "\n" + err), "cleanup failed")
