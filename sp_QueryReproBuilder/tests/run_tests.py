@@ -567,6 +567,15 @@ def build_cases():
              "decls_contain": ["@p decimal(18,2)", "@s nvarchar(max)", "@id int"],
              "values_absent": ["could not be read"]})
 
+    # A list with no end gets the warning, not an error.
+    for tag, decl in (
+        ("no_end", "@p int,@id int "),
+        ("no_end_after_size", "@p decimal(18,2),@id int "),
+    ):
+        add("decl:" + tag,
+            make_plan("(" + decl + "SELECT c = 1 FROM sys.all_columns AS ac", params=None),
+            {"stmt_contains": "could not be read"})
+
     runtime = make_plan("SELECT c = COUNT_BIG(*) FROM sys.all_columns AS ac WHERE ac.column_id = @p",
                         params=[("@p", "int", "(7)")]).replace("ParameterCompiledValue", "ParameterRuntimeValue")
     add("runtime:value_when_not_sniffed", runtime,
