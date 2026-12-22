@@ -637,7 +637,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         #server_info
     (
         id integer IDENTITY PRIMARY KEY CLUSTERED,
-        info_type nvarchar(100) NOT NULL,
+        /* Holds a label and a database name, so wider than sysname */
+        info_type nvarchar(200) NOT NULL,
         value nvarchar(4000) NULL
     );
 
@@ -789,15 +790,22 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         (N'CHECKPOINT_QUEUE'),
         (N'CLR_AUTO_EVENT'),
         (N'CLR_MANUAL_EVENT'),
+        (N'DBMIRROR_DBM_EVENT'),
+        (N'DBMIRROR_EVENTS_QUEUE'),
+        (N'DBMIRROR_WORKER_QUEUE'),
+        (N'DBMIRRORING_CMD'),
         (N'DIRTY_PAGE_POLL'),
         (N'DISPATCHER_QUEUE_SEMAPHORE'),
         (N'FSAGENT'),
         (N'FT_IFTS_SCHEDULER_IDLE_WAIT'),
         (N'FT_IFTSHC_MUTEX'),
+        (N'HADR_CLUSAPI_CALL'),
         (N'HADR_FILESTREAM_IOMGR_IOCOMPLETION'),
         (N'HADR_LOGCAPTURE_WAIT'),
+        (N'HADR_NOTIFICATION_DEQUEUE'),
         (N'HADR_TIMER_TASK'),
         (N'HADR_WORK_QUEUE'),
+        (N'KSOURCE_WAKEUP'),
         (N'LAZYWRITER_SLEEP'),
         (N'LOGMGR_QUEUE'),
         (N'MEMORY_ALLOCATION_EXT'),
@@ -805,12 +813,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         (N'PARALLEL_REDO_DRAIN_WORKER'),
         (N'PARALLEL_REDO_WORKER_WAIT_WORK'),
         (N'PREEMPTIVE_XE_GETTARGETSTATE'),
+        (N'PREEMPTIVE_XE_DISPATCHER'),
         (N'PVS_PREALLOCATE'),
         (N'PWAIT_DIRECTLOGCONSUMER_GETNEXT'),
         (N'PWAIT_EXTENSIBILITY_CLEANUP_TASK'),
         (N'QDS_ASYNC_QUEUE'),
         (N'QDS_PERSIST_TASK_MAIN_LOOP_SLEEP'),
         (N'QDS_CLEANUP_STALE_QUERIES_TASK_MAIN_LOOP_SLEEP'),
+        (N'QDS_SHUTDOWN_QUEUE'),
         (N'REQUEST_FOR_DEADLOCK_SEARCH'),
         (N'RESOURCE_QUEUE'),
         (N'SERVER_IDLE_CHECK'),
@@ -1625,38 +1635,52 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND   tf.trace_flag IN (1211, 1224, 3608, 3609, 834, 4199, 8048, 1117, 1118, 2371);
     END;
 
-    /* Memory information - works on all platforms */
-    INSERT INTO
-        #server_info
-    (
-        info_type,
-        value
-    )
-    SELECT
-        N'Memory',
-        N'Total: ' +
-        CONVERT
+    /* Memory information - works on all platforms if permissions allow */
+    IF @has_view_server_state = 1
+    BEGIN
+        INSERT INTO
+            #server_info
         (
-            nvarchar(20),
+            info_type,
+            value
+        )
+        SELECT
+            N'Memory',
+            N'Total: ' +
             CONVERT
             (
-                decimal(10, 2),
-                osi.physical_memory_kb / 1024.0 / 1024.0
-            )
-        ) +
-        N' GB, ' +
-        N'Target: ' +
-        CONVERT
-        (
-            nvarchar(20),
+                nvarchar(20),
+                CONVERT
+                (
+                    decimal(10, 2),
+                    osi.physical_memory_kb / 1024.0 / 1024.0
+                )
+            ) +
+            N' GB, ' +
+            N'Target: ' +
             CONVERT
             (
-                decimal(10, 2),
-                osi.committed_target_kb / 1024.0 / 1024.0
-            )
-        ) +
-        N' GB'
-    FROM sys.dm_os_sys_info AS osi;
+                nvarchar(20),
+                CONVERT
+                (
+                    decimal(10, 2),
+                    osi.committed_target_kb / 1024.0 / 1024.0
+                )
+            ) +
+            N' GB'
+        FROM sys.dm_os_sys_info AS osi;
+    END
+    ELSE
+    BEGIN
+        INSERT INTO
+            #server_info
+        (
+            info_type,
+            value
+        )
+        VALUES
+            (N'Memory', N'Information unavailable (requires VIEW SERVER STATE permission)');
+    END;
 
     /* Check for important events in default trace (Windows only for now) */
     IF  @azure_sql_db = 0
@@ -2180,11 +2204,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     WHEN dows.wait_type = N'CMEMTHREAD'
                     THEN N'Tasks waiting on memory objects'
                     WHEN dows.wait_type = N'PAGELATCH_EX'
-                    THEN N'Potential tempdb contention'
+                    THEN N'Page latch waits, in tempdb or a user database'
                     WHEN dows.wait_type = N'PAGELATCH_SH'
-                    THEN N'Potential tempdb contention'
+                    THEN N'Page latch waits, in tempdb or a user database'
                     WHEN dows.wait_type = N'PAGELATCH_UP'
-                    THEN N'Potential tempdb contention'
+                    THEN N'Page latch waits, in tempdb or a user database'
                     WHEN dows.wait_type LIKE N'LCK%'
                     THEN N'Queries waiting to acquire locks'
                     WHEN dows.wait_type = N'WRITELOG'
@@ -2255,7 +2279,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     WHEN dows.wait_type IN (N'SOS_SCHEDULER_YIELD', N'THREADPOOL', N'RESOURCE_GOVERNOR_IDLE')
                     THEN N'CPU'
                     WHEN dows.wait_type IN (N'PAGELATCH_EX', N'PAGELATCH_SH', N'PAGELATCH_UP')
-                    THEN N'TempDB Contention'
+                    THEN N'Page Latch Contention'
                     WHEN dows.wait_type LIKE N'LCK%'
                     THEN N'Locking'
                     WHEN dows.wait_type IN (N'WRITELOG', N'LOGBUFFER', N'LOG_RATE_GOVERNOR', N'POOL_LOG_RATE_GOVERNOR')
@@ -2346,7 +2370,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         (Storage / Lock / Memory / TempDB / CPU / Log / Parallelism ...), put the
         specific wait type and its plain-English meaning in object_name, and
         calibrate severity by category: resource-pressure waits (locking, memory,
-        storage, tempdb, log, CPU) earn High by dominating uptime OR by long
+        storage, page latch, log, CPU) earn High by dominating uptime OR by long
         average waits; parallelism is usually a cost threshold / MAXDOP symptom,
         so it takes a very high share just to reach Medium; everything else stays
         Low. SLEEP_TASK is collected for context but not surfaced as a finding.
@@ -2366,7 +2390,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             6001,
             priority =
                 CASE
-                    WHEN ws.category IN (N'Locking', N'Memory', N'I/O', N'TempDB Contention', N'Transaction Log', N'CPU')
+                    WHEN ws.category IN (N'Locking', N'Memory', N'I/O', N'Page Latch Contention', N'Transaction Log', N'CPU')
                     THEN
                         CASE
                             WHEN ws.wait_time_percent_of_uptime >= @wait_high_pct
@@ -2393,7 +2417,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     WHEN N'Memory'             THEN N'Memory-Related Waits'
                     WHEN N'Parallelism'        THEN N'Parallelism Waits'
                     WHEN N'CPU'                THEN N'CPU / Scheduling Waits'
-                    WHEN N'TempDB Contention'  THEN N'TempDB Contention Waits'
+                    WHEN N'Page Latch Contention'  THEN N'Page Latch Waits'
                     WHEN N'Locking'            THEN N'Lock / Blocking Waits'
                     WHEN N'Transaction Log'    THEN N'Transaction Log Waits'
                     WHEN N'Query Execution'    THEN N'Query Execution Waits'
@@ -2413,11 +2437,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N'Wait type ' +
                 ws.wait_type +
                 N' accounts for ' +
-                CONVERT(nvarchar(10), CONVERT(decimal(10, 2), ws.wait_time_percent_of_uptime)) +
+                CONVERT(nvarchar(40), CONVERT(decimal(38, 2), ws.wait_time_percent_of_uptime)) +
                 N'% of server uptime (' +
                 CONVERT(nvarchar(20), CONVERT(decimal(10, 2), ws.wait_time_hours)) +
                 N' hours), averaging ' +
-                CONVERT(nvarchar(10), CONVERT(decimal(10, 2), ws.avg_wait_ms)) +
+                CONVERT(nvarchar(40), CONVERT(decimal(38, 2), ws.avg_wait_ms)) +
                 N' ms per wait. ' +
                 CASE ws.category
                     WHEN N'Locking'
@@ -2426,8 +2450,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     THEN N'Queries are waiting on memory. Review max server memory and query memory grants; oversized grants force RESOURCE_SEMAPHORE waits.'
                     WHEN N'I/O'
                     THEN N'Reads are waiting on storage. Check the per-file latency findings and whether the working set fits in the buffer pool.'
-                    WHEN N'TempDB Contention'
-                    THEN N'Allocation-page contention in tempdb. Use equal-sized tempdb data files, and memory-optimized tempdb metadata on 2019+.'
+                    WHEN N'Page Latch Contention'
+                    THEN N'Sessions are waiting on pages in memory. Server-wide wait stats do not say which database. Causes include allocation pages in tempdb and hot pages in a user database, such as inserts at the end of an index. The resource of a current wait shows which one: it starts with 2: for tempdb.'
                     WHEN N'Transaction Log'
                     THEN N'Commits are waiting on the log. Check log storage latency, transaction sizes, and log backup frequency.'
                     WHEN N'CPU'
@@ -2460,7 +2484,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ws.wait_time_percent_of_uptime DESC;
     END;
 
-    /* Calculate pagelatch wait time for TempDB contention check */
+    /* Calculate pagelatch wait time for the possible TempDB contention check */
     /* Check for CPU scheduling pressure (signal wait ratio) */
     /* Check for stolen memory from buffer pool */
     IF @has_view_server_state = 1
@@ -3005,30 +3029,30 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N'Average latency: ' +
                 CONVERT
                 (
-                    nvarchar(10),
+                    nvarchar(40),
                     CONVERT
                     (
-                        decimal(10, 2),
+                        decimal(38, 2),
                         i.avg_io_stall_ms
                     )
                 ) +
                 N' ms (Read: ' +
                 CONVERT
                 (
-                    nvarchar(10),
+                    nvarchar(40),
                     CONVERT
                     (
-                        decimal(10, 2),
+                        decimal(38, 2),
                         i.avg_read_stall_ms
                     )
                 ) +
                 N' ms, Write: ' +
                 CONVERT
                 (
-                    nvarchar(10),
+                    nvarchar(40),
                     CONVERT
                     (
-                        decimal(10, 2),
+                        decimal(38, 2),
                         i.avg_write_stall_ms
                     )
                 ) +
@@ -3091,6 +3115,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 WHEN mf.physical_name LIKE N''\\%''
                 THEN N''UNC: '' +
                      SUBSTRING(mf.physical_name, 3, CHARINDEX(N''\'', mf.physical_name, 3) - 3)
+                /* Linux: the directory of the file */
+                WHEN mf.physical_name LIKE N''/%''
+                THEN ISNULL(NULLIF(LEFT(mf.physical_name, LEN(mf.physical_name) - CHARINDEX(N''/'', REVERSE(mf.physical_name))), N''''), N''/'')
                 ELSE UPPER(LEFT(mf.physical_name, 2))
             END,
         physical_name = mf.physical_name
@@ -3224,7 +3251,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     RIGHT
                     (
                         i.physical_name,
-                        CHARINDEX(N'\', REVERSE(i.physical_name) + N'\') - 1
+                        CHARINDEX
+                        (
+                            CASE WHEN i.physical_name LIKE N'/%' THEN N'/' ELSE N'\' END,
+                            REVERSE(i.physical_name) + CASE WHEN i.physical_name LIKE N'/%' THEN N'/' ELSE N'\' END
+                        ) - 1
                     )
             END +
             N' (' +
@@ -3286,7 +3317,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     RIGHT
                     (
                         i.physical_name,
-                        CHARINDEX(N'\', REVERSE(i.physical_name) + N'\') - 1
+                        CHARINDEX
+                        (
+                            CASE WHEN i.physical_name LIKE N'/%' THEN N'/' ELSE N'\' END,
+                            REVERSE(i.physical_name) + CASE WHEN i.physical_name LIKE N'/%' THEN N'/' ELSE N'\' END
+                        ) - 1
                     )
             END +
             N' (' +
@@ -3336,7 +3371,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             N' database files with slow I/O. ' +
             N'Average overall latency: ' +
             /* Total stall over total I/O for the location, not an average of per-file averages */
-            CONVERT(nvarchar(10), CONVERT(decimal(10, 2), SUM(i.io_stall_ms) * 1.0 / NULLIF(SUM(i.total_io), 0))) +
+            CONVERT(nvarchar(40), CONVERT(decimal(38, 2), SUM(i.io_stall_ms) * 1.0 / NULLIF(SUM(i.total_io), 0))) +
             N' ms. ' +
             N'This may indicate an overloaded drive or underlying storage issue.',
         url = N'https://erikdarling.com/sp_perfcheck/#StoragePerformance'
@@ -3429,15 +3464,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WHERE c1.name = N'min server memory (MB)'
         AND   c2.name = N'max server memory (MB)';
 
-        /* Get physical memory for comparison */
-        SELECT
-            @physical_memory_gb =
-                CONVERT
-                (
-                    decimal(10, 2),
-                    osi.physical_memory_kb / 1024.0 / 1024.0
-                )
-        FROM sys.dm_os_sys_info AS osi;
+        /* Get physical memory for comparison; it stays NULL without permission */
+        IF @has_view_server_state = 1
+        BEGIN
+            SELECT
+                @physical_memory_gb =
+                    CONVERT
+                    (
+                        decimal(10, 2),
+                        osi.physical_memory_kb / 1024.0 / 1024.0
+                    )
+            FROM sys.dm_os_sys_info AS osi;
+        END;
 
         /* Add min/max server memory info */
         INSERT INTO
@@ -3866,7 +3904,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             );
         END;
 
-        /* Check for TempDB allocation contention based on pagelatch waits */
+        /*
+        Check for possible TempDB allocation contention based on pagelatch waits.
+        The wait stats are server-wide, so these waits can be in any database.
+        */
         IF  @tempdb_data_file_count <= @processors
         AND @tempdb_data_file_count < 8
         AND @has_view_server_state = 1
@@ -3887,18 +3928,19 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 2010,
                 30, /* Medium: active contention */
                 N'TempDB Performance',
-                N'TempDB Allocation Contention Detected',
+                N'Possible TempDB Allocation Contention',
                 N'Server has spent ' +
                 CONVERT(nvarchar(20), CONVERT(decimal(10,2), @pagelatch_wait_hours)) +
                 N' hours (' +
-                CONVERT(nvarchar(10), CONVERT(decimal(38, 2), @pagelatch_ratio_to_uptime)) +
-                N'% of uptime) waiting on page latches. TempDB has ' +
+                CONVERT(nvarchar(40), CONVERT(decimal(38, 2), @pagelatch_ratio_to_uptime)) +
+                N'% of uptime) waiting on page latches, in all databases. Possible TempDB allocation contention: server-wide wait stats do not say which database. ' +
+                N'The resource of a current wait starts with 2: for tempdb. TempDB has ' +
                 CONVERT(nvarchar(10), @tempdb_data_file_count) +
-                N' data files. Consider adding files up to ' +
+                N' data files. If the waits are in tempdb, consider adding files up to ' +
                 CASE
                     WHEN @processors > 8 THEN N'8'
                     ELSE CONVERT(nvarchar(10), @processors)
-                END + N' total to reduce allocation contention.',
+                END + N' total.',
                 N'https://erikdarling.com/sp_perfcheck/#TempDB'
             );
         END;
@@ -4285,12 +4327,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         is_ledger_on = CONVERT(bit, 0)'
     END
 
-    /* Apply appropriate filters based on environment */
+    /*
+    Apply appropriate filters based on environment. Azure SQL DB compares the
+    name: database_id in sys.databases can differ from DB_ID() there.
+    */
     IF @azure_sql_db = 1
     BEGIN
         SET @sql += N'
     FROM sys.databases AS d
-    WHERE d.database_id = DB_ID();';
+    WHERE d.name = DB_NAME();';
     END
     ELSE
     BEGIN
@@ -4391,7 +4436,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             create_date = d.create_date,
             can_access = 1
         FROM sys.databases AS d
-        WHERE d.database_id = DB_ID();
+        WHERE d.name = DB_NAME();
     END;
     ELSE
     BEGIN
@@ -5038,11 +5083,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         THEN N''Query Store capture mode is set to NONE. No new queries will be captured.''
                         WHEN qso.size_based_cleanup_mode_desc = N''OFF''
                         THEN N''Size-based cleanup is disabled. Query Store may fill up and become read-only.''
-                        WHEN qso.stale_query_threshold_days < 3
+                        WHEN qso.stale_query_threshold_days > 0
+                        AND  qso.stale_query_threshold_days < 3
                         THEN N''Stale query threshold is only '' +
                              CONVERT(nvarchar(20), qso.stale_query_threshold_days) +
                              '' days. Short retention periods may lose historical performance data.''
-                        WHEN qso.max_plans_per_query < 10
+                        WHEN qso.max_plans_per_query > 0
+                        AND  qso.max_plans_per_query < 10
                         THEN N''Max plans per query is only '' +
                              CONVERT(nvarchar(20), qso.max_plans_per_query) +
                              ''. This may cause relevant plans to be purged prematurely.''
@@ -5055,8 +5102,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                    qso.max_storage_size_mb < 1000
                 OR qso.query_capture_mode_desc = N''NONE''
                 OR qso.size_based_cleanup_mode_desc = N''OFF''
-                OR qso.stale_query_threshold_days < 3
-                OR qso.max_plans_per_query < 10
+                OR (qso.stale_query_threshold_days > 0 AND qso.stale_query_threshold_days < 3) /* 0 turns time-based cleanup off */
+                OR (qso.max_plans_per_query > 0 AND qso.max_plans_per_query < 10) /* 0 means no limit */
             );';
 
             IF @debug = 1
@@ -5179,8 +5226,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         WHEN sc.name = N''MEMORY_GRANT_FEEDBACK_PERSISTENCE'' AND CONVERT(integer, sc.value) = 1 THEN 1
                         WHEN sc.name = N''MEMORY_GRANT_FEEDBACK_PERCENTILE_GRANT'' AND CONVERT(integer, sc.value) = 1 THEN 1
                         WHEN sc.name = N''OPTIMIZED_PLAN_FORCING'' AND CONVERT(integer, sc.value) = 1 THEN 1
-                        /* DOP_FEEDBACK default flipped from 0 (2019-2022) to 1 (2025+); inject the version-appropriate default so it is not flagged non-default on every 2025 database. */
-                        WHEN sc.name = N''DOP_FEEDBACK'' AND CONVERT(integer, sc.value) = ' + CASE WHEN @product_version_major >= 17 THEN N'1' ELSE N'0' END + N' THEN 1
+                        /* DOP_FEEDBACK defaults to 0 through SQL Server 2022 and to 1 in 2025+, Azure SQL DB, and Managed Instance with the always-up-to-date update policy (ProductUpdateType = Continuous); inject that default so it is not flagged there. */
+                        WHEN sc.name = N''DOP_FEEDBACK'' AND CONVERT(integer, sc.value) = ' + CASE
+                            WHEN @product_version_major >= 17
+                            OR   @azure_sql_db = 1
+                            OR  (@azure_managed_instance = 1 AND CONVERT(nvarchar(128), SERVERPROPERTY(N'ProductUpdateType')) = N'Continuous')
+                            THEN N'1'
+                            ELSE N'0'
+                        END + N' THEN 1
                         WHEN sc.name = N''FORCE_SHOWPLAN_RUNTIME_PARAMETER_COLLECTION'' AND CONVERT(integer, sc.value) = 0 THEN 1
                         /* SQL Server 2025 options. PREVIEW_FEATURES was dropped: its real default is 1, not 0, and it is not evaluated here. These three defaults match the live 2025 catalog (0, 2, 1). */
                         WHEN sc.name = N''OPTIMIZED_SP_EXECUTESQL'' AND CONVERT(integer, sc.value) = 0 THEN 1

@@ -55,6 +55,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 
 # The Cost Threshold for Parallelism check (check_id 1004) fires when CTFP is
@@ -683,6 +684,180 @@ def wait_floor_tests(server, password, R):
             pass
 
 
+def any_sql_errors(text):
+    """Every error sqlcmd reports, at any severity. Permission errors are 14."""
+    return re.findall(r"Msg \d+, Level [1-9]\d*[^\n]*", text or "")
+
+
+def low_permission_tests(server, password, R):
+    """A login that can only run the procedure gets results, not an error."""
+    grp = "LowPermission"
+    login = "perfcheck_test_lowperm"
+    drop = (
+        "SET NOCOUNT ON; DROP USER IF EXISTS [%s]; "
+        "IF SUSER_ID('%s') IS NOT NULL DROP LOGIN [%s];" % (login, login, login)
+    )
+    _sqlcmd(server, password, drop)
+    # The login's random password is never printed or written to a file.
+    out, err = _sqlcmd(
+        server, password,
+        "SET NOCOUNT ON; CREATE LOGIN [%s] WITH PASSWORD = N'%sAa!'; "
+        "CREATE USER [%s] FOR LOGIN [%s]; "
+        "GRANT EXECUTE ON dbo.sp_PerfCheck TO [%s];" % (login, uuid.uuid4(), login, login, login))
+    R.check(grp, "setup: low permission login created",
+            not any_sql_errors(out + err), str(any_sql_errors(out + err)))
+    run = "EXECUTE AS LOGIN = N'%s'; EXECUTE dbo.sp_PerfCheck;" % login
+    try:
+        cases = [("public only", None)]
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));",
+                         headers=False)
+        if int(out.split()[0]) >= 16:
+            cases.append(("VIEW SERVER PERFORMANCE STATE",
+                          "GRANT VIEW SERVER PERFORMANCE STATE TO [%s];" % login))
+        for label, grant in cases:
+            if grant:
+                _sqlcmd(server, password, grant)
+            out, err = _sqlcmd(server, password, run)
+            errors = any_sql_errors(out + chr(10) + err)
+            R.check(grp, "%s: no SQL error" % label, not errors, str(errors))
+            R.check(grp, "%s: runs to the end" % label, SERVER_INFO_MARKER in out, out[:200])
+            if not grant:
+                R.check(grp, "public only: Memory is 'Information unavailable'",
+                        re.search(r"^Memory\tInformation unavailable", out, re.M) is not None, out[:400])
+    finally:
+        out, err = _sqlcmd(server, password, drop)
+        R.check(grp, "cleanup: low permission login dropped",
+                not any_sql_errors(out + err), str(any_sql_errors(out + err)))
+
+
+def scratch_wait_tests(server, password, R):
+    """Run a scratch copy of the proc that reads made-up wait stats, with uptime
+    pinned to 30 days. Covers an average wait too large for nvarchar(10), the
+    page latch wording, and idle waits left out of the signal wait ratio."""
+    grp = "WaitText"
+    name = "sp_PerfCheck_zz_waittext"
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("ALTER PROCEDURE"):].rstrip()
+    if body.endswith("GO"):
+        body = body[:-2]
+    idle = [
+        "DBMIRROR_DBM_EVENT", "DBMIRROR_EVENTS_QUEUE", "DBMIRROR_WORKER_QUEUE",
+        "DBMIRRORING_CMD", "HADR_CLUSAPI_CALL", "HADR_NOTIFICATION_DEQUEUE",
+        "KSOURCE_WAKEUP", "PREEMPTIVE_XE_DISPATCHER", "QDS_SHUTDOWN_QUEUE",
+    ]
+    rows = [
+        ("LCK_M_SCH_M", 1, 10000000, 0),
+        ("PAGELATCH_EX", 1000000, 300000000, 0),
+        ("SOS_SCHEDULER_YIELD", 1000000, 100000000, 100000000),
+    ] + [(w, 1, 100000000000, 0) for w in idle]
+    values = ", ".join(
+        "(N'%s', CONVERT(bigint, %d), CONVERT(bigint, %d), CONVERT(bigint, %d), CONVERT(bigint, %d))"
+        % (w, c, t, t, sig) for w, c, t, sig in rows)
+    for alias in ("dows", "osw"):
+        body = body.replace(
+            "FROM sys.dm_os_wait_stats AS %s" % alias,
+            "FROM (VALUES %s) AS %s (wait_type, waiting_tasks_count, wait_time_ms,"
+            " max_wait_time_ms, signal_wait_time_ms)" % (values, alias))
+    body = re.sub(r"ALTER PROCEDURE\s+dbo\.sp_PerfCheck(?![A-Za-z_])",
+                  "CREATE OR ALTER PROCEDURE dbo.%s" % name, body, count=1)
+    uptime = re.compile(r"@uptime_ms\s*=.*?FROM\s+sys\.dm_os_sys_info\s+AS\s+osi;", re.S)
+    body = uptime.sub(lambda _m: "@uptime_ms = CONVERT(bigint, 30) * 86400000;", body, count=1)
+    tmp = os.path.join(tempfile.mkdtemp(prefix="pc_waittext_"), "scratch.sql")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n")
+    try:
+        cmd = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-b", "-i", tmp]
+        r = subprocess.run(cmd, capture_output=True, timeout=300)
+        R.check(grp, "setup: scratch proc created", r.returncode == 0,
+                (r.stdout or b"").decode("utf-8", errors="replace")[:200])
+        out, err = _sqlcmd(server, password, "EXECUTE dbo.%s;" % name)
+        errors = find_sql_errors(out + chr(10) + err)
+        R.check(grp, "a 10,000,000 ms average wait does not overflow",
+                not errors and "averaging 10000000.00 ms" in out, str(errors))
+        latch = [x for x in parse_result_rows(out) if x[0] == "6001" and "PAGELATCH_EX" in x[6]]
+        R.check(grp, "page latch waits are not called tempdb contention",
+                len(latch) == 1 and latch[0][4] == "Page Latch Waits"
+                and "do not say which database" in latch[0][7], str(latch))
+        R.check(grp, "idle waits are left out of the signal wait ratio",
+                re.search(r"^Signal Wait Ratio\t24\.39%", out, re.M) is not None,
+                str(re.findall(r"^Signal Wait Ratio.*", out, re.M)))
+        check_2010 = [x for x in parse_result_rows(out) if x[0] == "2010"]
+        R.check(grp, "check 2010, where it can fire, says 'possible'",
+                all("Possible" in x[4] and "Possible" in x[7] for x in check_2010), str(check_2010))
+    finally:
+        _sqlcmd(server, password, "DROP PROCEDURE IF EXISTS dbo.%s;" % name, headers=False)
+        try:
+            os.remove(tmp)
+            os.rmdir(os.path.dirname(tmp))
+        except OSError:
+            pass
+
+
+def long_name_and_query_store_tests(server, password, R):
+    """A database name over 80 characters in the I/O stall label, and Query
+    Store settings of 0, which mean off or no limit rather than too low."""
+    grp = "NameAndQueryStore"
+    db = "perfcheck_test_" + "x" * 100
+    drop = (
+        "SET NOCOUNT ON; IF DB_ID('%s') IS NOT NULL BEGIN "
+        "ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [%s]; END;" % (db, db, db)
+    )
+    out, err = _sqlcmd(server, password, drop + " CREATE DATABASE [%s];" % db)
+    R.check(grp, "setup: scratch database created", not find_sql_errors(out + err),
+            str(find_sql_errors(out + err)))
+    scoped = "@database_name = N'%s'" % db
+    query_store = (
+        "ALTER DATABASE [%s] SET QUERY_STORE = ON; "
+        "ALTER DATABASE [%s] SET QUERY_STORE (OPERATION_MODE = READ_WRITE, "
+        "MAX_STORAGE_SIZE_MB = 1000, CLEANUP_POLICY = (STALE_QUERY_THRESHOLD_DAYS = %d), "
+        "MAX_PLANS_PER_QUERY = %d);"
+    )
+    try:
+        out, err = run_perfcheck(server, password, scoped + ", @slow_read_ms = 0, @slow_write_ms = 0")
+        errors = find_sql_errors(out + chr(10) + err)
+        R.check(grp, "long database name in the I/O stall label does not fail",
+                not errors and "Database I/O Stall: " + db in out, str(errors))
+        for days, plans, expected in ((0, 0, False), (1, 200, True), (30, 1, True)):
+            _sqlcmd(server, password, query_store % (db, db, days, plans))
+            out, err = run_perfcheck(server, password, scoped)
+            found = find_db_finding(parse_result_rows(out), "Query Store Suboptimal Configuration", db)
+            R.check(grp, "7012 with %d days and %d plans is %s" % (days, plans, "raised" if expected else "not raised"),
+                    (found is not None) == expected, str(found))
+    finally:
+        _sqlcmd(server, password, drop)
+        R.check(grp, "cleanup: scratch database dropped",
+                not DB_marker(server, password, db), "scratch database still exists")
+
+
+def linux_path_tests(server, password, R):
+    """The storage location and file name expressions, taken from the source and
+    run against sample paths, since the test servers cannot show every kind."""
+    grp = "Paths"
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    location = re.search(r"drive_location =\s+(CASE.*?END),\s+physical_name = mf\.physical_name", text, re.S)
+    split = re.search(r"(RIGHT\s+\(\s+i\.physical_name,\s+CHARINDEX.*?- 1\s+\))\s+END \+", text, re.S)
+    R.check(grp, "setup: expressions found in source", bool(location and split), "not found")
+    if not (location and split):
+        return
+    sql = (
+        "SET NOCOUNT ON; SELECT v.p, l.drive_location, f.file_name "
+        "FROM (VALUES (N'/var/opt/mssql/data/a.mdf'), (N'/vol2/b.ndf'), (N'/c.ldf'), (N'D:\\data\\d.mdf')) AS v (p) "
+        "CROSS APPLY (SELECT drive_location = %s FROM (VALUES (v.p)) AS mf (physical_name)) AS l "
+        "CROSS APPLY (SELECT file_name = %s FROM (VALUES (v.p)) AS i (physical_name)) AS f;"
+    ) % (location.group(1).replace("''", "'"), split.group(1))
+    out, err = _sqlcmd(server, password, sql, headers=False)
+    got = [line.split("\t")[1:] for line in out.splitlines() if "\t" in line]
+    want = [["/var/opt/mssql/data", "a.mdf"], ["/vol2", "b.ndf"], ["/", "c.ldf"], ["D:", "d.mdf"]]
+    R.check(grp, "Linux locations are directories; Windows locations are unchanged", got == want,
+            str(got) + err[:200])
+
+
 def preflight(server, password):
     """Confirm sp_PerfCheck is installed before running anything."""
     out, err = _sqlcmd(
@@ -719,6 +894,10 @@ def main():
     database_scoped_tests(args.server, args.password, R)
     inaccessible_database_tests(args.server, args.password, R)
     wait_floor_tests(args.server, args.password, R)
+    low_permission_tests(args.server, args.password, R)
+    scratch_wait_tests(args.server, args.password, R)
+    long_name_and_query_store_tests(args.server, args.password, R)
+    linux_path_tests(args.server, args.password, R)
 
     for r in R.items:
         status = "PASS" if r["passed"] else "FAIL"
