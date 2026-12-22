@@ -4817,7 +4817,9 @@ def wf_regression(server, password, R, G):
     errs += more
     wf_sql(server, password, WF_NEXT_MINUTE_SQL)
     split = wf_value(server, password, now)
-    errs += wf_blocked(server, password, ["wf_g%d" % i for i in range(1, 6)], "00:00:00.500")
+    # One at a time, so that no run also waits for another to start
+    for i in range(1, 6):
+        errs += wf_blocked(server, password, ["wf_g%d" % i], "00:00:00.700")
     errs += wf_blocked(server, password, ["wf_new"], "00:00:10")
     _, more = wf_sql(server, password,
                      "EXECUTE dbo.wf_never; EXECUTE sys.sp_query_store_flush_db;")
