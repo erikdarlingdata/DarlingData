@@ -448,6 +448,8 @@ BEGIN
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'primary_window: when this query runs most. Business (during @work_start to @work_end on weekdays),' UNION ALL
     SELECT '    Off-hours (weekday nights), Weekend, or Spread (no single window > 50%). Percentage shown.' UNION ALL
+    SELECT '    Unknown: a Query Store interval longer than 60 minutes (the 1440 minute setting) can cross a' UNION ALL
+    SELECT '    window boundary, so the window cannot be told. @primary_window leaves these queries out.' UNION ALL
     SELECT '    Use @primary_window = ''business'' / ''off-hours'' / ''weekend'' to filter to queries whose majority activity falls in that window.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'object_name: the stored procedure, function, or trigger this query belongs to, or "Adhoc" for ad hoc SQL' UNION ALL
@@ -462,6 +464,7 @@ BEGIN
     SELECT 'impact_score: 0.00 to 1.00. The average PERCENT_RANK across all active resource dimensions.' UNION ALL
     SELECT '    0.90 means this query outranks 90% of all queries in the database on the metrics where it registers.' UNION ALL
     SELECT '    Only queries scoring >= 0.50 are shown. A dimension is "active" when the query accounts for >= 0.1% of the total.' UNION ALL
+    SELECT '    A metric with a total of 0 does not count. tempdb is NULL before SQL Server 2017, which does not record it.' UNION ALL
     SELECT 'high_signals: which dimensions scored above the 80th percentile (e.g. "cpu, duration, physical reads")' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'total_executions: how many times this query_hash executed in the time window' UNION ALL
@@ -490,12 +493,12 @@ BEGIN
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'WORKLOAD CONCENTRATION SUMMARY (separate result set, returned before the query details):' UNION ALL
     SELECT 'total_query_hashes: how many distinct query_hashes had executions in the time window' UNION ALL
-    SELECT 'surfaced_query_hashes: how many made it into the detail result set after top-N and scoring filters' UNION ALL
+    SELECT 'surfaced_query_hashes: how many are in the detail result set, after top-N, the score filter and @primary_window' UNION ALL
     SELECT 'top_n_cpu_pct, top_n_duration_pct, top_n_reads_pct, top_n_writes_pct, top_n_memory_pct, top_n_executions_pct,' UNION ALL
     SELECT 'top_n_tempdb_pct, top_n_rows_pct:' UNION ALL
-    SELECT '    what percentage of the server''s total for each metric the surfaced queries account for.' UNION ALL
+    SELECT '    what percentage of the server''s total for each metric the queries in the detail result account for.' UNION ALL
     SELECT '    If top_n_cpu_pct = 88.2, the surfaced queries are 88.2% of all CPU in the time window.' UNION ALL
-    SELECT 'workload_profile: Concentrated (>= 50%), Moderate (25-49%), or Flat (< 25%).' UNION ALL
+    SELECT 'workload_profile: Concentrated (>= 50%), Moderate (25-49%), Flat (< 25%), or No results (no detail rows).' UNION ALL
     SELECT '    Based on the highest concentration across all eight metrics.' UNION ALL
     SELECT '    Concentrated: a few queries dominate. Tuning them individually will have the most impact.' UNION ALL
     SELECT '    Moderate: some outliers, but a long tail of smaller queries also matters.' UNION ALL
@@ -6505,7 +6508,7 @@ BEGIN
 SELECT
     qsrsi.runtime_stats_interval_id
 FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
-WHERE qsrsi.start_time >= @start_date
+WHERE qsrsi.end_time   >  @start_date
 AND   qsrsi.start_time <  @end_date
 OPTION(RECOMPILE);' + @nc10;
 
@@ -6986,47 +6989,51 @@ OPTION(RECOMPILE);' + @nc10;
         ORDER BY qs.total_rows DESC, qs.query_hash
     ) AS qs;
 
-    /*Step 3: Score with PERCENT_RANK (static SQL, SELECT INTO)*/
+    /*
+    Step 3: Score with PERCENT_RANK (static SQL, SELECT INTO)
+    A metric with a total of 0 (tempdb before SQL Server 2017, for one)
+    gets a NULL percentile, so it does not count in the score.
+    */
     SELECT
         qs.*,
         cpu_pctl =
             CASE WHEN qs.total_cpu_ms >=
-                      SUM(qs.total_cpu_ms) OVER () * 0.001
+                      NULLIF(SUM(qs.total_cpu_ms) OVER (), 0) * 0.001
                  THEN PERCENT_RANK() OVER (ORDER BY qs.total_cpu_ms)
             END,
         duration_pctl =
             CASE WHEN qs.total_duration_ms >=
-                      SUM(qs.total_duration_ms) OVER () * 0.001
+                      NULLIF(SUM(qs.total_duration_ms) OVER (), 0) * 0.001
                  THEN PERCENT_RANK() OVER (ORDER BY qs.total_duration_ms)
             END,
         reads_pctl =
             CASE WHEN qs.total_physical_reads_mb >=
-                      SUM(qs.total_physical_reads_mb) OVER () * 0.001
+                      NULLIF(SUM(qs.total_physical_reads_mb) OVER (), 0) * 0.001
                  THEN PERCENT_RANK() OVER (ORDER BY qs.total_physical_reads_mb)
             END,
         writes_pctl =
             CASE WHEN qs.total_writes_mb >=
-                      SUM(qs.total_writes_mb) OVER () * 0.001
+                      NULLIF(SUM(qs.total_writes_mb) OVER (), 0) * 0.001
                  THEN PERCENT_RANK() OVER (ORDER BY qs.total_writes_mb)
             END,
         memory_pctl =
             CASE WHEN qs.total_memory_mb >=
-                      SUM(qs.total_memory_mb) OVER () * 0.001
+                      NULLIF(SUM(qs.total_memory_mb) OVER (), 0) * 0.001
                  THEN PERCENT_RANK() OVER (ORDER BY qs.total_memory_mb)
             END,
         executions_pctl =
             CASE WHEN qs.total_executions >=
-                      SUM(CONVERT(float, qs.total_executions)) OVER () * 0.001
+                      NULLIF(SUM(CONVERT(float, qs.total_executions)) OVER (), 0) * 0.001
                  THEN PERCENT_RANK() OVER (ORDER BY qs.total_executions)
             END,
         tempdb_pctl =
             CASE WHEN qs.total_tempdb_mb >=
-                      SUM(qs.total_tempdb_mb) OVER () * 0.001
+                      NULLIF(SUM(qs.total_tempdb_mb) OVER (), 0) * 0.001
                  THEN PERCENT_RANK() OVER (ORDER BY qs.total_tempdb_mb)
             END,
         rows_pctl =
             CASE WHEN qs.total_rows >=
-                      SUM(CONVERT(float, qs.total_rows)) OVER () * 0.001
+                      NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0) * 0.001
                  THEN PERCENT_RANK() OVER (ORDER BY qs.total_rows)
             END,
         cpu_share =
@@ -7169,7 +7176,7 @@ FROM
         ON qsrs.plan_id = qsp.plan_id
     JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
         ON qsrsi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
-    WHERE qsrsi.start_time >= @start_date
+    WHERE qsrsi.end_time   >  @start_date
     AND   qsrsi.start_time <  @end_date' + @nc10;
 
     SELECT
@@ -7245,6 +7252,10 @@ OPTION(RECOMPILE, HASH JOIN);' + @nc10;
     on a DATEFIRST = 1 server it mislabeled Monday as Weekend and Saturday as
     a weekday. The SELECT and GROUP BY expressions below must stay identical.
 
+    An interval longer than 60 minutes (the 1440 minute setting) can cross
+    a window boundary, so its bucket is Unknown unless it starts and ends
+    on a weekend. Shorter intervals are bucketed by their start time.
+
     The hash join reads sys.query_store_plan once. With a small @top or
     a short window, nested loops read its in-memory part again for every
     staged query, about 14 ms each.
@@ -7255,6 +7266,23 @@ SELECT
     sq.query_hash,
     time_bucket =
         CASE
+            WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) > 60
+            AND
+            (
+                DATEDIFF
+                (
+                    DAY,
+                    0,
+                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                ) % 7 NOT IN (5, 6)
+             OR DATEDIFF
+                (
+                    DAY,
+                    0,
+                    DATEADD(MINUTE, @utc_minutes_original - 1, CONVERT(datetime, qsrsi.end_time))
+                ) % 7 NOT IN (5, 6)
+            )
+                THEN N''Unknown''
             WHEN DATEDIFF
                  (
                      DAY,
@@ -7308,11 +7336,31 @@ JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
     ON qsrs.plan_id = qsp.plan_id
 JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
     ON qsrsi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
-WHERE qsrsi.start_time >= @start_date
-AND   qsrsi.start_time <  @end_date
-GROUP BY
+WHERE qsrsi.end_time   >  @start_date
+AND   qsrsi.start_time <  @end_date' + @nc10;
+
+    /*A second append: pieces under 4000 characters would truncate as one.*/
+    SELECT
+        @sql += N'GROUP BY
     sq.query_hash,
     CASE
+        WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) > 60
+        AND
+        (
+            DATEDIFF
+            (
+                DAY,
+                0,
+                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+            ) % 7 NOT IN (5, 6)
+         OR DATEDIFF
+            (
+                DAY,
+                0,
+                DATEADD(MINUTE, @utc_minutes_original - 1, CONVERT(datetime, qsrsi.end_time))
+            ) % 7 NOT IN (5, 6)
+        )
+            THEN N''Unknown''
         WHEN DATEDIFF
              (
                  DAY,
@@ -7443,6 +7491,8 @@ OPTION(RECOMPILE, HASH JOIN);' + @nc10;
                     THEN N'Weekend ('   +
                          CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Weekend' THEN pcts.pct END)) +
                          N'%)'
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Unknown' THEN 1 END) = 1
+                    THEN N'Unknown'
                 ELSE N'Spread'
             END
     FROM
@@ -7462,6 +7512,18 @@ OPTION(RECOMPILE, HASH JOIN);' + @nc10;
     ) AS pcts
     GROUP BY
         pcts.query_hash;
+
+    IF  @primary_window IS NOT NULL
+    AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #hi_primary_window AS pw
+        WHERE pw.primary_window = N'Unknown'
+    )
+    BEGIN
+        RAISERROR('Warning: a Query Store interval longer than 60 minutes can cross a window boundary, so primary_window is Unknown for some queries. @primary_window leaves those queries out.', 10, 1) WITH NOWAIT;
+    END;
 
     /*Step 5: Wait stats (SQL 2017+ only, two-stage approach)*/
     IF
@@ -7507,7 +7569,7 @@ JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qs
     ON qsws.runtime_stats_interval_id = qsrsi.runtime_stats_interval_id
 JOIN #hi_interesting AS i
     ON qsq.query_hash = i.query_hash
-WHERE qsrsi.start_time >= @start_date
+WHERE qsrsi.end_time   >  @start_date
 AND   qsrsi.start_time <  @end_date
 GROUP BY
     qsq.query_hash,
@@ -7753,228 +7815,6 @@ OPTION(RECOMPILE);' + @nc10;
             )
     FROM #hi_interesting AS i;
 
-    /*Step 5c: Workload concentration summary*/
-    DECLARE
-        @hi_max_pct decimal(5, 1);
-
-    SELECT
-        @hi_max_pct =
-            MAX(v.pct)
-    FROM
-    (
-        SELECT
-            pct = SUM(CONVERT(decimal(5, 1), s.cpu_share))
-        FROM #hi_scored AS s
-        JOIN #hi_interesting AS i
-            ON s.query_hash = i.query_hash
-
-        UNION ALL
-
-        SELECT
-            pct = SUM(CONVERT(decimal(5, 1), s.duration_share))
-        FROM #hi_scored AS s
-        JOIN #hi_interesting AS i
-            ON s.query_hash = i.query_hash
-
-        UNION ALL
-
-        SELECT
-            pct = SUM(CONVERT(decimal(5, 1), s.reads_share))
-        FROM #hi_scored AS s
-        JOIN #hi_interesting AS i
-            ON s.query_hash = i.query_hash
-
-        UNION ALL
-
-        SELECT
-            pct = SUM(CONVERT(decimal(5, 1), s.writes_share))
-        FROM #hi_scored AS s
-        JOIN #hi_interesting AS i
-            ON s.query_hash = i.query_hash
-
-        UNION ALL
-
-        SELECT
-            pct = SUM(CONVERT(decimal(5, 1), s.memory_share))
-        FROM #hi_scored AS s
-        JOIN #hi_interesting AS i
-            ON s.query_hash = i.query_hash
-
-        UNION ALL
-
-        SELECT
-            pct = SUM(CONVERT(float, s.executions_share))
-        FROM #hi_scored AS s
-        JOIN #hi_interesting AS i
-            ON s.query_hash = i.query_hash
-
-        UNION ALL
-
-        SELECT
-            pct = SUM(CONVERT(decimal(5, 1), s.tempdb_share))
-        FROM #hi_scored AS s
-        JOIN #hi_interesting AS i
-            ON s.query_hash = i.query_hash
-
-        UNION ALL
-
-        SELECT
-            pct = SUM(CONVERT(decimal(5, 1), s.rows_share))
-        FROM #hi_scored AS s
-        JOIN #hi_interesting AS i
-            ON s.query_hash = i.query_hash
-    ) AS v (pct);
-
-    SELECT
-        total_query_hashes =
-            (SELECT COUNT_BIG(*) FROM #hi_query_stats),
-        surfaced_query_hashes =
-            (SELECT COUNT_BIG(*) FROM #hi_interesting),
-        top_n_cpu_pct =
-            CONVERT
-            (
-                decimal(5, 1),
-                ISNULL
-                (
-                    (
-                        SELECT
-                            SUM(CONVERT(decimal(5, 1), s.cpu_share))
-                        FROM #hi_scored AS s
-                        JOIN #hi_interesting AS i
-                            ON s.query_hash = i.query_hash
-                    ),
-                    0
-                )
-            ),
-        top_n_duration_pct =
-            CONVERT
-            (
-                decimal(5, 1),
-                ISNULL
-                (
-                    (
-                        SELECT
-                            SUM(CONVERT(decimal(5, 1), s.duration_share))
-                        FROM #hi_scored AS s
-                        JOIN #hi_interesting AS i
-                            ON s.query_hash = i.query_hash
-                    ),
-                    0
-                )
-            ),
-        top_n_reads_pct =
-            CONVERT
-            (
-                decimal(5, 1),
-                ISNULL
-                (
-                    (
-                        SELECT
-                            SUM(CONVERT(decimal(5, 1), s.reads_share))
-                        FROM #hi_scored AS s
-                        JOIN #hi_interesting AS i
-                            ON s.query_hash = i.query_hash
-                    ),
-                    0
-                )
-            ),
-        top_n_writes_pct =
-            CONVERT
-            (
-                decimal(5, 1),
-                ISNULL
-                (
-                    (
-                        SELECT
-                            SUM(CONVERT(decimal(5, 1), s.writes_share))
-                        FROM #hi_scored AS s
-                        JOIN #hi_interesting AS i
-                            ON s.query_hash = i.query_hash
-                    ),
-                    0
-                )
-            ),
-        top_n_memory_pct =
-            CONVERT
-            (
-                decimal(5, 1),
-                ISNULL
-                (
-                    (
-                        SELECT
-                            SUM(CONVERT(decimal(5, 1), s.memory_share))
-                        FROM #hi_scored AS s
-                        JOIN #hi_interesting AS i
-                            ON s.query_hash = i.query_hash
-                    ),
-                    0
-                )
-            ),
-        top_n_executions_pct =
-            CONVERT
-            (
-                decimal(5, 1),
-                ISNULL
-                (
-                    (
-                        SELECT
-                            SUM(CONVERT(float, s.executions_share))
-                        FROM #hi_scored AS s
-                        JOIN #hi_interesting AS i
-                            ON s.query_hash = i.query_hash
-                    ),
-                    0
-                )
-            ),
-        top_n_tempdb_pct =
-            CONVERT
-            (
-                decimal(5, 1),
-                ISNULL
-                (
-                    (
-                        SELECT
-                            SUM(CONVERT(decimal(5, 1), s.tempdb_share))
-                        FROM #hi_scored AS s
-                        JOIN #hi_interesting AS i
-                            ON s.query_hash = i.query_hash
-                    ),
-                    0
-                )
-            ),
-        top_n_rows_pct =
-            CONVERT
-            (
-                decimal(5, 1),
-                ISNULL
-                (
-                    (
-                        SELECT
-                            SUM(CONVERT(decimal(5, 1), s.rows_share))
-                        FROM #hi_scored AS s
-                        JOIN #hi_interesting AS i
-                            ON s.query_hash = i.query_hash
-                    ),
-                    0
-                )
-            ),
-        workload_profile =
-            CASE
-                WHEN @hi_max_pct >= 50
-                    THEN N'Concentrated'
-                WHEN @hi_max_pct >= 25
-                    THEN N'Moderate'
-                ELSE N'Flat'
-            END,
-        recommendation =
-            CASE
-                WHEN @hi_max_pct >= 50
-                    THEN N'Tune the surfaced queries for the most impact.'
-                WHEN @hi_max_pct >= 25
-                    THEN N'Some outliers, but a significant long tail. Tune surfaced queries, then investigate hash sprawl from missing schema prefixes, RECOMPILE hints, or temp table patterns.'
-                ELSE N'No dominant queries. Look for forced parameterization opportunities, missing schema prefixes (dbo.Proc vs Proc), temp table patterns causing recompilation, or RECOMPILE hints generating unique plans.'
-            END;
-
     /*Step 6: Assemble output (static SQL, no plans yet)*/
     SELECT
         @current_table = 'inserting #hi_output',
@@ -8126,7 +7966,7 @@ OPTION(RECOMPILE);' + @nc10;
                              CONVERT
                              (
                                  nvarchar(20),
-                                 CONVERT(integer, s.avg_duration_ms / NULLIF(s.avg_cpu_ms, 0.001))
+                                 CONVERT(integer, s.avg_duration_ms / NULLIF(s.avg_cpu_ms, 0))
                              ) +
                              N'x)'
                     END,
@@ -8155,8 +7995,8 @@ OPTION(RECOMPILE);' + @nc10;
                     N' | ' +
                     CASE
                         WHEN s.plan_count > 1
-                         AND s.total_executions / s.plan_count < 5
-                         AND rt.query_sql_text NOT LIKE N'%RECOMPILE%'
+                         AND s.total_executions / NULLIF(s.plan_count, 0) < 5
+                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%RECOMPILE%'
                         THEN N'plan instability (' +
                              CONVERT(nvarchar(10), s.plan_count) +
                              N' plans)'
@@ -8173,11 +8013,11 @@ OPTION(RECOMPILE);' + @nc10;
                         count carries a few stray KB of writes.
                         */
                         WHEN s.total_writes_mb / NULLIF(s.total_executions, 0) >= 1
-                         AND rt.query_sql_text NOT LIKE N'%INSERT%'
-                         AND rt.query_sql_text NOT LIKE N'%UPDATE%'
-                         AND rt.query_sql_text NOT LIKE N'%DELETE%'
-                         AND rt.query_sql_text NOT LIKE N'%MERGE%'
-                         AND rt.query_sql_text NOT LIKE N'%INTO%'
+                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%INSERT%'
+                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%UPDATE%'
+                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%DELETE%'
+                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%MERGE%'
+                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%INTO%'
                         THEN N'spills/spools (' +
                              CONVERT
                              (
@@ -8203,16 +8043,16 @@ OPTION(RECOMPILE);' + @nc10;
                                      decimal(5, 1),
                                      IIF
                                      (
-                                         (CONVERT(float, s.avg_cpu_ms) / s.avg_duration_ms - 1.0) /
-                                         (s.max_dop - 1.0) * 100.0 > 100.0,
+                                         (CONVERT(float, s.avg_cpu_ms) / NULLIF(s.avg_duration_ms, 0) - 1.0) /
+                                         NULLIF(s.max_dop - 1.0, 0) * 100.0 > 100.0,
                                          100.0,
                                          IIF
                                          (
-                                             (CONVERT(float, s.avg_cpu_ms) / s.avg_duration_ms - 1.0) /
-                                             (s.max_dop - 1.0) * 100.0 < 0.0,
+                                             (CONVERT(float, s.avg_cpu_ms) / NULLIF(s.avg_duration_ms, 0) - 1.0) /
+                                             NULLIF(s.max_dop - 1.0, 0) * 100.0 < 0.0,
                                              0.0,
-                                             (CONVERT(float, s.avg_cpu_ms) / s.avg_duration_ms - 1.0) /
-                                             (s.max_dop - 1.0) * 100.0
+                                             (CONVERT(float, s.avg_cpu_ms) / NULLIF(s.avg_duration_ms, 0) - 1.0) /
+                                             NULLIF(s.max_dop - 1.0, 0) * 100.0
                                          )
                                      )
                                  )
@@ -8416,8 +8256,8 @@ OPTION(RECOMPILE);' + @nc10;
                 [memory/@avg_mb]           = s.avg_memory_mb,
                 [memory/@min_mb]           = s.min_memory_mb,
                 [memory/@max_mb]           = s.max_memory_mb,
-                [tempdb/@total_mb]         = s.total_tempdb_mb,
-                [tempdb/@avg_mb]           = s.avg_tempdb_mb,
+                [tempdb/@total_mb]         = CASE WHEN @new = 1 THEN s.total_tempdb_mb END,
+                [tempdb/@avg_mb]           = CASE WHEN @new = 1 THEN s.avg_tempdb_mb END,
                 [executions/@total]        = s.total_executions,
                 [rows/@total]              = s.total_rows,
                 [rows/@avg]                = s.avg_rows,
@@ -8432,7 +8272,8 @@ OPTION(RECOMPILE);' + @nc10;
         s.total_physical_reads_mb,
         s.total_writes_mb,
         s.total_memory_mb,
-        s.total_tempdb_mb,
+        total_tempdb_mb =
+            CASE WHEN @new = 1 THEN s.total_tempdb_mb END,
         s.total_rows,
         s.max_dop
     FROM #hi_scored AS s
@@ -8469,7 +8310,20 @@ OPTION(RECOMPILE);' + @nc10;
             CASE WHEN s.tempdb_pctl     IS NOT NULL THEN 1 ELSE 0 END +
             CASE WHEN s.rows_pctl       IS NOT NULL THEN 1 ELSE 0 END,
             0
-        ) >= 0.50;
+        ) >= 0.50
+    AND
+    (
+        @primary_window IS NULL
+     OR pw.primary_window LIKE
+            CASE
+                WHEN LOWER(@primary_window) LIKE N'b%'
+                THEN N'Business%'
+                WHEN LOWER(@primary_window) LIKE N'o%'
+                THEN N'Off-hours%'
+                WHEN LOWER(@primary_window) LIKE N'w%'
+                THEN N'Weekend%'
+            END
+    );
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -8482,7 +8336,98 @@ OPTION(RECOMPILE);' + @nc10;
     END;
 
     /*
-    Step 6b: The latest plan per output query hash, read in one pass.
+    Step 6b: Workload concentration summary.
+    Built from #hi_output, so it counts the rows the detail result shows:
+    the score filter and @primary_window are already applied.
+    */
+    DECLARE
+        @hi_surfaced bigint,
+        @hi_cpu_pct decimal(5, 1),
+        @hi_duration_pct decimal(5, 1),
+        @hi_reads_pct decimal(5, 1),
+        @hi_writes_pct decimal(5, 1),
+        @hi_memory_pct decimal(5, 1),
+        @hi_executions_pct decimal(5, 1),
+        @hi_tempdb_pct decimal(5, 1),
+        @hi_rows_pct decimal(5, 1),
+        @hi_max_pct decimal(5, 1);
+
+    SELECT
+        @hi_surfaced = COUNT_BIG(*),
+        @hi_cpu_pct = ISNULL(SUM(o.cpu_share), 0),
+        @hi_duration_pct = ISNULL(SUM(o.duration_share), 0),
+        @hi_reads_pct = ISNULL(SUM(o.physical_reads_share), 0),
+        @hi_writes_pct = ISNULL(SUM(o.writes_share), 0),
+        @hi_memory_pct = ISNULL(SUM(o.memory_share), 0),
+        @hi_executions_pct = ISNULL(SUM(o.executions_share), 0),
+        @hi_tempdb_pct = ISNULL(SUM(o.tempdb_share), 0),
+        @hi_rows_pct = ISNULL(SUM(o.rows_share), 0)
+    FROM #hi_output AS o;
+
+    SELECT
+        @hi_max_pct = MAX(v.pct)
+    FROM
+    (
+        VALUES
+            (@hi_cpu_pct),
+            (@hi_duration_pct),
+            (@hi_reads_pct),
+            (@hi_writes_pct),
+            (@hi_memory_pct),
+            (@hi_executions_pct),
+            (@hi_tempdb_pct),
+            (@hi_rows_pct)
+    ) AS v (pct);
+
+    SELECT
+        total_query_hashes =
+            (SELECT COUNT_BIG(*) FROM #hi_query_stats),
+        surfaced_query_hashes = @hi_surfaced,
+        top_n_cpu_pct = @hi_cpu_pct,
+        top_n_duration_pct = @hi_duration_pct,
+        top_n_reads_pct = @hi_reads_pct,
+        top_n_writes_pct = @hi_writes_pct,
+        top_n_memory_pct = @hi_memory_pct,
+        top_n_executions_pct = @hi_executions_pct,
+        top_n_tempdb_pct =
+            CASE
+                WHEN @new = 1
+                THEN @hi_tempdb_pct
+            END,
+        top_n_rows_pct = @hi_rows_pct,
+        workload_profile =
+            CASE
+                WHEN @hi_surfaced = 0
+                THEN N'No results'
+                WHEN @hi_max_pct >= 50
+                THEN N'Concentrated'
+                WHEN @hi_max_pct >= 25
+                THEN N'Moderate'
+                ELSE N'Flat'
+            END,
+        recommendation =
+            CASE
+                WHEN NOT EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #hi_query_stats AS qs
+                     )
+                THEN N'No Query Store runtime stats in the time window.'
+                WHEN @hi_surfaced = 0
+                 AND @primary_window IS NOT NULL
+                THEN N'No detail rows: no query_hash with an impact score of 0.50 or more is in the requested @primary_window. Run without @primary_window to see the others.'
+                WHEN @hi_surfaced = 0
+                THEN N'No detail rows: no eligible query_hash has an impact score of 0.50 or more.'
+                WHEN @hi_max_pct >= 50
+                THEN N'Tune the surfaced queries for the most impact.'
+                WHEN @hi_max_pct >= 25
+                THEN N'Some outliers, but a significant long tail. Tune surfaced queries, then investigate hash sprawl from missing schema prefixes, RECOMPILE hints, or temp table patterns.'
+                ELSE N'No dominant queries. Look for forced parameterization opportunities, missing schema prefixes (dbo.Proc vs Proc), temp table patterns causing recompilation, or RECOMPILE hints generating unique plans.'
+            END;
+
+    /*
+    Step 6c: The latest plan per output query hash, read in one pass.
     The latest plan_id comes from the staging table, so only the
     picked plans are read and decompressed. An apply per output row in
     the final select sorted every staged plan of the hash with its
@@ -8659,18 +8604,7 @@ SELECT
 FROM #hi_output AS o
 LEFT JOIN #hi_plans AS qp
   ON qp.query_hash = o.query_hash
-' +
-    CASE
-        WHEN @primary_window IS NULL
-        THEN N''
-        WHEN LOWER(@primary_window) LIKE N'b%'
-        THEN N'WHERE o.primary_window LIKE N''Business%''' + @nc10
-        WHEN LOWER(@primary_window) LIKE N'o%'
-        THEN N'WHERE o.primary_window LIKE N''Off-hours%''' + @nc10
-        WHEN LOWER(@primary_window) LIKE N'w%'
-        THEN N'WHERE o.primary_window LIKE N''Weekend%''' + @nc10
-        ELSE N''
-    END + N'ORDER BY
+ORDER BY
     o.impact_score DESC,
     ' +
     CASE REPLACE(LOWER(@sort_order), N'total ', N'')
@@ -9080,7 +9014,7 @@ BEGIN
 SELECT
     qsrsi.runtime_stats_interval_id
 FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
-WHERE qsrsi.start_time >= @start_date
+WHERE qsrsi.end_time   >  @start_date
 AND   qsrsi.start_time <  @end_date
 OPTION(RECOMPILE);' + @nc10;
 
