@@ -1138,26 +1138,45 @@ WHERE @wait_type <> N'ALL';
 
 /*
 Extended Events has its own name for some waits. Whole names only,
-and a name that Extended Events knows is left as it is.
+and a name that Extended Events knows is left as it is. SQL Server
+2025 has two names each for HTBUILD and HTDELETE, so one wait can
+become two rows.
 */
-UPDATE
-    uw
-SET
-    uw.wait_type = x.xe_wait_type
-FROM #user_waits AS uw
-JOIN
+SELECT
+    x.wait_type,
+    x.xe_wait_type
+INTO #wait_names
+FROM
 (
     VALUES
         (N'ASYNC_NETWORK_IO', N'NETWORK_IO'),
         (N'THREADPOOL', N'SOS_WORKER'),
         (N'HTBUILD', N'HASH_TABLE_BUILD'),
+        (N'HTBUILD', N'HASH_TABLE_BUILD_AGG'),
+        (N'HTBUILD', N'HASH_TABLE_BUILD_JOIN'),
         (N'HTDELETE', N'HASH_TABLE_DELETE'),
+        (N'HTDELETE', N'HASH_TABLE_DELETE_AGG'),
+        (N'HTDELETE', N'HASH_TABLE_DELETE_JOIN'),
         (N'HTMEMO', N'HASH_TABLE_MEMO'),
         (N'HTREINIT', N'HASH_TABLE_REINIT'),
         (N'HTREPARTITION', N'HASH_TABLE_REPARTITION')
 ) AS x (wait_type, xe_wait_type)
-  ON uw.wait_type COLLATE Latin1_General_BIN2 = x.wait_type COLLATE Latin1_General_BIN2
-WHERE NOT EXISTS
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM #user_waits AS uw
+    WHERE uw.wait_type COLLATE Latin1_General_BIN2 = x.wait_type COLLATE Latin1_General_BIN2
+)
+AND   EXISTS
+(
+    SELECT
+        1/0
+    FROM sys.dm_xe_map_values AS dxmv
+    WHERE dxmv.name = N'wait_types'
+    AND   UPPER(dxmv.map_value) COLLATE Latin1_General_BIN2 = x.xe_wait_type COLLATE Latin1_General_BIN2
+)
+AND   NOT EXISTS
 (
     SELECT
         1/0
@@ -1165,6 +1184,26 @@ WHERE NOT EXISTS
     WHERE dxmv.name = N'wait_types'
     AND   UPPER(dxmv.map_value) COLLATE Latin1_General_BIN2 = x.wait_type COLLATE Latin1_General_BIN2
 );
+
+DELETE
+    uw
+FROM #user_waits AS uw
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM #wait_names AS wn
+    WHERE wn.wait_type COLLATE Latin1_General_BIN2 = uw.wait_type COLLATE Latin1_General_BIN2
+);
+
+INSERT
+    #user_waits WITH(TABLOCK)
+(
+    wait_type
+)
+SELECT
+    wn.xe_wait_type
+FROM #wait_names AS wn;
 
 
 /*

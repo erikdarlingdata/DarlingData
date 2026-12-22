@@ -3045,14 +3045,17 @@ def group_compiles_and_waits(server, password, R, caps):
                           ("HTREINIT", "HASH_TABLE_REINIT"),
                           ("HTREPARTITION", "HASH_TABLE_REPARTITION"),
                           ("PREEMPTIVE_XE_CONFIG_CHANGE", "PREEMPTIVE_XE_CONFIG_CHANGE")):
-            key = value("SELECT 'RESULT|v|' + CONVERT(varchar(11), m.map_key) "
-                        "FROM sys.dm_xe_map_values AS m WHERE m.name = N'wait_types' "
-                        "AND UPPER(m.map_value) = N'" + xe + "';")
+            # 2025 has HASH_TABLE_BUILD_AGG and HASH_TABLE_BUILD_JOIN, and the same for DELETE
+            keys = value("SELECT 'RESULT|v|' + CONVERT(varchar(11), MIN(m.map_key)) + ',' + "
+                         "CONVERT(varchar(11), MAX(m.map_key)) "
+                         "FROM sys.dm_xe_map_values AS m WHERE m.name = N'wait_types' "
+                         "AND UPPER(m.map_value) IN (N'" + xe + "', N'" + xe + "_AGG', N'" + xe + "_JOIN');")
             out, events, pred = keeper("dbo.sp_HumanEvents", "waits",
                                        ", @wait_type = N'" + typed + "'")
             R.check(G, "5: @wait_type = " + typed,
-                    bool(events) and re.search(r"wait_type\D{0,10}\(%s\)" % key, pred),
-                    "key %s %s %s" % (key, pred[-300:], out[-200:]))
+                    bool(events) and bool(keys)
+                    and all(re.search(r"wait_type\D{0,10}\(%s\)" % k, pred) for k in keys.split(",")),
+                    "keys %s %s %s" % (keys, pred[-300:], out[-200:]))
         out, events, pred = keeper("dbo.sp_HumanEvents", "waits", ", @wait_type = N'HTNOTHING'")
         R.check(G, "5: an unknown wait type is still refused",
                 "invalid wait types" in out and not events, out[-300:])
