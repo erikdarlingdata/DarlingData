@@ -7309,8 +7309,7 @@ END;
 /*
 A table that the optimizer took out of the plan is found in the text, and
 words in strings and comments must not count. Only texts that need it are
-read this way: a table pattern whose table the plan does not name, or a
-cursor.
+read this way: a warning pattern matches and the plan does not answer it.
 */
 CREATE TABLE
     #text_code
@@ -7331,7 +7330,8 @@ WITH
 )
 SELECT
     sl.query_text_id,
-    rest = sl.remaining,
+    /*]] is a ] inside a name: hide it, so a ] always ends a name*/
+    rest = REPLACE(sl.remaining, N']]', N'__'),
     code = CONVERT(nvarchar(max), N'')
 FROM #statement_leads AS sl
 WHERE EXISTS
@@ -7343,60 +7343,138 @@ WHERE EXISTS
       ON qsq.query_text_id = qtn.query_text_id
     JOIN #query_store_plan AS qsp
       ON qsp.query_id = qsq.query_id
+    CROSS APPLY
+    (
+        SELECT
+            plan_is_statement =
+                CASE
+                    WHEN @query_plan_xml IS NULL
+                    OR   @synthetic_statement_count = 1
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS po
     WHERE qtn.query_text_id = sl.query_text_id
     AND
     (
-         qtn.query_sql_text_normalized LIKE N'%CURSOR%'
-      OR qtn.query_sql_text_normalized LIKE N'%CURRENT OF %'
+         CHARINDEX(N'CURRENT OF ', qtn.query_sql_text_normalized) > 0
       OR
       (
-            (
-                 qtn.query_sql_text_normalized LIKE N'% FROM #%'
-              OR qtn.query_sql_text_normalized LIKE N'% JOIN #%'
-              OR qtn.query_sql_text_normalized LIKE N'% INTO #%'
-              OR qtn.query_sql_text_normalized LIKE N'%INSERT #%'
-              OR qtn.query_sql_text_normalized LIKE N'%UPDATE #%'
-              OR qtn.query_sql_text_normalized LIKE N'%DELETE #%'
-              OR qtn.query_sql_text_normalized LIKE N'%MERGE #%'
-            )
-        AND CHARINDEX(N'Table="[#', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+              CHARINDEX(N'CURSOR', qtn.query_sql_text_normalized) > 0
+          AND
+          (
+               UPPER(LEFT(sl.remaining, 7)) = N'DECLARE'
+            OR UPPER(LEFT(sl.remaining, 3)) = N'SET'
+          )
       )
       OR
       (
-            (
-                 qtn.query_sql_text_normalized LIKE N'% FROM @%'
-              OR qtn.query_sql_text_normalized LIKE N'% JOIN @%'
-              OR qtn.query_sql_text_normalized LIKE N'% INTO @%'
-              OR qtn.query_sql_text_normalized LIKE N'%INSERT @%'
-              OR qtn.query_sql_text_normalized LIKE N'%UPDATE @%'
-              OR qtn.query_sql_text_normalized LIKE N'%DELETE @%'
-              OR qtn.query_sql_text_normalized LIKE N'%MERGE @%'
-            )
-        AND CHARINDEX(N'Table="[@', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+              CHARINDEX(N' #', qtn.query_sql_text_normalized) > 0
+          AND
+          (
+              qtn.query_sql_text_normalized LIKE N'% FROM #%'
+           OR qtn.query_sql_text_normalized LIKE N'% JOIN #%'
+           OR qtn.query_sql_text_normalized LIKE N'% INTO #%'
+           OR qtn.query_sql_text_normalized LIKE N'%INSERT #%'
+           OR qtn.query_sql_text_normalized LIKE N'%UPDATE #%'
+           OR qtn.query_sql_text_normalized LIKE N'%DELETE #%'
+           OR qtn.query_sql_text_normalized LIKE N'%MERGE #%'
+          )
+          AND
+          (
+               po.plan_is_statement = 0
+            OR CHARINDEX(N'Table="[#', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+          )
       )
-      OR qtn.query_sql_text_normalized LIKE N'%INSERTED%'
-      OR qtn.query_sql_text_normalized LIKE N'%DELETED%'
+      OR
+      (
+              CHARINDEX(N' @', qtn.query_sql_text_normalized) > 0
+          AND
+          (
+              qtn.query_sql_text_normalized LIKE N'% FROM @%'
+           OR qtn.query_sql_text_normalized LIKE N'% JOIN @%'
+           OR qtn.query_sql_text_normalized LIKE N'% INTO @%'
+           OR qtn.query_sql_text_normalized LIKE N'%INSERT @%'
+           OR qtn.query_sql_text_normalized LIKE N'%UPDATE @%'
+           OR qtn.query_sql_text_normalized LIKE N'%DELETE @%'
+           OR qtn.query_sql_text_normalized LIKE N'%MERGE @%'
+          )
+          AND
+          (
+               po.plan_is_statement = 0
+            OR CHARINDEX(N'Table="[@', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+          )
+      )
+      OR
+      (
+              (
+                   CHARINDEX(N' INSERTED', qtn.query_sql_text_normalized) > 0
+                OR CHARINDEX(N' DELETED', qtn.query_sql_text_normalized) > 0
+              )
+          AND
+          (
+              qtn.query_sql_text_normalized + N' ' LIKE N'% FROM INSERTED[^A-Z0-9_.]%'
+           OR qtn.query_sql_text_normalized + N' ' LIKE N'% FROM DELETED[^A-Z0-9_.]%'
+           OR qtn.query_sql_text_normalized + N' ' LIKE N'% JOIN INSERTED[^A-Z0-9_.]%'
+           OR qtn.query_sql_text_normalized + N' ' LIKE N'% JOIN DELETED[^A-Z0-9_.]%'
+           OR
+           (
+                 (
+                      po.plan_is_statement = 0
+                   OR CHARINDEX(N'<RelOp ', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+                 )
+             AND
+             (
+                  qtn.query_sql_text_normalized + N' ' LIKE N'%, INSERTED[^A-Z0-9_.]%'
+               OR qtn.query_sql_text_normalized + N' ' LIKE N'%, DELETED[^A-Z0-9_.]%'
+             )
+           )
+          )
+          AND
+          (
+               po.plan_is_statement = 0
+            OR
+            (
+                  CHARINDEX(N'PhysicalOp="Inserted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+              AND CHARINDEX(N'PhysicalOp="Deleted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+              AND CHARINDEX(N'<Object Table="[inserted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+              AND CHARINDEX(N'<Object Table="[deleted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+            )
+          )
+      )
     )
 )
 OPTION(RECOMPILE);
 
 DECLARE
-    @code_left bigint = 1;
+    @code_texts bigint = ROWCOUNT_BIG(),
+    @code_left bigint = 0,
+    @code_passes integer = 0;
 
 /*
-One comment, string, or bracketed name per text each time around. Comments
-become a space and strings become empty.
+One comment, string, or quoted name per text each time around. Comments
+become a space and strings become empty. A bracketed name stays, so it only
+takes a pass when it holds a quote or a comment mark. A text that is not
+done in 300 passes is read whole. A compile costs more than a pass, so
+the plan is kept.
 */
+SELECT
+    @code_left = @code_texts;
+
 WHILE @code_left > 0
+AND    @code_passes < 300
 BEGIN
     UPDATE
         tc
     SET
-        tc.code =
-            tc.code +
+        /*.WRITE changes the value in place, so a pass does not copy the text*/
+        code.WRITE
+        (
             CASE
                 WHEN p.position = 0
                 THEN tc.rest
+                WHEN b.in_name = 1
+                THEN LEFT(tc.rest, e.last_character)
                 ELSE
                     LEFT(tc.rest, p.position - 1) +
                     CASE
@@ -7404,21 +7482,59 @@ BEGIN
                         THEN N' '
                         WHEN t.token = N''''
                         THEN N''''''
-                        ELSE SUBSTRING(tc.rest, p.position, e.length)
+                        ELSE SUBSTRING(tc.rest, p.position, e.last_character - p.position + 1)
                     END
             END,
-        tc.rest =
+            NULL,
+            0
+        ),
+        rest.WRITE
+        (
+            N'',
+            0,
             CASE
                 WHEN p.position = 0
-                THEN N''
-                ELSE SUBSTRING(tc.rest, p.position + e.length, DATALENGTH(tc.rest) / 2)
+                THEN DATALENGTH(tc.rest) / 2
+                ELSE e.last_character
             END
+        )
     FROM #text_code AS tc
     CROSS APPLY
     (
+        /*The first quote or comment mark. Comment marks are only looked for up to the first quote*/
         SELECT
-            position = PATINDEX(N'%[-/''"[]%', tc.rest)
+            position = ISNULL(MIN(NULLIF(v.position, 0)), 0)
+        FROM
+        (
+            SELECT
+                quote = PATINDEX(N'%[''"]%', tc.rest)
+        ) AS q
+        CROSS APPLY
+        (
+            VALUES
+                (q.quote),
+                (CHARINDEX(N'--', LEFT(tc.rest, ISNULL(NULLIF(q.quote, 0), 2147483647)))),
+                (CHARINDEX(N'/*', LEFT(tc.rest, ISNULL(NULLIF(q.quote, 0), 2147483647))))
+        ) AS v (position)
     ) AS p
+    CROSS APPLY
+    (
+        /*Inside brackets when the last bracket before it is a [*/
+        SELECT
+            in_name =
+                CASE
+                    WHEN CHARINDEX(N'[', r.before) > 0
+                    AND  CHARINDEX(N'[', r.before) < ISNULL(NULLIF(CHARINDEX(N']', r.before), 0), 2147483647)
+                    THEN 1
+                    ELSE 0
+                END
+        FROM
+        (
+            SELECT
+                before =
+                    REVERSE(LEFT(tc.rest, CASE WHEN p.position > 0 THEN p.position - 1 ELSE 0 END))
+        ) AS r
+    ) AS b
     CROSS APPLY
     (
         SELECT
@@ -7431,42 +7547,52 @@ BEGIN
     ) AS t
     CROSS APPLY
     (
-        /*Where the token ends; 0 when it does not*/
+        /*Where the token or the name ends; the end of the text when it does not*/
         SELECT
             last_character =
-                CASE t.token
-                     WHEN N'--' THEN CHARINDEX(NCHAR(10), tc.rest, p.position)
-                     WHEN N'/*' THEN NULLIF(CHARINDEX(N'*/', tc.rest, p.position + 2), 0) + 1
-                     WHEN N'''' THEN CHARINDEX(N'''', tc.rest, p.position + 1)
-                     WHEN N'"' THEN CHARINDEX(N'"', tc.rest, p.position + 1)
-                     WHEN N'[' THEN CHARINDEX(N']', tc.rest, p.position + 1)
-                     ELSE p.position
-                END
-    ) AS c
-    CROSS APPLY
-    (
-        SELECT
-            length =
-                CASE
-                    WHEN c.last_character > 0
-                    THEN c.last_character - p.position + 1
-                    ELSE DATALENGTH(tc.rest) / 2
-                END
+                ISNULL
+                (
+                    NULLIF
+                    (
+                        CASE
+                             WHEN b.in_name = 1 THEN CHARINDEX(N']', tc.rest, p.position)
+                             WHEN t.token = N'--' THEN CHARINDEX(NCHAR(10), tc.rest, p.position)
+                             WHEN t.token = N'/*' THEN ISNULL(NULLIF(CHARINDEX(N'*/', tc.rest, p.position + 2), 0) + 1, 0)
+                             WHEN t.token = N'''' THEN CHARINDEX(N'''', tc.rest, p.position + 1)
+                             ELSE CHARINDEX(N'"', tc.rest, p.position + 1)
+                        END,
+                        0
+                    ),
+                    DATALENGTH(tc.rest) / 2
+                )
     ) AS e
+    WHERE DATALENGTH(tc.rest) > 0
+    OPTION(KEEPFIXED PLAN);
+
+    SELECT
+        @code_left = ROWCOUNT_BIG(),
+        @code_passes += 1;
+END;
+
+/*No statement is compiled for a run with no text to read*/
+IF @code_texts > 0
+BEGIN
+    /*A text that is not done is read whole*/
+    UPDATE
+        tc
+    SET
+        tc.code = sl.remaining
+    FROM #text_code AS tc
+    JOIN #statement_leads AS sl
+      ON sl.query_text_id = tc.query_text_id
     WHERE DATALENGTH(tc.rest) > 0
     OPTION(RECOMPILE);
 
-    SELECT
-        @code_left = ROWCOUNT_BIG();
-END;
-
-/*The patterns below read the text without them*/
-UPDATE
-    qtn
-SET
-    qtn.query_sql_text_normalized =
-        REPLACE
-        (
+    /*The patterns below read the text without them*/
+    UPDATE
+        qtn
+    SET
+        qtn.query_sql_text_normalized =
             REPLACE
             (
                 REPLACE
@@ -7477,29 +7603,32 @@ SET
                         (
                             REPLACE
                             (
-                                N' ' + UPPER(tc.code) + N' ',
-                                NCHAR(13),
+                                REPLACE
+                                (
+                                    N' ' + UPPER(tc.code) + N' ',
+                                    NCHAR(13),
+                                    N' '
+                                ),
+                                NCHAR(10),
                                 N' '
                             ),
-                            NCHAR(10),
+                            NCHAR(9),
                             N' '
                         ),
-                        NCHAR(9),
-                        N' '
+                        N' ',
+                        NCHAR(1) + NCHAR(2)
                     ),
-                    N' ',
-                    NCHAR(1) + NCHAR(2)
+                    NCHAR(2) + NCHAR(1),
+                    N''
                 ),
-                NCHAR(2) + NCHAR(1),
-                N''
-            ),
-            NCHAR(1) + NCHAR(2),
-            N' '
-        )
-FROM #query_text_normalized AS qtn
-JOIN #text_code AS tc
-  ON tc.query_text_id = qtn.query_text_id
-OPTION(RECOMPILE);
+                NCHAR(1) + NCHAR(2),
+                N' '
+            )
+    FROM #query_text_normalized AS qtn
+    JOIN #text_code AS tc
+      ON tc.query_text_id = qtn.query_text_id
+    OPTION(RECOMPILE);
+END;
 
 UPDATE
     sl

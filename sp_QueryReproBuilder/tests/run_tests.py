@@ -1726,9 +1726,49 @@ TEXT_RUNS = ("t_if", "t_noparen", "t_while", "t_return", "t_cursor",
              "t_control", "t_bs_crlf", "t_bs_lf")
 
 
+# Long texts with many bracketed names, the same but for one column name. Only
+# the text that has the letters DELETED must cost no more for it.
+TEXT_LONG = """\
+SET NOCOUNT ON;
+USE qrb_text_db;
+GO
+CREATE TABLE dbo.long_text (id integer NOT NULL PRIMARY KEY, IsDeleted bit NOT NULL, IsRemoved bit NOT NULL);
+GO
+DECLARE @w integer = 1, @n integer, @i integer, @s nvarchar(max);
+WHILE @w <= 2
+BEGIN
+    SELECT @n = 1;
+    WHILE @n <= 10
+    BEGIN
+        SELECT @i = 1, @s = N'SELECT [l].[id] AS [long_text_' + CHOOSE(@w, N'a', N'b') + N']';
+        WHILE @i <= 500
+        BEGIN
+            SELECT @s += N', [l].[id] AS [c' + CONVERT(nvarchar(10), @i) + N'_' + CONVERT(nvarchar(10), @n) + N']', @i += 1;
+        END;
+        SELECT @s += N' FROM [dbo].[long_text] AS [l] WHERE [l].[' + CHOOSE(@w, N'IsDeleted', N'IsRemoved') + N'] = 0;';
+        EXECUTE sys.sp_executesql @s;
+        SELECT @n += 1;
+    END;
+    SELECT @w += 1;
+END;
+EXECUTE sys.sp_query_store_flush_db;
+GO
+"""
+
+TEXT_LONG_RUN = """\
+SET NOCOUNT ON;
+DECLARE @t datetime2 = SYSDATETIME();
+EXECUTE dbo.sp_QueryReproBuilder
+    @database_name = 'qrb_text_db',
+    @query_text_search = 'long_text_%s';
+SELECT 'ELAPSED_MS=' + CONVERT(varchar(20), DATEDIFF(MILLISECOND, @t, SYSDATETIME()));
+GO
+"""
+
+
 def run_text_cases(server, password, only=None, verbose=False):
     """Returns (results, setup error or None)."""
-    names = ["text:" + m for m in sorted(TEXT_EXPECT) + ["xml_if", "xml_return"]]
+    names = ["text:" + m for m in sorted(TEXT_EXPECT) + ["xml_if", "xml_return", "long_text_cost"]]
     if only and not any(only in n for n in names):
         return [], None
     results = []
@@ -1774,6 +1814,24 @@ def run_text_cases(server, password, only=None, verbose=False):
                 for ok, label, detail in checks:
                     if not ok:
                         print("        - %s :: %s" % (label, detail))
+
+        name = "text:long_text_cost"
+        if not only or only in name:
+            _run_pipe(server, password, TEXT_LONG, "text_long")
+            took, warned = {}, False
+            # "b" runs first and once more, so neither pays for a cold cache
+            for which in ("b", "a", "b"):
+                out = _run_pipe(server, password, TEXT_LONG_RUN % which, "text_long_run")
+                found = re.search(r"ELAPSED_MS=(\d+)", out)
+                took[which] = int(found.group(1)) if found else None
+                warned = warned or TEXT_WARNINGS["trigger"] in out
+            ok = (None not in took.values() and not warned
+                  and took["a"] <= took["b"] * 3 + 1500)
+            detail = "IsDeleted %s ms, IsRemoved %s ms, trigger warning %s" % (took["a"], took["b"], warned)
+            results.append((name, ok, "IsDeleted costs no more", detail))
+            print("%s  %s" % ("PASS" if ok else "FAIL", name))
+            if not ok:
+                print("        - " + detail)
 
         # A plan passed as XML: an IF and a RETURN can be its statement
         for marker, key, statement, kind in (
