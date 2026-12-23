@@ -99,7 +99,7 @@ BEGIN
                     WHEN N'@database_name'
                     THEN 'the database to clean query store in. the default is the current database, but with a three-part call (tools.dbo.sp_QueryStoreCleanup) that is the database that holds the procedure, so it is best to pass this'
                     WHEN N'@cleanup_targets'
-                    THEN 'what to target: all, system, maintenance (or maint), custom, none. an unknown item raises an error, and so does all or none together with other items. system matches FROM sys. and FROM [sys]., with any spaces, tabs or line breaks after FROM. maintenance looks at the start of the text, so a statement with a comment between its first words is not matched. query store drops a comment in front of a statement'
+                    THEN 'what to target: all, system, maintenance (or maint), custom, none. an unknown item raises an error, and so does all or none together with other items. system matches FROM sys. and FROM [sys]., with any spaces, tabs or line breaks after FROM. maintenance looks at the start of the text, so a statement with a comment between its first words is not matched, except create index. query store drops a comment in front of a statement'
                     WHEN N'@custom_query_filter'
                     THEN 'custom LIKE pattern for query text filtering; also applied when @cleanup_targets = all. slower than the built-in targets'
                     WHEN N'@dedupe_by'
