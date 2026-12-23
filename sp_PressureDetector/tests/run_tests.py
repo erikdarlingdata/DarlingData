@@ -740,7 +740,7 @@ def group_blocking(server, password, R):
             "WHERE s.program_name = N'{app}'")
     with T.background("holder", "BEGIN TRANSACTION; UPDATE dbo.block_me SET x = 1;",
                       spid + " AND s.status = N'sleeping' AND s.open_transaction_count > 0") as holder:
-        with T.background("waiter", "UPDATE dbo.block_me SET x = 2;",
+        with T.background("waiter", "DECLARE @v integer = 2; UPDATE dbo.block_me /*?> ?>>*/ SET x = @v;",
                           spid + " AND EXISTS (SELECT 1/0 FROM sys.dm_exec_requests AS r "
                           "WHERE r.session_id = s.session_id AND r.blocking_session_id > 0)") as waiter:
             ids = [T.rows(spid.replace("{app}", app))[0]["session_id"] for app in (holder, waiter)]
@@ -757,6 +757,8 @@ def group_blocking(server, password, R):
           (blocked.get("blocking_level"), blocked.get("blocking_session_id"),
            blocked.get("top_level_blocker"), blocked.get("blocked_session_count"))
           == (1, ids[0], ids[0], 0), blocked)
+    check("?> in the text of a blocking row becomes ? >",
+          "/*? > ? >>*/" in (blocked.get("query_text") or ""), blocked.get("query_text"))
     out, rows = blocking()
     check("no blocking gives no rows", not out.errors and not rows, (out.errors[:3], rows))
 
@@ -1458,6 +1460,9 @@ END;
     for what, (texts, seconds, errors) in listed("fffe", "NCHAR(65534) + N'b' + NCHAR(65535)").items():
         check(what + ": U+FFFE and U+FFFF show as ?",
               not errors and texts == ["/*?b?" + tail], (errors, texts))
+    for what, (texts, seconds, errors) in listed("end", "N'?> ?>>'").items():
+        check(what + ": ?> in a query text becomes ? >",
+              not errors and texts == ["/*? > ? >>" + tail], (errors, texts))
     T.sql(drop_rcsi, "master")
 
 

@@ -260,3 +260,55 @@ def plan_tests(T, R):
     finally:
         for db in (DB_A, DB_B):
             T.sql("DROP DATABASE IF EXISTS %s;" % db, "master")
+
+
+def end_mark_ok(rows):
+    """Every text has no ?> left before the end mark, shows ? > for it, and there is at least one."""
+    texts = [str(r.get("query_text")) for r in rows if "hp_end" in str(r.get("query_text"))]
+    return bool(texts) and all(t.count("?>") == 1 and t.endswith("?>") and "? >>" in t for t in texts)
+
+
+def xml_end_mark_tests(T, R):
+    G = "?> in a query text"
+    text = "SELECT /*hp_end_mark ?> ?>>*/ COUNT_BIG(*) FROM dbo.hp_events AS e;"
+    T.sql("EXECUTE sys.sp_executesql N'%s';" % text)
+    T.sql("CREATE PROCEDURE dbo.[hp_end?>>] AS SELECT 1;")
+    ids = T.rows("SELECT d = DB_ID(), o = OBJECT_ID(N'dbo.[hp_end?>>]')")[0]
+    rpc = "\nProc [Database Id = %d Object Id = %d]    " % (ids["d"], ids["o"])
+    frames = [frame(T, DATABASE, "hp_end_mark")]
+
+    def mine(spid, body):
+        return process(spid, db=DATABASE, dbid=ids["d"], frames=frames, text=body,
+                       resource="KEY: 201:1")
+
+    T.events([
+        blocking_event(report(mine(61, text), mine(62, rpc))),
+        deadlock_event(mine(51, text), mine(52, rpc)),
+        plain_event("wait_info", "2026-11-10T01:00:00",
+                    {"wait_type": (1, "LCK_M_S"), "duration": 60000, "signal_duration": 0,
+                     "wait_resource": "0x0"}, {"session_id": 61, "sql_text": text})])
+    for parameters in (DAY, DAY.replace("'locking'", "'waits'")):
+        found, out = T.run(parameters)
+        R.check(G, "the run has no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
+        kinds = ((BLOCKS, DEADLOCKS, "available plans for blocking", "available plans for deadlocks")
+                 if parameters == DAY else ("queries with significant waits",))
+        for kind in kinds:
+            R.check(G, kind, end_mark_ok(found.get(kind, [])), found.get(kind))
+        if parameters == DAY:
+            for kind in (BLOCKS, DEADLOCKS):
+                names = [r["query_text"] for r in found.get(kind, []) if "Proc [" not in r["query_text"]]
+                R.check(G, "a procedure name with ?> (%s)" % kind,
+                        any("dbo.hp_end? >>" in t for t in names), found.get(kind))
+
+    T.sql("DROP TABLE IF EXISTS dbo.hp_end_Blocking, dbo.hp_end_Deadlocks, "
+          "dbo.hp_end_SignificantWaits;")
+    for what in ("locking", "waits"):
+        out = T.sql("EXECUTE dbo.sp_HealthParser %s, @log_to_table = 1, @log_database_name = N'%s', "
+                    "@log_table_name_prefix = 'hp_end', @log_retention_days = 3650;"
+                    % (DAY.replace("'locking'", "'%s'" % what), DATABASE))
+        R.check(G, "the logging run has no errors (%s)" % what, not find_sql_errors(out),
+                find_sql_errors(out)[:2])
+    for table in ("Blocking", "Deadlocks", "SignificantWaits"):
+        rows = T.rows("SELECT query_text = CONVERT(nvarchar(max), x.query_text) "
+                      "FROM dbo.hp_end_%s AS x" % table)
+        R.check(G, "logged " + table, end_mark_ok(rows), rows)
