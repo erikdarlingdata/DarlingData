@@ -88,6 +88,7 @@ BEGIN
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT OFF;
+SET ROWCOUNT 0;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 BEGIN TRY
@@ -260,7 +261,6 @@ DECLARE
     @database_id integer,
     @database_name_quoted nvarchar(258) =
         QUOTENAME(@database_name),
-    @collation sysname,
     @text_search_column nvarchar(200),
     @text_search_open nvarchar(10),
     @text_search_close nvarchar(100),
@@ -332,6 +332,22 @@ BEGIN
         @procedure_name   = PARSENAME(@procedure_name, 1);
 END;
 
+/*
+The database in a db..proc name, or in a three-part name given with
+@procedure_schema. The name itself is read where it is looked up.
+*/
+IF  @database_name IS NULL
+AND DB_ID(PARSENAME(@procedure_name, 3)) IS NOT NULL
+AND
+    (
+        PARSENAME(@procedure_name, 2) IS NULL
+     OR PARSENAME(@procedure_name, 2) = PARSENAME(@procedure_schema, 1)
+    )
+BEGIN
+    SELECT
+        @database_name = PARSENAME(@procedure_name, 3);
+END;
+
 /*Fix NULL @database_name*/
 IF
   (
@@ -362,28 +378,46 @@ SELECT
     @database_id =
         DB_ID(@database_name),
     @database_name_quoted =
-        QUOTENAME(@database_name),
-    @collation =
-        CONVERT
-        (
-            sysname,
-            DATABASEPROPERTYEX
-            (
-                @database_name,
-                'Collation'
-            )
-        );
+        QUOTENAME(@database_name);
 
-/*Check if database exists (skipped when @query_plan_xml is supplied)*/
-IF  @query_plan_xml IS NULL
-AND
-    (
-        @database_id IS NULL
-     OR @collation IS NULL
-    )
+/*Check the database (skipped when @query_plan_xml is supplied)*/
+DECLARE
+    @database_state nvarchar(60),
+    @current_database sysname =
+        DB_NAME();
+
+IF @query_plan_xml IS NULL
 BEGIN
-    RAISERROR('Database %s does not exist', 10, 1, @database_name) WITH NOWAIT;
-    RETURN;
+    IF @database_name IS NULL
+    BEGIN
+        RAISERROR('Pass @database_name: the current database, %s, is a system or utility database that is not searched by default', 10, 1, @current_database) WITH NOWAIT;
+        RETURN;
+    END;
+
+    IF @database_id IS NULL
+    BEGIN
+        RAISERROR('Database %s does not exist', 10, 1, @database_name) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /*A database closed by AUTO_CLOSE is ONLINE here, and the next read opens it*/
+    SELECT
+        @database_state = d.state_desc
+    FROM sys.databases AS d
+    WHERE d.database_id = @database_id
+    OPTION(RECOMPILE);
+
+    IF @database_state <> N'ONLINE'
+    BEGIN
+        RAISERROR('Database %s is not online, its state is %s', 10, 1, @database_name, @database_state) WITH NOWAIT;
+        RETURN;
+    END;
+
+    IF HAS_DBACCESS(@database_name) = 0
+    BEGIN
+        RAISERROR('This login can''t open database %s: it has no access to it, or the database is in single user mode or not readable', 10, 1, @database_name) WITH NOWAIT;
+        RETURN;
+    END;
 END;
 
 /*Check for Azure and get SQL Server version*/
@@ -978,10 +1012,104 @@ END;
 /*Initialize procedure variables*/
 IF @procedure_name IS NOT NULL
 BEGIN
+    DECLARE
+        @schema_was_given bit =
+            CASE
+                WHEN @procedure_schema IS NULL
+                THEN 0
+                ELSE 1
+            END,
+        @name_schema sysname =
+            PARSENAME(@procedure_name, 2),
+        @name_part sysname =
+            PARSENAME(@procedure_name, 1),
+        @schema_part sysname,
+        @name_as_given_found bit = 0,
+        @view_definition bit = 1,
+        @view_definition_note nvarchar(200) = N'',
+        @database_executesql nvarchar(300) =
+            QUOTENAME(@database_name) + N'.sys.sp_executesql';
+
     IF @procedure_schema IS NULL
     BEGIN
         SELECT
             @procedure_schema = N'dbo';
+    END;
+
+    SELECT
+        @schema_part =
+            CASE
+                WHEN PARSENAME(@procedure_schema, 2) IS NULL
+                THEN ISNULL(PARSENAME(@procedure_schema, 1), @procedure_schema)
+                ELSE @procedure_schema
+            END;
+
+    /*
+    Brackets or a schema in the names: take the names as given when an object
+    has them, and read them as quoted or two-part names when none does
+    */
+    IF  @query_plan_xml IS NULL
+    AND @name_part IS NOT NULL
+    AND
+        (
+            DATALENGTH(@name_part) <> DATALENGTH(@procedure_name)
+         OR DATALENGTH(@schema_part) <> DATALENGTH(@procedure_schema)
+        )
+    BEGIN
+        EXECUTE @database_executesql
+            N'
+SELECT
+    @name_as_given_found = 1
+FROM sys.objects AS o
+JOIN sys.schemas AS s
+  ON s.schema_id = o.schema_id
+WHERE s.name = @procedure_schema
+AND
+    (
+        o.name = @procedure_name
+     OR
+        (
+            CHARINDEX(N''%'', @procedure_name) > 0
+        AND o.name LIKE @procedure_name
+        AND o.type IN (N''P'', N''FN'', N''TF'', N''IF'', N''TR'', N''PC'', N''FS'', N''FT'')
+        )
+    )
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);',
+          N'@procedure_schema sysname,
+            @procedure_name sysname,
+            @name_as_given_found bit OUTPUT',
+            @procedure_schema,
+            @procedure_name,
+            @name_as_given_found OUTPUT;
+
+        IF @name_as_given_found = 0
+        BEGIN
+            IF  @schema_was_given = 1
+            AND @name_schema <> @schema_part
+            BEGIN
+                RAISERROR('@procedure_name has the schema %s and @procedure_schema has %s: pass one of them', 10, 1, @name_schema, @schema_part) WITH NOWAIT;
+                RETURN;
+            END;
+
+            SELECT
+                @procedure_schema = ISNULL(@name_schema, @schema_part),
+                @procedure_name = @name_part;
+        END;
+    END;
+
+    /*Without VIEW DEFINITION a procedure that is there can look missing*/
+    IF @query_plan_xml IS NULL
+    BEGIN
+        EXECUTE @database_executesql
+            N'SELECT @view_definition = ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N''DATABASE'', N''VIEW DEFINITION''), 0);',
+            N'@view_definition bit OUTPUT',
+            @view_definition OUTPUT;
+
+        IF @view_definition = 0
+        BEGIN
+            SELECT
+                @view_definition_note = N'. It may also be there and this login not be allowed to see it: VIEW DEFINITION in that database fixes that';
+        END;
     END;
 
     SELECT
@@ -1078,9 +1206,15 @@ OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
             @procedure_schema,
             @procedure_name;
 
-        IF ROWCOUNT_BIG() = 0
+        /*Not ROWCOUNT_BIG(): its reads fail with Msg 4083 after a reconnect*/
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #procedure_object_ids AS poi
+        )
         BEGIN
-            RAISERROR('No procedures matching %s were found in schema %s', 10, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
+            RAISERROR('No procedures matching %s were found in schema %s%s', 10, 1, @procedure_name, @procedure_schema, @view_definition_note) WITH NOWAIT;
             RETURN;
         END;
 
@@ -1174,9 +1308,16 @@ OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @procedure_exists = 0
         BEGIN
+            /*The note is only for a name that OBJECT_ID does not find*/
+            IF OBJECT_ID(@procedure_name_quoted) IS NOT NULL
+            BEGIN
+                SELECT
+                    @view_definition_note = N'';
+            END;
+
             RAISERROR('The stored procedure %s does not appear to have any entries in Query Store for database %s
-Check that you spelled everything correctly and you''re in the right database',
-                       10, 1, @procedure_name, @database_name) WITH NOWAIT;
+Check that you spelled everything correctly and you''re in the right database%s',
+                       10, 1, @procedure_name, @database_name, @view_definition_note) WITH NOWAIT;
             RETURN;
         END;
     END;
@@ -1484,8 +1625,13 @@ CREATE TABLE
             ),
             CASE
                 WHEN object_id > 0
+                AND  HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME(database_id)), N'DATABASE', N'VIEW DEFINITION') = 1
                 THEN N'Unknown object_id: ' +
                      RTRIM(object_id)
+                WHEN object_id > 0
+                THEN N'object_id ' +
+                     RTRIM(object_id) +
+                     N': this login can''t see its name (needs VIEW DEFINITION)'
                 ELSE N'Adhoc'
             END
         ),
@@ -5982,7 +6128,19 @@ before it. Each pass moves the other texts on by one ")". A list with no end
 has a next_close of 0. The NULLIFs keep that out of the SUBSTRING lengths,
 which can be worked out before the test for it
 */
-WHILE @@ROWCOUNT > 0
+/*Not @@ROWCOUNT: its reads fail with Msg 4083 after a reconnect*/
+WHILE EXISTS
+(
+    SELECT
+        1/0
+    FROM #plain_lists AS pl
+    WHERE pl.next_close > 0
+    AND   CHARINDEX
+          (
+              N'(',
+              SUBSTRING(pl.query_sql_text, pl.previous_close + 1, NULLIF(pl.next_close, 0) - pl.previous_close - 1)
+          ) > 0
+)
 BEGIN
     UPDATE
         pl
@@ -6557,7 +6715,14 @@ BEGIN
         FROM #repro_text_starts AS rts
         WHERE rts.query_text_id = @synthetic_query_text_id;
 
-        IF ROWCOUNT_BIG() = 0
+        /*Not ROWCOUNT_BIG(): after a reconnect it raises Msg 4083*/
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #repro_text_starts AS rts
+            WHERE rts.query_text_id = @synthetic_query_text_id
+        )
         BEGIN
             INSERT
                 #repro_text_starts
