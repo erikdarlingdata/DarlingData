@@ -2832,6 +2832,7 @@ SELECT
     clientoption2 = pa.clientoption2,
     currentdbname = pa.currentdbname,
     currentdbid = pa.currentdbid,
+    session_key = CONVERT(nvarchar(50), CONCAT(pa.blocked_spid, N':', CONVERT(nvarchar(33), pa.batch_started, 126))),
     blocking_level = 0,
     sort_order = CONVERT(varchar(400), ''),
     activity = CASE WHEN oa.c.exist('//blocked-process-report/blocked-process') = 1 THEN 'blocked' END,
@@ -2917,7 +2918,8 @@ OUTER APPLY
         clientoption1 = CONVERT(bigint, p.clientoption1),
         clientoption2 = CONVERT(bigint, p.clientoption2),
         currentdbname = CONVERT(sysname, p.currentdbname),
-        currentdbid = CONVERT(integer, p.currentdb)
+        currentdbid = CONVERT(integer, p.currentdb),
+        batch_started = CONVERT(datetime2, p.lastbatchstarted)
     FROM
     (
         SELECT
@@ -2935,6 +2937,7 @@ OUTER APPLY
             waittime,
             transactionname,
             lasttranstarted,
+            lastbatchstarted,
             lastbatchcompleted,
             waitresource,
             lockMode,
@@ -3270,6 +3273,7 @@ SELECT
     clientoption2 = pa.clientoption2,
     currentdbname = pa.currentdbname,
     currentdbid = pa.currentdbid,
+    session_key = CONVERT(nvarchar(50), CONCAT(pa.blocking_spid, N':', CONVERT(nvarchar(33), pa.last_transaction_started, 126))),
     blocking_level = 0,
     sort_order = CONVERT(varchar(400), ''),
     activity = CASE WHEN oa.c.exist('//blocked-process-report/blocking-process') = 1 THEN 'blocking' END,
@@ -3843,6 +3847,7 @@ SELECT
     kheb.database_id,
     kheb.currentdbname,
     kheb.currentdbid,
+    kheb.session_key,
     kheb.blocked_process_report,
     kheb.sort_order,
     /* chain identity keys - the contentious-object inheritance UPDATE self-joins #blocks on these */
@@ -5168,26 +5173,39 @@ BEGIN
             N'Blocking Involving Selects',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT CONCAT(b.session_key, N'|', b.transaction_id))) +
             N' select queries involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT CONCAT(b.session_key, N'|', b.transaction_id)) DESC)
     FROM #blocks AS b
     WHERE b.lock_mode IN
           (
               N'S',
               N'IS'
           )
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
+    /*
+    Only waits of reads. A write also waits for a S lock: in a foreign key
+    check, where it has log records already (a DELETE has none, so it is left
+    out by name), and on XACT resources with optimized locking, where it has a
+    trancount of 2 and a read has 1. RCSI removes none of these waits. A write
+    that is still reading its source has no log records, and RCSI helps it.
+    */
+    AND   ISNULL(b.log_used, 0) = 0
+    AND   ISNULL(b.transaction_name, N'') <> N'DELETE'
+    AND
+    (
+         ISNULL(b.wait_resource, N'') NOT LIKE N'XACT%'
+      OR b.transaction_name = N'SELECT'
+      OR b.transaction_count < 2
+    )
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
     HAVING
-        COUNT_BIG(DISTINCT b.transaction_id) > 1
+        COUNT_BIG(DISTINCT CONCAT(b.session_key, N'|', b.transaction_id)) > 1
     OPTION(RECOMPILE);
 
     IF @debug = 1
@@ -5216,16 +5234,14 @@ BEGIN
             N'Repeatable Read Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
             N' repeatable read queries involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
     FROM #blocks AS b
     WHERE b.isolation_level LIKE N'repeatable%'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5258,16 +5274,14 @@ BEGIN
             N'Serializable Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
             N' serializable queries involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
     FROM #blocks AS b
     WHERE b.isolation_level LIKE N'serializable%'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5300,16 +5314,14 @@ BEGIN
             N'Sleeping Query Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
             N' sleeping queries involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
     FROM #blocks AS b
     WHERE b.status = N'sleeping'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5342,16 +5354,14 @@ BEGIN
             N'Background Query Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
             N' background queries involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
     FROM #blocks AS b
     WHERE b.status = N'background'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5384,16 +5394,14 @@ BEGIN
             N'Done Query Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
             N' done queries involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
     FROM #blocks AS b
     WHERE b.status = N'done'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5426,16 +5434,14 @@ BEGIN
             N'Compile Lock Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.wait_resource)) +
             N' compile locks blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.wait_resource) DESC)
     FROM #blocks AS b
     WHERE b.wait_resource LIKE N'%COMPILE%'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5468,16 +5474,14 @@ BEGIN
             N'Application Lock Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.wait_resource)) +
             N' application locks blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.wait_resource) DESC)
     FROM #blocks AS b
     WHERE b.wait_resource LIKE N'APPLICATION%'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5510,16 +5514,23 @@ BEGIN
             N'Implicit Transaction Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
             N' implicit transaction queries involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
     FROM #blocks AS b
-    WHERE b.transaction_name = N'implicit_transaction'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
+    WHERE
+    (
+         b.transaction_name = N'implicit_transaction'
+         /* the blocking process has no transaction name */
+      OR (
+                 b.activity = 'blocking'
+             AND b.client_option_2 LIKE N'%IMPLICIT_TRANSACTIONS%'
+             AND b.transaction_count > 0
+         )
+    )
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5552,16 +5563,27 @@ BEGIN
             N'User Transaction Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
             N' user transaction queries involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
     FROM #blocks AS b
-    WHERE b.transaction_name = N'user_transaction'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
+    WHERE
+    (
+         b.transaction_name = N'user_transaction'
+         /*
+         The blocking process has no transaction name. A running statement
+         without BEGIN TRANSACTION also has a trancount, so only sleeping ones.
+         */
+      OR (
+                 b.activity = 'blocking'
+             AND b.status = N'sleeping'
+             AND b.transaction_count > 0
+             AND ISNULL(b.client_option_2, N'') NOT LIKE N'%IMPLICIT_TRANSACTIONS%'
+         )
+    )
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5594,16 +5616,49 @@ BEGIN
             N'Auto-Stats Update Blocking',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
             N' auto stats updates involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
+    FROM #blocks AS b
+    WHERE b.transaction_name = N'UpdateQPStats'
+    AND   (b.contentious_object = @object_name
+           OR @object_name IS NULL)
+    GROUP BY
+        b.database_name
+    OPTION(RECOMPILE);
+
+    INSERT
+        #block_findings
+    (
+        check_id,
+        database_name,
+        object_name,
+        finding_group,
+        finding,
+        sort_order
+    )
+    SELECT
+        check_id =
+            7,
+        database_name =
+            b.database_name,
+        object_name =
+            N'-',
+        finding_group =
+            N'Query Compile Blocking',
+        finding =
+            N'There have been ' +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
+            N' queries waiting for a lock while compiling, often because of a schema change, in ' +
+            ISNULL(b.database_name, N'unknown') +
+            N'.',
+       sort_order =
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
     FROM #blocks AS b
     WHERE b.transaction_name = N'sqlsource_transform'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -6099,16 +6154,14 @@ BEGIN
             N'The database ' +
             ISNULL(b.database_name, N'unknown') +
             N' has had ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.event_time_utc)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT CONCAT(b.monitor_loop, N'|', CONVERT(nvarchar(33), b.event_time_utc, 126), N'|', b.blocked_desc, N'|', b.blocking_desc))) +
             N' blocked process report(s) for non-lock waits such as memory grants, parallelism, or other non-lock resources. ' +
             N'The blocked process monitor fires for any task that waits longer than the configured blocked process threshold, not only lock waits, ' +
             N'so these frequently show a session blocking itself and do not indicate lock contention.',
         sort_order =
-            ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.event_time_utc) DESC)
+            ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT CONCAT(b.monitor_loop, N'|', CONVERT(nvarchar(33), b.event_time_utc, 126), N'|', b.blocked_desc, N'|', b.blocking_desc)) DESC)
     FROM #blocks AS b
     WHERE b.resource_owner_type <> N'LOCK'
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
