@@ -3381,6 +3381,12 @@ def _f1039_wait(check, limit=60, proc=None):
     return False
 
 
+# A session is listed in sys.dm_xe_sessions before its events are on, and what
+# runs until then is lost. A wait for a session s adds this to its WHERE clause.
+_F1039_EVENTS_ON = (" AND EXISTS (SELECT 1 FROM sys.dm_xe_session_targets AS st "
+                    "WHERE st.event_session_address = s.address)")
+
+
 def _f1039_stop(server, password, proc, host):
     """Kill the server session of a background call, so that the client ends
     by itself and keeps its messages. Returns the client's output."""
@@ -3456,7 +3462,8 @@ def group_samples_and_logging(server, password, R, caps):
     def exists():
         return value("master",
                      "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) "
-                     "FROM sys.dm_xe_sessions AS s WHERE " + mine + ";") != "0"
+                     "FROM sys.dm_xe_sessions AS s WHERE " + mine
+                     + _F1039_EVENTS_ON + ";") not in (None, "0")
 
     def session(event_type, custom, extra=""):
         return run("EXECUTE dbo.sp_HumanEvents @event_type = N'" + event_type + "', "
@@ -3484,7 +3491,7 @@ def group_samples_and_logging(server, password, R, caps):
                      "AND c.name = N'" + column + "';")
 
     def one_shot(params, work):
-        """Start a one-shot sample, run work when its session is there."""
+        """Start a one-shot sample, run work when its session takes events."""
         proc = _f1039_start(
             server, password,
             "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents " + params + ", "
@@ -3562,7 +3569,7 @@ def group_samples_and_logging(server, password, R, caps):
             "@query_duration_ms = 0, @seconds_sample = 20",
             ("file", sorts))
         R.check(G, "3: @requested_memory_mb returns the query that met it",
-                started and "b.id <= 170000" in out, out[-600:])
+                started and "b.id <= 170000" in out, "started=%s %s" % (started, out[-600:]))
 
         # ----- 7: rates from elapsed time, on a view that already exists ---
         session("waits", name, ", @wait_duration_ms = 1000")
@@ -4189,7 +4196,7 @@ def group_query_samples(server, password, R, caps):
             server, password, "master",
             "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_xe_sessions AS s "
             "WHERE EXISTS (SELECT 1 FROM sys.dm_exec_sessions AS es WHERE es.host_name = N'" + host + "' "
-            "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id));") != "0"
+            "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id));") not in (None, "0")
 
     def sample(params, job, database="master", seconds=6):
         cmd = _sqlcmd_prefix() + [
