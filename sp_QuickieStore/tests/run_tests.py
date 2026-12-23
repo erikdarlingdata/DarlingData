@@ -4461,7 +4461,7 @@ def misc_fix_tests(server, password, R):
         R.check(G, "@find_high_impact breaks ties on the tempdb share for 'total tempdb'",
                 "o.tempdb_share DESC" in combined, "tie-break column not tempdb_share")
         R.check(G, "@find_high_impact labels Business for a window that crosses midnight",
-                "@work_start > @work_end" in combined, "no wrapped-window test in the SQL")
+                "@work_start >= @work_end" in combined, "no wrapped-window test in the SQL")
 
         # Only the hints switch, without expert mode: no resource stats set.
         # The switch exists on SQL Server 2022 and later only.
