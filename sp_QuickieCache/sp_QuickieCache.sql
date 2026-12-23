@@ -533,7 +533,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         OPTION(RECOMPILE, MAXDOP 1);
     END;
 
-    /* Control characters, and the mark that ends the XML instruction */
+    /* Control characters, and the mark that ends the XML instruction. ?? would make a new mark out of ?>> */
     UPDATE
         lt
     SET
@@ -548,7 +548,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
                 NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
                 N''?>'',
-                N''??''
+                N''? >''
             )
     FROM #list_texts AS lt
     OPTION(RECOMPILE, MAXDOP 1);',
