@@ -4239,6 +4239,125 @@ OPTION(MAXDOP 1, RECOMPILE);',
     END; /*End memory checks*/
 
     /*
+    The query_text column of both lists of running queries.
+    The statement is cut out first, so a huge batch costs nothing.
+    Half of a surrogate pair makes FOR XML fail with error 6841, so a text
+    that has one is rebuilt from the hex of its characters, with ? for the half.
+    */
+    DECLARE
+        @query_text_sql nvarchar(max) =
+            CONVERT
+            (
+                nvarchar(max),
+                N'
+            query_text =
+                (
+                    SELECT
+                        [processing-instruction(query)] =
+                            CASE
+                                WHEN t.query_text NOT LIKE N''%['' + NCHAR(55296) + N''-'' + NCHAR(57343) + N'']%''
+                                THEN t.query_text
+                                WHEN t.query_text LIKE N''%['' + NCHAR(55296) + N''-'' + NCHAR(56319) + N''][^'' + NCHAR(56320) + N''-'' + NCHAR(57343) + N'']%''
+                                OR   t.query_text LIKE N''%[^'' + NCHAR(55296) + N''-'' + NCHAR(56319) + N'']['' + NCHAR(56320) + N''-'' + NCHAR(57343) + N'']%''
+                                OR   t.query_text LIKE N''%['' + NCHAR(55296) + N''-'' + NCHAR(56319) + N'']''
+                                OR   t.query_text LIKE N''['' + NCHAR(56320) + N''-'' + NCHAR(57343) + N'']%''
+                                THEN
+                                    CONVERT
+                                    (
+                                        nvarchar(max),
+                                        CONVERT
+                                        (
+                                            varbinary(max),
+                                            (
+                                                SELECT
+                                                    CASE
+                                                        WHEN u.this_unit BETWEEN 55296 AND 56319
+                                                        AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                                        THEN ''3F00''
+                                                        WHEN u.this_unit BETWEEN 56320 AND 57343
+                                                        AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                                        THEN ''3F00''
+                                                        ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(t.query_text, n.n, 1)), 2)
+                                                    END
+                                                FROM
+                                                (
+                                                    SELECT TOP (DATALENGTH(t.query_text) / 2)
+                                                        n =
+                                                            ROW_NUMBER() OVER
+                                                            (
+                                                                ORDER BY
+                                                                    1/0
+                                                            )
+                                                    /* 16 to the 6th power rows, more than any statement has characters here */
+                                                    FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                                                ) AS n
+                                                CROSS APPLY
+                                                (
+                                                    SELECT
+                                                        previous_unit = UNICODE(SUBSTRING(t.query_text, n.n - 1, 1)),
+                                                        this_unit = UNICODE(SUBSTRING(t.query_text, n.n, 1)),
+                                                        next_unit = UNICODE(SUBSTRING(t.query_text, n.n + 1, 1))
+                                                ) AS u
+                                                ORDER BY
+                                                    n.n
+                                                FOR
+                                                    XML
+                                                    PATH('''')
+                                            ),
+                                            2
+                                        )
+                                    )
+                                ELSE t.query_text
+                            END
+                    FROM
+                    (
+                        /* the aggregate makes the text be computed once, not at every use */
+                        SELECT
+                            query_text =
+                                MAX(z.q)
+                        FROM
+                        (
+                            SELECT
+                                q =
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(
+                                        SUBSTRING
+                                        (
+                                            dest.text COLLATE Latin1_General_BIN2,
+                                            (der.statement_start_offset / 2) + 1,
+                                            (
+                                                (
+                                                    CASE
+                                                        der.statement_end_offset
+                                                        WHEN -1
+                                                        THEN DATALENGTH(dest.text)
+                                                        ELSE der.statement_end_offset
+                                                    END
+                                                    - der.statement_start_offset
+                                                ) / 2
+                                            ) + 1
+                                        ),
+                                    NCHAR(65535),N''?''),NCHAR(65534),N''?''),
+                                    NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
+                                    NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),NCHAR(11),N''?''),
+                                    NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''?''),
+                                    N''<?'', N''??''), N''?>'', N''??'')
+                        ) AS z
+                    ) AS t
+                    FOR XML
+                        PATH(''''),
+                        TYPE
+                ),'
+            );
+
+    /*
     Track down queries currently asking for memory grants
     */
     IF
@@ -4263,11 +4382,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 DB_NAME(ISNULL(der.database_id, deqp.dbid)),
             [dd hh:mm:ss.mss] =
                 CASE
-                    WHEN e.elapsed_time_ms < 0
-                    THEN CASE WHEN (-1 * e.elapsed_time_ms) / 86400 < 10 THEN ''0'' ELSE '''' END +
-                         CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400) +
+                    WHEN e.is_seconds = 1
+                    THEN CASE WHEN e.elapsed_time_ms / 86400 < 10 THEN ''0'' ELSE '''' END +
+                         CONVERT(varchar(10), e.elapsed_time_ms / 86400) +
                          '' '' +
-                         RIGHT(CONVERT(varchar(30), DATEADD(second, (-1 * e.elapsed_time_ms), 0), 120), 9) +
+                         RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms, 0), 120), 9) +
                          ''.000''
                     ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END +
                          CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
@@ -4276,38 +4395,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
                          ''.'' +
                          RIGHT(''000'' + CONVERT(varchar(3), e.elapsed_time_ms % 1000), 3)
                 END,
-            query_text =
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            SUBSTRING
-                            (
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(
-                                    dest.text COLLATE Latin1_General_BIN2,
-                                NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
-                                NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
-                                NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
-                                N''<?'', N''??''), N''?>'', N''??''),
-                                (der.statement_start_offset / 2) + 1,
-                                (
-                                    (
-                                        CASE
-                                            der.statement_end_offset
-                                            WHEN -1
-                                            THEN DATALENGTH(dest.text)
-                                            ELSE der.statement_end_offset
-                                        END
-                                        - der.statement_start_offset
-                                    ) / 2
-                                ) + 1
-                            )
-                            FOR XML
-                                PATH(''''),
-                                TYPE
-                ),'
+'
+            + @query_text_sql
             /*
             The pieces below add up to more than 4000 characters, so the
             concatenation starts from nvarchar(max)
@@ -4394,8 +4483,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 elapsed_time_ms =
                     CASE
                         WHEN DATEDIFF(HOUR, der.start_time, SYSDATETIME()) > 576
-                        THEN DATEDIFF(SECOND, SYSDATETIME(), der.start_time)
+                        THEN DATEDIFF(SECOND, der.start_time, SYSDATETIME())
+                        /* a request that started after SYSDATETIME() was read */
+                        WHEN der.start_time > SYSDATETIME()
+                        THEN 0
                         ELSE DATEDIFF(MILLISECOND, der.start_time, SYSDATETIME())
+                    END,
+                is_seconds =
+                    CASE
+                        WHEN DATEDIFF(HOUR, der.start_time, SYSDATETIME()) > 576
+                        THEN 1
+                        ELSE 0
                     END
         ) AS e
         OUTER APPLY
@@ -4909,15 +5007,19 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
         /*Thread usage*/
         SELECT
-            @cpu_threads += N'
+            @cpu_threads += CONVERT(nvarchar(max), N'') + N'
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
         SELECT
             total_threads =
                 MAX(osi.max_workers_count),
             used_threads =
-                SUM(dos.active_workers_count),
+                MAX(ut.used_threads),
             available_threads =
-                MAX(osi.max_workers_count) - SUM(dos.active_workers_count),
+                CASE
+                    WHEN MAX(osi.max_workers_count) > MAX(ut.used_threads)
+                    THEN MAX(osi.max_workers_count) - MAX(ut.used_threads)
+                    ELSE 0
+                END,
             reserved_worker_count = ' +
                 CASE @helpful_new_columns
                      WHEN 1
@@ -4948,6 +5050,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 MAX(ISNULL(r.high_runnable_percent, 0))
         FROM sys.dm_os_schedulers AS dos
         CROSS JOIN sys.dm_os_sys_info AS osi
+        CROSS JOIN
+        (
+            /*
+            Tasks of user sessions that hold a worker.
+            System workers come on top of max worker threads.
+            */
+            SELECT
+                used_threads =
+                    COUNT(*)
+            FROM sys.dm_os_tasks AS dot
+            JOIN sys.dm_exec_sessions AS ses
+              ON ses.session_id = dot.session_id
+            WHERE dot.worker_address IS NOT NULL
+            AND   ses.is_user_process = 1
+        ) AS ut
         CROSS JOIN
         (
             SELECT
@@ -5014,7 +5131,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
         BEGIN
             IF @debug = 1
             BEGIN
-                PRINT @cpu_threads;
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@cpu_threads) / 2
+                BEGIN
+                    PRINT SUBSTRING(@cpu_threads, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
             END;
 
             EXECUTE sys.sp_executesql
@@ -5132,11 +5255,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     DB_NAME(der.database_id),
                 [dd hh:mm:ss.mss] =
                     CASE
-                        WHEN e.elapsed_time_ms < 0
-                        THEN CASE WHEN (-1 * e.elapsed_time_ms) / 86400 < 10 THEN ''0'' ELSE '''' END +
-                             CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400) +
+                        WHEN e.is_seconds = 1
+                        THEN CASE WHEN e.elapsed_time_ms / 86400 < 10 THEN ''0'' ELSE '''' END +
+                             CONVERT(varchar(10), e.elapsed_time_ms / 86400) +
                              '' '' +
-                             RIGHT(CONVERT(varchar(30), DATEADD(second, (-1 * e.elapsed_time_ms), 0), 120), 9) +
+                             RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms, 0), 120), 9) +
                              ''.000''
                         ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END +
                              CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
@@ -5145,37 +5268,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
                              ''.'' +
                              RIGHT(''000'' + CONVERT(varchar(3), e.elapsed_time_ms % 1000), 3)
                     END,
-                query_text =
-                    (
-                        SELECT
-                            [processing-instruction(query)] =
-                                SUBSTRING
-                                (
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(
-                                        dest.text COLLATE Latin1_General_BIN2,
-                                    NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
-                                    NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
-                                    NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
-                                    N''<?'', N''??''), N''?>'', N''??''),
-                                    (der.statement_start_offset / 2) + 1,
-                                    (
-                                        (
-                                            CASE
-                                                der.statement_end_offset
-                                                WHEN -1
-                                                THEN DATALENGTH(dest.text)
-                                                ELSE der.statement_end_offset
-                                            END
-                                            - der.statement_start_offset
-                                        ) / 2
-                                    ) + 1
-                                )
-                                FOR XML PATH(''''),
-                                TYPE
-                    ),'
+'
+                + @query_text_sql
                 +
                 CONVERT
                 (
@@ -5220,16 +5314,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 statement_start_offset =
                     (der.statement_start_offset / 2) + 1,
                 statement_end_offset =
-                    (
-                        (
-                            CASE der.statement_end_offset
-                                 WHEN -1
-                                 THEN DATALENGTH(dest.text)
-                                 ELSE der.statement_end_offset
-                            END
-                            - der.statement_start_offset
-                        ) / 2
-                    ) + 1,
+                    CASE der.statement_end_offset
+                         WHEN -1
+                         THEN DATALENGTH(dest.text) / 2
+                         ELSE (der.statement_end_offset / 2) + 1
+                    END,
                 der.plan_handle,
                 der.status,
                 der.blocking_session_id,
@@ -5254,20 +5343,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
                              (
                                  SELECT
                                      1/0
-                                 FROM sys.dm_tran_active_snapshot_database_transactions AS trn
-                                 WHERE der.session_id = trn.session_id
-                                 AND   trn.is_snapshot = 0
+                                 FROM sys.databases AS d
+                                 WHERE d.database_id = der.database_id
+                                 AND   d.is_read_committed_snapshot_on = 1
                              )
                         THEN ''Read Committed Snapshot Isolation''
                         WHEN der.transaction_isolation_level = 2
-                        AND  NOT EXISTS
-                             (
-                                 SELECT
-                                     1/0
-                                 FROM sys.dm_tran_active_snapshot_database_transactions AS trn
-                                 WHERE der.session_id = trn.session_id
-                                 AND   trn.is_snapshot = 0
-                             )
                         THEN ''Read Committed''
                         WHEN der.transaction_isolation_level = 3
                         THEN ''Repeatable Read''
@@ -5300,8 +5381,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     elapsed_time_ms =
                         CASE
                             WHEN DATEDIFF(HOUR, der.start_time, SYSDATETIME()) > 576
-                            THEN DATEDIFF(SECOND, SYSDATETIME(), der.start_time)
+                            THEN DATEDIFF(SECOND, der.start_time, SYSDATETIME())
+                            /* a request that started after SYSDATETIME() was read */
+                            WHEN der.start_time > SYSDATETIME()
+                            THEN 0
                             ELSE DATEDIFF(MILLISECOND, der.start_time, SYSDATETIME())
+                        END,
+                    is_seconds =
+                        CASE
+                            WHEN DATEDIFF(HOUR, der.start_time, SYSDATETIME()) > 576
+                            THEN 1
+                            ELSE 0
                         END
             ) AS e
             OUTER APPLY sys.dm_exec_sql_text(COALESCE(der.sql_handle, der.plan_handle)) AS dest
