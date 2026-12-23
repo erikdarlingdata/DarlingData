@@ -201,7 +201,7 @@ BEGIN
                 WHEN N'@work_start' THEN 'use this to set a specific start of your work days'
                 WHEN N'@work_end' THEN 'use this to set a specific end of your work days'
                 WHEN N'@regression_baseline_start_date' THEN 'the begin date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; the baseline period cannot overlap the current period'
+                WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; the baseline period cannot overlap the current period, and without @start_date the current period starts at this date if it is later than the default start'
                 WHEN N'@regression_comparator' THEN 'what difference to use (''relative'' or ''absolute'') when comparing @sort_order''s metric for the normal time period with any regression time period. With ''relative'', a change from 0 shows as NULL and ranks as the biggest regression, and 0 in both periods is 0.'
                 WHEN N'@regression_direction' THEN 'when comparing against any regression baseline, what do you want the results sorted by (''magnitude'', ''improved'', or ''regressed'')?'
                 WHEN N'@include_query_hash_totals' THEN N'will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides'
@@ -1333,6 +1333,7 @@ CREATE TABLE
     plan_id bigint NOT NULL,
     query_hash binary(8) NOT NULL,
     change_since_regression_time_period float NULL,
+    current_metric_average float NULL,
     PRIMARY KEY CLUSTERED (database_id, plan_id, query_hash)
 );
 
@@ -3810,6 +3811,14 @@ it after an older @end_date, and the window was then quietly moved to
 seven days after the default start. @start_date keeps the offset of
 @end_date, so both are read the same way in the UTC conversion below.
 */
+DECLARE
+    @start_date_given bit =
+        CASE
+            WHEN @start_date IS NULL
+            THEN 0
+            ELSE 1
+        END;
+
 IF
 (
     @start_date IS NULL
@@ -4633,12 +4642,35 @@ This does not make sense. Check that the values of both parameters are as you in
     END;
 
     /*
+    A @start_date that was not given moves up to a baseline end that falls
+    inside the current period. The takeover modes ignore the baseline.
+    */
+    IF  @start_date_given = 0
+    AND @regression_baseline_end_date_given = 1
+    AND @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
+    AND @regression_baseline_end_date > @start_date
+    AND @regression_baseline_end_date < @end_date
+    BEGIN
+        SELECT
+            @start_date = @regression_baseline_end_date,
+            @start_date_original = @regression_baseline_end_date_original;
+
+        DECLARE
+            @moved_start_date nvarchar(19) = CONVERT(nvarchar(19), @start_date, 121);
+
+        RAISERROR('@start_date was not given, so the current period starts where the baseline ends: %s UTC.', 10, 1, @moved_start_date) WITH NOWAIT;
+    END;
+
+    /*
     A row in both periods would count only for the current one, which makes
     the baseline too small. We do not guess which of the two periods to cut:
     either one could be the one that was meant. Touching periods are fine.
     */
     IF  @regression_baseline_start_date < @end_date
     AND @regression_baseline_end_date > @start_date
+    AND @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
     BEGIN
         DECLARE
             @overlap_baseline_start nvarchar(19) = CONVERT(nvarchar(19), @regression_baseline_start_date, 121),
@@ -14240,16 +14272,19 @@ BEGIN
                      ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'hashes_with_changes.change_since_regression_time_period' ELSE N'hashes_with_changes.change_since_regression_time_period / 1000.' END
                 END
             ELSE N'hashes_with_changes.change_since_regression_time_period' END
-        + N'
+        + N',
+        hashes_with_changes.current_metric_average
     FROM
     (
         SELECT TOP (@top)
             compared_stats.query_hash,
-            compared_stats.change_since_regression_time_period
+            compared_stats.change_since_regression_time_period,
+            compared_stats.current_metric_average
         FROM
         (
             SELECT
                 current_stats.query_hash,
+                current_stats.current_metric_average,
                 change_since_regression_time_period =
                 '
                 + CASE @regression_comparator
@@ -14345,7 +14380,15 @@ BEGIN
                    WHEN 'absolute' THEN N'ABS(change_since_regression_time_period)'
               END
             + N' DESC,
-            compared_stats.query_hash
+            '
+            /* The changes from 0 are all NULL: the largest current metric first */
+            + CASE
+                  WHEN @regression_comparator = 'relative'
+                  THEN N'CASE WHEN compared_stats.from_zero = 1 THEN compared_stats.current_metric_average END DESC,
+            '
+                  ELSE N''
+              END
+            + N'compared_stats.query_hash
     ) AS hashes_with_changes
     JOIN
     (
@@ -14388,7 +14431,8 @@ BEGIN
         database_id,
         plan_id,
         query_hash,
-        change_since_regression_time_period
+        change_since_regression_time_period,
+        current_metric_average
     )
     EXECUTE sys.sp_executesql
         @sql,
@@ -17794,6 +17838,26 @@ SELECT
             END;
     END;
 
+    /* The changes from 0 are all NULL: the largest current metric first, as in the TOP */
+    DECLARE
+        @from_zero_order nvarchar(max) =
+            CASE
+                WHEN @regression_comparator = 'relative'
+                THEN N'CASE
+        WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL
+        THEN
+        (
+            SELECT
+                MAX(rc.current_metric_average)
+            FROM #regression_changes AS rc
+            WHERE rc.database_id = DB_ID(x.database_name)
+            AND   rc.query_hash = x.query_hash_from_regression_checking
+        )
+    END DESC,
+    '
+                ELSE N''
+            END;
+
     SELECT
         @sql +=
     CONVERT
@@ -17817,7 +17881,7 @@ ORDER BY
                    '
                       ELSE ''
                   END + 'x.change_in_average_for_query_hash_since_regression_time_period ASC,
-                   x.query_hash_from_regression_checking,
+                   ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                    x.from_regression_baseline_time_period'
              WHEN @regression_mode = 1
              AND @regression_direction IN ('regressed', 'worse')
@@ -17827,7 +17891,7 @@ ORDER BY
                    '
                       ELSE ''
                   END + 'x.change_in_average_for_query_hash_since_regression_time_period DESC,
-                   x.query_hash_from_regression_checking,
+                   ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                    x.from_regression_baseline_time_period'
              WHEN @regression_mode = 1
              AND @regression_direction IN ('magnitude', 'absolute')
@@ -17874,7 +17938,7 @@ ORDER BY
                         '
                            ELSE ''
                        END + 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) ASC,
-                        x.query_hash_from_regression_checking,
+                        ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                         x.from_regression_baseline_time_period'
                   WHEN @regression_mode = 1
                   AND @regression_direction IN ('regressed', 'worse')
@@ -17884,7 +17948,7 @@ ORDER BY
                         '
                            ELSE ''
                        END + 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) DESC,
-                        x.query_hash_from_regression_checking,
+                        ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                         x.from_regression_baseline_time_period'
                   WHEN @regression_mode = 1
                   AND @regression_direction IN ('magnitude', 'absolute')
