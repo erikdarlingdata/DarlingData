@@ -387,7 +387,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @max_data_file_size decimal(18, 2),
         @size_difference_pct decimal(18, 2),
         @has_percent_growth bit,
-        @has_fixed_growth bit,
         /* Set threshold for "slow" autogrowth (in ms) */
         @slow_autogrow_ms integer = 1000,  /* 1 second */
         @trace_path nvarchar(260),
