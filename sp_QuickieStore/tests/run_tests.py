@@ -1286,6 +1286,7 @@ def high_impact_tests(server, password, R):
 
 HF_DB = "fix_dd_1093_score"
 HF_WORK_DB = "fix_dd_1093_work"
+HF_FLAT_DB = "fix_dd_1093_flat"
 
 HF_CREATE_SQL = """
 SET NOCOUNT ON;
@@ -1336,8 +1337,25 @@ CREATE INDEX grp ON dbo.skew (grp);
 CHECKPOINT;
 """
 
-HF_HEAVY_SQL = ("select heavy_1093 = count_big(*) from dbo.n as a join dbo.n as b on b.i <= a.i "
-                "option (maxdop 1, loop join);")
+HF_HEAVY_SQL = ("select heavy_1093 = sum(convert(bigint, (a.i + b.i) % r.k)) from dbo.n as a join dbo.n as b on b.i <= a.i "
+                "cross join (values (1), (2), (3)) as r (k) option (maxdop 1, loop join, force order);")
+
+# 45 equal queries and one single-row INSERT, which has all of the writes
+HF_FLAT_TABLES_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 1, @sql nvarchar(max) = N'';
+WHILE @i <= 45
+BEGIN
+    SET @sql += N'SELECT TOP (2000) i = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) INTO dbo.f' +
+        CONVERT(nvarchar(10), @i) + N' FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;';
+    SET @i += 1;
+END;
+EXECUTE (@sql);
+CREATE TABLE dbo.one_1093 (i integer NOT NULL);
+"""
+
+HF_FLAT_SQL = ["select flat_1093 = count_big(*) from dbo.f%d;" % k for k in range(1, 46)] + [
+    "insert dbo.one_1093 (i) values (1);"]
 
 
 def hf_score_workload():
@@ -1393,6 +1411,9 @@ HF_ROWS_SQL = [
     # CPU follows the rows
     "create or alter procedure dbo.hf_row_cpu @x integer as select driven_1093 = a.i from dbo.n as a "
     "cross join (select top (50) n.i from dbo.n as n order by n.i) as b where a.i <= @x option (maxdop 1);",
+    # CPU follows the rows, and is under 10 ms
+    "create or alter procedure dbo.hf_tiny_cpu @x integer as select tiny_1093 = n.i from dbo.n as n "
+    "cross join (values (1), (2), (3), (4)) as r (k) where n.i <= @x option (maxdop 1);",
     "create or alter procedure dbo.hf_psp @g integer as select psp_1093 = count_big(*), "
     "f = max(s.filler) from dbo.skew as s where s.grp = @g;",
 ]
@@ -1474,6 +1495,7 @@ def high_impact_fix_tests(server, password, R):
         heavy = [r for r in rows if "heavy_1093" in r["query_sql_text"]]
         R.check(G, "a query with 10% or more of all CPU is shown with a score under 0.50",
                 len(heavy) == 1 and float(heavy[0]["cpu_share"]) >= 10
+                and float(heavy[0]["total_cpu_ms"]) >= 1000
                 and float(heavy[0]["impact_score"]) < 0.50,
                 str([(r["cpu_share"], r["impact_score"]) for r in heavy]))
 
@@ -1540,12 +1562,33 @@ def high_impact_fix_tests(server, password, R):
         R.check(G, "two NULL work hours are 09:00 to 17:00", got == want and got != "",
                 "got %r want %r" % (got, want))
 
+        out, combined = sm_run(server, password, HF_DB,
+                               ", @find_high_impact = 1, @work_start = '00:00', @work_end = '00:00', "
+                               "@primary_window = '%s'" % in_hours.lower())
+        s = sm_table(out, "workload_profile")
+        text = s[0]["recommendation"] if s else ""
+        R.check(G, "a @primary_window that removes no row is not named in the summary",
+                text != "" and "based only on the rows shown" not in text, text)
+
+        # A flat store: the INSERT has 100% of the writes, but only a few KB.
+        errs = hf_batches(server, password, "master", [HF_CREATE_SQL.format(db=HF_FLAT_DB)])
+        errs += hf_batches(server, password, HF_FLAT_DB, [HF_FLAT_TABLES_SQL, HF_QS_SQL])
+        errs += hf_batches(server, password, HF_FLAT_DB, HF_FLAT_SQL + HF_FREEZE_SQL)
+        out, combined = sm_run(server, password, HF_FLAT_DB, ", @find_high_impact = 1")
+        errs += find_sql_errors(combined)
+        s = sm_table(out, "workload_profile")
+        found = diagnostics(sm_table(out, "impact_score"), "insert dbo.one_1093", "writes_share")
+        R.check(G, "a small INSERT with all of the writes is not shown, and the store is Flat",
+                not errs and len(s) == 1 and s[0]["workload_profile"] in ("Flat", "No results") and not found,
+                str((errs[:2], s[0]["workload_profile"] if s else "", found)))
+
         # Spills, scans, waits, row counts and variants.
         errs = hf_batches(server, password, HF_WORK_DB, HF_ROWS_SQL)
         errs += hf_batches(server, password, HF_WORK_DB, [
             HF_SPILL_SQL, HF_DML_SPILL_SQL] + HF_ONE_ROW_SQL + [
             "execute dbo.hf_flat_cpu @x = 1; execute dbo.hf_flat_cpu @x = 2000;",
             "execute dbo.hf_row_cpu @x = 1; execute dbo.hf_row_cpu @x = 1000;",
+            "execute dbo.hf_tiny_cpu @x = 1; execute dbo.hf_tiny_cpu @x = 2000;",
             "execute dbo.hf_psp @g = 1; execute dbo.hf_psp @g = 5; execute dbo.hf_psp @g = 1; execute dbo.hf_psp @g = 5;",
         ])
         errs += hf_blocked_workload(
@@ -1557,6 +1600,12 @@ def high_impact_fix_tests(server, password, R):
                 db=HF_WORK_DB)])
         errs += hf_batches(server, password, HF_WORK_DB, [
             "select scan_1093 = count_big(*) from dbo.big as b where b.filler like '%q%' option (maxdop 1);"]
+            )
+        errs += hf_batches(server, password, "master", [
+            "ALTER DATABASE {db} SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE {db} SET ONLINE;".format(
+                db=HF_WORK_DB)])
+        errs += hf_batches(server, password, HF_WORK_DB, [
+            "select id_1093 = b.id, b.filler into #into_1093 from dbo.big as b option (maxdop 1);"]
             + HF_FREEZE_SQL)
         R.check(G, "work workload runs", not errs, str(errs[:2]))
 
@@ -1583,6 +1632,9 @@ def high_impact_fix_tests(server, password, R):
         found = diagnostics(rows, "scan_1093")
         R.check(G, "a cold scan of more than 50 MB is scan heavy (positive control)",
                 len(found) == 1 and "scan heavy" in found[0], str(found))
+        found = diagnostics(rows, "#into_1093")
+        R.check(G, "a cold scan that fills a #temp table is scan heavy",
+                len(found) == 1 and "scan heavy" in found[0], str(found))
         found = diagnostics(rows, "blocked_1093")
         R.check(G, "high impact: a cheap query that was blocked has intermittent waits, cpu flat",
                 len(found) == 1 and "intermittent waits" in found[0] and "cpu flat" in found[0],
@@ -1603,13 +1655,16 @@ def high_impact_fix_tests(server, password, R):
         found = diagnostics(rows, "driven_1093", "signals")
         R.check(G, "rows and CPU that swing together are row driven (positive control)",
                 len(found) == 1 and "row driven" in found[0], str(found))
+        found = diagnostics(rows, "tiny_1093", "signals")
+        R.check(G, "rows and CPU that swing under 10 ms of CPU are not row driven",
+                len(found) == 1 and "row driven" not in found[0], str(found))
         if version >= 16:
             found = [r["object_name"] for r in rows
                      if "psp_1093" in r["query_sql_text"] and "PLAN PER VALUE" in r["query_sql_text"]]
             R.check(G, "a parameter sensitive plan variant shows the procedure of its parent",
                     bool(found) and all("hf_psp" in f for f in found), str(found))
     finally:
-        for db in (HF_DB, HF_WORK_DB):
+        for db in (HF_DB, HF_WORK_DB, HF_FLAT_DB):
             _sqlcmd(server, password, CLEANUP_SQL.replace(TEST_DB, db))
 
 
