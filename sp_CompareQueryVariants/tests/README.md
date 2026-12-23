@@ -35,7 +35,7 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | original with zero rows | `control_caught` is `could not run`, an empty variant matches, a variant with a row does not |
 | medians | present for CPU and elapsed time, and between the minimum and maximum |
 | CPU time | non-zero for a CPU-heavy variant |
-| waits result | a second result set (`wait_ms_by_run` in the output) comes after the main one, and the main one still matches; `@check_waits = 0` returns no such result set |
+| waits | `top_waits` has the `WAITFOR` of a variant; with `@check_waits = 0` it is NULL |
 | database context | a variant that reads a table that exists only in the calling database runs, and `DB_NAME()` in a variant is the calling database |
 | level: a calling database at 120, with the procedure in `master` | variants and the original run and are described at 120: `STRING_SPLIT` is refused, and `datetime` against `datetime2` follows the old rule; a database at the server's level gets the server's |
 | level: other callers | `master`, `tempdb`, a database name with a space, a quote and `]`, the procedure in the database itself, a user without login, an application role (which gets a message, because it can't run `USE`) |
@@ -65,12 +65,20 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | `text`, `ntext`, `image`, `rowversion` in `@result_columns` | the procedure stops and names the type to use, or replaces it when the original can be described |
 | `datetimeoffset` in a `sql_variant` with another offset | `NO` |
 | an original too wide, or with too many columns, for a table | the message does not name `@result_columns` |
+| diff: one value, one or two columns, all columns, case, a trailing space, NULL against the empty string, swapped values | `difference_summary` names the columns, and `difference_sample` has the missing and the extra rows |
+| diff: only missing or extra rows, duplicates, another number of rows, another order | the summary says just that, and the sample shows the rows |
+| diff: columns without a name, with the same name, with `]`, quotes or a dot in it, named `side`, or from `@result_columns` | the names in both columns are right |
+| diff: `varchar(max)`, `xml`, `sql_variant`, `varbinary`, `float`, `geometry` | each is shown as text, cut to 100 characters, and binary as hex |
+| diff: more than 100 columns, more than 100,000 rows | the counts and a sample, and the summary says that the columns were not looked for |
+| diff: an error while the difference is described | `results_match` stays `NO`, and the summary has the reason |
 | session: `ROWCOUNT`, `TEXTSIZE`, `ANSI_WARNINGS`, `CONCAT_NULL_YIELDS_NULL`, `NUMERIC_ROUNDABORT` and `STATISTICS PROFILE` in the caller's session | the comparison is right whatever they are, and the session has its own values back after the run |
 | session: a `variant_id` that is not an integer (1.5, 3000000000, text, an empty string) | the procedure refuses with a message; '1' and '01' are the same id |
 | session: a `bigint`, `smallint`, `decimal` or string `variant_id` column with integers in it | runs, and 2 comes before 10 |
 | session: `SLEEP_TASK` | not in the list of idle waits, and not in the output of a plain query |
 | session: `@debug = 1` with 150 columns | every statement is printed whole, and a long line is cut after a comma |
 | session: `@help = 1` from another database, and with the procedure in two schemas (in `cqv_test_session`) | each parameter is listed once |
+| runs: text that is not closed, or ends in a comment | the error message does not have the tag, and the comment does not hide it |
+| runs: the rest (in `cqv_test_runs`, with a table of its own) | a parallel and a serial variant have times from the plan cache, a grant, DOP, threads and a plan (an actual one on SQL Server 2019 and later); every pass of a loop counts; `OPTION(RECOMPILE)` and `WAITFOR` send all times to the clock with a message; a lock of another session is in the run that had it; a variant that fails in its second timed run is an error and the others go on; 3 variants in 4 rounds run in the right order; a one-row lookup and a query under `PARAMETERIZATION FORCED` get their times from the parameterized plan, but not when another session runs it at the same moment; a plan too deep for xml; a plan guide still applies; `@check_waits = 0`; a login without `VIEW SERVER STATE` |
 | `@help = 1` and the version outputs | help works and describes the result columns, `@version` comes back |
 | no cache clearing | the procedure source has no `DBCC DROPCLEANBUFFERS`, `FREEPROCCACHE` and the like |
 
