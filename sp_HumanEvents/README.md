@@ -203,7 +203,9 @@ This was originally a companion script to analyze the blocked process report Ext
 
 It will work on any Extended Event that captures the blocked process report. If you need to set that up, run the next two pieces of code.
 
-The system_health Extended Event works, but its blocked process report is much less comprehensive than the real thing. I do not allow logging to a table from system_health, because the set of columns and available data is too incomplete, and I don't want to juggle multiple table definitions.
+The system_health Extended Event works, but its blocked process report is much less comprehensive than the real thing. I do not allow logging to a table from system_health, because the set of columns and available data is too incomplete, and I don't want to juggle multiple table definitions. With system_health, only reports with another session as the blocker, or with no blocker and a lock wait, are returned, and a message says how many were left out.
+
+Reading a session needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE is enough on SQL Server 2022 and later), or VIEW DATABASE STATE on Azure SQL Database. SQL Server returns about 4 MB of a ring buffer, oldest events first; the procedure warns when the newest events are missing, and an event_file target avoids that.
 
 ## Setup
 
@@ -260,9 +262,9 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @session_name         | sysname   | name of the extended event session to pull from    | extended event session name capturing sqlserver.blocked_process_report, system_health also works | keeper_HumanEvents_blocking        |
 | @target_type          | sysname   | target type of the extended event session (ring_buffer, event_file) or 'table' to read from a table. NULL detects it from the session | event_file or ring_buffer or table                                                               | NULL                               |
 | @start_date           | datetime2 | filter by date                                     | a reasonable date                                                                                | NULL; will shortcut to last 7 days |
-| @end_date             | datetime2 | filter by date                                     | a reasonable date                                                                                | NULL                               |
+| @end_date             | datetime2 | filter by date; alone, the 7 days before it        | a reasonable date                                                                                | NULL                               |
 | @database_name        | sysname   | filter by database name                            | a database name. A name not on this server gives a warning and matches only reports recorded under that name                                                            | NULL                               |
-| @object_name          | sysname   | filter by table name (ignored for system_health)   | a schema-prefixed table name                                                                     | NULL                               |
+| @object_name          | sysname   | filter by schema.table (ignored for system_health) | a schema-prefixed table name                                                                     | NULL                               |
 | @target_database      | sysname   | database containing the table with BPR data        | a valid database name                                                                            | NULL                               |
 | @target_schema        | sysname   | schema of the table containing blocked process report data                                | a schema in the target database                                                                              | NULL                               |
 | @target_table         | sysname   | table containing blocked process report data                                         | a table in the target schema                                                                               | NULL                               |
