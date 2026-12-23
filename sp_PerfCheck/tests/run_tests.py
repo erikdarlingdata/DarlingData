@@ -1102,6 +1102,298 @@ def storage_tests(server, password, R):
             pass
 
 
+def server_tests(server, password, R):
+    """Memory dumps, memory grants, LPIM, Instant File Initialization and the
+    configuration checks, in scratch copies of the proc that read made-up rows
+    and pinned settings. No server setting is changed."""
+    grp = "Server"
+    name = "perfcheck_test_server_" + uuid.uuid4().hex[:8]
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    source = text[text.index("ALTER PROCEDURE"):].rstrip()
+    if source.endswith("GO"):
+        source = source[:-2]
+    source = re.sub(r"ALTER PROCEDURE\s+dbo\.sp_PerfCheck(?![A-Za-z_])",
+                    "CREATE OR ALTER PROCEDURE dbo.%s" % name, source, count=1)
+
+    def dump(file_name, when):
+        return "(N'%s', CONVERT(datetimeoffset(7), %s))" % (file_name, when)
+
+    def option(option_name, value, in_use, dynamic):
+        return ("(N'%s', CONVERT(sql_variant, %d), CONVERT(sql_variant, %d), CONVERT(bit, %d))"
+                % (option_name, value, in_use, dynamic))
+
+    no_date = "'1601-01-01T00:00:00+00:00'"
+    days_ago = "DATEADD(DAY, -%d, SYSDATETIMEOFFSET())"
+    agent = "(N'SQL Server Agent (MSSQLSERVER)', N'C:\\Binn\\sqlagent.exe', N'N')"
+    engine = "(N'MSSQLSERVER', N'C:\\binn\\sqlservr.exe', N'%s')"
+
+    def run(label, dumps, grants, services, options, platform, memory_gb, maxdop):
+        body = source
+        views = [
+            ("FROM sys.dm_server_memory_dumps AS dsmd", dumps, "dsmd (filename, creation_time)"),
+            ("FROM sys.dm_exec_query_resource_semaphores AS ders",
+             ["(CONVERT(bigint, %d), CONVERT(bigint, %d))" % g for g in grants],
+             "ders (forced_grant_count, timeout_error_count)"),
+            ("FROM sys.dm_server_services AS dss", services,
+             "dss (servicename, filename, instant_file_initialization_enabled)"),
+            ("FROM sys.configurations AS c\n", options, "c (name, value, value_in_use, is_dynamic)\n"),
+        ]
+        swaps = [(old, "FROM (VALUES %s) AS %s" % (", ".join(rows), alias)) for old, rows, alias in views]
+        swaps += [
+            ("osi.sql_memory_model_desc = N'CONVENTIONAL'", "1 = 1"),
+            ("/* Check if Lock Pages in Memory is enabled.",
+             "SET @physical_memory_gb = %s;\n/* Check if Lock Pages in Memory is enabled." % memory_gb),
+            ("IF OBJECT_ID(N'sys.dm_os_host_info') IS NOT NULL",
+             "SET @host_platform = N'%s';\nIF 1 = 0" % platform),
+            ("IF  @cost_threshold < 50", "SELECT @cost_threshold = 5, @max_dop = %d;\nIF  @cost_threshold < 50" % maxdop),
+        ]
+        missing = [old for old, _new in swaps if old not in body]
+        for old, replacement in swaps:
+            body = body.replace(old, replacement)
+        R.check(grp, label + ": every made-up source is in place", not missing, str(missing))
+        folder = tempfile.mkdtemp(prefix="pc_server_")
+        tmp = os.path.join(folder, "scratch.sql")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n")
+        try:
+            cmd = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-b", "-i", tmp]
+            r = subprocess.run(cmd, capture_output=True, timeout=300)
+            R.check(grp, label + ": scratch proc created", r.returncode == 0,
+                    (r.stdout or b"").decode("utf-8", errors="replace")[:200])
+            out, err = _sqlcmd(server, password, "EXECUTE dbo.%s;" % name)
+        finally:
+            os.remove(tmp)
+            os.rmdir(folder)
+        errors = find_sql_errors(out + "\n" + err)
+        R.check(grp, label + ": runs without error", not errors and SERVER_INFO_MARKER in out, str(errors))
+        found = {}
+        for row in parse_result_rows(out):
+            found.setdefault(row[0], []).append(row)
+        ifi = re.findall(r"^Instant File Initialization\t([^\t\r\n]*)", out, re.M)
+        return found, ifi
+
+    def one(found, check_id, priority, *parts):
+        rows = found.get(check_id, [])
+        return len(rows) == 1 and rows[0][1] == priority and all(p in rows[0][7] for p in parts)
+
+    try:
+        found, ifi = run(
+            "Windows, 31.9 GB",
+            [dump("Z:\\old\\SQLDump0009.mdmp", days_ago % 5), dump("C:\\new\\SQLDump0001.mdmp", days_ago % 1),
+             dump("Z:\\SQLDump0099.mdmp", no_date), dump("Z:\\SQLDump0098.mdmp", days_ago % 200)],
+            [(60, 6), (60, 6)], [agent, engine % "Y"],
+            [option("min server memory (MB)", 8192, 16, 1), option("priority boost", 1, 0, 0)],
+            "Windows", "31.9", 1)
+        R.check(grp, "4102: the newest dump's time and file come from one row, and dumps without a date are named",
+                one(found, "4102", "10", "2 memory dump(s)", "C:\\new\\SQLDump0001.mdmp", "1 dump(s)", "no date"),
+                str(found.get("4102")))
+        R.check(grp, "4101 adds up the semaphores", one(found, "4101", "30", " 120 forced"), str(found.get("4101")))
+        R.check(grp, "4103 adds up the semaphores", one(found, "4103", "30", " 12 memory grant"), str(found.get("4103")))
+        R.check(grp, "4105 is raised at 31.9 GB", one(found, "4105", "40"), str(found.get("4105")))
+        R.check(grp, "an engine service without 'SQL Server' in its name is read", ifi == ["Enabled"], str(ifi))
+        R.check(grp, "1004 is not raised at MAXDOP 1", "1004" not in found, str(found.get("1004")))
+        pending = {name_: [r[7] for r in found.get("1007", []) if name_ in r[7]]
+                   for name_ in ("min server memory", "priority boost")}
+        R.check(grp, "1007 reports a pending min server memory while 16 is in use",
+                len(pending["min server memory"]) == 1 and "restart" not in pending["min server memory"][0], str(pending))
+        R.check(grp, "1007 says restart for an option that is not dynamic",
+                len(pending["priority boost"]) == 1 and "restart" in pending["priority boost"][0], str(pending))
+
+        found, ifi = run(
+            "Linux, 64 GB",
+            [dump("/log/SQLDump0001.mdmp", no_date), dump("/log/SQLDump0002.mdmp", no_date)],
+            [(6000000000, 6000000000), (6000000000, 6000000000)], [agent],
+            [option("min server memory (MB)", 0, 16, 1)],
+            "Linux", "64", 0)
+        R.check(grp, "4102 is Medium when no dump has a date",
+                one(found, "4102", "30", "2 memory dump(s)", "no date", "may be old"), str(found.get("4102")))
+        R.check(grp, "4101 and 4103 hold a total of 11 digits",
+                one(found, "4101", "20", "12000000000") and one(found, "4103", "20", "12000000000"),
+                str(found.get("4101")))
+        R.check(grp, "4105 is not raised on Linux", "4105" not in found, str(found.get("4105")))
+        R.check(grp, "no engine row gives a row that says so", ifi == ["Not reported by this platform"], str(ifi))
+        R.check(grp, "1004 is High at MAXDOP 0", one(found, "1004", "20"), str(found.get("1004")))
+        R.check(grp, "1007 leaves out the default min server memory", "1007" not in found, str(found.get("1007")))
+
+        found, ifi = run(
+            "Windows, 31.4 GB",
+            [dump("C:\\SQLDump0001.mdmp", days_ago % 200)], [(0, 0)], [engine % "N", agent],
+            [option("min server memory (MB)", 0, 16, 1)],
+            "Windows", "31.4", 8)
+        R.check(grp, "a dump of 200 days ago, no forced grants and 31.4 GB raise nothing",
+                not {"4101", "4102", "4103", "4105"} & set(found), str(sorted(found)))
+        R.check(grp, "1004 is High at MAXDOP 8", one(found, "1004", "20"), str(found.get("1004")))
+        R.check(grp, "IFI off gives Disabled and 4106", ifi == ["Disabled"] and one(found, "4106", "40"), str(ifi))
+    finally:
+        _sqlcmd(server, password, "DROP PROCEDURE IF EXISTS dbo.%s;" % name, headers=False)
+
+    out, _err = run_perfcheck(server, password)
+    ifi = re.findall(r"^Instant File Initialization\t([^\t\r\n]*)", out, re.M)
+    R.check(grp, "the installed proc gives one Instant File Initialization row", len(ifi) == 1, str(ifi))
+
+
+def trace_tests(server, password, R):
+    """The default trace: real DBCC commands, a login without ALTER TRACE in a
+    transaction, and a scratch copy of the proc that reads made-up trace rows."""
+    grp = "Trace"
+    tag = uuid.uuid4().hex[:8]
+    db_a = "perfcheck_test_trace_a_" + tag
+    db_b = "perfcheck_test_trace_b_" + tag
+    gone = "perfcheck_test_trace_gone_" + tag
+    login = "perfcheck_test_trace_]" + tag
+    quoted = "[%s]" % login.replace("]", "]]")
+    scratch = "perfcheck_test_trace_proc_" + tag
+    unknown = "does not record the database they ran in"
+    tmp = None
+
+    def query(sql):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, headers=False)
+        return out.strip(), any_sql_errors(out + chr(10) + err)
+
+    def dbcc_rows(out, command):
+        return [x for x in parse_result_rows(out) if x[0] == "5003" and '"DBCC %s"' % command in x[7]]
+
+    if query("SELECT COUNT_BIG(*) FROM sys.traces AS t WHERE t.is_default = 1;")[0] != "1":
+        print("  [SKIP] %s: the default trace is off on this server" % grp)
+        return
+    has_database = int(query("SELECT CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));")[0]) >= 16
+
+    try:
+        _, errors = query("CREATE DATABASE [%s]; CREATE DATABASE [%s];" % (db_a, db_b))
+        R.check(grp, "setup: scratch databases created", not errors, str(errors))
+
+        # Real commands. The trace writes its buffer after a few seconds.
+        for db in (db_a, db_b):
+            _, errors = query("USE [%s]; DBCC SHRINKFILE (1) WITH NO_INFOMSGS;" % db)
+            R.check(grp, "setup: DBCC SHRINKFILE ran", not errors, str(errors))
+        written = (
+            "SELECT COUNT_BIG(*) FROM sys.traces AS st "
+            "CROSS APPLY sys.fn_trace_gettable(st.path, DEFAULT) AS t "
+            "WHERE st.is_default = 1 AND t.EventClass = 116 AND t.TextData LIKE N'%%SHRINKFILE%%' "
+            "AND (t.DatabaseName IN (N'%s', N'%s') OR %d = 0) "
+            "AND t.StartTime > DATEADD(MINUTE, -2, SYSDATETIME());" % (db_a, db_b, has_database))
+        deadline = time.monotonic() + 60
+        count = 0
+        while count < 2 and time.monotonic() < deadline:
+            got = query(written)[0]
+            count = int(got) if got.isdigit() else 0
+            if count < 2:
+                time.sleep(1)
+        R.check(grp, "setup: the trace has the commands", count >= 2, str(count))
+
+        out, err = run_perfcheck(server, password)
+        rows = dbcc_rows(out, "SHRINKFILE")
+        R.check(grp, "the default trace is readable", not [x for x in parse_result_rows(out) if x[0] == "5004"],
+                str([x for x in parse_result_rows(out) if x[0] == "5004"]))
+        R.check(grp, "commands in two databases: 5003 names no database",
+                len(rows) == 1 and rows[0][5] == "N/A", str(rows))
+        R.check(grp, "5003 says how many databases, or that the version does not record it",
+                len(rows) == 1 and (re.search(r'" in \d+ databases between', rows[0][7]) is not None) == has_database
+                and (unknown in rows[0][7]) != has_database, str(rows))
+        out, err = run_perfcheck(server, password, "@database_name = N'%s'" % db_a)
+        rows = dbcc_rows(out, "SHRINKFILE")
+        R.check(grp, "@database_name keeps the 5003 row",
+                len(rows) == 1 and rows[0][5] == (db_a if has_database else "N/A")
+                and (unknown in rows[0][7]) != has_database, str(rows))
+
+        # A login without ALTER TRACE. It can open every database, so only the trace can fail.
+        _, errors = query(
+            "CREATE LOGIN %s WITH PASSWORD = N'%sAa!'; GRANT CONNECT ANY DATABASE TO %s; "
+            "CREATE USER %s FOR LOGIN %s; GRANT EXECUTE ON dbo.sp_PerfCheck TO %s;"
+            % (quoted, uuid.uuid4(), quoted, quoted, quoted, quoted))
+        R.check(grp, "setup: login created", not errors, str(errors))
+        run = (
+            "EXECUTE AS LOGIN = N'%s'; BEGIN TRANSACTION; EXECUTE dbo.sp_PerfCheck; "
+            "SELECT N'open transactions: ' + CONVERT(nvarchar(11), @@TRANCOUNT); "
+            "IF @@TRANCOUNT > 0 ROLLBACK;" % login)
+        out, err = _sqlcmd(server, password, run)
+        errors = any_sql_errors(out + chr(10) + err)
+        rows = [x for x in parse_result_rows(out) if x[0] == "5000"]
+        R.check(grp, "no ALTER TRACE, in a transaction: results, no error, transaction still open",
+                not errors and SERVER_INFO_MARKER in out and "open transactions: 1" in out, str(errors))
+        R.check(grp, "no ALTER TRACE: one 5000 row", len(rows) == 1, str(rows))
+        grant = rows[0][8] if rows else "SELECT 1/0;"
+        _, errors = query(grant)
+        R.check(grp, "the GRANT of 5000 runs as it is", not errors, grant + str(errors))
+        out, err = _sqlcmd(server, password, run)
+        R.check(grp, "after that GRANT there is no 5000 row",
+                SERVER_INFO_MARKER in out and not [x for x in parse_result_rows(out) if x[0] == "5000"],
+                str(any_sql_errors(out + chr(10) + err)))
+
+        # Made-up trace rows: a reused database id, and DBCC commands with known counts.
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+        with open(src, encoding="utf-8") as f:
+            text = f.read()
+        body = text[text.index("ALTER PROCEDURE"):].rstrip()
+        if body.endswith("GO"):
+            body = body[:-2]
+        body = re.sub(r"ALTER PROCEDURE\s+dbo\.sp_PerfCheck(?![A-Za-z_])",
+                      "CREATE OR ALTER PROCEDURE dbo.%s" % scratch, body, count=1)
+        # event class, database whose id it has, recorded name, file, text
+        made_up = [
+            (92, db_a, "N'%s'" % gone, "gone.mdf", "NULL"),
+            (92, db_a, "N'%s'" % db_a, "named.mdf", "NULL"),
+            (92, db_a, "NULL", "unnamed.mdf", "NULL"),
+            (116, db_a, "N'%s'" % db_a, "x", "N'DBCC SHRINKFILE (1)'"),
+            (116, db_a, "N'%s'" % db_a, "x", "N'DBCC SHRINKFILE (1)'"),
+            (116, db_b, "N'%s'" % db_b, "x", "N'DBCC SHRINKFILE (1)'"),
+            (116, db_b, "N'%s'" % db_b, "x", "N'DBCC SHRINKDATABASE (0)'"),
+        ]
+        values = ", ".join(
+            "(SYSDATETIME(), %d, 0, DB_ID(N'%s'), CONVERT(nvarchar(256), %s), N'%s', CONVERT(nvarchar(max), %s))"
+            % row for row in made_up)
+        reader = "FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t"
+        R.check(grp, "setup: one trace read in the source", body.count(reader) == 1, str(body.count(reader)))
+        body = body.replace(
+            reader,
+            "FROM (SELECT v.*, ObjectName = CONVERT(sysname, NULL), ObjectType = 0, "
+            "Duration = CONVERT(bigint, 60000000), Severity = 0, Success = 1, Error = 0, "
+            "IntegerData = 128, IsSystem = 0, SPID = 50 FROM (VALUES %s) AS v "
+            "(StartTime, EventClass, EventSubClass, DatabaseID, DatabaseName, FileName, TextData)) AS t" % values)
+        tmp = os.path.join(tempfile.mkdtemp(prefix="pc_trace_"), "scratch.sql")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n")
+        cmd = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-b", "-i", tmp]
+        r = subprocess.run(cmd, capture_output=True, timeout=300)
+        R.check(grp, "setup: scratch proc created", r.returncode == 0,
+                (r.stdout or b"").decode("utf-8", errors="replace")[:200])
+
+        out, err = _sqlcmd(server, password, "EXECUTE dbo.%s;" % scratch)
+        growths = {x[6]: x[5] for x in parse_result_rows(out) if x[0] == "5001"}
+        R.check(grp, "5001 has the recorded name, then the name of the id",
+                growths == {"gone.mdf": gone, "named.mdf": db_a, "unnamed.mdf": db_a}, str(growths))
+        for command, count, name, databases in (("SHRINKFILE", 3, "N/A", 2), ("SHRINKDATABASE", 1, db_b, 1)):
+            rows = dbcc_rows(out, command)
+            want = 'Found %d instances of "DBCC %s"%s between' % (
+                count, command, " in 2 databases" if databases == 2 and has_database else "")
+            R.check(grp, "made-up %s in %d database(s): name and text" % (command, databases),
+                    len(rows) == 1 and rows[0][5] == (name if has_database else "N/A") and want in rows[0][7],
+                    str(rows))
+
+        out, err = _sqlcmd(server, password, "EXECUTE dbo.%s @database_name = N'%s';" % (scratch, db_a))
+        growths = {x[6]: x[5] for x in parse_result_rows(out) if x[0] == "5001"}
+        R.check(grp, "@database_name leaves out a growth recorded for another name",
+                growths == {"named.mdf": db_a, "unnamed.mdf": db_a}, str(growths))
+        rows = dbcc_rows(out, "SHRINKFILE")
+        R.check(grp, "@database_name counts its own commands, or all where the database is not recorded",
+                len(rows) == 1 and "Found %d instances" % (2 if has_database else 3) in rows[0][7], str(rows))
+    finally:
+        _, errors = query(
+            "DROP PROCEDURE IF EXISTS dbo.%s; DROP USER IF EXISTS %s; "
+            "IF SUSER_ID(N'%s') IS NOT NULL DROP LOGIN %s; "
+            "DROP DATABASE IF EXISTS [%s]; DROP DATABASE IF EXISTS [%s];"
+            % (scratch, quoted, login, quoted, db_a, db_b))
+        R.check(grp, "cleanup: scratch objects dropped", not errors, str(errors))
+        if tmp:
+            try:
+                os.remove(tmp)
+                os.rmdir(os.path.dirname(tmp))
+            except OSError:
+                pass
+
+
 def preflight(server, password):
     """Confirm sp_PerfCheck is installed before running anything."""
     out, err = _sqlcmd(
@@ -1143,6 +1435,8 @@ def main():
     long_name_and_query_store_tests(args.server, args.password, R)
     linux_path_tests(args.server, args.password, R)
     storage_tests(args.server, args.password, R)
+    server_tests(args.server, args.password, R)
+    trace_tests(args.server, args.password, R)
 
     for r in R.items:
         status = "PASS" if r["passed"] else "FAIL"

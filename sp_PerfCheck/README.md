@@ -88,10 +88,10 @@ Results include a `priority_label` column for readability and are sorted by prio
 | 1001 | Min Server Memory Too Close To Max | Low (40) | Min server memory >= 90% of max server memory |
 | 1002 | Max Server Memory Too Close To Physical Memory | High (20) | Max server memory >= 95% of physical memory, starving the OS |
 | 1003 | MAXDOP Not Configured | Low (40) | Default MAXDOP (0) on a server with more than 8 logical processors |
-| 1004 | Cost Threshold for Parallelism Too Low | High (20) / Low (40) | Fires below 50; High when still at or under the default of 5 |
+| 1004 | Cost Threshold for Parallelism Too Low | High (20) / Low (40) | Fires below 50; High when still at or under the default of 5. Not raised when MAXDOP is 1 |
 | 1005 | Priority Boost Enabled | High (20) | Dangerous setting affecting Windows scheduling |
 | 1006 | Lightweight Pooling Enabled | Low (40) | Fiber mode rarely beneficial |
-| 1007 | Configuration Pending Reconfigure | Critical (10) | Server not running its intended configuration |
+| 1007 | Configuration Pending Reconfigure | Critical (10) | Server not running its intended configuration; says whether a reconfigure or a restart is needed |
 | 1008 | Affinity Mask Configured | Informational (50) | Manual CPU binding |
 | 1009 | Affinity I/O Mask Configured | Informational (50) | Manual I/O CPU binding |
 | 1010 | Affinity64 Mask Configured | Informational (50) | CPU binding for processors 33-64 |
@@ -102,8 +102,9 @@ Check 1012 reports on global trace flags 1211, 1224, 3608, 3609, 834, 4199, 8048
 1117, 1118, and 2371, with an explanation of what each one does and whether it is
 still needed on modern versions. Flags 1211, 3608, and 3609 are High; 1224 and 834
 are Medium; the rest are Low. The complete list of enabled global trace flags is
-always reported in the server information result set, so benign flags are visible
-without being raised as findings.
+reported in the server information result set, so benign flags are visible
+without being raised as findings. Azure SQL Database, Azure SQL Managed Instance
+and AWS RDS have no trace flag row and no check 1012.
 
 ### TempDB Configuration
 
@@ -138,34 +139,42 @@ total database size is unknown, and an Informational row (9996) says so.
 | Check | Finding | Priority | Description |
 |-------|---------|----------|-------------|
 | 4001 | Offline CPU Schedulers | Critical (10) | CPUs offline, reducing processing power |
-| 4101 | Memory-Starved Queries: Forced Grants | High (20) / Medium (30) / Low (40) | Graduated on @memory_grant_critical (10000) and @memory_grant_warning (100) |
-| 4102 | Memory Dumps Detected In Last 90 Days | Critical (10) | Server crashing in the last 90 days |
-| 4103 | Memory-Starved Queries: Grant Timeouts | High (20) / Medium (30) / Low (40) | Graduated on @memory_grant_timeout_critical (100.0) and @memory_grant_timeout_warning (10.0) |
+| 4101 | Memory-Starved Queries: Forced Grants | High (20) / Medium (30) / Low (40) | Graduated on @memory_grant_critical (10000) and @memory_grant_warning (100), from the total of all resource semaphores |
+| 4102 | Memory Dumps Detected In Last 90 Days | Critical (10) / Medium (30) | Server crashing in the last 90 days. Medium when SQL Server gives no date for the dumps (seen on Linux), because they may be old |
+| 4103 | Memory-Starved Queries: Grant Timeouts | High (20) / Medium (30) / Low (40) | Graduated on @memory_grant_timeout_critical (100.0) and @memory_grant_timeout_warning (10.0), from the total of all resource semaphores |
 | 4104 | Large Security Token Cache | High (20) / Medium (30) / Low (40) | Over 5 GB = High, over 2 GB = Medium, fires at 1 GB |
-| 4105 | Lock Pages in Memory Not Enabled | Low (40) | Best practice for servers with 32 GB or more of RAM |
+| 4105 | Lock Pages in Memory Not Enabled | Low (40) | Best practice for Windows servers with 32 GB or more of RAM (fires from 31.5 GB, because Windows often reports a little less than is installed) |
 | 4106 | Instant File Initialization Disabled | Low (40) | Best practice for file creation and growth operations |
 
 Checks 4105 and 4106 are on-premises only. Azure SQL Managed Instance and AWS RDS
 do not expose the underlying Windows user rights, so flagging them there would be
-unactionable.
+unactionable. Check 4105 is also skipped on Linux. Where SQL Server does not list
+its engine service (Linux before SQL Server 2025), the Instant File Initialization
+row says "Not reported by this platform" and check 4106 cannot fire.
 
 ### Trace Events
 
 | Check | Finding | Priority | Description |
 |-------|---------|----------|-------------|
-| 5000 | Inadequate permissions | Informational (50) | `sys.traces` is not readable by the current login, so trace checks are skipped |
+| 5000 | Inadequate permissions | Informational (50) | The current login does not have `ALTER TRACE`, so trace checks are skipped |
 | 5001 | Slow Data File / Log File Auto Grow | Medium (30) / Low (40) | Log grows = Medium, data grows = Low |
 | 5002 | Data File / Log File Auto Shrink | Low (40) | Harmful config actually executing |
 | 5003 | Potentially Disruptive DBCC Commands | Medium (30) / Informational (50) | FREEPROCCACHE (whole cache or a pool), FREESYSTEMCACHE, DROPCLEANBUFFERS and WRITEPAGE = Medium. FREEPROCCACHE for a single plan handle and other commands = Informational |
-| 5004 | Default Trace Not Readable | Informational (50) | Default trace is registered but cannot be read; expected on Linux |
+| 5004 | Default Trace Not Readable | Informational (50) | Default trace is registered but its file cannot be read |
 | 5004 | Default Trace Disabled | Informational (50) | The default trace is turned off, so checks 5001 through 5003 did not run |
 | 5103 | High Number of Deadlocks | High (20) / Medium (30) | More than 50/day = High, more than 9/day = Medium |
 
 Checks 5001 through 5003 read the default trace and look back at most 7 days.
 Check 5004 tells a server that has nothing to report from a server where these
 checks did not run. It appears when the default trace cannot be read, or when the
-default trace is turned off. On Linux, `fn_trace_gettable` cannot read the default
-trace at all.
+default trace is turned off. On Linux, the read can
+fail while SQL Server writes to the file. The procedure tries six times, which can add
+about 10 seconds, and then check 5004 says to run it again.
+
+Check 5003 names a database when all commands in the row ran in that database, and
+otherwise says how many databases they ran in. SQL Server 2016, 2017, and 2019 do not
+record the database of a DBCC command. There the row has no database name, and it
+appears with `@database_name` too, whichever database the commands ran in.
 
 ### Resource Performance
 
