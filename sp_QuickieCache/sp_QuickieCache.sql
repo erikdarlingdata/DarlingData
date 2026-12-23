@@ -1620,6 +1620,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
     object_name holds [schema].[object], which can be longer
     than a sysname: each QUOTENAME can return 258 characters.
     */
+    DECLARE
+        @has_procedure_spills bit = 0,
+        @has_trigger_spills bit = 0,
+        @object_sql nvarchar(max) = N'';
+
     CREATE TABLE
         #query_stats
     (
@@ -1629,6 +1634,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name sysname NULL,
         object_id integer NULL,
         object_name nvarchar(517) NULL,
+        object_count integer NULL,
         query_hash binary(8) NULL,
         plan_count integer NOT NULL DEFAULT 0,
         plan_shape_count integer NULL,
@@ -1679,7 +1685,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     Two things happen here, and they are deliberately kept apart.
 
     "totals" rolls the hash group up. "winner" picks the single plan
-    that represents it — the most-executed one — and that one row
+    that represents it — the one with the most CPU — and that one row
     supplies the database, both handles, and both offsets, so the text,
     the offsets, and the plan always describe the same plan instead of
     being MAX()'d independently out of different ones.
@@ -1900,9 +1906,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
             s.statement_start_offset,
             s.statement_end_offset,
             /*
-            Ranked after the WHERE clause, so the winner is the most
-            executed plan among the rows the caller actually asked for,
-            not the most executed plan in the entire cache. The filters
+            Ranked after the WHERE clause, so the winner is the plan with
+            the most CPU among the rows the caller actually asked for,
+            not in the entire cache. The filters
             below have to stay in step with the ones above, or the winner
             could come from a row the totals never counted.
             */
@@ -1913,7 +1919,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
                         s.database_id,
                         s.query_hash
                     ORDER BY
-                        s.execution_count DESC
+                        s.total_worker_time DESC,
+                        s.execution_count DESC,
+                        s.sql_handle,
+                        s.statement_start_offset,
+                        s.plan_handle
                 )
         FROM #dm_exec_query_stats AS s
         WHERE s.query_hash <> 0x0000000000000000
@@ -1937,24 +1947,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         RAISERROR(N'Statement query_hash groups collected: %I64d', 0, 1, @stmt_count) WITH NOWAIT;
     END;
-
-    /*
-    Link statement-level rows to their parent procedure
-    via sql_handle in dm_exec_procedure_stats.
-    */
-    UPDATE
-        qs
-    SET
-        qs.object_name =
-            QUOTENAME(OBJECT_SCHEMA_NAME(ps.object_id, ps.database_id)) +
-            N'.' +
-            QUOTENAME(OBJECT_NAME(ps.object_id, ps.database_id))
-    FROM #query_stats AS qs
-    JOIN sys.dm_exec_procedure_stats AS ps
-      ON ps.sql_handle = qs.sample_sql_handle
-    WHERE qs.query_type = 'Statement'
-    AND   qs.object_name IS NULL
-    OPTION(RECOMPILE);
 
     /*
     ╔══════════════════════════════════════════════════╗
@@ -2001,9 +1993,45 @@ OPTION(RECOMPILE, MAXDOP 1);';
         total_logical_reads bigint NULL,
         total_logical_writes bigint NULL,
         total_physical_reads bigint NULL,
+        min_worker_time bigint NULL,
+        max_worker_time bigint NULL,
+        min_elapsed_time bigint NULL,
+        max_elapsed_time bigint NULL,
+        min_physical_reads bigint NULL,
+        max_physical_reads bigint NULL,
+        total_spills bigint NULL,
+        min_spills bigint NULL,
+        max_spills bigint NULL,
         cached_time datetime NULL,
         last_execution_time datetime NULL
     );
+
+    /* The spill columns came with a service pack, view by view */
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.all_columns AS ac
+        WHERE ac.object_id = OBJECT_ID(N'sys.dm_exec_procedure_stats')
+        AND   ac.name = N'total_spills'
+    )
+    BEGIN
+        SELECT
+            @has_procedure_spills = 1;
+    END;
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.all_columns AS ac
+        WHERE ac.object_id = OBJECT_ID(N'sys.dm_exec_trigger_stats')
+        AND   ac.name = N'total_spills'
+    )
+    BEGIN
+        SELECT
+            @has_trigger_spills = 1;
+    END;
 
     /*
     @minimum_execution_count is enforced ONLY in the HAVING
@@ -2013,63 +2041,13 @@ OPTION(RECOMPILE, MAXDOP 1);';
     it (a recompile-heavy object with many plans, each run a few times,
     that add up to a lot). Same reasoning as the statement path.
     */
-    INSERT
-        #dm_exec_object_stats
-    WITH
-        (TABLOCK)
-    (
-        query_type,
-        database_id,
-        object_id,
-        plan_handle,
-        sql_handle,
-        execution_count,
-        total_worker_time,
-        total_elapsed_time,
-        total_logical_reads,
-        total_logical_writes,
-        total_physical_reads,
-        cached_time,
-        last_execution_time
-    )
-    SELECT
-        query_type = 'Procedure',
-        ps.database_id,
-        ps.object_id,
-        ps.plan_handle,
-        ps.sql_handle,
-        ps.execution_count,
-        ps.total_worker_time,
-        ps.total_elapsed_time,
-        ps.total_logical_reads,
-        ps.total_logical_writes,
-        ps.total_physical_reads,
-        ps.cached_time,
-        ps.last_execution_time
-    FROM sys.dm_exec_procedure_stats AS ps
-    WHERE ps.database_id > CASE WHEN @ignore_system_databases = 1 THEN 4 ELSE 0 END
-    AND   ps.database_id < 32761
-    AND   ps.database_id = ISNULL(@database_id, ps.database_id)
-    AND   ps.cached_time >= ISNULL(@start_date, ps.cached_time)
-    AND   ps.cached_time < ISNULL(@end_date, DATEADD(DAY, 1, ps.cached_time))
-    OPTION(RECOMPILE, MAXDOP 1);
-
     /*
-    sys.dm_exec_function_stats is available starting SQL Server 2016, so
-    it has to be referenced from dynamic SQL to keep this procedure
-    compiling on older builds.
+    One INSERT for the three views. {spills} is NULLs where a view has
+    no spill columns. No date filter here: a statement takes its name
+    from these rows also when the dates leave the object itself out.
     */
-    IF EXISTS
-    (
-        SELECT
-            1/0
-        FROM sys.all_objects AS ao
-        WHERE ao.name = N'dm_exec_function_stats'
-        AND   ao.schema_id = SCHEMA_ID(N'sys')
-    )
-    BEGIN
-        SELECT
-            @sql = N'
+    SELECT
+        @object_sql = N'
 INSERT
     #dm_exec_object_stats
 WITH
@@ -2086,30 +2064,82 @@ WITH
     total_logical_reads,
     total_logical_writes,
     total_physical_reads,
+    min_worker_time,
+    max_worker_time,
+    min_elapsed_time,
+    max_elapsed_time,
+    min_physical_reads,
+    max_physical_reads,
+    total_spills,
+    min_spills,
+    max_spills,
     cached_time,
     last_execution_time
 )
 SELECT
-    query_type = ''Function'',
-    fs.database_id,
-    fs.object_id,
-    fs.plan_handle,
-    fs.sql_handle,
-    fs.execution_count,
-    fs.total_worker_time,
-    fs.total_elapsed_time,
-    fs.total_logical_reads,
-    fs.total_logical_writes,
-    fs.total_physical_reads,
-    fs.cached_time,
-    fs.last_execution_time
-FROM sys.dm_exec_function_stats AS fs
-WHERE fs.database_id > CASE WHEN @ignore_system_databases = 1 THEN 4 ELSE 0 END
-AND   fs.database_id < 32761
-AND   fs.database_id = ISNULL(@database_id, fs.database_id)
-AND   fs.cached_time >= ISNULL(@start_date, fs.cached_time)
-AND   fs.cached_time < ISNULL(@end_date, DATEADD(DAY, 1, fs.cached_time))
+    query_type = @query_type,
+    os.database_id,
+    os.object_id,
+    os.plan_handle,
+    os.sql_handle,
+    os.execution_count,
+    os.total_worker_time,
+    os.total_elapsed_time,
+    os.total_logical_reads,
+    os.total_logical_writes,
+    os.total_physical_reads,
+    os.min_worker_time,
+    os.max_worker_time,
+    os.min_elapsed_time,
+    os.max_elapsed_time,
+    os.min_physical_reads,
+    os.max_physical_reads,
+    {spills},
+    os.cached_time,
+    os.last_execution_time
+FROM {view} AS os
+WHERE os.database_id > CASE WHEN @ignore_system_databases = 1 THEN 4 ELSE 0 END
+AND   os.database_id < 32761
+AND   os.database_id = ISNULL(@database_id, os.database_id)
 OPTION(RECOMPILE, MAXDOP 1);';
+
+    SELECT
+        @sql = REPLACE(REPLACE(@object_sql, N'{view}', N'sys.dm_exec_procedure_stats'), N'{spills}',
+            CASE
+                WHEN @has_procedure_spills = 1
+                THEN N'os.total_spills, os.min_spills, os.max_spills'
+                ELSE N'NULL, NULL, NULL'
+            END);
+
+    IF @debug = 1
+    BEGIN
+        RAISERROR(N'Procedure stats materialization SQL:', 0, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @sql) WITH NOWAIT;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql,
+        N'@query_type varchar(20), @database_id integer, @ignore_system_databases bit',
+        'Procedure',
+        @database_id,
+        @ignore_system_databases;
+
+    /*
+    sys.dm_exec_function_stats is available starting SQL Server 2016, so
+    look for it first. It has no spill columns.
+    */
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.all_objects AS ao
+        WHERE ao.name = N'dm_exec_function_stats'
+        AND   ao.schema_id = SCHEMA_ID(N'sys')
+    )
+    BEGIN
+        SELECT
+            @sql = REPLACE(REPLACE(@object_sql, N'{view}', N'sys.dm_exec_function_stats'), N'{spills}',
+                N'NULL, NULL, NULL');
 
         IF @debug = 1
         BEGIN
@@ -2119,58 +2149,95 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         EXECUTE sys.sp_executesql
             @sql,
-            N'@database_id integer, @ignore_system_databases bit, @start_date datetime, @end_date datetime',
+            N'@query_type varchar(20), @database_id integer, @ignore_system_databases bit',
+            'Function',
             @database_id,
-            @ignore_system_databases,
-            @start_date,
-            @end_date;
+            @ignore_system_databases;
     END;
 
-    INSERT
-        #dm_exec_object_stats
-    WITH
-        (TABLOCK)
-    (
-        query_type,
-        database_id,
-        object_id,
-        plan_handle,
-        sql_handle,
-        execution_count,
-        total_worker_time,
-        total_elapsed_time,
-        total_logical_reads,
-        total_logical_writes,
-        total_physical_reads,
-        cached_time,
-        last_execution_time
-    )
     SELECT
-        query_type = 'Trigger',
-        ts.database_id,
-        ts.object_id,
-        ts.plan_handle,
-        ts.sql_handle,
-        ts.execution_count,
-        ts.total_worker_time,
-        ts.total_elapsed_time,
-        ts.total_logical_reads,
-        ts.total_logical_writes,
-        ts.total_physical_reads,
-        ts.cached_time,
-        ts.last_execution_time
-    FROM sys.dm_exec_trigger_stats AS ts
-    WHERE ts.database_id > CASE WHEN @ignore_system_databases = 1 THEN 4 ELSE 0 END
-    AND   ts.database_id < 32761
-    AND   ts.database_id = ISNULL(@database_id, ts.database_id)
-    AND   ts.cached_time >= ISNULL(@start_date, ts.cached_time)
-    AND   ts.cached_time < ISNULL(@end_date, DATEADD(DAY, 1, ts.cached_time))
+        @sql = REPLACE(REPLACE(@object_sql, N'{view}', N'sys.dm_exec_trigger_stats'), N'{spills}',
+            CASE
+                WHEN @has_trigger_spills = 1
+                THEN N'os.total_spills, os.min_spills, os.max_spills'
+                ELSE N'NULL, NULL, NULL'
+            END);
+
+    IF @debug = 1
+    BEGIN
+        RAISERROR(N'Trigger stats materialization SQL:', 0, 1) WITH NOWAIT;
+        RAISERROR(N'%s', 0, 1, @sql) WITH NOWAIT;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql,
+        N'@query_type varchar(20), @database_id integer, @ignore_system_databases bit',
+        'Trigger',
+        @database_id,
+        @ignore_system_databases;
+
+    /*
+    Name the statement rows of procedures, functions, and triggers. The
+    row's sql_handle is that of the plan it shows.
+    */
+    UPDATE
+        qs
+    SET
+        qs.object_name =
+            ISNULL
+            (
+                QUOTENAME(OBJECT_SCHEMA_NAME(o.object_id, o.database_id)) +
+                N'.' +
+                QUOTENAME(OBJECT_NAME(o.object_id, o.database_id)),
+                N'object_id ' +
+                CONVERT(nvarchar(11), o.object_id) +
+                N' (no permission to see its name, or it was dropped)'
+            )
+    FROM #query_stats AS qs
+    JOIN #dm_exec_object_stats AS o
+      ON o.sql_handle = qs.sample_sql_handle
+    WHERE qs.query_type = 'Statement'
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /* Statements whose plans belong to more than one object */
+    UPDATE
+        qs
+    SET
+        qs.object_count = x.object_count
+    FROM #query_stats AS qs
+    JOIN
+    (
+        SELECT
+            s.database_id,
+            s.query_hash,
+            object_count = COUNT_BIG(DISTINCT o.object_id)
+        FROM #dm_exec_query_stats AS s
+        JOIN #dm_exec_object_stats AS o
+          ON o.sql_handle = s.sql_handle
+        WHERE s.creation_time >= ISNULL(@start_date, s.creation_time)
+        AND   s.creation_time < ISNULL(@end_date, DATEADD(DAY, 1, s.creation_time))
+        GROUP BY
+            s.database_id,
+            s.query_hash
+    ) AS x
+      ON  x.database_id = qs.database_id
+      AND x.query_hash = qs.query_hash
+    WHERE qs.query_type = 'Statement'
+    AND   x.object_count > 1
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /* Now the date filter for the object rows */
+    DELETE
+        os
+    FROM #dm_exec_object_stats AS os
+    WHERE os.cached_time < @start_date
+    OR    os.cached_time >= @end_date
     OPTION(RECOMPILE, MAXDOP 1);
 
     /*
     One aggregate for all three object types. Same shape as the
-    statement path: totals rolls the object up, winner picks the
-    most-executed plan to represent it, and both handles come from that
+    statement path: totals rolls the object up, winner picks the plan
+    with the most CPU to represent it, and both handles come from that
     one row so the text and the plan always describe the same plan.
     */
     INSERT
@@ -2190,6 +2257,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
         total_logical_reads,
         total_logical_writes,
         total_physical_reads,
+        total_spills,
+        max_spills,
+        min_cpu_ms,
+        max_cpu_ms,
+        min_physical_reads,
+        max_physical_reads,
+        min_duration_ms,
+        max_duration_ms,
         oldest_plan_creation,
         newest_plan_creation,
         last_execution_time,
@@ -2202,9 +2277,15 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name = DB_NAME(totals.database_id),
         object_id = totals.object_id,
         object_name =
-            QUOTENAME(OBJECT_SCHEMA_NAME(totals.object_id, totals.database_id)) +
-            N'.' +
-            QUOTENAME(OBJECT_NAME(totals.object_id, totals.database_id)),
+            ISNULL
+            (
+                QUOTENAME(OBJECT_SCHEMA_NAME(totals.object_id, totals.database_id)) +
+                N'.' +
+                QUOTENAME(OBJECT_NAME(totals.object_id, totals.database_id)),
+                N'object_id ' +
+                CONVERT(nvarchar(11), totals.object_id) +
+                N' (no permission to see its name, or it was dropped)'
+            ),
         plan_count = totals.plan_count,
         total_executions = totals.total_executions,
         total_cpu_ms = totals.total_cpu_ms,
@@ -2212,6 +2293,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
         total_logical_reads = totals.total_logical_reads,
         total_logical_writes = totals.total_logical_writes,
         total_physical_reads = totals.total_physical_reads,
+        total_spills = totals.total_spills,
+        max_spills = totals.max_spills,
+        min_cpu_ms = totals.min_cpu_ms,
+        max_cpu_ms = totals.max_cpu_ms,
+        min_physical_reads = totals.min_physical_reads,
+        max_physical_reads = totals.max_physical_reads,
+        min_duration_ms = totals.min_duration_ms,
+        max_duration_ms = totals.max_duration_ms,
         oldest_plan_creation = totals.oldest_plan_creation,
         newest_plan_creation = totals.newest_plan_creation,
         last_execution_time = totals.last_execution_time,
@@ -2230,6 +2319,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
             total_logical_reads = SUM(os.total_logical_reads),
             total_logical_writes = SUM(os.total_logical_writes),
             total_physical_reads = SUM(os.total_physical_reads),
+            total_spills = SUM(ISNULL(os.total_spills, 0)),
+            max_spills = MAX(ISNULL(os.max_spills, 0)),
+            min_cpu_ms = MIN(os.min_worker_time) / 1000.0,
+            max_cpu_ms = MAX(os.max_worker_time) / 1000.0,
+            min_physical_reads = MIN(os.min_physical_reads),
+            max_physical_reads = MAX(os.max_physical_reads),
+            min_duration_ms = MIN(os.min_elapsed_time) / 1000.0,
+            max_duration_ms = MAX(os.max_elapsed_time) / 1000.0,
             oldest_plan_creation = MIN(os.cached_time),
             newest_plan_creation = MAX(os.cached_time),
             last_execution_time = MAX(os.last_execution_time)
@@ -2257,7 +2354,10 @@ OPTION(RECOMPILE, MAXDOP 1);';
                         os.database_id,
                         os.object_id
                     ORDER BY
-                        os.execution_count DESC
+                        os.total_worker_time DESC,
+                        os.execution_count DESC,
+                        os.sql_handle,
+                        os.plan_handle
                 )
         FROM #dm_exec_object_stats AS os
     ) AS winner
@@ -2753,6 +2853,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name sysname NULL,
         object_id integer NULL,
         object_name nvarchar(517) NULL,
+        object_count integer NULL,
         query_hash binary(8) NULL,
         plan_count integer NOT NULL,
         plan_shape_count integer NULL,
@@ -2761,12 +2862,13 @@ OPTION(RECOMPILE, MAXDOP 1);';
         total_duration_ms decimal(38, 2) NOT NULL,
         total_physical_reads bigint NOT NULL,
         total_logical_writes bigint NOT NULL,
-        total_rows bigint NOT NULL,
-        total_grant_mb decimal(38, 2) NOT NULL,
-        total_used_grant_mb decimal(38, 2) NOT NULL,
+        /* NULL where the DMV of the row has no number */
+        total_rows bigint NULL,
+        total_grant_mb decimal(38, 2) NULL,
+        total_used_grant_mb decimal(38, 2) NULL,
         max_grant_mb decimal(38, 2) NULL,
         max_used_grant_mb decimal(38, 2) NULL,
-        total_spills bigint NOT NULL,
+        total_spills bigint NULL,
         max_spills bigint NULL,
         max_dop integer NULL,
         min_rows bigint NULL,
@@ -2819,6 +2921,13 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         SELECT
             qs.*,
+            spills_known =
+                CASE qs.query_type
+                    WHEN 'Statement' THEN @has_spills
+                    WHEN 'Procedure' THEN @has_procedure_spills
+                    WHEN 'Trigger' THEN @has_trigger_spills
+                    ELSE 0
+                END,
             cpu_pctl =
                 CASE
                     WHEN @total_cpu_ms > 0
@@ -2958,6 +3067,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name,
         object_id,
         object_name,
+        object_count,
         query_hash,
         plan_count,
         plan_shape_count,
@@ -3012,6 +3122,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name = r.database_name,
         object_id = r.object_id,
         object_name = r.object_name,
+        object_count = r.object_count,
         query_hash = r.query_hash,
         plan_count = r.plan_count,
         plan_shape_count = r.plan_shape_count,
@@ -3020,13 +3131,33 @@ OPTION(RECOMPILE, MAXDOP 1);';
         total_duration_ms = r.total_duration_ms,
         total_physical_reads = r.total_physical_reads,
         total_logical_writes = r.total_logical_writes,
-        total_rows = r.total_rows,
-        total_grant_mb = r.total_grant_mb,
-        total_used_grant_mb = r.total_used_grant_mb,
+        total_rows =
+            CASE
+                WHEN r.query_type = 'Statement'
+                THEN r.total_rows
+            END,
+        total_grant_mb =
+            CASE
+                WHEN r.query_type = 'Statement'
+                THEN r.total_grant_mb
+            END,
+        total_used_grant_mb =
+            CASE
+                WHEN r.query_type = 'Statement'
+                THEN r.total_used_grant_mb
+            END,
         max_grant_mb = r.max_grant_mb,
         max_used_grant_mb = r.max_used_grant_mb,
-        total_spills = r.total_spills,
-        max_spills = r.max_spills,
+        total_spills =
+            CASE
+                WHEN r.spills_known = 1
+                THEN r.total_spills
+            END,
+        max_spills =
+            CASE
+                WHEN r.spills_known = 1
+                THEN r.max_spills
+            END,
         max_dop = r.max_dop,
         min_rows = r.min_rows,
         max_rows = r.max_rows,
@@ -3081,6 +3212,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             END,
         grant_share =
             CASE
+                WHEN r.query_type <> 'Statement'
+                THEN NULL
                 WHEN @total_grant_mb > 0
                 AND  r.total_grant_mb >= @total_grant_mb
                 THEN 100.00
@@ -3090,6 +3223,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             END,
         spills_share =
             CASE
+                WHEN r.spills_known = 0
+                THEN NULL
                 WHEN @total_spills > 0
                 AND  r.total_spills >= @total_spills
                 THEN 100.00
@@ -3136,19 +3271,19 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 [physical_reads/@max]        = r.max_physical_reads,
                 [logical_writes/@total]      = r.total_logical_writes,
                 [logical_writes/@avg]        = CONVERT(decimal(38, 2), r.total_logical_writes) / NULLIF(r.total_executions, 0),
-                [rows/@total]                = r.total_rows,
-                [rows/@avg]                  = CONVERT(decimal(38, 2), r.total_rows) / NULLIF(r.total_executions, 0),
+                [rows/@total]                = CASE WHEN r.query_type = 'Statement' THEN r.total_rows END,
+                [rows/@avg]                  = CASE WHEN r.query_type = 'Statement' THEN CONVERT(decimal(38, 2), r.total_rows) / NULLIF(r.total_executions, 0) END,
                 [rows/@min]                  = r.min_rows,
                 [rows/@max]                  = r.max_rows,
-                [grant/@total_mb]            = r.total_grant_mb,
-                [grant/@avg_mb]              = r.total_grant_mb / NULLIF(r.total_executions, 0),
+                [grant/@total_mb]            = CASE WHEN r.query_type = 'Statement' THEN r.total_grant_mb END,
+                [grant/@avg_mb]              = CASE WHEN r.query_type = 'Statement' THEN r.total_grant_mb / NULLIF(r.total_executions, 0) END,
                 [grant/@max_mb]              = r.max_grant_mb,
-                [used_grant/@total_mb]       = r.total_used_grant_mb,
-                [used_grant/@avg_mb]         = r.total_used_grant_mb / NULLIF(r.total_executions, 0),
+                [used_grant/@total_mb]       = CASE WHEN r.query_type = 'Statement' THEN r.total_used_grant_mb END,
+                [used_grant/@avg_mb]         = CASE WHEN r.query_type = 'Statement' THEN r.total_used_grant_mb / NULLIF(r.total_executions, 0) END,
                 [used_grant/@max_mb]         = r.max_used_grant_mb,
-                [spills/@total]              = r.total_spills,
-                [spills/@avg]                = CONVERT(decimal(38, 2), r.total_spills) / NULLIF(r.total_executions, 0),
-                [spills/@max]                = r.max_spills,
+                [spills/@total]              = CASE WHEN r.spills_known = 1 THEN r.total_spills END,
+                [spills/@avg]                = CASE WHEN r.spills_known = 1 THEN CONVERT(decimal(38, 2), r.total_spills) / NULLIF(r.total_executions, 0) END,
+                [spills/@max]                = CASE WHEN r.spills_known = 1 THEN r.max_spills END,
                 [executions/@total]          = r.total_executions,
                 [parallelism/@max_dop]       = r.max_dop
             FOR
@@ -3284,6 +3419,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
                      END
                 ELSE N''
             END +
+            /* Plans of this statement in more than one object */
+            CASE
+                WHEN s.object_count > 1
+                THEN N'In ' +
+                     CONVERT(nvarchar(10), s.object_count) +
+                     N' objects (the one with the most CPU is shown); '
+                ELSE N''
+            END +
             /*
             Row count variance: huge gap between min and max rows
             suggests parameter sensitivity or data skew
@@ -3291,8 +3434,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
             CASE
                 WHEN s.min_rows IS NOT NULL
                 AND  s.max_rows IS NOT NULL
-                AND  s.min_rows > 0
-                AND  s.max_rows * 1.0 / s.min_rows >= 100.0
+                /* A minimum of 0 rows divides as 1 */
+                AND  s.max_rows * 1.0 /
+                     CASE WHEN s.min_rows = 0 THEN 1 ELSE s.min_rows END >= 100.0
                 THEN N'Row count variance (' +
                      FORMAT(s.min_rows, N'N0') +
                      N' to ' +
@@ -3345,16 +3489,16 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 ELSE N''
             END +
             /*
-            Wasteful memory grant: large grant with < 10% utilization
+            Wasteful memory grant: large grant with < 10% utilization over
+            all the executions, so one run that used its grant does not
+            hide the others
             */
             CASE
-                WHEN s.max_grant_mb IS NOT NULL
-                AND  s.max_grant_mb > 1.0
-                AND  s.max_used_grant_mb IS NOT NULL
-                AND  s.max_used_grant_mb * 1.0 /
-                     NULLIF(s.max_grant_mb, 0) < 0.10
+                WHEN s.max_grant_mb > 1.0
+                AND  s.total_used_grant_mb * 1.0 /
+                     NULLIF(s.total_grant_mb, 0) < 0.10
                 THEN N'Wasteful grant (' +
-                     CONVERT(nvarchar(20), s.max_grant_mb) +
+                     FORMAT(s.total_grant_mb, N'N0') +
                      N' MB granted, ' +
                      CONVERT
                      (
@@ -3362,8 +3506,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
                          CONVERT
                          (
                              decimal(5, 1),
-                             s.max_used_grant_mb * 100.0 /
-                             NULLIF(s.max_grant_mb, 0)
+                             s.total_used_grant_mb * 100.0 /
+                             NULLIF(s.total_grant_mb, 0)
                          )
                      ) +
                      N'% used); '
@@ -3409,26 +3553,35 @@ OPTION(RECOMPILE, MAXDOP 1);';
             Frequently executed: > 100 executions per minute
             */
             CASE
-                WHEN s.total_executions > 0
-                AND  s.oldest_plan_creation IS NOT NULL
-                AND  DATEDIFF(MINUTE, s.oldest_plan_creation, GETDATE()) > 0
-                AND  s.total_executions * 1.0 /
-                     NULLIF(DATEDIFF(MINUTE, s.oldest_plan_creation, GETDATE()), 0) > 100.0
+                WHEN s.total_executions * 60.0 / a.age_seconds > 100.0
                 THEN N'High frequency (' +
-                     FORMAT
-                     (
-                         CONVERT
-                         (
-                             bigint,
-                             s.total_executions * 1.0 /
-                             NULLIF(DATEDIFF(MINUTE, s.oldest_plan_creation, GETDATE()), 0)
-                         ),
-                         N'N0'
-                     ) +
+                     FORMAT(CONVERT(bigint, s.total_executions * 60.0 / a.age_seconds), N'N0') +
                      N'/min); '
                 ELSE N''
             END
     FROM #scored AS s
+    CROSS APPLY
+    (
+        /*
+        Age in seconds, at least 60. Whole days and then the rest of the
+        day, because DATEDIFF(SECOND) overflows after 68 years.
+        */
+        SELECT
+            age_seconds =
+                CASE
+                    WHEN d.days * 86400.0 +
+                         DATEDIFF(SECOND, DATEADD(DAY, d.days, s.oldest_plan_creation), d.now) < 60
+                    THEN 60
+                    ELSE d.days * 86400.0 +
+                         DATEDIFF(SECOND, DATEADD(DAY, d.days, s.oldest_plan_creation), d.now)
+                END
+        FROM
+        (
+            SELECT
+                now = GETDATE(),
+                days = DATEDIFF(DAY, s.oldest_plan_creation, GETDATE())
+        ) AS d
+    ) AS a
     OPTION(RECOMPILE);
 
     /*
@@ -3563,9 +3716,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 END,
             @surfaced_grant_pct =
                 CASE
-                    WHEN ISNULL(SUM(s.grant_share), 0) > 100
+                    WHEN ISNULL(SUM(ISNULL(s.grant_share, 0)), 0) > 100
                     THEN 100
-                    ELSE ISNULL(SUM(s.grant_share), 0)
+                    ELSE ISNULL(SUM(ISNULL(s.grant_share, 0)), 0)
                 END
         FROM #scored AS s
         WHERE s.impact_score >= @impact_threshold
@@ -3601,6 +3754,59 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 THEN N'Moderate concentration. Focus on queries with the highest impact_score first.'
                 ELSE N'Flat workload. Individual query tuning has limited ROI. Consider systemic improvements (indexing strategy, caching, architecture).'
             END;
+
+    /*
+    A Parameter Sensitive Plan variant has its own sql_handle, so no
+    object row matches it. Its text names the object it belongs to.
+    */
+    UPDATE
+        s
+    SET
+        s.object_name =
+            ISNULL
+            (
+                QUOTENAME(OBJECT_SCHEMA_NAME(o.object_id, s.database_id)) +
+                N'.' +
+                QUOTENAME(OBJECT_NAME(o.object_id, s.database_id)),
+                N'object_id ' +
+                CONVERT(nvarchar(11), o.object_id) +
+                N' (no permission to see its name, or it was dropped)'
+            )
+    FROM #scored AS s
+    CROSS APPLY sys.dm_exec_sql_text(s.sample_sql_handle) AS st
+    CROSS APPLY
+    (
+        SELECT
+            position =
+                CHARINDEX
+                (
+                    N'PLAN PER VALUE(ObjectID = ',
+                    st.text COLLATE Latin1_General_BIN2,
+                    s.sample_statement_start / 2 + 1
+                )
+    ) AS p
+    CROSS APPLY
+    (
+        /* 26 is the length of the text searched for */
+        SELECT
+            object_id =
+                TRY_CONVERT
+                (
+                    integer,
+                    LEFT
+                    (
+                        SUBSTRING(st.text, p.position + 26, 11),
+                        CHARINDEX(N',', SUBSTRING(st.text, p.position + 26, 11) + N',') - 1
+                    )
+                )
+    ) AS o
+    WHERE s.query_type = 'Statement'
+    AND   s.object_name IS NULL
+    AND   s.impact_score >= @impact_threshold
+    AND   p.position > 0
+    AND   (s.sample_statement_end = -1 OR p.position <= s.sample_statement_end / 2)
+    AND   o.object_id > 0
+    OPTION(RECOMPILE);
 
     /*
     ╔══════════════════════════════════════════════════╗
