@@ -338,6 +338,7 @@ def group_waits_disk_perfmon(server, password, R):
     T.sql("""
 DROP TABLE IF EXISTS dbo.wdp_waits, dbo.wdp_perf, dbo.wdp_io, dbo.wdp_files;
 DROP FUNCTION IF EXISTS dbo.wdp_file_stats;
+DROP TABLE IF EXISTS dbo.wdp_log_FileMetrics;
 SELECT * INTO dbo.wdp_waits FROM sys.dm_os_wait_stats;
 DELETE dbo.wdp_waits WHERE wait_type IN
 (N'HTBUILD_AGG', N'HTBUILD_JOIN', N'HTDELETE_AGG', N'HTDELETE_JOIN', N'LATCH_EX', N'LATCH_SH', N'LCK_M_S', N'LCK_M_X');
