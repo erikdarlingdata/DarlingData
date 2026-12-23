@@ -5274,16 +5274,26 @@ SELECT
 so a blank list becomes NULL here too.
 */
 SELECT
-    @include_plan_ids = MAX(CASE WHEN fp.parameter_name = N'include_plan_ids' THEN fp.parameter_value END),
-    @include_query_ids = MAX(CASE WHEN fp.parameter_name = N'include_query_ids' THEN fp.parameter_value END),
-    @include_query_hashes = MAX(CASE WHEN fp.parameter_name = N'include_query_hashes' THEN fp.parameter_value END),
-    @include_plan_hashes = MAX(CASE WHEN fp.parameter_name = N'include_plan_hashes' THEN fp.parameter_value END),
-    @include_sql_handles = MAX(CASE WHEN fp.parameter_name = N'include_sql_handles' THEN fp.parameter_value END),
-    @ignore_plan_ids = MAX(CASE WHEN fp.parameter_name = N'ignore_plan_ids' THEN fp.parameter_value END),
-    @ignore_query_ids = MAX(CASE WHEN fp.parameter_name = N'ignore_query_ids' THEN fp.parameter_value END),
-    @ignore_query_hashes = MAX(CASE WHEN fp.parameter_name = N'ignore_query_hashes' THEN fp.parameter_value END),
-    @ignore_plan_hashes = MAX(CASE WHEN fp.parameter_name = N'ignore_plan_hashes' THEN fp.parameter_value END),
-    @ignore_sql_handles = MAX(CASE WHEN fp.parameter_name = N'ignore_sql_handles' THEN fp.parameter_value END)
+    @include_plan_ids =
+        MAX(CASE WHEN fp.parameter_name = N'include_plan_ids' THEN fp.parameter_value END),
+    @include_query_ids =
+        MAX(CASE WHEN fp.parameter_name = N'include_query_ids' THEN fp.parameter_value END),
+    @include_query_hashes =
+        MAX(CASE WHEN fp.parameter_name = N'include_query_hashes' THEN fp.parameter_value END),
+    @include_plan_hashes =
+        MAX(CASE WHEN fp.parameter_name = N'include_plan_hashes' THEN fp.parameter_value END),
+    @include_sql_handles =
+        MAX(CASE WHEN fp.parameter_name = N'include_sql_handles' THEN fp.parameter_value END),
+    @ignore_plan_ids =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_plan_ids' THEN fp.parameter_value END),
+    @ignore_query_ids =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_query_ids' THEN fp.parameter_value END),
+    @ignore_query_hashes =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_query_hashes' THEN fp.parameter_value END),
+    @ignore_plan_hashes =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_plan_hashes' THEN fp.parameter_value END),
+    @ignore_sql_handles =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_sql_handles' THEN fp.parameter_value END)
 FROM @FilterParameters AS fp;
 
 /*
