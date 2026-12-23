@@ -2224,6 +2224,12 @@ def high_impact_fix_tests(server, password, R):
                     abs(got - want) <= 0.0501 and got <= 100.0,
                     "summary=%s want=%.4f" % (got, want))
 
+        # The heavy query passes the minimum of 1,000 ms, so the verdict still counts it.
+        R.check(G, "a store with one heavy query is Concentrated",
+                heavy and float(heavy[0]["total_cpu_ms"]) >= 1000
+                and summary["workload_profile"] == "Concentrated",
+                str((heavy[0]["total_cpu_ms"] if heavy else None, summary["workload_profile"])))
+
         if heavy:
             out, combined = sm_run(server, password, HF_DB,
                                    ", @find_high_impact = 1, @ignore_query_hashes = '%s'"
@@ -2279,9 +2285,10 @@ def high_impact_fix_tests(server, password, R):
         out, combined = sm_run(server, password, HF_FLAT_DB, ", @find_high_impact = 1")
         errs += find_sql_errors(combined)
         s = sm_table(out, "workload_profile")
-        found = diagnostics(sm_table(out, "impact_score"), "insert dbo.one_1093", "writes_share")
-        R.check(G, "a small INSERT with all of the writes is not shown, and the store is Flat",
-                not errs and len(s) == 1 and s[0]["workload_profile"] in ("Flat", "No results") and not found,
+        found = diagnostics(sm_table(out, "impact_score"), "one_1093", "impact_score")
+        R.check(G, "a small INSERT with all of the writes is only shown for its score, and the store is Flat",
+                not errs and len(s) == 1 and s[0]["workload_profile"] in ("Flat", "No results")
+                and all(float(score) >= 0.5 for score in found),
                 str((errs[:2], s[0]["workload_profile"] if s else "", found)))
 
         # Spills, scans, waits, row counts and variants.

@@ -507,7 +507,8 @@ BEGIN
     SELECT '    what percentage of the server''s total for each metric the queries in the detail result account for.' UNION ALL
     SELECT '    If top_n_cpu_pct = 88.2, the surfaced queries are 88.2% of all CPU in the time window.' UNION ALL
     SELECT 'workload_profile: Concentrated (>= 50%), Moderate (25-49%), Flat (< 25%), or No results (no detail rows).' UNION ALL
-    SELECT '    Based on the highest concentration across all eight metrics.' UNION ALL
+    SELECT '    Based on the highest concentration across the metrics where the surfaced queries together reach' UNION ALL
+    SELECT '    the minimum amounts for a large share (1,000 ms, 100 MB, 1,000 executions, 100,000 rows).' UNION ALL
     SELECT '    Concentrated: a few queries dominate. Tuning them individually will have the most impact.' UNION ALL
     SELECT '    Moderate: some outliers, but a long tail of smaller queries also matters.' UNION ALL
     SELECT '    Flat: no dominant queries. Individual query tuning has limited value.' UNION ALL
@@ -9031,20 +9032,46 @@ OPTION(RECOMPILE);' + @nc10;
             @hi_basis = N' This is based only on the rows shown: @primary_window or a query hash list left other query hashes out.';
     END;
 
+    /*
+    The verdict uses the same minimum amounts as the share filter, so one small
+    INSERT in a read only workload does not make it Concentrated
+    */
     SELECT
-        @hi_max_pct = MAX(v.pct)
+        @hi_max_pct = ISNULL(MAX(v.pct), 0)
     FROM
     (
+        SELECT
+            total_cpu_ms =
+                SUM(CONVERT(float, o.total_cpu_ms)),
+            total_duration_ms =
+                SUM(CONVERT(float, o.total_duration_ms)),
+            total_physical_reads_mb =
+                SUM(CONVERT(float, o.total_physical_reads_mb)),
+            total_writes_mb =
+                SUM(CONVERT(float, o.total_writes_mb)),
+            total_memory_mb =
+                SUM(CONVERT(float, o.total_memory_mb)),
+            total_executions =
+                SUM(CONVERT(float, o.total_executions)),
+            total_tempdb_mb =
+                SUM(CONVERT(float, o.total_tempdb_mb)),
+            total_rows =
+                SUM(CONVERT(float, o.total_rows))
+        FROM #hi_output AS o
+    ) AS o
+    CROSS APPLY
+    (
         VALUES
-            (@hi_cpu_pct),
-            (@hi_duration_pct),
-            (@hi_reads_pct),
-            (@hi_writes_pct),
-            (@hi_memory_pct),
-            (@hi_executions_pct),
-            (@hi_tempdb_pct),
-            (@hi_rows_pct)
-    ) AS v (pct);
+            (@hi_cpu_pct, o.total_cpu_ms, 1000),
+            (@hi_duration_pct, o.total_duration_ms, 1000),
+            (@hi_reads_pct, o.total_physical_reads_mb, 100),
+            (@hi_writes_pct, o.total_writes_mb, 100),
+            (@hi_memory_pct, o.total_memory_mb, 100),
+            (@hi_executions_pct, o.total_executions, 1000),
+            (@hi_tempdb_pct, o.total_tempdb_mb, 100),
+            (@hi_rows_pct, o.total_rows, 100000)
+    ) AS v (pct, amount, minimum_amount)
+    WHERE v.amount >= v.minimum_amount;
 
     SELECT
         total_query_hashes =
