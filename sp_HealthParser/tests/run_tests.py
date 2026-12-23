@@ -60,7 +60,7 @@ PLAN_RUN = re.compile(
 
 def find_sql_errors(text):
     """Return the SQL errors of severity 11 or higher in text."""
-    return re.findall(r"Msg \d+, Level 1[1-9][^\n]*(?:\n[^\n]*)?", text or "")
+    return re.findall(r"Msg \d+, Level (?:1[1-9]|2\d)[^\n]*(?:\n[^\n]*)?", text or "")
 
 
 class Results:

@@ -200,10 +200,10 @@ def _run_sql_file(server, password, path):
 def find_sql_errors(text):
     """Return SQL errors of severity 16 or higher. go-sqlcmd reports errors on
     stdout, so callers pass the combined stream. Matching severity numerically
-    catches Level 16 through 19 rather than only the literal 'Level 16'."""
+    catches Level 16 and higher rather than only the literal 'Level 16'."""
     if not text:
         return []
-    return re.findall(r"Msg \d+, Level 1[6-9][^\n]*", text)
+    return re.findall(r"Msg \d+, Level (?:1[6-9]|2\d)[^\n]*", text)
 
 
 def generate(server, password, plan_text):

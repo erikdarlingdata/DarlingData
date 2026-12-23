@@ -1689,12 +1689,12 @@ def sql_errors(stdout, stderr):
     stderr only, which is how adversarial_test.sql managed to fail on every run
     for months while the suite stayed green.
     """
-    # Level 16-19 are the usual "this statement failed" errors. Msg 4060 and
+    # Level 16 and up are the usual "this statement failed" errors. Msg 4060 and
     # Msg 911 ("Cannot open database") are only Level 11, but they mean the
     # script never ran at all -- a missing scratch database, exactly the failure
     # that once left this suite silently green on a fresh instance. Catch those
     # explicitly so they fail loudly too.
-    pattern = r"Msg (?:\d+, Level 1[6-9]|4060|911)[^\n]*"
+    pattern = r"Msg (?:\d+, Level (?:1[6-9]|2\d)|4060|911)[^\n]*"
     return (re.findall(pattern, stdout or "") +
             re.findall(pattern, stderr or ""))
 

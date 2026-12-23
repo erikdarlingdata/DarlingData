@@ -513,8 +513,8 @@ def main():
         # this decorative: a fixture could fail partway through and the suite
         # would still go green, asserting against a half-built schema. Match any
         # severity 16+ on both streams.
-        errors = (re.findall(r"Msg \d+, Level 1[6-9][^\n]*", stdout or "") +
-                  re.findall(r"Msg \d+, Level 1[6-9][^\n]*", stderr or ""))
+        errors = (re.findall(r"Msg \d+, Level (?:1[6-9]|2\d)[^\n]*", stdout or "") +
+                  re.findall(r"Msg \d+, Level (?:1[6-9]|2\d)[^\n]*", stderr or ""))
 
         if errors:
             print("ERROR: SQL errors detected while building the fixture:")
