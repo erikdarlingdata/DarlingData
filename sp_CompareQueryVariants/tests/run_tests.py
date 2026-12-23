@@ -600,6 +600,140 @@ def verdict_cases():
     return cases
 
 
+def session_cases():
+    """What the caller's session and the variant_id column can do to a run
+    (#1180). The params of a Case can end in more statements: they run after
+    the procedure, and show that the session has its own settings back."""
+    cases = []
+    top = "SELECT TOP ({}) c.object_id, c.column_id FROM sys.all_columns AS c ORDER BY c.object_id, c.column_id"
+
+    cases.append(Case(
+        "session: ROWCOUNT does not cut the results",
+        [(1, "original", top.format(100)), (2, "half", top.format(50)),
+         (3, "same", top.format(100))],
+        pre_exec="SET ROWCOUNT 1;",
+        params="@runs = 1;\n"
+               "SELECT c.object_id INTO #kept FROM sys.all_columns AS c;\n"
+               "PRINT 'kept rowcount ' + CONVERT(varchar(10), @@ROWCOUNT) + '.'",
+        message="kept rowcount 1.",
+        checks=[control_is("yes"), mismatch(2), matches(3),
+                ("every row of the original is there",
+                 lambda rows: (by_id(rows)[1]["result_rows"] == "100", str(rows[0])))]))
+
+    lob = ("SELECT a = CONVERT(text, REPLICATE('a', 5000) + '{}'), "
+           "b = CONVERT(ntext, REPLICATE(N'a', 3000) + N'{}'), "
+           "c = CONVERT(image, CONVERT(varbinary(max), REPLICATE('a', 5000) + '{}'))")
+    cases.append(Case(
+        "session: TEXTSIZE does not cut text, ntext and image",
+        [(1, "original", lob.format("x", "x", "x")),
+         (2, "text", lob.format("y", "x", "x")),
+         (3, "ntext", lob.format("x", "y", "x")),
+         (4, "image", lob.format("x", "x", "y")),
+         (5, "same, as max types",
+          "SELECT a = CONVERT(varchar(max), REPLICATE('a', 5000) + 'x'), "
+          "b = CONVERT(nvarchar(max), REPLICATE(N'a', 3000) + N'x'), "
+          "c = CONVERT(varbinary(max), REPLICATE('a', 5000) + 'x')")],
+        pre_exec="SET TEXTSIZE 1000;",
+        params="@runs = 1;\nPRINT 'kept textsize ' + CONVERT(varchar(10), @@TEXTSIZE) + '.'",
+        message="kept textsize 1000.",
+        checks=[mismatch(2), mismatch(3), mismatch(4), matches(5)]))
+
+    for option, value, kept in (("ANSI_WARNINGS", "OFF", 0),
+                                ("CONCAT_NULL_YIELDS_NULL", "OFF", 0),
+                                ("NUMERIC_ROUNDABORT", "ON", 1)):
+        cases.append(Case(
+            "session: {} {} in the caller's session".format(option, value),
+            [(1, "original", BASE), (2, "same", BASE),
+             (3, "other", sel("(1, 'Alpha', 10.5)"))],
+            pre_exec="SET {} {};".format(option, value),
+            params="@runs = 1;\nPRINT 'kept ' + CONVERT(varchar(10), "
+                   "SESSIONPROPERTY('{}')) + '.'".format(option),
+            message="kept {}.".format(kept),
+            checks=[control_is("yes"), matches(2), mismatch(3)]))
+
+    cases.append(Case(
+        "session: STATISTICS PROFILE ON in the caller's session",
+        [(1, "original", BASE), (2, "same", BASE)],
+        pre_exec="SET STATISTICS PROFILE ON;",
+        params="@runs = 1",
+        absent="Pass the columns in @result_columns",
+        checks=[control_is("yes"), matches(2)]))
+
+    # A plan row has as many fields as a result row, so this one has no checks.
+    cases.append(Case(
+        "session: STATISTICS PROFILE is back on after the run",
+        [(1, "original", BASE), (2, "same", BASE)],
+        pre_exec="SET STATISTICS PROFILE ON;",
+        params="@runs = 1;\nSELECT kept_profile = COUNT_BIG(*) FROM #variants AS kept_profile",
+        message="OBJECT:([tempdb].[dbo].[#variants] AS [kept_profile])"))
+
+    def ids(type_name, first, second):
+        """Change the column type, and give the two rows these ids."""
+        return ("ALTER TABLE #variants ALTER COLUMN variant_id {} NOT NULL;\n"
+                "EXECUTE (N'UPDATE v SET v.variant_id = CASE v.variant_name "
+                "WHEN N''first'' THEN {} ELSE {} END FROM #variants AS v;');"
+                .format(type_name, first.replace("'", "''"), second.replace("'", "''")))
+
+    two = [(1, "first", BASE), (2, "second", BASE)]
+    for type_name, first, second in (("decimal(5, 1)", "1", "1.5"),
+                                     ("float", "1", "1.5"),
+                                     ("bigint", "1", "3000000000"),
+                                     ("varchar(20)", "'1'", "'3000000000'"),
+                                     ("varchar(20)", "'1'", "'1.5'"),
+                                     ("varchar(20)", "'1'", "'two'"),
+                                     ("varchar(20)", "'1'", "''"),
+                                     ("varchar(20)", "'1'", "'-'")):
+        cases.append(Case(
+            "session: variant_id {} in a {} column is refused".format(second, type_name),
+            two, pre_exec=ids(type_name, first, second), no_result=True,
+            message="Every variant_id in #variants has to be an integer"))
+
+    cases.append(Case(
+        "session: variant_id '1' and '01' in a varchar column are the same id",
+        two, pre_exec=ids("varchar(20)", "'1'", "'01'"), no_result=True,
+        message="variant_id has to be different"))
+
+    for type_name in ("bigint", "smallint", "decimal(5, 1)", "varchar(20)", "nvarchar(20)"):
+        cases.append(Case(
+            "session: 2 comes before 10 in a {} variant_id column".format(type_name),
+            two,
+            pre_exec=ids(type_name, "'10'", "'2'"),
+            params="@runs = 1",
+            checks=[matches(10),
+                    ("2 is the original, and runs first",
+                     lambda rows: ([(r["variant_id"], r["results_match"]) for r in rows]
+                                   == [("2", "original"), ("10", "yes")], str(rows)))]))
+
+    cases.append(Case(
+        "session: a plain query has no SLEEP_TASK row",
+        [(1, "original", BASE), (2, "same", BASE)],
+        absent="SLEEP_TASK", checks=[matches(2)]))
+
+    return cases
+
+
+
+
+
+def level_cases():
+    """A variant runs through USE of the calling database (#1179). These two
+    did the same before that."""
+    return [
+        Case(
+            "level: a variant with its own USE runs in that database",
+            [(1, "original", "SELECT d = CONVERT(sysname, N'tempdb')"),
+             (2, "own USE", "USE tempdb; SELECT d = CONVERT(sysname, DB_NAME())"),
+             (3, "after it", "SELECT d = CONVERT(sysname, DB_NAME())")],
+            checks=[matches(2), mismatch(3)]),
+        Case(
+            "level: a variant reads and is described from the caller's temp table",
+            [(1, "original", "SELECT m.a FROM #cqv_mine AS m"),
+             (2, "same", "SELECT m.a FROM #cqv_mine AS m WHERE m.a > 0")],
+            pre_exec=("CREATE TABLE #cqv_mine (a integer NOT NULL);\n"
+                      "INSERT #cqv_mine VALUES (1), (2);"),
+            checks=[matches(2)])]
+
+
 def make_cases():
     cases = []
 
@@ -1038,6 +1172,8 @@ def make_cases():
                 control_is("yes")]))
 
     cases += verdict_cases()
+    cases += level_cases()
+    cases += session_cases()
 
     return cases
 
@@ -1105,6 +1241,224 @@ def run_help_and_source(server, password, res):
         res.check("source has no " + banned, banned not in text)
 
 
+def session_tests(server, password, res):
+    """What does not fit a Case: the source, the printed statements, and the
+    help in a database that has the procedure in two schemas (#1180)."""
+    db = "cqv_test_session"
+    with open(PROC_FILE, encoding="utf-8") as f:
+        source = f.read()
+
+    print("case: session: the list of idle waits keeps SLEEP_TASK")
+    block = source[source.index("#cqv_ignored_waits\n    WITH"):]
+    block = block[:block.index(";")]
+    patterns = re.findall(r"N'([^']+)'", block)
+
+    def ignored(wait):
+        return any(re.fullmatch(p.replace("[_]", "_").replace("%", ".*"), wait)
+                   for p in patterns)
+    res.check("SLEEP_TASK is not left out", not ignored("SLEEP_TASK"))
+    for wait in ("SLEEP_BPOOL_FLUSH", "SLEEP_SYSTEMTASK", "SLEEP_TEMPDBSTARTUP",
+                 "LAZYWRITER_SLEEP"):
+        res.check(wait + " is left out", ignored(wait))
+
+    print("case: session: @debug = 1 prints whole statements")
+    wide = "SELECT " + ", ".join(
+        "c{0} = CONVERT(nvarchar(20), N'{0}')".format(i) for i in range(1, 151))
+    out = run_sql(server, password,
+                  "CREATE TABLE #variants (variant_id integer NOT NULL, "
+                  "variant_name nvarchar(100) NULL, variant_sql nvarchar(max) NOT NULL);\n"
+                  "INSERT #variants VALUES (1, N'original', {0}), (2, N'same', {0});\n"
+                  "EXECUTE dbo.sp_CompareQueryVariants @runs = 1, @check_order = 1, "
+                  "@debug = 1;".format(q(wide)), "debug.sql").replace("\r", "")
+    # Without white space, so that a line break between two columns is no difference.
+    flat = re.sub(r"\s+", "", out)
+    columns = ["[c{}]nvarchar(20)COLLATE".format(i) for i in range(1, 151)]
+    shown = flat[flat.find("Resultcolumns:"):flat.find("ALTERTABLE")]
+    res.check("the result columns are whole", all(c in shown for c in columns), shown[-300:])
+    altered = flat[flat.find("ALTERTABLE"):flat.find("SELECT@missing_rows")]
+    res.check("the table definition is whole",
+              all(altered.count(c) == 2 for c in columns), altered[-300:])
+    # The number of an h column is a column_id, one higher than that of its c column.
+    names = ",".join("h{0},h{0}_bytes".format(i + 1) for i in range(1, 151))
+    select = ",".join(
+        "h{1}=CONVERT(nvarchar(20),[c{0}])COLLATELatin1_General_100_BIN2,"
+        "h{1}_bytes=DATALENGTH([c{0}])".format(i, i + 1) for i in range(1, 151))
+    for variable in ("@missing_rows", "@extra_rows", "@counts_differ",
+                     "@order_differs", "@order_distinct"):
+        start = flat.find("SELECT" + variable + "=COUNT_BIG(*)")
+        end = flat.find(")ASx;", start)
+        statement = flat[start:end] if start >= 0 and end >= 0 else ""
+        sides = 1 if variable == "@order_distinct" else 2
+        res.check("the statement for {} is whole".format(variable),
+                  names in statement and statement.count(select) == sides,
+                  "length {}".format(len(statement)))
+    broken = [line for line in out.splitlines()
+              if len(line) > 1000 and "COLLATE" in line
+              and not re.search(r"(,|\]\)|NULL|NULL;)$", line)]
+    res.check("a long line is cut after a comma", not broken,
+              str([line[-60:] for line in broken[:3]]))
+
+    run_sql(server, password,
+            "IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET "
+            "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}]; END;\n"
+            "CREATE DATABASE [{0}];".format(db), "create_session_db.sql")
+    try:
+        def help_parameters(call):
+            out = run_sql(server, password, "EXECUTE {} @help = 1;".format(call),
+                          "help_twice.sql", db)
+            return sorted(line.split("|")[0].strip() for line in out.splitlines()
+                          if line.startswith("@"))
+
+        expected = sorted(["@runs", "@result_columns", "@check_order", "@check_waits",
+                           "@help", "@debug", "@version", "@version_date"])
+        print("case: session: @help = 1 lists each parameter once")
+        seen = help_parameters("dbo.sp_CompareQueryVariants")
+        res.check("called from another database", set(expected) <= set(seen)
+                  and len(seen) == len(set(seen)), str(seen))
+
+        run_file(server, password, PROC_FILE, db)
+        run_sql(server, password, "CREATE SCHEMA other;", "schema.sql", db)
+        run_sql(server, password,
+                source.replace("dbo.sp_CompareQueryVariants", "other.sp_CompareQueryVariants"),
+                "other_schema.sql", db)
+        both = run_sql(server, password,
+                       "SELECT 'PROCS=' + CONVERT(varchar(10), COUNT_BIG(*)) FROM sys.procedures AS p "
+                       "WHERE p.name = N'sp_CompareQueryVariants';", "both.sql", db)
+        res.check("the procedure is there in two schemas", "PROCS=2" in both, both[-300:])
+        for call in ("dbo.sp_CompareQueryVariants", "other.sp_CompareQueryVariants"):
+            seen = help_parameters(call)
+            res.check("two schemas, " + call, set(expected) <= set(seen)
+                      and len(seen) == len(set(seen)), str(seen))
+    finally:
+        run_sql(server, password,
+                "IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET "
+                "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}]; END;"
+                .format(db), "drop_session_db.sql")
+
+
+def level_tests(server, password, res):
+    """The procedure is in master, and the calling database has another
+    compatibility level (#1179). At 120 there is no STRING_SPLIT, and a
+    datetime equals the datetime2 it is converted to; from 130 on it does not."""
+    old, own = "cqv_test_level o'l]d", "cqv_test_level_own"
+    split = "SELECT a = CONVERT(integer, s.value) FROM STRING_SPLIT('1', ',') AS s"
+    # The describe skips the first branch at 120, where it can't be resolved.
+    # From 130 on it finds two branches with different types, and gives up.
+    branch = ("IF 1 = 0 BEGIN " + split.replace("integer", "bigint") +
+              "; END; ELSE BEGIN SELECT a = 1; END;")
+    rounded = ("DECLARE @d datetime = '20260101 00:00:00.003'; SELECT a = CASE "
+               "WHEN @d = CONVERT(datetime2(7), '2026-01-01 00:00:00.0030000') "
+               "THEN 1 ELSE 0 END;")
+
+    def bracket(name):
+        return "[" + name.replace("]", "]]") + "]"
+
+    def drop(name):
+        return ("IF DB_ID({0}) IS NOT NULL BEGIN ALTER DATABASE {1} SET "
+                "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {1}; END;\n"
+                .format(q(name), bracket(name)))
+
+    def call(name, variants, before="", after=""):
+        values = ", ".join("({}, {}, {})".format(i, q(n), q(s))
+                           for (i, n, s) in variants)
+        out = run_sql(server, password, """SET NOCOUNT ON;
+USE {};
+{}
+CREATE TABLE #variants
+(
+    variant_id integer NOT NULL,
+    variant_name nvarchar(100) NULL,
+    variant_sql nvarchar(max) NOT NULL
+);
+INSERT #variants (variant_id, variant_name, variant_sql) VALUES {};
+EXECUTE dbo.sp_CompareQueryVariants @runs = 1;
+{}
+""".format(bracket(name), before, values, after), "level.sql")
+        return out, by_id(parse_rows(out))
+
+    def result(rows, variant_id, column="results_match"):
+        return rows.get(variant_id, {}).get(column)
+
+    try:
+        run_sql(server, password,
+                drop(old) + drop(own) +
+                "CREATE DATABASE {0};\nCREATE DATABASE {1};\nGO\n"
+                "ALTER DATABASE {0} SET COMPATIBILITY_LEVEL = 120;\n"
+                .format(bracket(old), bracket(own)), "level_setup.sql")
+        variants = [(1, "original", "SELECT a = 1"), (2, "split", split),
+                    (3, "branch", branch), (4, "rounded", rounded),
+                    (5, "name", "SELECT a = CASE WHEN DB_NAME() = {} THEN 1 "
+                                "ELSE 0 END".format(q(old)))]
+
+        print("case: level: called from a database at 120")
+        out, rows = call(old, variants)
+        res.check("STRING_SPLIT is an error at 120",
+                  result(rows, 2) == "error"
+                  and "STRING_SPLIT" in result(rows, 2, "error_message"), out[-900:])
+        res.check("a variant is described at 120",
+                  result(rows, 3) == "yes"
+                  and result(rows, 3, "types_match") == "yes", out[-900:])
+        res.check("datetime against datetime2 follows the rule of 120",
+                  result(rows, 4) == "yes", out[-900:])
+        res.check("DB_NAME() is the calling database", result(rows, 5) == "yes",
+                  out[-900:])
+        res.check("USE adds no message", out.count("Changed database context") <= 1, out[-900:])
+
+        out, rows = call(old, [(1, "original", split), (2, "same", "SELECT a = 1")])
+        res.check("the original is described at 120",
+                  not rows and "Couldn't work out the result shape" in out
+                  and "STRING_SPLIT" in out, out[-900:])
+
+        print("case: level: called from a database at the server's level")
+        out, rows = call(own, variants)
+        res.check("STRING_SPLIT runs, and is described",
+                  result(rows, 2) == "yes"
+                  and result(rows, 2, "types_match") == "yes", out[-900:])
+        res.check("a variant is described at the server's level",
+                  result(rows, 3, "types_match") == "not checked", out[-900:])
+        res.check("datetime against datetime2 follows the rule from 130 on",
+                  result(rows, 4) == "NO", out[-900:])
+
+        for name in ("master", "tempdb"):
+            print("case: level: called from " + name)
+            out, rows = call(name, [
+                (1, "original", "SELECT d = CONVERT(sysname, {})".format(q(name))),
+                (2, "name", "SELECT d = CONVERT(sysname, DB_NAME())")])
+            res.check("the variant runs in " + name, result(rows, 2) == "yes",
+                      out[-900:])
+
+        # Installed in the database too, so that these need no rights in master.
+        run_file(server, password, PROC_FILE, own)
+        secret = "Cqv!" + os.urandom(12).hex()
+        run_sql(server, password, """CREATE TABLE dbo.t (a integer NOT NULL);
+INSERT dbo.t VALUES (1), (2);
+CREATE USER cqv_user WITHOUT LOGIN;
+CREATE APPLICATION ROLE cqv_app WITH PASSWORD = '{}';
+GRANT SELECT ON dbo.t TO cqv_user, cqv_app;
+GRANT EXECUTE ON dbo.sp_CompareQueryVariants TO cqv_user, cqv_app;
+""".format(secret), "level_users.sql", own)
+        table = [(1, "original", "SELECT t.a FROM dbo.t AS t"),
+                 (2, "same", "SELECT t.a FROM dbo.t AS t WHERE t.a > 0")]
+        no_use = "this session can't run USE"
+
+        print("case: level: the procedure in the database itself")
+        out, rows = call(own, table)
+        res.check("sa gets a match", result(rows, 2) == "yes"
+                  and no_use not in out, out[-900:])
+        out, rows = call(own, table, "EXECUTE AS USER = N'cqv_user';", "REVERT;")
+        res.check("a user without login gets a match", result(rows, 2) == "yes"
+                  and no_use not in out, out[-900:])
+        out, rows = call(
+            own, table,
+            "DECLARE @c varbinary(8000);\nEXECUTE sys.sp_setapprole N'cqv_app', "
+            "'{}', @fCreateCookie = 1, @cookie = @c OUTPUT;".format(secret),
+            "EXECUTE sys.sp_unsetapprole @c;")
+        res.check("an application role gets a match and the message about USE",
+                  result(rows, 2) == "yes" and no_use in out, out[-900:])
+    finally:
+        run_sql(server, password, drop(old) + drop(own), "level_drop.sql")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -1149,6 +1503,10 @@ def main():
             run_case(case, server, password, res)
         if not args.only or args.only.lower() in "help version source":
             run_help_and_source(server, password, res)
+        if not args.only or args.only.lower() in "session":
+            session_tests(server, password, res)
+        if not args.only or args.only.lower() in "level":
+            level_tests(server, password, res)
     finally:
         run_sql(server, password,
                 "IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET "

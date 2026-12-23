@@ -83,6 +83,17 @@ OFF, so it is set ON for the whole procedure (#970).
 */
 SET ANSI_PADDING ON;
 /*
+These come from the caller's session too. ROWCOUNT and TEXTSIZE cut the
+results that get compared, STATISTICS PROFILE stops the describe function,
+and the XML methods below fail with the wrong value of the other three (#1180).
+*/
+SET ROWCOUNT 0;
+SET TEXTSIZE -1;
+SET STATISTICS PROFILE OFF;
+SET ANSI_WARNINGS ON;
+SET CONCAT_NULL_YIELDS_NULL ON;
+SET NUMERIC_ROUNDABORT OFF;
+/*
 XACT_ABORT stays OFF so that a variant that fails can be caught,
 and the loop can go on to the next variant.
 */
@@ -113,12 +124,14 @@ BEGIN
     SELECT 'how to use me:' UNION ALL
     SELECT '1. create #variants: variant_id integer, variant_name nvarchar(100), variant_sql nvarchar(max)' UNION ALL
     SELECT '2. put the original query in the row with the lowest variant_id, and each rewrite in its own row' UNION ALL
-    SELECT '3. run me from the database the queries belong to; every variant runs in the database you call me from' UNION ALL
+    SELECT '3. run me from the database the queries belong to; every variant runs in the database you call me from, at its compatibility level' UNION ALL
     SELECT '   call me as dbo.sp_CompareQueryVariants: a call as master.dbo.sp_CompareQueryVariants runs every variant in master' UNION ALL
     SELECT '' UNION ALL
     SELECT 'run me on a test copy of the database, never on production:' UNION ALL
     SELECT 'i execute the text in #variants as you, with your permissions, and every variant runs @runs + 1 times' UNION ALL
     SELECT 'i never clear the buffer pool or the plan cache, so the first untimed run warms the cache for the timed runs' UNION ALL
+    SELECT 'the CPU and elapsed times include storing the rows in a temp table, which is the same work for every variant,' UNION ALL
+    SELECT 'so with a large result duration_vs_original is closer to 1 than it would be for the queries alone' UNION ALL
     SELECT 'do not call me inside a transaction: a variant that errors rolls back the open transaction, and my work tables with it, so i refuse to run' UNION ALL
     SELECT '' UNION ALL
     SELECT 'how i compare results:' UNION ALL
@@ -175,7 +188,7 @@ BEGIN
     SELECT 'parallel queries can wait on every thread at once, so the waits of a run can add up to more than its elapsed time' UNION ALL
     SELECT 'signal_ms_avg is the part of the wait spent runnable and waiting for a CPU: SOS_SCHEDULER_YIELD and a high signal time point at CPU pressure that is not the query''s' UNION ALL
     SELECT 'to spot interference, look at wait_ms_min and wait_ms_max and at wait_ms_by_run: a lock wait (LCK_M_*) that shows in one run only came from outside the variant' UNION ALL
-    SELECT 'waits that are idle or background types (SLEEP_*, XE_*, BROKER_* and the like) are left out' UNION ALL
+    SELECT 'waits that are idle or background types (XE_*, BROKER_*, SLEEP_SYSTEMTASK and the like) are left out; SLEEP_TASK is not, because a sort that spills can wait on it' UNION ALL
     SELECT 'my own TRUNCATE, temp table insert and DMV reads add a few small waits to every variant alike, so compare variants to each other' UNION ALL
     SELECT 'i only read my own session''s waits, which a login can see without VIEW SERVER STATE; if the read fails anyway, the second result set is empty, a message says why, and the run is not affected' UNION ALL
     SELECT '' UNION ALL
@@ -230,7 +243,7 @@ BEGIN
     JOIN sys.types AS t
       ON  t.system_type_id = ap.system_type_id
       AND t.user_type_id = ap.user_type_id
-    WHERE o.name = N'sp_CompareQueryVariants'
+    WHERE o.object_id = @@PROCID
     ORDER BY
         ap.parameter_id
     OPTION(RECOMPILE);
@@ -254,15 +267,15 @@ BEGIN
             ('missing_rows', 'distinct rows in the original that are not in the variant'),
             ('extra_rows', 'distinct rows in the variant that are not in the original'),
             ('counts_differ', 'distinct rows of the original that appear a different number of times in the variant, or not at all, which finds duplicates that EXCEPT cannot; a row that only the variant has is in extra_rows'),
-            ('cpu_ms_avg', 'average CPU time of the timed runs, in milliseconds (SQL Server reports CPU time in whole milliseconds)'),
+            ('cpu_ms_avg', 'average CPU time of the timed runs, in milliseconds (SQL Server reports CPU time in whole milliseconds); includes storing the rows in a temp table'),
             ('cpu_ms_min', 'lowest CPU time of the timed runs'),
             ('cpu_ms_median', 'median CPU time of the timed runs'),
             ('cpu_ms_max', 'highest CPU time of the timed runs'),
-            ('duration_ms_avg', 'average elapsed time of the timed runs, in milliseconds, with fractions'),
+            ('duration_ms_avg', 'average elapsed time of the timed runs, in milliseconds, with fractions; includes storing the rows in a temp table'),
             ('duration_ms_min', 'lowest elapsed time of the timed runs'),
             ('duration_ms_median', 'median elapsed time of the timed runs'),
             ('duration_ms_max', 'highest elapsed time of the timed runs'),
-            ('duration_vs_original', 'average elapsed time divided by the original''s; under 1 is faster'),
+            ('duration_vs_original', 'average elapsed time divided by the original''s; under 1 is faster; with a large result it is closer to 1 than for the queries alone, because both times include storing the rows'),
             ('error_message', 'the error, when results_match is error'),
             ('waits: variant_id, variant_name', 'second result set, unless @check_waits = 0: the variant the waits belong to'),
             ('waits: wait_type', 'the wait type; every variant that ran has a row for every wait type that any variant waited on, with 0 where it did not wait'),
@@ -449,13 +462,39 @@ BEGIN
     RETURN;
 END;
 
+/*
+The column can have another type than integer. A value that changes when it
+is converted would run as another variant, so it is refused. An empty string
+or a sign converts to 0, so there has to be a digit too (#1180).
+*/
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #variants AS v
+    WHERE 1 =
+        CASE
+            WHEN TRY_CONVERT(integer, v.variant_id) IS NULL
+            THEN 1
+            WHEN TRY_CONVERT(integer, v.variant_id) <> v.variant_id
+            THEN 1
+            WHEN CONVERT(nvarchar(4000), v.variant_id) NOT LIKE N'%[0-9]%'
+            THEN 1
+            ELSE 0
+        END
+)
+BEGIN
+    RAISERROR(N'Every variant_id in #variants has to be an integer, and at least one is not, or is too big for one.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
 IF EXISTS
 (
     SELECT
         1/0
     FROM #variants AS v
     GROUP BY
-        v.variant_id
+        TRY_CONVERT(integer, v.variant_id)
     HAVING
         COUNT_BIG(*) > 1
 )
@@ -465,17 +504,86 @@ BEGIN
 END;
 
 SELECT TOP (1)
-    @original_id = v.variant_id,
+    @original_id = TRY_CONVERT(integer, v.variant_id),
     @original_sql = v.variant_sql
 FROM #variants AS v
 ORDER BY
-    v.variant_id;
+    TRY_CONVERT(integer, v.variant_id);
 
 IF @original_sql IS NULL
 BEGIN
     RAISERROR(N'#variants is empty, or the original has no SQL in it.', 11, 1) WITH NOWAIT;
     RETURN;
 END;
+
+/*
+Dynamic SQL runs at the compatibility level of the database that holds the
+procedure, so from master a variant would get master's level. USE puts it
+at the level of the calling database. Azure SQL Database has no USE, and
+the procedure is in the calling database there.
+*/
+DECLARE
+    @use_sql nvarchar(max) =
+        CASE
+            WHEN CONVERT(integer, SERVERPROPERTY('EngineEdition')) = 5
+            THEN N''
+            ELSE N'USE ' + QUOTENAME(DB_NAME()) + N';'
+        END,
+    @use_error nvarchar(4000) = NULL,
+    @run_sql nvarchar(max) = N'',
+    @describe_sql nvarchar(max) = N'';
+
+/*
+A session with an application role can't run USE, not even for the database
+it is in. There the variants run without it.
+*/
+BEGIN TRY
+    EXECUTE sys.sp_executesql
+        @use_sql;
+END TRY
+BEGIN CATCH
+    SELECT
+        @use_sql = N'',
+        @use_error = ERROR_MESSAGE();
+
+    RAISERROR(N'The variants run at the compatibility level of the database I am installed in, because this session can''t run USE: %s', 0, 1, @use_error) WITH NOWAIT;
+END CATCH;
+
+SET @run_sql = @use_sql + N'
+EXECUTE sys.sp_executesql
+    @variant_sql;';
+
+SET @describe_sql = @use_sql + N'
+TRUNCATE TABLE #cqv_described;
+
+INSERT INTO
+    #cqv_described
+WITH
+    (TABLOCK)
+(
+    column_ordinal,
+    is_hidden,
+    system_type_name,
+    collation_name,
+    error_message
+)
+SELECT
+    d.column_ordinal,
+    d.is_hidden,
+    d.system_type_name,
+    d.collation_name,
+    d.error_message
+FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d;';
+
+CREATE TABLE
+    #cqv_described
+(
+    column_ordinal integer NULL,
+    is_hidden bit NULL,
+    system_type_name nvarchar(256) NULL,
+    collation_name sysname NULL,
+    error_message nvarchar(4000) NULL
+);
 
 /*
 A list in @result_columns is only needed when the original can't be described.
@@ -560,6 +668,11 @@ END;
 
 IF @list_usable = 1
 BEGIN
+    EXECUTE sys.sp_executesql
+        @describe_sql,
+        N'@variant_sql nvarchar(max)',
+        @original_sql;
+
     INSERT INTO
         #cqv_described_types
     WITH
@@ -588,7 +701,7 @@ BEGIN
             END,
         d.collation_name,
         d.error_message
-    FROM sys.dm_exec_describe_first_result_set(@original_sql, NULL, 0) AS d
+    FROM #cqv_described AS d
     WHERE d.is_hidden = 0
     OR    d.error_message IS NOT NULL;
 
@@ -813,9 +926,14 @@ the same alias on two columns is easy to do by accident.
 */
 IF @result_columns IS NULL
 BEGIN
+    EXECUTE sys.sp_executesql
+        @describe_sql,
+        N'@variant_sql nvarchar(max)',
+        @original_sql;
+
     SELECT TOP (1)
         @describe_error = d.error_message
-    FROM sys.dm_exec_describe_first_result_set(@original_sql, NULL, 0) AS d
+    FROM #cqv_described AS d
     WHERE d.error_message IS NOT NULL;
 
     IF @describe_error IS NOT NULL
@@ -851,7 +969,7 @@ BEGIN
                         */
                         ISNULL(N' COLLATE ' + d.collation_name, N'') +
                         N' NULL'
-                    FROM sys.dm_exec_describe_first_result_set(@original_sql, NULL, 0) AS d
+                    FROM #cqv_described AS d
                     WHERE d.is_hidden = 0
                     ORDER BY
                         d.column_ordinal
@@ -872,9 +990,48 @@ BEGIN
     RETURN;
 END;
 
+/*
+PRINT stops at 4,000 characters, so @debug prints in pieces. A piece ends at
+the last line break in it, or after the last comma if one line is longer (#1180).
+*/
+DECLARE
+    @print_text nvarchar(max) = N'Result columns: ' + @result_columns,
+    @print_sql nvarchar(max) = N'
+DECLARE
+    @piece nvarchar(4000) = N'''',
+    @cut integer = 0;
+
+WHILE DATALENGTH(@text) > 8000
+BEGIN
+    SELECT
+        @piece = SUBSTRING(@text, 1, 4000);
+
+    SELECT
+        @cut =
+            COALESCE
+            (
+                NULLIF(CHARINDEX(NCHAR(10), REVERSE(@piece)), 0),
+                NULLIF(CHARINDEX(N'' ,'', REVERSE(@piece)), 0),
+                0
+            );
+
+    /*
+    The line break or the space at the cut is not printed: PRINT ends the line
+    */
+    PRINT SUBSTRING(@piece, 1, 4000 - @cut);
+
+    SELECT
+        @text = SUBSTRING(@text, 4001 - @cut + SIGN(@cut), DATALENGTH(@text));
+END;
+
+PRINT @text;';
+
 IF @debug = 1
 BEGIN
-    RAISERROR(N'Result columns: %s', 0, 1, @result_columns) WITH NOWAIT;
+    EXECUTE sys.sp_executesql
+        @print_sql,
+        N'@text nvarchar(max)',
+        @print_text;
 END;
 
 /*
@@ -920,7 +1077,10 @@ END;
 
 IF @debug = 1
 BEGIN
-    PRINT @sql;
+    EXECUTE sys.sp_executesql
+        @print_sql,
+        N'@text nvarchar(max)',
+        @sql;
 END;
 
 /*
@@ -1397,7 +1557,10 @@ SET @compare_sql += @counts_sql;
 
 IF @debug = 1
 BEGIN
-    PRINT @compare_sql;
+    EXECUTE sys.sp_executesql
+        @print_sql,
+        N'@text nvarchar(max)',
+        @compare_sql;
 END;
 
 /*
@@ -1457,8 +1620,15 @@ FROM
 
     IF @debug = 1
     BEGIN
-        PRINT @order_sql;
-        PRINT @order_distinct_sql;
+        EXECUTE sys.sp_executesql
+            @print_sql,
+            N'@text nvarchar(max)',
+            @order_sql;
+
+        EXECUTE sys.sp_executesql
+            @print_sql,
+            N'@text nvarchar(max)',
+            @order_distinct_sql;
     END;
 END;
 
@@ -1524,7 +1694,9 @@ CREATE TABLE
 
 /*
 Idle and background wait types, as LIKE patterns. A session's own waits seldom
-include them, but a sleeping or listening wait says nothing about a variant.
+include them, but an idle or listening wait says nothing about a variant.
+The idle SLEEP waits are listed by name, because SLEEP_TASK is a real wait of
+a query, e.g. of a batch mode sort that spills (#1180).
 Everything else stays, ASYNC_NETWORK_IO included (the rows go to a temp table,
 so it should not show up), and so does WAITFOR, because a variant can use it.
 */
@@ -1544,7 +1716,15 @@ BEGIN
         wait_pattern
     )
     VALUES
-        (N'SLEEP[_]%'),
+        (N'SLEEP[_]BPOOL[_]FLUSH'),
+        (N'SLEEP[_]DBSTARTUP'),
+        (N'SLEEP[_]DCOMSTARTUP'),
+        (N'SLEEP[_]MASTERDBREADY'),
+        (N'SLEEP[_]MASTERMDREADY'),
+        (N'SLEEP[_]MASTERUPGRADED'),
+        (N'SLEEP[_]MSDBSTARTUP'),
+        (N'SLEEP[_]SYSTEMTASK'),
+        (N'SLEEP[_]TEMPDBSTARTUP'),
         (N'XE[_]%'),
         (N'BROKER[_]%'),
         (N'SQLTRACE[_]%'),
@@ -1617,12 +1797,12 @@ SET @variant_cursor =
     FAST_FORWARD
 FOR
 SELECT
-    v.variant_id,
+    variant_id = TRY_CONVERT(integer, v.variant_id),
     variant_name = ISNULL(v.variant_name, N''),
     v.variant_sql
 FROM #variants AS v
 ORDER BY
-    v.variant_id;
+    TRY_CONVERT(integer, v.variant_id);
 
 OPEN @variant_cursor;
 
@@ -1660,6 +1840,8 @@ BEGIN
             WITH
                 (TABLOCK)
             EXECUTE sys.sp_executesql
+                @run_sql,
+                N'@variant_sql nvarchar(max)',
                 @variant_sql;
 
             SELECT
@@ -1930,6 +2112,11 @@ ORDER BY
 
             SET @type_error = @original_type_error;
 
+            EXECUTE sys.sp_executesql
+                @describe_sql,
+                N'@variant_sql nvarchar(max)',
+                @variant_sql;
+
             INSERT INTO
                 #cqv_variant_types
             WITH
@@ -1958,7 +2145,7 @@ ORDER BY
                     END,
                 d.collation_name,
                 d.error_message
-            FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d
+            FROM #cqv_described AS d
             WHERE d.is_hidden = 0
             OR    d.error_message IS NOT NULL;
 
@@ -2060,6 +2247,8 @@ ORDER BY
             WITH
                 (TABLOCK)
             EXECUTE sys.sp_executesql
+                @run_sql,
+                N'@variant_sql nvarchar(max)',
                 @variant_sql;
 
             SELECT
@@ -2207,6 +2396,8 @@ ORDER BY
             WITH
                 (TABLOCK)
             EXECUTE sys.sp_executesql
+                @run_sql,
+                N'@variant_sql nvarchar(max)',
                 @variant_sql;
 
             SET @end_time = SYSDATETIME();

@@ -37,6 +37,9 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | CPU time | non-zero for a CPU-heavy variant |
 | waits result | a second result set (`wait_ms_by_run` in the output) comes after the main one, and the main one still matches; `@check_waits = 0` returns no such result set |
 | database context | a variant that reads a table that exists only in the calling database runs, and `DB_NAME()` in a variant is the calling database |
+| level: a calling database at 120, with the procedure in `master` | variants and the original run and are described at 120: `STRING_SPLIT` is refused, and `datetime` against `datetime2` follows the old rule; a database at the server's level gets the server's |
+| level: other callers | `master`, `tempdb`, a database name with a space, a quote and `]`, the procedure in the database itself, a user without login, an application role (which gets a message, because it can't run `USE`) |
+| level: a variant with its own `USE`, and one that reads the caller's temp table | both run as written |
 | decimal 1.5 against an integer, a wider type, a different decimal scale | `results_match` is `types differ` (never `yes`), `types_match` is `NO`, and `type_differences` names the column and both types |
 | different values and different types | stays `NO` |
 | a variant that can't be described (it creates its own temp table) | `types_match` is `not checked`, the reason is in `type_differences`, and `results_match` keeps its answer from the values |
@@ -62,6 +65,12 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | `text`, `ntext`, `image`, `rowversion` in `@result_columns` | the procedure stops and names the type to use, or replaces it when the original can be described |
 | `datetimeoffset` in a `sql_variant` with another offset | `NO` |
 | an original too wide, or with too many columns, for a table | the message does not name `@result_columns` |
+| session: `ROWCOUNT`, `TEXTSIZE`, `ANSI_WARNINGS`, `CONCAT_NULL_YIELDS_NULL`, `NUMERIC_ROUNDABORT` and `STATISTICS PROFILE` in the caller's session | the comparison is right whatever they are, and the session has its own values back after the run |
+| session: a `variant_id` that is not an integer (1.5, 3000000000, text, an empty string) | the procedure refuses with a message; '1' and '01' are the same id |
+| session: a `bigint`, `smallint`, `decimal` or string `variant_id` column with integers in it | runs, and 2 comes before 10 |
+| session: `SLEEP_TASK` | not in the list of idle waits, and not in the output of a plain query |
+| session: `@debug = 1` with 150 columns | every statement is printed whole, and a long line is cut after a comma |
+| session: `@help = 1` from another database, and with the procedure in two schemas (in `cqv_test_session`) | each parameter is listed once |
 | `@help = 1` and the version outputs | help works and describes the result columns, `@version` comes back |
 | no cache clearing | the procedure source has no `DBCC DROPCLEANBUFFERS`, `FREEPROCCACHE` and the like |
 

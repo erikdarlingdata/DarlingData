@@ -13,6 +13,8 @@ You put the original query and one or more rewrites in a temp table called `#var
 
 **Run it on a test copy of the database, never on production.** It executes the text in `#variants` as you, with your permissions, and runs every variant `@runs + 1` times. A rewrite that modifies data modifies it that many times. The procedure never clears the buffer pool or the plan cache, so the first untimed run warms the cache for the timed runs.
 
+**The times include storing the rows.** The CPU time and the elapsed time of a run include storing its rows in a temp table. That work is the same for every variant, so with a large result `duration_vs_original` is closer to 1 than it would be for the queries alone.
+
 ## The check on the comparison
 
 A comparison that checks nothing reports every rewrite as a match. So after the original runs, the procedure compares its results to a copy with one row removed, a copy with one row added (a duplicate, which `EXCEPT` cannot see by itself), and a copy with one value set to NULL (which a comparison that only counted rows would miss). The comparison has to report all three as different. With `@check_order = 1` there is a fourth: a copy of the original's rows with the first row moved to the end, which has to be reported as a different order. The `control_caught` column says whether it did:
@@ -184,9 +186,9 @@ The first result set has one row per variant, in `variant_id` order (the waits c
 | extra_rows           | distinct rows in the variant that are not in the original                                                                       |
 | counts_differ        | distinct rows of the original that appear a different number of times in the variant, or not at all, which finds duplicates; a row that only the variant has is in `extra_rows` |
 | order_matches        | `original` for the original; `yes`, `NO` or `not checked`: see "The check on the order"                                         |
-| cpu_ms_avg, cpu_ms_min, cpu_ms_median, cpu_ms_max | CPU time of the timed runs, in milliseconds                                                      |
-| duration_ms_avg, duration_ms_min, duration_ms_median, duration_ms_max | elapsed time of the timed runs, in milliseconds                                      |
-| duration_vs_original | average elapsed time divided by the original's; under 1 is faster                                                               |
+| cpu_ms_avg, cpu_ms_min, cpu_ms_median, cpu_ms_max | CPU time of the timed runs, in milliseconds, with the work of storing the rows                   |
+| duration_ms_avg, duration_ms_min, duration_ms_median, duration_ms_max | elapsed time of the timed runs, in milliseconds, with the work of storing the rows   |
+| duration_vs_original | average elapsed time divided by the original's; under 1 is faster; closer to 1 than for the queries alone when the result is large |
 | error_message        | the error, when `results_match` is `error`                                                                                      |
 
 ## The waits
@@ -214,21 +216,23 @@ Two things to use it for:
 Notes on the waits:
 
 * The waits are in milliseconds, never a percentage of the duration. A parallel query waits on every thread at once, so `CXPACKET` and `CXCONSUMER` can add up to more than the elapsed time.
-* A wait that did not add up to a whole millisecond in a run is not shown. Idle and background types (`SLEEP_*`, `XE_*`, `BROKER_*`, `SQLTRACE_*`, `QDS_*`, `WAIT_XTP_*` and a few like them) are left out. `ASYNC_NETWORK_IO` is not left out, but the rows go to a temp table, so it should not appear, and `WAITFOR` is not left out either, because a variant can use it.
+* A wait that did not add up to a whole millisecond in a run is not shown. Idle and background types (`XE_*`, `BROKER_*`, `SQLTRACE_*`, `QDS_*`, `WAIT_XTP_*`, `SLEEP_SYSTEMTASK` and a few like them) are left out. `SLEEP_TASK` is not left out, because a query can wait on it, for example in a batch mode sort that spills. `ASYNC_NETWORK_IO` is not left out, but the rows go to a temp table, so it should not appear, and `WAITFOR` is not left out either, because a variant can use it.
 * The procedure's own work between the two reads (the `TRUNCATE` of the capture table, the `INSERT` into the temp table, and the DMV reads themselves) adds a few small waits, such as `MEMORY_ALLOCATION_EXT` or `SOS_SCHEDULER_YIELD`. They are the same for every variant, so compare the variants to each other, and look at the large waits.
 * Microsoft documents `VIEW SERVER STATE` (`VIEW SERVER PERFORMANCE STATE` on SQL Server 2022 and later) for `sys.dm_exec_session_wait_stats`. The read is wrapped in `TRY ... CATCH`: if it fails, the waits result is empty, a message says why, and the comparison and the timings are not affected. (On SQL Server 2016 and 2022 a login with that permission denied could still read its own session's waits, which is all the procedure reads, so in practice the message is a safety net.)
 * `@check_waits = 0` skips the reads and returns no second result set.
 
 ## Notes
 
-* Every variant runs in the database you call the procedure from, even when the procedure is installed in `master`. Call it as `dbo.sp_CompareQueryVariants`. A call as `master.dbo.sp_CompareQueryVariants` runs every variant in `master`.
+* Every variant runs in the database you call the procedure from, at the compatibility level of that database, even when the procedure is installed in `master`. The exception is a session with an application role: it can't run `USE`, so its variants run at the level of the database that holds the procedure, and a message says so. Call it as `dbo.sp_CompareQueryVariants`. A call as `master.dbo.sp_CompareQueryVariants` runs every variant in `master`.
 * If the database you call it from has its own `dbo.sp_CompareQueryVariants`, that one runs, not the one in `master`. On a copy where other people or agents can create procedures, check for one before you trust the results.
 * Columns are compared by position, not by name, and the order of the rows does not count unless you set `@check_order = 1`.
 * A variant's columns are converted to the types of the original's columns when its rows are captured, so a narrower type could hide a difference (1.5 stored as 1). The procedure checks the types itself: see "The check on the types" above. A variant it can't describe is reported as `not checked`, and its answer comes from the values alone.
 * A variant that fails is reported with its error, and the others still run. If the original fails, the procedure stops with that error.
 * Each variant has to be a single statement that returns one result set. The procedure reads the results with `INSERT ... EXECUTE`, so a variant that does `INSERT ... EXECUTE` itself fails.
+* Don't compare statements that change data, such as `DELETE ... OUTPUT`: nothing is undone between the runs, so every run after the first works on changed data, and both the answer and the times are wrong.
+* A stored procedure that sets the `SNAPSHOT` isolation level inside itself fails as a variant (error 3951), because `INSERT ... EXECUTE` has already opened a transaction.
 * Don't call it inside a transaction. A variant that errors rolls the transaction back, and the procedure's work tables with it, so the procedure refuses to run when `@@TRANCOUNT` is above zero.
-* Every `variant_id` in `#variants` has to be filled in and different from the others. The lowest one is the original.
+* Every `variant_id` in `#variants` has to be filled in, an integer, and different from the others. The lowest one is the original. A column of another type works when every value in it is an integer.
 * A NULL `variant_name` is reported as an empty name.
 * Duration is measured in fractions of a millisecond, but the server's clock may tick in coarser steps, and CPU time is in whole milliseconds, so a very fast query can still show 0, and `duration_vs_original` is NULL when the original's average is 0.
 * A variant that returns two result sets of the same shape gets them merged by `INSERT ... EXECUTE`. Return one result set.
@@ -237,6 +241,7 @@ Notes on the waits:
 * A query that ends in `FOR JSON` or `FOR XML` cannot be captured, because it does not return a normal result set. For `FOR JSON`, wrap it so the JSON comes back as a column: `SELECT j = (SELECT ... FOR JSON PATH);`.
 * The procedure needs a database at compatibility level 110 or higher. At level 100 it fails when you install it.
 * The procedure turns `IMPLICIT_TRANSACTIONS` off for its own run, and your session's setting comes back when it finishes.
+* The variants run with `ROWCOUNT 0`, `TEXTSIZE -1`, `STATISTICS PROFILE OFF`, `ANSI_PADDING ON`, `ANSI_WARNINGS ON`, `CONCAT_NULL_YIELDS_NULL ON` and `NUMERIC_ROUNDABORT OFF`, whatever your session has, and your session's settings come back when the procedure finishes.
 * The procedure works on SQL Server 2016 and later.
 
 ## Tests
