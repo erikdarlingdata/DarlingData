@@ -3076,15 +3076,31 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END +
         N'
         ) /* User databases or tempdb, unless @database_name narrowed it to one */
+' +
+        CASE
+            WHEN @azure_sql_db = 1
+            THEN N''
+            /*
+            Keep files that this login cannot see. A login that sees every file
+            sees those of master too. Ids above 32000 are internal databases,
+            which sys.master_files does not list for anybody.
+            */
+            ELSE N'
         AND
         (
              mf.file_id IS NOT NULL
           OR (
-                  HAS_PERMS_BY_NAME(NULL, NULL, N''VIEW ANY DEFINITION'') = 0
-              AND HAS_PERMS_BY_NAME(NULL, NULL, N''ALTER ANY DATABASE'') = 0
-              AND HAS_PERMS_BY_NAME(NULL, NULL, N''CREATE ANY DATABASE'') = 0
+                  fs.database_id < 32000
+              AND NOT EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM sys.master_files AS m
+                      WHERE m.database_id = 1
+                  )
              )
-        )
+        )'
+        END + N'
         GROUP BY
             fs.database_id
         HAVING
@@ -3291,15 +3307,31 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
          fs.num_of_reads > 0
       OR fs.num_of_writes > 0
     ) /* Only include files with some activity */
+' +
+    CASE
+        WHEN @azure_sql_db = 1
+        THEN N''
+        /*
+        Keep files that this login cannot see. A login that sees every file
+        sees those of master too. Ids above 32000 are internal databases,
+        which sys.master_files does not list for anybody.
+        */
+        ELSE N'
     AND
     (
          mf.file_id IS NOT NULL
       OR (
-              HAS_PERMS_BY_NAME(NULL, NULL, N''VIEW ANY DEFINITION'') = 0
-          AND HAS_PERMS_BY_NAME(NULL, NULL, N''ALTER ANY DATABASE'') = 0
-          AND HAS_PERMS_BY_NAME(NULL, NULL, N''CREATE ANY DATABASE'') = 0
+              fs.database_id < 32000
+          AND NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM sys.master_files AS m
+                  WHERE m.database_id = 1
+              )
          )
-    );';
+    )'
+    END + N';';
 
     IF @debug = 1
     BEGIN
