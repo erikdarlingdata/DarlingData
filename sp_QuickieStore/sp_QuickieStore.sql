@@ -2023,6 +2023,8 @@ CREATE TABLE
     pred_like_lead bit NULL,
     pred_base_col bit NULL,
     pred_expr_col bit NULL,
+    pred_bitmap_only bit NULL,
+    pred_cast bit NULL,
     obj_database nvarchar(258) NULL,
     obj_schema nvarchar(258) NULL,
     obj_table nvarchar(258) NULL,
@@ -2086,6 +2088,8 @@ CREATE TABLE
     pred_like_lead bit NULL,
     pred_base_col bit NULL,
     pred_expr_col bit NULL,
+    pred_bitmap_only bit NULL,
+    pred_cast bit NULL,
     pred_xml xml NULL
 );
 
@@ -20173,7 +20177,10 @@ BEGIN
         @pp_has_expr_filter bit = 0,
         @pp_troubleshoot_sql nvarchar(max) = N'(static statements of the plan parsing section, no dynamic SQL)',
         @pp_sql nvarchar(max) = N'',
-        @pp_print_start integer = 1;
+        @pp_print_start integer = 1,
+        @pp_database_cursor CURSOR,
+        @pp_database_id integer,
+        @pp_database_name_quoted nvarchar(258);
 
     /*
     With @workdays = 1 the runtime stats only cover weekdays, Monday to Friday in server local time
@@ -20409,35 +20416,8 @@ BEGIN
                 THEN 1
                 ELSE 0
             END,
-        not_in_text =
-            CASE
-                WHEN EXISTS
-                     (
-                         SELECT
-                             1/0
-                         FROM #query_store_query AS qsq
-                         JOIN #query_store_query_text AS qsqt
-                           ON  qsqt.database_id = qsq.database_id
-                           AND qsqt.query_text_id = qsq.query_text_id
-                         CROSS APPLY
-                         (
-                             SELECT
-                                 query_text =
-                                     CONVERT(nvarchar(max), qsqt.query_sql_text) COLLATE Latin1_General_100_CI_AS
-                         ) AS qt
-                         WHERE qsq.database_id = qsp.database_id
-                         AND   qsq.query_id = qsp.query_id
-                         AND
-                         (
-                              qt.query_text LIKE N'%NOT[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']IN[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N'(]%'
-                           OR qt.query_text LIKE N'%NOT[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N'][ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']IN[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N'(]%'
-                           OR qt.query_text LIKE N'%<>[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']ALL%'
-                           OR qt.query_text LIKE N'%!=[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']ALL%'
-                         )
-                     )
-                THEN 1
-                ELSE 0
-            END
+        /* read from the query text later, for the plans that have the shape rule 5 needs */
+        not_in_text = 0
     FROM #plan_parsing_xml AS ppx
     JOIN #query_store_plan AS qsp
       ON  qsp.database_id = ppx.database_id
@@ -21053,19 +21033,38 @@ BEGIN
         pp
     SET
         pp.pred_text =
-            pp.pred_xml.value(N'(*/ScalarOperator/@ScalarString)[1]', N'nvarchar(4000)'),
+            pt.pred_text,
         pp.pred_intrinsic =
-            pp.pred_xml.exist(N'Predicate//Intrinsic[lower-case(@FunctionName) != "like"][lower-case(@FunctionName) != "probe"][.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+            pp.pred_xml.exist(N'Predicate//Intrinsic[lower-case(@FunctionName) != "like"][lower-case(@FunctionName) != "probe"][.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
         pp.pred_convert =
-            pp.pred_xml.exist(N'Predicate//Convert[@Implicit = "1"][.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+            pp.pred_xml.exist(N'Predicate//Convert[@Implicit = "1"][.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
         pp.pred_if =
-            pp.pred_xml.exist(N'Predicate//IF[.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+            pp.pred_xml.exist(N'Predicate//IF[.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+        /* a constant pattern, or one that starts with a % literal and goes on with a variable or column */
         pp.pred_like_lead =
-            pp.pred_xml.exist(N'Predicate//Intrinsic[@FunctionName = "like"][ScalarOperator[2]/Const[substring(@ConstValue, 1, 3) = "N''%" or substring(@ConstValue, 1, 2) = "''%"]]'),
+            CASE
+                WHEN pp.pred_xml.exist(N'Predicate//Intrinsic[@FunctionName = "like"][ScalarOperator[2]/Const[substring(@ConstValue, 1, 3) = "N''%" or substring(@ConstValue, 1, 2) = "''%"]]') = 1
+                OR   pt.pred_text LIKE N'% like ''[%]%'
+                OR   pt.pred_text LIKE N'% like N''[%]%'
+                OR   pt.pred_text LIKE N'% like concat(''[%]%'
+                OR   pt.pred_text LIKE N'% like concat(N''[%]%'
+                OR   lv.like_value LIKE N'''[%]%'
+                OR   lv.like_value LIKE N'N''[%]%'
+                OR   lv.like_value LIKE N'concat(''[%]%'
+                OR   lv.like_value LIKE N'concat(N''[%]%'
+                THEN 1
+                ELSE 0
+            END,
+        /* CAST, CONVERT or TRY_CAST written in the query: conversions that can still seek are taken out below */
+        pp.pred_cast =
+            pp.pred_xml.exist(N'Predicate//Convert[@Implicit = "0"][.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
         pp.pred_base_col =
-            pp.pred_xml.exist(N'Predicate//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]'),
+            pp.pred_xml.exist(N'Predicate//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]'),
         pp.pred_expr_col =
-            pp.pred_xml.exist(N'Predicate//ColumnReference[not(@Table)][not(substring(@Column, 1, 1) = "@")][not(substring(@Column, 1, 10) = "Opt_Bitmap")]')
+            pp.pred_xml.exist(N'Predicate//ColumnReference[not(@Table)][not(substring(@Column, 1, 1) = "@")][not(substring(@Column, 1, 10) = "Opt_Bitmap")]'),
+        /* the whole predicate is a bitmap probe, or every part of its top level AND is one */
+        pp.pred_bitmap_only =
+            pp.pred_xml.exist(N'Predicate/ScalarOperator[Intrinsic[@FunctionName = "PROBE"] or Logical[@Operation = "AND"] and empty(Logical/ScalarOperator[empty(Intrinsic[@FunctionName = "PROBE"])])]')
     FROM #plan_predicates AS pp
     JOIN #plan_operators AS po
       ON  po.database_id = pp.database_id
@@ -21076,13 +21075,34 @@ BEGIN
     CROSS APPLY
     (
         SELECT
+            pred_text =
+                pp.pred_xml.value(N'(*/ScalarOperator/@ScalarString)[1]', N'nvarchar(4000)')
+    ) AS pt
+    CROSS APPLY
+    (
+        SELECT
+            convert_at = CHARINDEX(N' like CONVERT_IMPLICIT(', pt.pred_text)
+    ) AS lc
+    CROSS APPLY
+    (
+        /* the pattern inside the conversion that SQL Server put around it */
+        SELECT
+            like_value =
+                CASE
+                    WHEN lc.convert_at > 0
+                    THEN SUBSTRING(pt.pred_text, CHARINDEX(N',', pt.pred_text, lc.convert_at) + 1, 4000)
+                END
+    ) AS lv
+    CROSS APPLY
+    (
+        SELECT
             obj_database = ISNULL(po.obj_database, N''),
             obj_schema = ISNULL(po.obj_schema, N''),
             obj_table = ISNULL(po.obj_table, N''),
             /* A column of a table variable names it without the brackets the object has */
             obj_table_variable =
                 CASE
-                    WHEN po.obj_table LIKE N'[[]@%'
+                    WHEN po.obj_table LIKE N'[[][@#]%'
                     THEN SUBSTRING(po.obj_table, 2, LEN(po.obj_table) - 2)
                     ELSE N''
                 END,
@@ -21100,7 +21120,9 @@ BEGIN
         po.pred_if = pp.pred_if,
         po.pred_like_lead = pp.pred_like_lead,
         po.pred_base_col = pp.pred_base_col,
-        po.pred_expr_col = pp.pred_expr_col
+        po.pred_expr_col = pp.pred_expr_col,
+        po.pred_bitmap_only = pp.pred_bitmap_only,
+        po.pred_cast = pp.pred_cast
     FROM #plan_operators AS po
     JOIN #plan_predicates AS pp
       ON  pp.database_id = po.database_id
@@ -21110,6 +21132,217 @@ BEGIN
       AND pp.node_id = po.node_id
     WHERE pp.pred_text IS NOT NULL
     OPTION(RECOMPILE);
+
+    /*
+    LIKE with a pattern that SQL Server computed somewhere else in the plan (an Expr):
+    it starts with a wildcard when the text of the Expr starts with a % literal
+    */
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    UPDATE
+        po
+    SET
+        po.pred_like_lead = 1
+    FROM #plan_operators AS po
+    JOIN #plan_statements AS ps
+      ON  ps.database_id = po.database_id
+      AND ps.plan_id = po.plan_id
+      AND ps.stmt_id = po.stmt_id
+      AND ps.qp_id = po.qp_id
+    CROSS APPLY
+    (
+        SELECT
+            expr_start =
+                CASE
+                    WHEN CHARINDEX(N' like [Expr', po.pred_text) > 0
+                    THEN CHARINDEX(N' like [Expr', po.pred_text) + 7
+                    /* past the ,[ of like CONVERT_IMPLICIT(type,[Expr */
+                    ELSE CHARINDEX(N',', po.pred_text, CHARINDEX(N' like CONVERT_IMPLICIT(', po.pred_text)) + 2
+                END
+    ) AS a
+    CROSS APPLY
+    (
+        SELECT
+            expr_name =
+                SUBSTRING(po.pred_text, a.expr_start, NULLIF(CHARINDEX(N']', po.pred_text, a.expr_start), 0) - a.expr_start)
+    ) AS x
+    WHERE po.is_scan = 1
+    AND   po.pred_like_lead = 0
+    AND
+    (
+         po.pred_text LIKE N'% like [[]Expr[0-9]%]%'
+      OR po.pred_text LIKE N'% like CONVERT[_]IMPLICIT(%,[[]Expr[0-9]%]%'
+    )
+    AND   ps.qp_xml.exist(N'.//DefinedValue[ColumnReference/@Column = sql:column("x.expr_name")]/ScalarOperator[substring(@ScalarString, 1, 2) = "''%" or substring(@ScalarString, 1, 3) = "N''%" or substring(@ScalarString, 1, 17) = "CONVERT_IMPLICIT(" and (contains(@ScalarString, "),''%") or contains(@ScalarString, "),N''%"))]') = 1
+    OPTION(RECOMPILE);
+
+    /*
+    A written CAST, CONVERT or TRY_CAST does not stop a seek for every pair of types, such as
+    datetime to date or int to bigint. The plan has no column types, so they are read from the database.
+    With @get_all_databases = 1 the plans come from many databases, so each one is read in turn.
+    */
+    SET @pp_database_cursor =
+        CURSOR
+        LOCAL
+        STATIC
+        FORWARD_ONLY
+        READ_ONLY
+    FOR
+    SELECT DISTINCT
+        po.database_id
+    FROM #plan_operators AS po
+    WHERE po.is_scan = 1
+    AND   po.pred_cast = 1;
+
+    OPEN @pp_database_cursor;
+
+    FETCH NEXT
+    FROM @pp_database_cursor
+    INTO @pp_database_id;
+
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SELECT
+            @pp_database_name_quoted = QUOTENAME(DB_NAME(@pp_database_id));
+
+        SELECT
+            @pp_sql = CONVERT(nvarchar(max), N'') +
+            N'
+WITH XMLNAMESPACES
+(
+    DEFAULT N''http://schemas.microsoft.com/sqlserver/2004/07/showplan''
+)
+UPDATE
+    po
+SET
+    po.pred_cast = 0
+FROM #plan_operators AS po
+JOIN #plan_predicates AS pp
+  ON  pp.database_id = po.database_id
+  AND pp.plan_id = po.plan_id
+  AND pp.stmt_id = po.stmt_id
+  AND pp.qp_id = po.qp_id
+  AND pp.node_id = po.node_id
+CROSS APPLY
+(
+    SELECT
+        obj_database = ISNULL(po.obj_database, N''''),
+        obj_schema = ISNULL(po.obj_schema, N''''),
+        obj_table = ISNULL(po.obj_table, N''''),
+        obj_table_variable =
+            CASE
+                WHEN po.obj_table LIKE N''[[][@#]%''
+                THEN SUBSTRING(po.obj_table, 2, LEN(po.obj_table) - 2)
+                ELSE N''''
+            END,
+        obj_alias = ISNULL(po.obj_alias, N'''')
+) AS so
+WHERE po.database_id = @database_id
+AND   po.is_scan = 1
+AND   po.pred_cast = 1
+AND   NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM pp.pred_xml.nodes(N''Predicate//Convert[@Implicit = "0"]'') AS c (n)
+          CROSS APPLY
+          (
+              SELECT
+                  target_type = c.n.value(N''@DataType'', N''nvarchar(128)''),
+                  target_bytes = c.n.value(N''@Length'', N''integer''),
+                  /* NULL when the conversion is around an expression, which cannot seek */
+                  column_name = c.n.value(N''(ScalarOperator/Identifier/ColumnReference/@Column)[1]'', N''nvarchar(128)'')
+          ) AS v
+          LEFT JOIN ' + @pp_database_name_quoted + N'.sys.columns AS sc
+            /* OBJECT_ID opens the database in the name, so only the one being read is asked for */
+            ON  sc.object_id =
+                    OBJECT_ID
+                    (
+                        CASE
+                            WHEN PARSENAME(po.obj_database, 1) COLLATE Latin1_General_BIN2 = DB_NAME(@database_id) COLLATE Latin1_General_BIN2
+                            THEN po.obj_database + N''.'' + po.obj_schema + N''.'' + po.obj_table
+                        END
+                    )
+            AND sc.name COLLATE Latin1_General_BIN2 = v.column_name
+          LEFT JOIN ' + @pp_database_name_quoted + N'.sys.types AS t
+            ON t.user_type_id = sc.system_type_id
+          CROSS APPLY
+          (
+              SELECT
+                  source_type = ISNULL(t.name COLLATE Latin1_General_BIN2, N'''')
+          ) AS st
+          WHERE c.n.exist(N''.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]'') = 1
+          AND
+          (
+               v.column_name IS NULL
+            OR NOT
+               (
+                   /* the pairs SQL Server can still seek through */
+                   (
+                       st.source_type IN (N''tinyint'', N''smallint'', N''int'', N''bigint'', N''decimal'', N''numeric'', N''money'', N''smallmoney'', N''float'', N''real'', N''bit'')
+                   AND v.target_type IN (N''tinyint'', N''smallint'', N''int'', N''bigint'', N''decimal'', N''numeric'', N''money'', N''smallmoney'', N''float'', N''real'')
+                   )
+                OR (
+                       st.source_type IN (N''date'', N''datetime'', N''datetime2'', N''smalldatetime'')
+                   AND v.target_type IN (N''date'', N''datetime'', N''datetime2'', N''smalldatetime'', N''datetimeoffset'')
+                   )
+                OR (
+                       st.source_type = v.target_type
+                   AND v.target_type IN (N''datetimeoffset'', N''time'', N''bit'')
+                   )
+                   /* the same type and length as the column */
+                OR (
+                       st.source_type = v.target_type
+                   AND ISNULL(v.target_bytes, sc.max_length) = sc.max_length
+                   )
+                OR (
+                       st.source_type IN (N''char'', N''varchar'')
+                   AND ISNULL(sc.collation_name, N'''') NOT LIKE N''SQL[_]%''
+                   AND v.target_type IN (N''nchar'', N''nvarchar'')
+                   AND v.target_bytes >= 2 * sc.max_length
+                   )
+                   /* a column of a temp table or table variable: only char and varchar never seek */
+                OR (
+                       st.source_type = N''''
+                   AND v.target_type NOT IN (N''char'', N''varchar'')
+                   )
+               )
+          )
+      )
+OPTION(RECOMPILE);';
+
+        IF @debug = 1
+        BEGIN
+            /* PRINT cuts off at 4,000 characters for nvarchar, so print in chunks */
+            PRINT LEN(@pp_sql);
+
+            SELECT
+                @pp_print_start = 1;
+
+            WHILE @pp_print_start <= LEN(@pp_sql)
+            BEGIN
+                PRINT SUBSTRING(@pp_sql, @pp_print_start, 4000);
+
+                SELECT
+                    @pp_print_start += 4000;
+            END;
+
+            /* the MAXDOP query below prints in chunks too */
+            SELECT
+                @pp_print_start = 1;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @pp_sql,
+          N'@database_id integer',
+            @pp_database_id;
+
+        FETCH NEXT
+        FROM @pp_database_cursor
+        INTO @pp_database_id;
+    END;
 
     /*
     Rule 8 traces the computed values (Exprs) a Filter reads. Only the statements with a Filter whose
@@ -21174,7 +21407,7 @@ BEGIN
                         (SELECT NULL)
                 ),
             part_base_col =
-                pt.part.exist(N'.//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]'),
+                pt.part.exist(N'.//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]'),
             part_xml =
                 pt.part.query(N'.')
         FROM #plan_predicates AS pp
@@ -21284,7 +21517,7 @@ BEGIN
             xd.is_agg =
                 xd.def_xml.exist(N'(DefinedValue/ScalarOperator/Aggregate, DefinedValue/ScalarOperator/Sequence)'),
             xd.has_base =
-                xd.def_xml.exist(N'DefinedValue/ScalarOperator//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]')
+                xd.def_xml.exist(N'DefinedValue/ScalarOperator//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]')
         FROM #plan_expr_defs AS xd
         OPTION(RECOMPILE);
 
@@ -23100,7 +23333,7 @@ BEGIN
                     THEN
                         N'The optimizer builds a temporary index on the table variable ' + st.table_name +
                         N' every time this runs. A table variable cannot take CREATE INDEX: declare it with the index, INDEX ' +
-                        QUOTENAME(N'ix_' + REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'') + N'_spool') +
+                        QUOTENAME(N'ix_' + LEFT(REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'') COLLATE Latin1_General_BIN2, 119 - CASE WHEN UNICODE(SUBSTRING(REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'') COLLATE Latin1_General_BIN2, 119, 1)) BETWEEN 55296 AND 56319 THEN 1 ELSE 0 END) + N'_spool') +
                         N' (' + ISNULL(kl.key_list, N'<seek columns>') + N')' +
                         CASE
                             WHEN il.include_list IS NOT NULL
@@ -23115,7 +23348,7 @@ BEGIN
                             AND  @azure = 0
                             THEN
                                 N'. That index covers the seek columns only, because an inline index cannot INCLUDE before SQL Server 2019. To cover the other columns, use a temp table and CREATE INDEX ' +
-                                QUOTENAME(N'ix_' + REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'') + N'_spool') +
+                                QUOTENAME(N'ix_' + LEFT(REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'') COLLATE Latin1_General_BIN2, 119 - CASE WHEN UNICODE(SUBSTRING(REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'') COLLATE Latin1_General_BIN2, 119, 1)) BETWEEN 55296 AND 56319 THEN 1 ELSE 0 END) + N'_spool') +
                                 N' ON ' + QUOTENAME(N'#' + REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'')) +
                                 N' (' + ISNULL(kl.key_list, N'<seek columns>') + N') INCLUDE (' + il.include_list + N');'
                             ELSE N', or use a temp table with that index.'
@@ -23123,7 +23356,7 @@ BEGIN
                     ELSE
                         N'The optimizer builds a temporary index on ' + ISNULL(st.table_name, N'a table') +
                         N' every time this runs. Create the index instead: CREATE INDEX ' +
-                        QUOTENAME(N'ix_' + REPLACE(REPLACE(ISNULL(sk.col_table, N'[table]'), N'[', N''), N']', N'') + N'_spool') +
+                        QUOTENAME(N'ix_' + LEFT(REPLACE(REPLACE(ISNULL(sk.col_table, N'[table]'), N'[', N''), N']', N'') COLLATE Latin1_General_BIN2, 119 - CASE WHEN UNICODE(SUBSTRING(REPLACE(REPLACE(ISNULL(sk.col_table, N'[table]'), N'[', N''), N']', N'') COLLATE Latin1_General_BIN2, 119, 1)) BETWEEN 55296 AND 56319 THEN 1 ELSE 0 END) + N'_spool') +
                         N' ON ' + ISNULL(st.table_name, N'<table>') + N' (' + ISNULL(kl.key_list, N'<seek columns>') + N')' +
                         CASE
                             WHEN il.include_list IS NOT NULL
@@ -23478,9 +23711,9 @@ BEGIN
         object_name = tn.table_name,
         finding =
             N'The lookup into ' + ISNULL(tn.table_name, N'a table') + N' applies its own predicate: ' +
-            LEFT(po.pred_text, @pp_text_chars) +
+            LEFT(po.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars - CASE WHEN UNICODE(SUBSTRING(po.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars, 1)) BETWEEN 55296 AND 56319 THEN 1 ELSE 0 END) +
             CASE
-                WHEN LEN(po.pred_text) > @pp_text_chars
+                WHEN LEN(po.pred_text COLLATE Latin1_General_BIN2) > @pp_text_chars
                 THEN N'...'
                 ELSE N''
             END +
@@ -23621,6 +23854,62 @@ BEGIN
     */
     IF @pp_has_lasj = 1
     BEGIN
+        UPDATE
+            pf
+        SET
+            pf.not_in_text = 1
+        FROM #plan_facts AS pf
+        WHERE EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #plan_anti_cols AS nl
+                  JOIN #plan_anti_cols AS eq
+                    ON  eq.database_id = nl.database_id
+                    AND eq.plan_id = nl.plan_id
+                    AND eq.stmt_id = nl.stmt_id
+                    AND eq.qp_id = nl.qp_id
+                    AND eq.col_ref = nl.col_ref
+                    AND eq.col_kind = 'eq'
+                  WHERE nl.database_id = pf.database_id
+                  AND   nl.plan_id = pf.plan_id
+                  AND   nl.col_kind = 'isnull'
+              )
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #query_store_query AS qsq
+                  JOIN #query_store_query_text AS qsqt
+                    ON  qsqt.database_id = qsq.database_id
+                    AND qsqt.query_text_id = qsq.query_text_id
+                  CROSS APPLY
+                  (
+                      /* the text without white space: any run of it can sit between the words */
+                      SELECT
+                          query_text =
+                              REPLACE(REPLACE(REPLACE(REPLACE(
+                                  CONVERT(nvarchar(max), qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2,
+                                  N' ', N''), NCHAR(9), N''), NCHAR(10), N''), NCHAR(13), N'') COLLATE Latin1_General_100_CI_AS
+                  ) AS qt
+                  WHERE qsq.database_id = pf.database_id
+                  AND   qsq.query_id = pf.query_id
+                  AND
+                  (
+                       /* the list, or a comment before it */
+                       qt.query_text LIKE N'%NOTIN[(]%'
+                    OR qt.query_text LIKE N'%NOTIN/*%'
+                    OR qt.query_text LIKE N'%NOTIN--%'
+                    OR qt.query_text LIKE N'%<>ALL[(]%'
+                    OR qt.query_text LIKE N'%<>ALL/*%'
+                    OR qt.query_text LIKE N'%<>ALL--%'
+                    OR qt.query_text LIKE N'%!=ALL[(]%'
+                    OR qt.query_text LIKE N'%!=ALL/*%'
+                    OR qt.query_text LIKE N'%!=ALL--%'
+                  )
+              )
+        OPTION(RECOMPILE, MAXDOP 1);
+
         WITH inner_nodes AS
         (
             SELECT
@@ -23764,18 +24053,55 @@ BEGIN
         pw.qp_id,
         pw.node_id,
         finding =
-            N'An implicit conversion keeps SQL Server from using an index seek: ' +
-            LEFT(pw.detail, @pp_text_chars) +
             CASE
-                WHEN LEN(pw.detail) > @pp_text_chars
+                WHEN wc.is_written = 0
+                THEN N'An implicit conversion keeps SQL Server from using an index seek: '
+                ELSE N'A conversion written in the query (CAST or CONVERT) is around the column and keeps SQL Server from using an index seek: '
+            END +
+            LEFT(pw.detail COLLATE Latin1_General_BIN2, @pp_text_chars - CASE WHEN UNICODE(SUBSTRING(pw.detail COLLATE Latin1_General_BIN2, @pp_text_chars, 1)) BETWEEN 55296 AND 56319 THEN 1 ELSE 0 END) +
+            CASE
+                WHEN LEN(pw.detail COLLATE Latin1_General_BIN2) > @pp_text_chars
                 THEN N'...'
                 ELSE N''
             END +
-            N'. Make the data types of the column and the value match.'
+            CASE
+                WHEN wc.is_written = 0
+                THEN N'. Make the data types of the column and the value match.'
+                ELSE N'. Compare the bare column with a value or a range instead.'
+            END
     FROM #plan_warnings AS pw
     JOIN #plan_facts AS pf
       ON  pf.database_id = pw.database_id
       AND pf.plan_id = pw.plan_id
+    CROSS APPLY
+    (
+        SELECT
+            at =
+                ISNULL
+                (
+                    NULLIF(CHARINDEX(N'CONVERT(', pw.detail), 0),
+                    CHARINDEX(N'TRY_CAST(', pw.detail)
+                )
+    ) AS ex
+    CROSS APPLY
+    (
+        /*
+        Written: there is no implicit conversion, or the written one is around a column. Its first
+        [name] is then not a variable or a parameter, which is what an auto parameterized value is,
+        and no implicit conversion sits between the written one and that name.
+        */
+        SELECT
+            is_written =
+                CASE
+                    WHEN CHARINDEX(N'CONVERT_IMPLICIT(', pw.detail) = 0
+                    THEN 1
+                    WHEN ex.at > 0
+                    AND  SUBSTRING(pw.detail, NULLIF(CHARINDEX(N'[', pw.detail, ex.at), 0) + 1, 1) <> N'@'
+                    AND  ISNULL(NULLIF(CHARINDEX(N'CONVERT_IMPLICIT(', pw.detail, ex.at), 0), 2147483647) > CHARINDEX(N'[', pw.detail, ex.at)
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS wc
     WHERE pw.warning_type = 'convert'
     OPTION(RECOMPILE, MAXDOP 1);
 
@@ -23881,7 +24207,7 @@ BEGIN
     /*
     Rule 8: late filter
     A Filter operator whose predicate reads a table column could have filtered earlier, in the scan or seek.
-    A Filter that only probes a bitmap (the test rule 9 uses) is the optimizer's own and is left out.
+    A Filter that only probes a bitmap (pred_bitmap_only, as in rule 9) is the optimizer's own and is left out.
     A predicate that reads a computed value (an Expr) is checked part by part (the conditions of a
     top level AND). A part that reads an aggregate or window function result, directly or through a
     Compute Scalar chain, can only be checked here, so it does not count. Any other part that reads a
@@ -23914,9 +24240,9 @@ BEGIN
         po.node_id,
         finding =
             N'A Filter operator applies a predicate on table columns after the rows were read: ' +
-            LEFT(po.pred_text, @pp_text_chars) +
+            LEFT(po.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars - CASE WHEN UNICODE(SUBSTRING(po.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars, 1)) BETWEEN 55296 AND 56319 THEN 1 ELSE 0 END) +
             CASE
-                WHEN LEN(po.pred_text) > @pp_text_chars
+                WHEN LEN(po.pred_text COLLATE Latin1_General_BIN2) > @pp_text_chars
                 THEN N'...'
                 ELSE N''
             END +
@@ -23947,11 +24273,7 @@ BEGIN
     WHERE po.physical_op = N'Filter'
     AND   po.startup_expr = 0
     AND   po.pred_text IS NOT NULL
-    AND   NOT
-          (
-              po.pred_text LIKE N'PROBE(%'
-              AND po.pred_text NOT LIKE N'%AND [^P]%'
-          )
+    AND   ISNULL(po.pred_bitmap_only, 0) = 0
     AND
     (
         (
@@ -23999,13 +24321,26 @@ BEGIN
         finding =
             N'The scan of ' + ISNULL(tn.table_name, N'a table') + N' (' + FORMAT(po.table_cardinality, 'N0') +
             N' rows) applies a predicate to every row it reads: ' +
-            LEFT(po.pred_text, @pp_text_chars) +
+            LEFT(po.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars - CASE WHEN UNICODE(SUBSTRING(po.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars, 1)) BETWEEN 55296 AND 56319 THEN 1 ELSE 0 END) +
             CASE
-                WHEN LEN(po.pred_text) > @pp_text_chars
+                WHEN LEN(po.pred_text COLLATE Latin1_General_BIN2) > @pp_text_chars
                 THEN N'...'
                 ELSE N''
             END +
-            N'. An index on the predicate columns would let it seek.'
+            CASE
+                WHEN po.pred_intrinsic = 1
+                OR   po.pred_convert = 1
+                OR   po.pred_if = 1
+                OR   po.pred_like_lead = 1
+                OR   po.pred_cast = 1
+                THEN N'. The part that rule 10 flags has to be rewritten before an index can seek on it' +
+                     CASE
+                         WHEN po.pred_convert = 1
+                         THEN N'; a char or varchar column with a Windows collation can still seek when compared with nvarchar.'
+                         ELSE N'.'
+                     END
+                ELSE N'. An index on the predicate columns would let it seek.'
+            END
     FROM #plan_operators AS po
     JOIN #plan_facts AS pf
       ON  pf.database_id = po.database_id
@@ -24021,16 +24356,13 @@ BEGIN
     WHERE po.is_scan = 1
     AND   po.pred_text IS NOT NULL
     AND   po.table_cardinality >= @pp_scan_rows
-    AND   NOT
-          (
-              po.pred_text LIKE N'PROBE(%'
-              AND po.pred_text NOT LIKE N'%AND [^P]%'
-          )
+    AND   ISNULL(po.pred_bitmap_only, 0) = 0
     OPTION(RECOMPILE, MAXDOP 1);
 
     /*
     Rule 10: non-SARGable predicate
-    Read from the predicate in the plan: a function, an implicit conversion, a CASE or COALESCE around a column, or a LIKE that starts with %
+    Read from the predicate in the plan: a function, a conversion (implicit, or written and unable to seek), a CASE or COALESCE around a column,
+    or a LIKE that starts with %
     */
     INSERT
         #plan_findings
@@ -24073,6 +24405,11 @@ BEGIN
                     ELSE N''
                 END +
                 CASE
+                    WHEN po.pred_cast = 1
+                    THEN N', an explicit conversion (CAST or CONVERT) wraps a column'
+                    ELSE N''
+                END +
+                CASE
                     WHEN po.pred_if = 1
                     THEN N', a CASE or COALESCE wraps a column'
                     ELSE N''
@@ -24086,10 +24423,15 @@ BEGIN
                 2,
                 N''
             ) + N'): ' +
-            LEFT(po.pred_text, @pp_text_chars) +
+            LEFT(po.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars - CASE WHEN UNICODE(SUBSTRING(po.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars, 1)) BETWEEN 55296 AND 56319 THEN 1 ELSE 0 END) +
             CASE
-                WHEN LEN(po.pred_text) > @pp_text_chars
+                WHEN LEN(po.pred_text COLLATE Latin1_General_BIN2) > @pp_text_chars
                 THEN N'...'
+                ELSE N''
+            END +
+            CASE
+                WHEN po.pred_convert = 1
+                THEN N'; a char or varchar column with a Windows collation can still seek when compared with nvarchar.'
                 ELSE N''
             END
     FROM #plan_operators AS po
@@ -24112,6 +24454,7 @@ BEGIN
       OR po.pred_convert = 1
       OR po.pred_if = 1
       OR po.pred_like_lead = 1
+      OR po.pred_cast = 1
     )
     OPTION(RECOMPILE, MAXDOP 1);
 
@@ -24210,9 +24553,9 @@ BEGIN
                 CASE
                     WHEN top_op.logical_op = N'TopN Sort'
                     THEN N': the whole table is read and sorted to find the top rows. An index in the ORDER BY order lets it read only the rows it needs.'
-                    ELSE N' that filters rows (' + LEFT(sc.pred_text, @pp_text_chars) +
+                    ELSE N' that filters rows (' + LEFT(sc.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars - CASE WHEN UNICODE(SUBSTRING(sc.pred_text COLLATE Latin1_General_BIN2, @pp_text_chars, 1)) BETWEEN 55296 AND 56319 THEN 1 ELSE 0 END) +
                          CASE
-                             WHEN LEN(sc.pred_text) > @pp_text_chars
+                             WHEN LEN(sc.pred_text COLLATE Latin1_General_BIN2) > @pp_text_chars
                              THEN N'...'
                              ELSE N''
                          END +
@@ -24663,10 +25006,11 @@ BEGIN
 
     /*
     Rule 18: scan on inner side of nested loops
-    The scan is the inner (second) child of a Nested Loops join, directly or under a chain of
-    lazy spools and compute scalars. The chain is walked up from the scan until it reaches a Nested Loops.
-    It stops at an eager spool (rule 1 covers that: the scan runs once and the spool is read for each
-    outer row) and at a Row Count Spool (it only counts rows, it does not replay the scan).
+    The scan is the inner (second) child of a Nested Loops join, directly or under a chain of compute
+    scalars, lazy spools, Top, Sort, aggregates, Filter, Segment and Parallelism. The chain is walked up
+    from the scan until it reaches a Nested Loops. Any other operator stops it, so does an eager spool
+    (rule 1 covers that: the scan runs once and the spool is read for each outer row) and a Row Count
+    Spool (it only counts rows, it does not replay the scan).
     */
     IF @pp_has_nested_loops = 1
     BEGIN
@@ -24678,7 +25022,10 @@ BEGIN
                 po.stmt_id,
                 po.qp_id,
                 scan_node_id = po.node_id,
-                cur_node_id = po.node_id
+                cur_node_id = po.node_id,
+                /* only compute scalars so far, and a Top directly above the scan */
+                is_direct = CONVERT(bit, 1),
+                under_top = CONVERT(bit, 0)
             FROM #plan_operators AS po
             WHERE po.is_scan = 1
             AND   po.table_cardinality >= @pp_scan_rows
@@ -24691,7 +25038,29 @@ BEGIN
                 c.stmt_id,
                 c.qp_id,
                 c.scan_node_id,
-                cur_node_id = e.parent_node_id
+                cur_node_id = e.parent_node_id,
+                is_direct =
+                    CONVERT
+                    (
+                        bit,
+                        CASE
+                            WHEN c.is_direct = 1
+                            AND  pa.physical_op = N'Compute Scalar'
+                            THEN 1
+                            ELSE 0
+                        END
+                    ),
+                under_top =
+                    CONVERT
+                    (
+                        bit,
+                        CASE
+                            WHEN c.is_direct = 1
+                            AND  pa.physical_op = N'Top'
+                            THEN 1
+                            ELSE c.under_top
+                        END
+                    )
             FROM climb AS c
             JOIN #plan_edges AS e
               ON  e.database_id = c.database_id
@@ -24705,7 +25074,12 @@ BEGIN
               AND pa.stmt_id = e.stmt_id
               AND pa.qp_id = e.qp_id
               AND pa.node_id = e.parent_node_id
-            WHERE pa.physical_op = N'Compute Scalar'
+            WHERE pa.physical_op IN (N'Compute Scalar', N'Top', N'Sort', N'Stream Aggregate', N'Filter', N'Segment', N'Parallelism')
+            OR
+            (
+                    pa.physical_op = N'Hash Match'
+                AND pa.logical_op IN (N'Aggregate', N'Partial Aggregate', N'Flow Distinct')
+            )
             OR
             (
                     pa.physical_op IN (N'Table Spool', N'Index Spool')
@@ -24773,6 +25147,8 @@ BEGIN
                     ISNULL(po.obj_schema + N'.', N'') +
                     po.obj_table
         ) AS tn
+        /* a Top over a scan with no predicate reads one row each time, as in the empty set check of NOT IN */
+        WHERE NOT (c.under_top = 1 AND po.pred_text IS NULL)
         OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1);
     END;
 
@@ -26383,7 +26759,9 @@ BEGIN
             pp.pred_if,
             pp.pred_like_lead,
             pp.pred_base_col,
-            pp.pred_expr_col
+            pp.pred_expr_col,
+            pp.pred_bitmap_only,
+            pp.pred_cast
         FROM #plan_predicates AS pp
         OPTION(RECOMPILE);
 
