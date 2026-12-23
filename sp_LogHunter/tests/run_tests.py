@@ -1,35 +1,16 @@
 """
 sp_LogHunter assertion test harness
 ===================================
-sp_LogHunter is a GENERATOR. It does not query the error log directly: it
-builds an `EXECUTE master.dbo.xp_readerrorlog ...` command string in the
-PERSISTED computed column #search.command, once per search string, then runs
-each one through sys.sp_executesql inside a nested loop over every error log
-archive.
+sp_LogHunter reads each error log file once with xp_readerrorlog, puts the lines
+in a temp table, and searches them there. Two kinds of read filter by a text
+instead: the canary searches for the time before the window, and a run with
+@custom_message_only = 1.
 
-That makes it a textbook case of this suite's characteristic bug: a command
-that concatenates cleanly, reads correctly, and still fails when executed.
-Worse, the failure is SILENT by design -- the EXECUTE is wrapped in
-BEGIN TRY/BEGIN CATCH, and a command that throws is swallowed into #errors
-rather than raised. A broken search string produces a clean-looking, quietly
-incomplete result set: the procedure reports a healthy server because it never
-managed to read the log.
-
-The source carries comments describing four such bugs already fixed:
-
-  * the second xp_readerrorlog search argument was a literal " ", which
-    xp_readerrorlog ANDs with the first -- silently requiring every matched
-    line to contain a space
-  * in date-range mode @days_back is retired to NULL, which made the canary
-    rows emit a NULL date argument and throw
-  * a literal " inside @custom_message closed the quoted argument early and
-    produced "Incorrect syntax near '+'"
-  * an absurd @days_back overflowed DATEADD and killed the run
-
-Every one of those lands in #errors instead of on the user's screen. So the
-core assertion here is simple and blunt: **#errors must be empty**, across
-every parameter combination that changes the generated command. That single
-assertion regression-tests all four fixes above and anything similar.
+A read that fails is caught and goes into #errors, not onto the user's screen.
+So the core assertion here is simple and blunt: **#errors must be empty**,
+across every parameter combination that changes a read. Bugs of that kind that
+were fixed before: a NULL date argument in date-range mode, quotes in
+@custom_message, and an absurd @days_back that overflowed DATEADD.
 
 On top of that, the harness proves the search actually searches, using a real
 positive control:
@@ -63,11 +44,18 @@ finds on purpose, because they prove two things at once:
     (custom run MUST return it)
   * a real error is not removed just because a name inside it contains "spn"
 
-SIDE EFFECT: this harness writes a handful of informational lines to the SQL Server
+A third group, Read, covers the read and the two-line errors. SQL Server writes
+an error as "Error: n, Severity: s, State: t." and its text on the next line.
+Part of it uses real lines. The rest runs a temporary copy of the installed
+procedure that reads a made-up log (see run_fake_log), for lines that a test
+can't make a server write.
+
+SIDE EFFECT: this harness writes a handful of lines to the SQL Server
 error log (the markers). That cannot be undone without cycling the log, which
 would be far more disruptive than the two lines, so the harness does not try.
-The marker text is fixed rather than random so repeated runs do not accumulate
-distinct junk. Nothing else on the instance is touched: no databases, no
+Most marker text is fixed, so repeated runs do not accumulate distinct junk. The
+Read group uses a new marker for each run, and writes one severity 20 error,
+which ends only its own connection. Nothing else on the instance is touched: no databases, no
 configuration, no sessions.
 
 Usage:
@@ -83,6 +71,7 @@ import shlex
 import subprocess
 import sys
 import time
+import uuid
 
 
 # Written to the error log via RAISERROR ... WITH LOG, then searched for.
@@ -133,7 +122,7 @@ ESPN_LINE = "Detected corrupt page in database ESPN_%s, run DBCC CHECKDB." % ESP
 LOG_COLUMNS = ["table_name", "log_date", "process_info", "text"]
 
 # Diagnostic lines the procedure prints only under @debug = 1.
-DEBUG_MARKERS = ["@l_log:", "@t_searches:", "Declaring cursor"]
+DEBUG_MARKERS = ["@c: EXECUTE", "Searching the log lines"]
 
 
 def find_sql_errors(text):
@@ -529,10 +518,9 @@ def date_range_tests(server, password, R):
 
 
 def generated_command_tests(server, password, R):
-    """The core matrix. Every case below changes how the xp_readerrorlog
-    command string is built; each asserts the generated command EXECUTED
-    cleanly (#errors empty). Several are direct regression tests for bugs
-    documented in the source."""
+    """The core matrix. Every case below changes the arguments of the
+    xp_readerrorlog reads; each asserts that every read ran cleanly (#errors
+    empty). Several are direct regression tests for bugs fixed before."""
     grp = "Generated"
 
     cases = [
@@ -663,6 +651,177 @@ def validation_tests(server, password, R):
                 "no warning for language_id %s" % other)
 
 
+def run_fake_log(server, password, lines, args="", before="", after=""):
+    """Run a temporary copy of the installed procedure on a made-up log.
+
+    Each line is (process_info, text) or (process_info, text, seconds). Lines
+    with the same seconds have the same log_date. The text FAIL makes the read
+    fail, and DOOM makes it fail in a way that dooms an open transaction. A read
+    in either direction ends at the text STOP, as on Linux at some lines.
+    """
+    values = ", ".join(
+        "(DATEADD(SECOND, %d, @t), N'%s', N'%s')"
+        % (l[2] if len(l) > 2 else 0, _esc(l[0]), _esc(l[1])) for l in lines)
+    sql = """
+SET NOCOUNT ON; SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON;
+CREATE TABLE #fake (id integer IDENTITY, log_date datetime, process_info nvarchar(100), text nvarchar(4000));
+DECLARE @t datetime = DATEADD(MINUTE, -10, GETDATE());
+INSERT #fake (log_date, process_info, text) VALUES %s;
+EXECUTE (N'CREATE PROCEDURE #fake_read @log integer, @type integer, @text nvarchar(4000), @text2 nvarchar(4000),
+    @from nvarchar(30), @to nvarchar(30), @order nvarchar(10) AS
+IF EXISTS (SELECT 1/0 FROM #fake AS f WHERE f.text = N''FAIL'') RAISERROR(N''the fake read failed'', 16, 1);
+IF EXISTS (SELECT 1/0 FROM #fake AS f WHERE f.text = N''DOOM'') SELECT f.log_date, f.process_info, CONVERT(nvarchar(10), CONVERT(integer, f.text)) FROM #fake AS f;
+SELECT f.log_date, f.process_info, f.text FROM #fake AS f
+WHERE @log = 0 AND (@text IS NULL OR CHARINDEX(@text, f.text) > 0) AND f.log_date >= @from AND f.log_date <= @to
+AND NOT EXISTS (SELECT 1/0 FROM #fake AS s WHERE s.text = N''STOP'' AND ((@order = N''ASC'' AND s.id <= f.id) OR (@order = N''DESC'' AND s.id >= f.id)))
+ORDER BY CASE WHEN @order = N''DESC'' THEN -f.id ELSE f.id END;');
+DECLARE @d nvarchar(max) = OBJECT_DEFINITION(OBJECT_ID(N'dbo.sp_LogHunter'));
+/*The permission test keeps the real name*/
+SET @d = REPLACE(@d, N'N''master.dbo.xp_readerrorlog'',', N'N''@real'',');
+SET @d = REPLACE(@d, N'master.dbo.xp_readerrorlog', N'#fake_read');
+SET @d = REPLACE(@d, N'N''@real'',', N'N''master.dbo.xp_readerrorlog'',');
+/*The second read, from the end of the file, is only for Linux*/
+SET @d = REPLACE(@d, N'SERVERPROPERTY(N''PathSeparator'')', N'N''/''');
+SET @d = STUFF(@d, CHARINDEX(N'dbo.sp_LogHunter', @d), 16, N'#lh_copy');
+SET @d = STUFF(@d, 1, CHARINDEX(N'PROCEDURE', @d) - 1, N'CREATE ');
+EXECUTE (@d);
+%s EXECUTE #lh_copy @first_log_only = 1%s; %s
+""" % (values, before, ", " + args if args else "", after)
+    return _sqlcmd(server, password, sql)
+
+
+def read_tests(server, password, R):
+    """The read of the log files, and errors that take two lines."""
+    grp = "Read"
+    tag = "DarlingDataLogHunterRead" + uuid.uuid4().hex
+
+    # ---- real lines ------------------------------------------------------
+    # None of the words of the severity 20 text is a search text.
+    _sqlcmd(server, password, "RAISERROR(N'%s twenty', 20, 1) WITH LOG;" % tag)
+    _sqlcmd(server, password, "RAISERROR(N'%s sixteen corrupt', 16, 1) WITH LOG;" % tag)
+    write_marker(server, password, tag + " [@@@] Stra\u00dfe")
+
+    out, err = run_loghunter(server, password)
+    rows = clean_run(R, grp, "default run", out, err)
+    for word, severity in (("twenty", 20), ("sixteen corrupt", 16)):
+        at = [i for i, r in enumerate(rows) if r[-1] == "%s %s" % (tag, word)]
+        below = rows[at[0] + 1] if at and at[0] + 1 < len(rows) else None
+        R.check(grp, "real error of severity %d: text, and its Error line under it" % severity,
+                len(at) == 1 and below is not None
+                and below[-1] == "Error: 50000, Severity: %d, State: 1." % severity
+                and below[1:3] == rows[at[0]][1:3],
+                "text at %s, below it %s" % (at, below))
+
+    direct, _ = _sqlcmd(
+        server, password,
+        "SET NOCOUNT ON; DECLARE @f nvarchar(30) = CONVERT(nvarchar(30), DATEADD(DAY, -89, GETDATE()), 121); "
+        "EXECUTE master.dbo.xp_readerrorlog 0, 1, N'Microsoft SQL Server 20', NULL, @f, NULL, N'ASC';")
+    if "Microsoft SQL Server 20" in direct:
+        R.check(grp, "default run: the version line of the log is PRESENT",
+                any(r[-1].startswith("Microsoft SQL Server 20") for r in rows),
+                "no version line")
+
+    out, err = run_loghunter(server, password, preamble="SET ROWCOUNT 5; ")
+    limited = clean_run(R, grp, "SET ROWCOUNT 5 in the session", out, err)
+    R.check(grp, "SET ROWCOUNT 5 in the session: no rows lost",
+            len(limited) >= len(rows), "%d rows, %d without it" % (len(limited), len(rows)))
+
+    for only in (0, 1):
+        for label, text in (("[@@@]", tag + " [@@@]"),
+                            ("other case, and SS for sharp s", tag.upper() + " [@@@] STRASSE")):
+            out, err = run_loghunter(
+                server, password,
+                "@custom_message = N'%s', @custom_message_only = %d" % (text, only))
+            clean_run(R, grp, "@custom_message with %s, only = %d" % (label, only), out, err)
+            R.check(grp, "@custom_message with %s, only = %d: line PRESENT" % (label, only),
+                    marker_found(out, tag + " [@@@]"), "not found")
+
+    # A 4000 character text used to be cut off in the command, and the read failed.
+    out, err = run_loghunter(
+        server, password,
+        "@custom_message = @m, @custom_message_only = 1; "
+        "SELECT state = CONCAT('tran ', @@TRANCOUNT, ' state ', XACT_STATE()); ROLLBACK",
+        preamble="DECLARE @m nvarchar(4000) = REPLICATE(N'''', 4000); BEGIN TRANSACTION; ")
+    clean_run(R, grp, "4000 quotes, in a transaction", out, err)
+    R.check(grp, "a run in a transaction leaves it open and usable",
+            "tran 1 state 1" in out, out[-300:] + err[-300:])
+
+    # ---- a made-up log ---------------------------------------------------
+    terse = ("Error: %d, Severity: %d, State: 1. (Params:). The error is printed in terse mode "
+             "because there was error during formatting. Tracing, ETW, notifications etc are skipped.")
+    long_text = "corrupt " + "x" * 3992
+
+    def e(number, severity, state=1):
+        return "Error: %d, Severity: %d, State: %d." % (number, severity, state)
+
+    cases = [
+        # (name, lines, arguments, expected (process_info, text), newest first)
+        ("terse mode stays, except 18456 and severity 10 or lower",
+         [("s1", terse % (17300, 16)), ("s2", terse % (18456, 14)),
+          ("s3", terse % (5701, 10)), ("s4", terse % (5703, 9))], "",
+         [("s1", terse % (17300, 16))]),
+        ("noise takes its Error line along",
+         [("s1", e(17806, 20)), ("s1", "SSPI handshake failed with error code 0x8009030c"),
+          ("s2", e(18056, 20)), ("s2", "The client was unable to reuse a session with SPID 51"),
+          ("s3", e(18456, 14)), ("s3", "Login failed for user 'x'.")], "", []),
+        ("Error line of severity 18 with an unwanted text goes, and without a text too",
+         [("s1", e(50000, 18)), ("s1", "nothing to see"), ("s2", e(50000, 18))], "", []),
+        ("Error line of severity 19 without a text stays",
+         [("s1", e(50000, 19))], "", [("s1", e(50000, 19))]),
+        ("two errors in one moment keep their own lines",
+         [("s1", e(9002, 17, 2)), ("s1", "corrupt a"), ("s1", e(9002, 17, 2)), ("s1", "corrupt b")], "",
+         [("s1", "corrupt b"), ("s1", e(9002, 17, 2)), ("s1", "corrupt a"), ("s1", e(9002, 17, 2))]),
+        ("two sessions mixed in one moment",
+         [("s1", e(824, 24)), ("s2", e(3041, 16)), ("s1", "text one"), ("s2", "corrupt two")], "",
+         [("s2", "corrupt two"), ("s2", e(3041, 16)), ("s1", "text one"), ("s1", e(824, 24))]),
+        ("an equal error in one moment comes back once",
+         [("s1", e(3041, 16)), ("s1", long_text), ("s1", e(3041, 16)), ("s1", long_text),
+          ("s2", "corrupt"), ("s2", "corrupt")], "",
+         [("s2", "corrupt"), ("s1", long_text), ("s1", e(3041, 16))]),
+        ("newest first",
+         [("s1", "corrupt 1", 1), ("s1", "corrupt 2", 2), ("s1", "corrupt 3", 2)], "",
+         [("s1", "corrupt 3"), ("s1", "corrupt 2"), ("s1", "corrupt 1")]),
+        ("@custom_message finds noise, and it comes alone",
+         [("s1", e(18456, 14)), ("s1", "Login failed for user 'x'.")], "@custom_message = N'login FAILED'",
+         [("s1", "Login failed for user 'x'.")]),
+        ("@custom_message finds an Error line, and it comes alone",
+         [("s1", e(18456, 14)), ("s1", "Login failed for user 'x'.")], "@custom_message = N'Error: 18456'",
+         [("s1", e(18456, 14))]),
+        ("@custom_message on a wanted text keeps the Error line",
+         [("s1", e(3041, 16)), ("s1", "corrupt x")], "@custom_message = N'corrupt x'",
+         [("s1", "corrupt x"), ("s1", e(3041, 16))]),
+        ("a read that ends early does not lose the lines after it",
+         [("s1", "corrupt 1", 1), ("s1", "STOP", 2), ("s1", e(824, 24), 3), ("s1", "text", 3),
+          ("s1", "corrupt 2", 4)], "",
+         [("s1", "corrupt 2"), ("s1", "text"), ("s1", e(824, 24)), ("s1", "corrupt 1")]),
+        ("canary line from before the window",
+         [("s1", "deadlock detected", -30 * 86400), ("s1", "corrupt", -30 * 86400)], "",
+         [("s1", "deadlock detected")]),
+    ]
+    for name, lines, args, expected in cases:
+        out, err = run_fake_log(server, password, lines, args)
+        rows = clean_run(R, grp, name, out, err)
+        got = [(r[2], r[3]) for r in rows]
+        R.check(grp, name, got == expected, "got %s" % str(got)[:300])
+
+    # ---- reads that fail -------------------------------------------------
+    state = "SELECT state = CONCAT('tran ', @@TRANCOUNT, ' state ', XACT_STATE()); IF @@TRANCOUNT > 0 ROLLBACK;"
+    for name, text, before, wanted in (
+            ("failed read", "FAIL", "", "tran 0 "),
+            ("failed read in a transaction", "FAIL", "BEGIN TRANSACTION;", "tran 1 state 1")):
+        out, err = run_fake_log(server, password, [("s1", text)], "", before, state)
+        failed = failed_commands(out)
+        R.check(grp, "%s: goes into #errors with its reason" % name,
+                len(failed) > 0 and all("the fake read failed" in f for f in failed)
+                and "EXECUTE #fake_read 0, 1, NULL, NULL, N'" in out,
+                (out + err)[-300:])
+        R.check(grp, "%s: transaction state is as before" % name, wanted in out, (out + err)[-300:])
+
+    out, err = run_fake_log(server, password, [("s1", "DOOM")], "", "BEGIN TRANSACTION;", state)
+    R.check(grp, "read that dooms the transaction: the real error, not 3930",
+            "Msg 245" in out + err and "Msg 3930" not in out + err, (out + err)[-300:])
+
+
 def preflight(server, password):
     out, _ = _sqlcmd(
         server, password,
@@ -696,6 +855,7 @@ def main():
     smoke_tests(args.server, args.password, R)
     canary_tests(args.server, args.password, R)
     noise_filter_tests(args.server, args.password, R)
+    read_tests(args.server, args.password, R)
     date_range_tests(args.server, args.password, R)
     generated_command_tests(args.server, args.password, R)
     validation_tests(args.server, args.password, R)

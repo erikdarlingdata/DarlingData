@@ -70,6 +70,8 @@ SET NOCOUNT ON;
 SET XACT_ABORT ON;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET DATEFORMAT MDY;
+/*A row limit set by the caller would cut the list of searches and the log rows*/
+SET ROWCOUNT 0;
 
 BEGIN
     SELECT
@@ -255,10 +257,9 @@ BEGIN
 
     /*
     A NULL @days_back with no date range is fatal, and silently so: it
-    makes DATEADD return NULL, which makes every generated command NULL,
-    and sys.sp_executesql runs a NULL batch as a no-op. The procedure
-    reads nothing, finds nothing, and reports a clean bill of health on a
-    server that may be on fire. Put it back on the documented default.
+    makes DATEADD return NULL, so the search has no start date and no line
+    is ever inside it. The procedure finds nothing, and reports a clean
+    bill of health on a server that may be on fire. Put it back on the documented default.
     */
     IF  @days_back IS NULL
     AND @start_date IS NULL
@@ -289,10 +290,8 @@ BEGIN
     /*
     @custom_message_only = 1 means "skip the canned search strings and
     look only for the user-supplied @custom_message". Without a message
-    to search for, every insert branch below would skip (the custom
-    insert is gated on @custom_message LIKE N'_%', which is NULL/false
-    for NULL or empty input), leaving #search empty and the whole
-    outer loop a no-op. Reject the combination up front.
+    to search for, the run would read nothing and find nothing.
+    Reject the combination up front.
     */
     IF @custom_message_only = 1
     AND (@custom_message IS NULL OR LEN(@custom_message) = 0)
@@ -364,40 +363,89 @@ BEGIN
 
     /*variables for the variable gods*/
     DECLARE
-        @c nvarchar(4000) /*holds the command to execute*/,
-        @is_custom bit = 0 /*1 when the current command is the @custom_message search*/,
-        @last_id integer = 0 /*highest #error_log id before the current search ran*/,
-        @l_log integer = 0 /*low log file id*/,
-        @h_log integer = 0 /*high log file id*/,
-        @t_searches bigint = 0 /*total number of searches to run*/,
-        @l_count integer = 1 /*loop count*/,
-        @is_rds bit =
+        @c nvarchar(4000) /*the read in readable form, for #errors and @debug*/,
+        @l_log integer /*log file to read*/,
+        @text nvarchar(4000) /*text to filter the read by, NULL for every line*/,
+        @from nvarchar(30) /*start of the read*/,
+        @to nvarchar(30) /*end of the read*/,
+        @last_id integer = 0 /*highest #raw id before the current read*/,
+        @reads CURSOR,
+        @is_linux bit =
             CASE
-                WHEN OBJECT_ID(N'rdsadmin.dbo.rds_read_error_log', N'P') IS NOT NULL
+                WHEN SERVERPROPERTY(N'PathSeparator') = N'/'
                 THEN 1
                 ELSE 0
+            END,
+        @window_start datetime =
+            ISNULL(@start_date, CONVERT(date, DATEADD(DAY, @days_back, SYSDATETIME()))),
+        @window_end datetime =
+            ISNULL(@end_date, CONVERT(date, DATEADD(DAY, 1, SYSDATETIME()))),
+        /*If using RDS, need to call a different procedure*/
+        @read_procedure nvarchar(100) =
+            CASE
+                WHEN OBJECT_ID(N'rdsadmin.dbo.rds_read_error_log', N'P') IS NOT NULL
+                THEN N'rdsadmin.dbo.rds_read_error_log'
+                ELSE N'master.dbo.xp_readerrorlog'
             END;
 
     /*temp tables for holding temporary things*/
     CREATE TABLE
-        #error_log
+        #raw
     (
-        /*
-        id lets the loop below find the rows one search just added: an
-        INSERT ... EXECUTE cannot add a constant column of its own.
-        */
+        /*Files are read oldest first, so id is the order of the log*/
         id integer
            IDENTITY
            PRIMARY KEY CLUSTERED,
-        log_date datetime,
-        process_info nvarchar(100),
-        text nvarchar(4000),
+        log_date datetime NULL,
+        process_info nvarchar(100) NULL,
+        text nvarchar(4000) NULL,
+        /*Binary comparison of upper case text is much faster than a case-insensitive one*/
+        upper_text AS
+            UPPER(text COLLATE Latin1_General_100_CI_AS) COLLATE Latin1_General_100_BIN2 PERSISTED,
         /*
-        1 for a row found by the caller's @custom_message search. The
-        noise filter below skips these: the caller asked for that text by
+        Only set for the first line of an error, "Error: n, Severity: s, State: t.",
+        which has its text on the next line. In terse mode the text follows on
+        the same line, so that is an ordinary line.
+        */
+        severity AS
+            CASE
+                WHEN text LIKE N'Error: [0-9]%, Severity: [0-9]%, State: [0-9]%.'
+                AND  text NOT LIKE N'Error: %, Severity: %, State: %[^0-9]%.'
+                THEN TRY_CONVERT(integer, REPLACE(SUBSTRING(text, CHARINDEX(N'Severity: ', text) + 10, 2), N',', N''))
+            END
+    );
+
+    /*Lines that the read from the end of a file adds, newest first*/
+    CREATE TABLE
+        #tail
+    (
+        id integer
+           IDENTITY
+           PRIMARY KEY CLUSTERED,
+        log_date datetime NULL,
+        process_info nvarchar(100) NULL,
+        text nvarchar(4000) NULL
+    );
+
+    CREATE TABLE
+        #error_log
+    (
+        id integer
+           PRIMARY KEY CLUSTERED,
+        log_date datetime NULL,
+        process_info nvarchar(100) NULL,
+        text nvarchar(4000) NULL,
+        /*
+        1 for a row that has the caller's @custom_message in it. The noise
+        filter below never removes these: the caller asked for that text by
         name, so a built-in "dumb message" pattern must not hide it.
         */
-        is_custom bit NOT NULL DEFAULT 0
+        is_custom bit NOT NULL,
+        /*1 for a row that the built-in searches want, until the noise filter says no*/
+        is_canned bit NOT NULL,
+        severity integer NULL,
+        /*The other line of the same error, for its first line and for its text*/
+        pair_id integer NULL
     );
 
     CREATE TABLE
@@ -422,68 +470,11 @@ BEGIN
         id integer
            IDENTITY
            PRIMARY KEY CLUSTERED,
-        /*
-        Every argument below is emitted as an N-prefixed single-quoted
-        literal: N'like this'. Both halves of that matter.
-
-        NOT double quotes: under QUOTED_IDENTIFIER ON a double-quoted argument
-        parses as an IDENTIFIER, and SQL Server caps identifiers at 128
-        characters - so a @custom_message longer than that failed with
-        "Msg 103 ... The identifier that starts with ... is too long", was
-        swallowed by the CATCH below into #errors, and handed the caller an
-        empty result set that reads exactly like a clean bill of health.
-
-        NOT a bare single-quoted literal either: xp_readerrorlog is an
-        extended stored procedure and will not implicitly convert, so a
-        varchar argument fails with "Msg 22004 ... Invalid Parameter Type" -
-        at severity 12, quiet enough to look like simply finding nothing.
-        Double quotes happened to satisfy this because quoted identifiers are
-        inherently Unicode; N'...' satisfies it deliberately, and without the
-        length limit.
-
-        The wrapping reads awkwardly because a literal quote must be doubled:
-        N'N''' opens the argument (emitting N') and N'''' closes it
-        (emitting ').
-        */
-        search_string nvarchar(4000) DEFAULT N'N''''',
-        days_back nvarchar(30) NULL,
-        start_date nvarchar(30) NULL,
-        end_date nvarchar(30) NULL,
-        /*
-        nvarchar(12), not 10: the stored value is N'20260720' - eleven
-        characters counting the N prefix and quotes. Anything narrower
-        truncates it into an unterminated literal that breaks every
-        generated command.
-        */
-        [current_date] nvarchar(12)
-            DEFAULT N'N''' + CONVERT(nvarchar(10), DATEADD(DAY, 1, SYSDATETIME()), 112) + N'''',
-        search_order nvarchar(10)
-            DEFAULT N'N''DESC''',
-        /*1 for the @custom_message search, 0 for the canned searches*/
-        is_custom bit NOT NULL DEFAULT 0,
-        command AS
-            CONVERT
-            (
-                nvarchar(4000),
-                N'EXECUTE master.dbo.xp_readerrorlog [@@@], 1, '
-                + search_string
-                + N', '
-                /*
-                NULL, not " ". xp_readerrorlog ANDs its second search
-                string with the first, so passing a literal space quietly
-                required every matched line to contain one - a filter
-                nobody asked for, applied to every search including
-                @custom_message.
-                */
-                + N'NULL'
-                + N', '
-                + ISNULL(start_date, days_back)
-                + N', '
-                + ISNULL(end_date, [current_date])
-                + N', '
-                + search_order
-                + N';'
-            ) PERSISTED
+        search_string nvarchar(4000) NOT NULL,
+        upper_string AS
+            UPPER(search_string COLLATE Latin1_General_100_CI_AS) COLLATE Latin1_General_100_BIN2 PERSISTED,
+        /*1 for the searches that look at least 90 days back*/
+        is_canary bit NOT NULL
     );
 
     CREATE TABLE
@@ -495,6 +486,12 @@ BEGIN
         command nvarchar(4000) NOT NULL,
         error_message nvarchar(4000) NULL
     );
+
+    /*
+    With XACT_ABORT ON, any error dooms the caller's transaction, and then
+    the CATCH blocks for the log files can't write to a temp table.
+    */
+    SET XACT_ABORT OFF;
 
     /*get all the error logs*/
     BEGIN TRY
@@ -537,6 +534,8 @@ BEGIN
             ;THROW;
         END;
     END CATCH;
+
+    SET XACT_ABORT ON;
 
     IF @debug = 1 BEGIN SELECT table_name = '#enum before delete', e.* FROM #enum AS e; END;
 
@@ -633,53 +632,28 @@ BEGIN
 
     IF @debug = 1 BEGIN SELECT table_name = '#enum after delete', e.* FROM #enum AS e; END;
 
-    /*insert some canary values for things that we should always hit. look a little further back for these.*/
+    /*
+    insert some canary values for things that we should always hit. look a little further back for these,
+    but only in the files that reach into the window. SQL Server writes the version line at the top of
+    every new log, so older files add little.
+    */
     INSERT
         #search
     (
         search_string,
-        days_back,
-        start_date,
-        end_date
+        is_canary
     )
     SELECT
         x.search_string,
-        c.days_back,
-        c.start_date,
-        c.end_date
+        is_canary = 1
     FROM
     (
         VALUES
-            (N'N''Microsoft SQL Server'''),
-            (N'N''detected'''),
-            (N'N''SQL Server has encountered'''),
-            (N'N''Warning: Enterprise Server/CAL license used for this instance''')
+            (N'Microsoft SQL Server'),
+            (N'detected'),
+            (N'SQL Server has encountered'),
+            (N'Warning: Enterprise Server/CAL license used for this instance')
     ) AS x (search_string)
-    CROSS JOIN
-    (
-        SELECT
-            /*
-            Canary floor is normally "at least 90 days back" so these
-            server-identity strings are found regardless of how recent
-            the caller is interested in. When the caller supplied
-            @start_date/@end_date, @days_back is NULL at this point, and
-            a NULL days_back literal would reach xp_readerrorlog as a
-            NULL date argument and error. Fall back to @start_date in
-            date-range mode so the canary has a concrete floor.
-            */
-            days_back =
-                N'N''' +
-                CASE
-                    WHEN @days_back IS NOT NULL
-                    THEN CONVERT(nvarchar(10), DATEADD(DAY, CASE WHEN @days_back > -90 THEN -90 ELSE @days_back END, SYSDATETIME()), 112)
-                    ELSE CONVERT(nvarchar(10), @start_date, 112)
-                END +
-                N'''',
-            start_date =
-                N'N''' + CONVERT(nvarchar(30), @start_date, 121) + N'''',
-            end_date =
-                N'N''' + CONVERT(nvarchar(30), @end_date, 121) + N''''
-    ) AS c
     WHERE @custom_message_only = 0
     OPTION(RECOMPILE);
 
@@ -688,18 +662,11 @@ BEGIN
         #search
     (
         search_string,
-        days_back,
-        start_date,
-        end_date
+        is_canary
     )
     SELECT
-        search_string =
-            N'N''' +
-            REPLACE(v.search_string, N'''', N'''''') +
-            N'''',
-        c.days_back,
-        c.start_date,
-        c.end_date
+        v.search_string,
+        is_canary = 0
     FROM
     (
         VALUES
@@ -721,58 +688,7 @@ BEGIN
             ('SQL Server could not start'), ('SQL Server cannot start'), ('System Manufacturer:'), ('columnstore'), ('timed out'), ('inconsistent'),
             ('flushcache'), ('Recovery for availability database')
     ) AS v (search_string)
-    CROSS JOIN
-    (
-        SELECT
-            days_back =
-                N'N''' + CONVERT(nvarchar(10), DATEADD(DAY, @days_back, SYSDATETIME()), 112) + N'''',
-            start_date =
-                N'N''' + CONVERT(nvarchar(30), @start_date, 121) + N'''',
-            end_date =
-                N'N''' + CONVERT(nvarchar(30), @end_date, 121) + N''''
-    ) AS c
     WHERE @custom_message_only = 0
-    OPTION(RECOMPILE);
-
-    /*deal with a custom search string here*/
-    INSERT
-        #search
-    (
-        search_string,
-        days_back,
-        start_date,
-        end_date,
-        is_custom
-    )
-    SELECT
-        x.search_string,
-        x.days_back,
-        x.start_date,
-        x.end_date,
-        is_custom = 1
-    FROM
-    (
-        VALUES
-           (
-                /* xp_readerrorlog search strings are wrapped in single quotes
-                   (see the #search.command computed column), so any literal '
-                   inside the user-supplied @custom_message must be doubled to
-                   avoid closing the argument early and producing a syntax
-                   error when sys.sp_executesql parses the generated batch. A
-                   literal " needs no handling at all now that it is not a
-                   delimiter, and the search string is not subject to the
-                   128-character identifier limit that silently dropped long
-                   messages into #errors. The nvarchar(4000) command column is
-                   the remaining ceiling: a @custom_message within a few
-                   characters of 4000 (one less per apostrophe) still
-                   truncates the generated command and lands in #errors. */
-                N'N''' + REPLACE(@custom_message, N'''', N'''''') + N'''',
-                N'N''' + CONVERT(nvarchar(10), DATEADD(DAY, @days_back, SYSDATETIME()), 112) + N'''',
-                N'N''' + CONVERT(nvarchar(30), @start_date, 121) + N'''',
-                N'N''' + CONVERT(nvarchar(30), @end_date, 121) + N''''
-           )
-    ) AS x (search_string, days_back, start_date, end_date)
-    WHERE @custom_message LIKE N'_%'
     OPTION(RECOMPILE);
 
     IF @debug = 1
@@ -780,186 +696,278 @@ BEGIN
         SELECT table_name = '#search', s.* FROM #search AS s;
     END;
 
-    /*Set the min and max logs we're getting for the loop*/
+    /*
+    Read each file once, and search the lines afterwards. A read for every
+    search is very slow on Linux. Two cases use the filter of the read
+    instead, because it is far cheaper than fetching every line:
+     * the canary searches, for the time before the window
+     * @custom_message_only = 1
+
+    The order must be ASC: with DESC, SQL Server on Linux leaves out the
+    first line of each file, which is the version. But on Linux a line with an
+    emoji in it can end a read early, with no error. So there a second read goes
+    from the end of the file back to the last line that the first one found.
+    */
+    SET @reads =
+        CURSOR
+        LOCAL
+        STATIC
+        READ_ONLY
+    FOR
     SELECT
-        @l_log = MIN(e.archive),
-        @h_log = MAX(e.archive),
-        @t_searches = (SELECT COUNT_BIG(*) FROM #search AS s)
+        e.archive,
+        r.search_string,
+        date_from = CONVERT(nvarchar(30), r.date_from, 121),
+        date_to = CONVERT(nvarchar(30), r.date_to, 121)
     FROM #enum AS e
+    CROSS JOIN
+    (
+        SELECT
+            s.search_string,
+            date_from = CONVERT(datetime, CONVERT(date, DATEADD(DAY, -90, SYSDATETIME()))),
+            date_to = DATEADD(MILLISECOND, -3, @window_start)
+        FROM #search AS s
+        WHERE s.is_canary = 1
+        AND   @days_back > -90
+
+        UNION ALL
+
+        SELECT
+            search_string = CASE WHEN @custom_message_only = 1 THEN @custom_message END,
+            date_from = @window_start,
+            date_to = @window_end
+    ) AS r
+    ORDER BY
+        e.archive DESC,
+        r.date_from
     OPTION(RECOMPILE);
 
-    IF @debug = 1
+    OPEN @reads;
+
+    FETCH NEXT
+    FROM @reads
+    INTO @l_log, @text, @from, @to;
+
+    /*As above: a read that fails must not doom the caller's transaction*/
+    SET XACT_ABORT OFF;
+
+    WHILE @@FETCH_STATUS = 0
     BEGIN
-        RAISERROR('@l_log: %i', 0, 1, @l_log) WITH NOWAIT;
-        RAISERROR('@h_log: %i', 0, 1, @h_log) WITH NOWAIT;
-        RAISERROR('@t_searches: %I64d', 0, 1, @t_searches) WITH NOWAIT;
-    END;
-
-    IF @debug = 1 BEGIN RAISERROR('Declaring cursor', 0, 1) WITH NOWAIT; END;
-
-    /*start the loops*/
-    WHILE @l_log <= @h_log
-    BEGIN
-        DECLARE
-            @cs CURSOR;
-
-        SET
-            @cs =
-        CURSOR
-            LOCAL
-            SCROLL
-            DYNAMIC
-            READ_ONLY
-        FOR
         SELECT
-            s.command,
-            s.is_custom
-        FROM #search AS s;
+            @c =
+                N'EXECUTE ' +
+                @read_procedure +
+                N' ' +
+                CONVERT(nvarchar(11), @l_log) +
+                N', 1, ' +
+                ISNULL(N'N''' + REPLACE(@text, N'''', N'''''') + N'''', N'NULL') +
+                N', NULL, N''' +
+                @from +
+                N''', N''' +
+                @to +
+                N''', N''ASC'';';
 
-        IF @debug = 1 BEGIN RAISERROR('Opening cursor', 0, 1) WITH NOWAIT; END;
+        IF @debug = 1 BEGIN RAISERROR('@c: %s', 0, 1, @c) WITH NOWAIT; END;
 
-        OPEN @cs;
+        SELECT
+            @last_id = ISNULL(MAX(r.id), 0)
+        FROM #raw AS r;
 
-        FETCH FIRST
-        FROM @cs
-        INTO @c, @is_custom;
+        TRUNCATE TABLE
+            #tail;
 
-        IF @debug = 1 BEGIN RAISERROR('Entering WHILE loop', 0, 1) WITH NOWAIT; END;
-        WHILE @@FETCH_STATUS = 0
-        BEGIN
-            IF @debug = 1 BEGIN RAISERROR('Entering cursor', 0, 1) WITH NOWAIT; END;
+        BEGIN TRY
+            /*The arguments must be nvarchar: an extended procedure does not convert them*/
+            INSERT
+                #raw
+            (
+                log_date,
+                process_info,
+                text
+            )
+            EXECUTE @read_procedure
+                @l_log,
+                1,
+                @text,
+                NULL,
+                @from,
+                @to,
+                N'ASC';
 
-            /*If using RDS, need to call a different procedure*/
-            IF @is_rds = 1
+            IF @is_linux = 1
             BEGIN
                 SELECT
-                    @c =
-                        REPLACE
-                        (
-                            @c,
-                            N'master.dbo.xp_readerrorlog',
-                            N'rdsadmin.dbo.rds_read_error_log'
-                        );
+                    @from = ISNULL(CONVERT(nvarchar(30), MAX(r.log_date), 121), @from)
+                FROM #raw AS r
+                WHERE r.id > @last_id;
+
+                INSERT
+                    #tail
+                (
+                    log_date,
+                    process_info,
+                    text
+                )
+                EXECUTE @read_procedure
+                    @l_log,
+                    1,
+                    @text,
+                    NULL,
+                    @from,
+                    @to,
+                    N'DESC';
+
+                INSERT
+                    #raw
+                (
+                    log_date,
+                    process_info,
+                    text
+                )
+                SELECT
+                    t.log_date,
+                    t.process_info,
+                    t.text
+                FROM #tail AS t
+                WHERE NOT EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #raw AS r
+                    WHERE r.id > @last_id
+                    AND   r.log_date = t.log_date
+                    AND   r.process_info = t.process_info
+                    AND   r.text = t.text
+                )
+                ORDER BY
+                    t.id DESC
+                OPTION(RECOMPILE);
             END;
-
-            /*Replace the canary value with the log number we're working in*/
-            SELECT
-                @c =
-                    REPLACE
-                    (
-                        @c,
-                        N'[@@@]',
-                        @l_log
-                    );
-
-            IF @debug = 1
+        END TRY
+        BEGIN CATCH
+            /*Nothing can be written in a doomed transaction, so give the caller the real error*/
+            IF XACT_STATE() = -1
             BEGIN
-                RAISERROR('log %i of %i', 0, 1, @l_log, @h_log) WITH NOWAIT;
-                RAISERROR('search %i of %I64d', 0, 1, @l_count, @t_searches) WITH NOWAIT;
-                RAISERROR('@c: %s', 0, 1, @c) WITH NOWAIT;
+                ;THROW;
             END;
 
-            IF @debug = 1 BEGIN RAISERROR('Inserting to error log', 0, 1) WITH NOWAIT; END;
-            BEGIN
-                BEGIN TRY
-                    /*Note where #error_log ends, so a custom search can tag the rows it adds*/
-                    IF @is_custom = 1
-                    BEGIN
-                        SELECT
-                            @last_id = ISNULL(MAX(el.id), 0)
-                        FROM #error_log AS el;
-                    END;
+            /*Insert any reads that throw an error here, and why they failed*/
+            INSERT
+                #errors
+            (
+                command,
+                error_message
+            )
+            VALUES
+            (
+                @c,
+                ERROR_MESSAGE()
+            );
+        END CATCH;
 
-                    /*Insert any log entries we find that match the search*/
-                    INSERT
-                        #error_log
-                    (
-                        log_date,
-                        process_info,
-                        text
-                    )
-                    EXECUTE sys.sp_executesql
-                        @c;
-
-                    /*Tag the rows the custom search found, so the noise filter below leaves them alone*/
-                    IF @is_custom = 1
-                    BEGIN
-                        UPDATE
-                            el
-                        SET
-                            el.is_custom = 1
-                        FROM #error_log AS el
-                        WHERE el.id > @last_id;
-                    END;
-                END TRY
-                BEGIN CATCH
-                    /*Insert any searches that throw an error here, and why they failed*/
-                    INSERT
-                        #errors
-                    (
-                        command,
-                        error_message
-                    )
-                    VALUES
-                    (
-                        @c,
-                        ERROR_MESSAGE()
-                    );
-                END CATCH;
-            END;
-
-            IF @debug = 1 BEGIN RAISERROR('Fetching next', 0, 1) WITH NOWAIT; END;
-
-            /*Get the next search command*/
-            FETCH NEXT
-            FROM @cs
-            INTO @c, @is_custom;
-
-            /*Increment our loop counter*/
-            SELECT
-                @l_count += 1;
-
-        END;
-
-        IF @debug = 1 BEGIN RAISERROR('Getting next log', 0, 1) WITH NOWAIT; END;
-
-        /*Increment the log numbers*/
-        SELECT
-            @l_log = MIN(e.archive),
-            @l_count = 1
-        FROM #enum AS e
-        WHERE e.archive > @l_log
-        OPTION(RECOMPILE);
-
-        IF @debug = 1
-        BEGIN
-            RAISERROR('log %i of %i', 0, 1, @l_log, @h_log) WITH NOWAIT;
-        END;
-
-        /*Stop the loop if this is NULL*/
-        IF @l_log IS NULL
-        BEGIN
-            IF @debug = 1 BEGIN RAISERROR('Breaking', 0, 1) WITH NOWAIT; END;
-            BREAK;
-        END;
-        IF @debug = 1 BEGIN RAISERROR('Ended WHILE loop', 0, 1) WITH NOWAIT; END;
+        FETCH NEXT
+        FROM @reads
+        INTO @l_log, @text, @from, @to;
     END;
-    IF @debug = 1 BEGIN RAISERROR('Ended cursor', 0, 1) WITH NOWAIT; END;
+
+    SET XACT_ABORT ON;
+
+    /*
+    Keep the lines that a search finds. The two lines of an error have the same
+    log_date and process_info, and other sessions can write between them.
+    */
+    IF @debug = 1 BEGIN RAISERROR('Searching the log lines', 0, 1) WITH NOWAIT; END;
+
+    WITH
+        pairs AS
+    (
+        SELECT
+            r.id,
+            r.severity,
+            next_id = LEAD(r.id) OVER (PARTITION BY r.log_date, r.process_info ORDER BY r.id),
+            next_severity = LEAD(r.severity) OVER (PARTITION BY r.log_date, r.process_info ORDER BY r.id),
+            prior_id = LAG(r.id) OVER (PARTITION BY r.log_date, r.process_info ORDER BY r.id),
+            prior_severity = LAG(r.severity) OVER (PARTITION BY r.log_date, r.process_info ORDER BY r.id)
+        FROM #raw AS r
+    )
+    INSERT
+        #error_log
+    (
+        id,
+        log_date,
+        process_info,
+        text,
+        is_custom,
+        is_canned,
+        severity,
+        pair_id
+    )
+    SELECT
+        r.id,
+        r.log_date,
+        r.process_info,
+        r.text,
+        f.is_custom,
+        f.is_canned,
+        p.severity,
+        pair_id =
+            CASE
+                WHEN p.severity IS NOT NULL AND p.next_severity IS NULL THEN p.next_id
+                WHEN p.severity IS NULL AND p.prior_severity IS NOT NULL THEN p.prior_id
+            END
+    FROM #raw AS r
+    JOIN pairs AS p
+      ON p.id = r.id
+    CROSS APPLY
+    (
+        SELECT
+            is_custom =
+                CASE
+                    /*The read has already searched for it*/
+                    WHEN @custom_message_only = 1
+                    THEN 1
+                    /*This collation finds what the filter of xp_readerrorlog finds*/
+                    WHEN r.log_date >= @window_start
+                    AND  CHARINDEX(@custom_message COLLATE Latin1_General_100_CI_AS_KS, r.text) > 0
+                    THEN 1
+                    ELSE 0
+                END,
+            is_canned =
+                CASE
+                    /*The text of a severe error comes back, whatever it says*/
+                    WHEN p.severity IS NULL
+                    AND  p.prior_severity >= 19
+                    THEN 1
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #search AS s
+                             WHERE CHARINDEX(s.upper_string, r.upper_text) > 0
+                         )
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS f
+    WHERE f.is_custom = 1
+    OR    f.is_canned = 1
+    OPTION(RECOMPILE);
 
     /*
     get rid of some messages we don't care about.
 
-    Only rows the canned searches found are eligible. A row the caller's
-    @custom_message search found stays, even when it matches a pattern below:
-    searching for 'Login failed' must return the login failures, not nothing.
+    A row the caller's @custom_message search found stays, even when it matches
+    a pattern below: searching for 'Login failed' must return the login failures,
+    not nothing.
     */
     IF @debug = 1 BEGIN RAISERROR('Delete dumb messages', 0, 1) WITH NOWAIT; END;
 
-    DELETE
-        el WITH(TABLOCKX)
+    UPDATE
+        el
+    SET
+        el.is_canned = 0
     FROM #error_log AS el
-    WHERE el.is_custom = 0
-    AND
+    WHERE
     (
         el.text LIKE N'DBCC TRACEON 3604%'
         OR    el.text LIKE N'DBCC TRACEOFF 3604%'
@@ -981,7 +989,10 @@ BEGIN
         OR    el.text LIKE N'Buffer Pool: Allocating % bytes for % hashPages.'
         OR    el.text LIKE N'The client was unable to reuse a session with%'
         OR    el.text LIKE N'SSPI%'
-        OR    el.text LIKE N'%Severity: 1[0-8]%'
+        /*Errors in terse mode*/
+        OR    (el.severity IS NULL AND el.text LIKE N'Error: 18456,%')
+        OR    (el.severity IS NULL AND el.text LIKE N'Error: [0-9]%, Severity: [0-9],%')
+        OR    (el.severity IS NULL AND el.text LIKE N'Error: [0-9]%, Severity: 10,%')
         OR    el.text LIKE N'Login succeeded for user%'
         OR    el.text LIKE N'%query notification%'
         OR    el.text IN
@@ -992,41 +1003,71 @@ BEGIN
     )
     OPTION(RECOMPILE);
 
-    /*get rid of duplicate messages we don't care about*/
-    IF @debug = 1 BEGIN RAISERROR('Delete dupe messages', 0, 1) WITH NOWAIT; END;
-
-    WITH
-        d AS
-    (
-        SELECT
-            el.*,
-            n =
-                ROW_NUMBER() OVER
-                (
-                    PARTITION BY
-                        el.log_date,
-                        el.process_info,
-                        el.text
-                    ORDER BY
-                        el.log_date
-                )
-        FROM #error_log AS el
-    )
+    /*
+    The first line of an error says nothing on its own, so it goes when its text
+    is not wanted. The built-in searches find every first line ("error").
+    Severity 19 and up stays when the log holds no text for it.
+    */
     DELETE
-        d
-    FROM d AS d WITH (TABLOCK)
-    WHERE d.n > 1;
+        el WITH(TABLOCKX)
+    FROM #error_log AS el
+    LEFT JOIN #error_log AS t
+      ON t.id = el.pair_id
+    WHERE el.is_custom = 0
+    AND
+    (
+         el.is_canned = 0
+      OR
+         (
+             el.severity IS NOT NULL
+             AND ISNULL(t.is_canned, CASE WHEN el.severity >= 19 THEN 1 ELSE 0 END) = 0
+         )
+    )
+    OPTION(RECOMPILE);
 
-    /*Return the search results*/
+    /*
+    Return the search results, without duplicates. The two lines of an error are
+    one unit here: they are compared together, and they stay side by side.
+    */
     SELECT
         table_name =
             '#error_log',
         el.log_date,
         el.process_info,
         el.text
-    FROM #error_log AS el
+    FROM
+    (
+        SELECT
+            el.id,
+            el.log_date,
+            el.process_info,
+            el.text,
+            unit_id =
+                CASE
+                    WHEN p.id > el.id
+                    THEN p.id
+                    ELSE el.id
+                END,
+            n =
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        el.log_date,
+                        el.process_info,
+                        el.text,
+                        p.text
+                    ORDER BY
+                        el.id
+                )
+        FROM #error_log AS el
+        LEFT JOIN #error_log AS p
+          ON p.id = el.pair_id
+    ) AS el
+    WHERE el.n = 1
     ORDER BY
-        el.log_date DESC
+        el.log_date DESC,
+        el.unit_id DESC,
+        el.id DESC
     OPTION(RECOMPILE);
 
     /*If we hit any errors, show which searches failed here*/

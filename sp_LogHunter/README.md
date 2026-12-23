@@ -8,7 +8,7 @@ The problem is that it's hard to know *what* to look for, and what else was goin
 
 It's another notoriously bad Microsoft GUI, just like Query Store and Extended Events.
 
-I created sp_LogHunter to search through your error logs for the important stuff, with some configurability for you, and return everything ordered by log entry time.
+I created sp_LogHunter to search through your error logs for the important stuff, with some configurability for you, and return everything ordered by log entry time, newest first. When SQL Server writes an error on two lines (`Error: n, Severity: s, State: t.` and its text), the two lines stay together, with the text on top.
 
 It helps you give you a fuller, better picture of any bad stuff happening.
 
