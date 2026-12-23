@@ -1634,7 +1634,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name sysname NULL,
         object_id integer NULL,
         object_name nvarchar(517) NULL,
-        object_count integer NULL,
         query_hash binary(8) NULL,
         plan_count integer NOT NULL DEFAULT 0,
         plan_shape_count integer NULL,
@@ -2199,31 +2198,29 @@ OPTION(RECOMPILE, MAXDOP 1);';
     WHERE qs.query_type = 'Statement'
     OPTION(RECOMPILE, MAXDOP 1);
 
-    /* Statements whose plans belong to more than one object */
-    UPDATE
-        qs
-    SET
-        qs.object_count = x.object_count
-    FROM #query_stats AS qs
-    JOIN
+    /*
+    The object of each sql_handle, taken before the date filter. The
+    step before the diagnostics reads it.
+    */
+    CREATE TABLE
+        #object_handles
     (
-        SELECT
-            s.database_id,
-            s.query_hash,
-            object_count = COUNT_BIG(DISTINCT o.object_id)
-        FROM #dm_exec_query_stats AS s
-        JOIN #dm_exec_object_stats AS o
-          ON o.sql_handle = s.sql_handle
-        WHERE s.creation_time >= ISNULL(@start_date, s.creation_time)
-        AND   s.creation_time < ISNULL(@end_date, DATEADD(DAY, 1, s.creation_time))
-        GROUP BY
-            s.database_id,
-            s.query_hash
-    ) AS x
-      ON  x.database_id = qs.database_id
-      AND x.query_hash = qs.query_hash
-    WHERE qs.query_type = 'Statement'
-    AND   x.object_count > 1
+        sql_handle varbinary(64) NULL,
+        object_id integer NULL
+    );
+
+    INSERT
+        #object_handles
+    WITH
+        (TABLOCK)
+    (
+        sql_handle,
+        object_id
+    )
+    SELECT DISTINCT
+        os.sql_handle,
+        os.object_id
+    FROM #dm_exec_object_stats AS os
     OPTION(RECOMPILE, MAXDOP 1);
 
     /* Now the date filter for the object rows */
@@ -2458,6 +2455,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         query_hash binary(8) NULL,
         plan_handle varbinary(64) NULL,
         sql_handle varbinary(64) NULL,
+        statement_start_offset integer NULL,
+        statement_end_offset integer NULL,
         in_date_range bit NOT NULL,
         execution_count bigint NOT NULL,
         worker_time bigint NOT NULL,
@@ -2491,6 +2490,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             s.query_hash,
             s.plan_handle,
             s.sql_handle,
+            s.statement_start_offset,
+            s.statement_end_offset,
             in_date_range =
                 CASE
                     WHEN s.creation_time >= ISNULL(@start_date, s.creation_time)
@@ -2612,6 +2613,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         query_hash,
         plan_handle,
         sql_handle,
+        statement_start_offset,
+        statement_end_offset,
         in_date_range,
         execution_count,
         worker_time,
@@ -2626,6 +2629,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         es.query_hash,
         es.plan_handle,
         es.sql_handle,
+        es.statement_start_offset,
+        es.statement_end_offset,
         es.in_date_range,
         es.execution_count,
         worker_time =
@@ -3067,7 +3072,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name,
         object_id,
         object_name,
-        object_count,
         query_hash,
         plan_count,
         plan_shape_count,
@@ -3122,7 +3126,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_name = r.database_name,
         object_id = r.object_id,
         object_name = r.object_name,
-        object_count = r.object_count,
         query_hash = r.query_hash,
         plan_count = r.plan_count,
         plan_shape_count = r.plan_shape_count,
@@ -3372,6 +3375,162 @@ OPTION(RECOMPILE, MAXDOP 1);';
     OPTION(RECOMPILE);
 
     /*
+    The objects of the statement rows that result set 2 shows, one row
+    for each place a statement is in the cache.
+    */
+    CREATE TABLE
+        #shown_statements
+    (
+        database_id integer NULL,
+        query_hash binary(8) NULL,
+        sql_handle varbinary(64) NULL,
+        statement_start_offset integer NULL,
+        statement_end_offset integer NULL,
+        object_id integer NULL
+    );
+
+    INSERT
+        #shown_statements
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        query_hash,
+        sql_handle,
+        statement_start_offset,
+        statement_end_offset
+    )
+    SELECT DISTINCT
+        w.database_id,
+        w.query_hash,
+        w.sql_handle,
+        w.statement_start_offset,
+        w.statement_end_offset
+    FROM #statement_work AS w
+    JOIN #scored AS s
+      ON  s.database_id = w.database_id
+      AND s.query_hash = w.query_hash
+    WHERE w.in_date_range = 1
+    AND   s.query_type = 'Statement'
+    AND   s.impact_score >= @impact_threshold
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    UPDATE
+        ss
+    SET
+        ss.object_id = o.object_id
+    FROM #shown_statements AS ss
+    JOIN #object_handles AS o
+      ON o.sql_handle = ss.sql_handle
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    A Parameter Sensitive Plan variant has its own sql_handle, so no
+    object row matches it. SQL Server names the object in a hint that it
+    adds to the statement's last OPTION clause, or in a new one:
+    option (PLAN PER VALUE(ObjectID = 1, QueryVariantID = 2, ...)))
+    OPTION (PLAN PER VALUE(ObjectID = 1, ...), MAXDOP 1)
+    Only that place counts, so a query that mentions the words does not.
+    */
+    UPDATE
+        ss
+    SET
+        ss.object_id =
+            TRY_CAST
+            (
+                /* 23 is the length of (PLANPERVALUE(ObjectID= */
+                LEFT
+                (
+                    SUBSTRING(h.hint, 24, 11),
+                    CHARINDEX(N',', SUBSTRING(h.hint, 24, 11) + N',') - 1
+                ) AS integer
+            )
+    FROM #shown_statements AS ss
+    CROSS APPLY sys.dm_exec_sql_text(ss.sql_handle) AS st
+    CROSS APPLY
+    (
+        /* The statement with no white space or semicolons */
+        SELECT
+            text =
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    SUBSTRING
+                    (
+                        st.text,
+                        ss.statement_start_offset / 2 + 1,
+                        (
+                            CASE ss.statement_end_offset
+                                WHEN -1
+                                THEN DATALENGTH(st.text)
+                                ELSE ss.statement_end_offset
+                            END - ss.statement_start_offset
+                        ) / 2 + 1
+                    ) COLLATE Latin1_General_BIN2,
+                N' ', N''), NCHAR(9), N''), NCHAR(10), N''), NCHAR(13), N''), N';', N'')
+    ) AS q
+    CROSS APPLY
+    (
+        /* What follows the last OPTION */
+        SELECT
+            hint =
+                RIGHT
+                (
+                    q.text,
+                    CHARINDEX(N'NOITPO', REVERSE(UPPER(q.text))) - 1
+                )
+        WHERE CHARINDEX(N'NOITPO', REVERSE(UPPER(q.text))) > 0
+    ) AS h
+    WHERE ss.object_id IS NULL
+    AND   h.hint LIKE N'(PLANPERVALUE(ObjectID=%,QueryVariantID=%)'
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /* Name the rows that show a variant */
+    UPDATE
+        s
+    SET
+        s.object_name =
+            ISNULL
+            (
+                QUOTENAME(OBJECT_SCHEMA_NAME(ss.object_id, s.database_id)) +
+                N'.' +
+                QUOTENAME(OBJECT_NAME(ss.object_id, s.database_id)),
+                N'object_id ' +
+                CONVERT(nvarchar(11), ss.object_id) +
+                N' (no permission to see its name, or it was dropped)'
+            )
+    FROM #scored AS s
+    JOIN #shown_statements AS ss
+      ON  ss.sql_handle = s.sample_sql_handle
+      AND ss.statement_start_offset = s.sample_statement_start
+      AND ss.statement_end_offset = s.sample_statement_end
+      AND ss.database_id = s.database_id
+    WHERE s.query_type = 'Statement'
+    AND   s.object_name IS NULL
+    AND   ss.object_id > 0
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    UPDATE
+        s
+    SET
+        s.object_count = x.object_count
+    FROM #scored AS s
+    JOIN
+    (
+        SELECT
+            ss.database_id,
+            ss.query_hash,
+            object_count = COUNT_BIG(DISTINCT ss.object_id)
+        FROM #shown_statements AS ss
+        WHERE ss.object_id > 0
+        GROUP BY
+            ss.database_id,
+            ss.query_hash
+    ) AS x
+      ON  x.database_id = s.database_id
+      AND x.query_hash = s.query_hash
+    WHERE s.query_type = 'Statement'
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
     ╔══════════════════════════════════════════════════╗
     ║  Step 5: Diagnostic heuristics                   ║
     ╚══════════════════════════════════════════════════╝
@@ -3422,9 +3581,15 @@ OPTION(RECOMPILE, MAXDOP 1);';
             /* Plans of this statement in more than one object */
             CASE
                 WHEN s.object_count > 1
+                AND  s.object_name IS NOT NULL
                 THEN N'In ' +
                      CONVERT(nvarchar(10), s.object_count) +
                      N' objects (the one with the most CPU is shown); '
+                /* The plan shown is of no object */
+                WHEN s.object_count > 1
+                THEN N'Also in ' +
+                     CONVERT(nvarchar(10), s.object_count) +
+                     N' objects; '
                 ELSE N''
             END +
             /*
@@ -3754,59 +3919,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 THEN N'Moderate concentration. Focus on queries with the highest impact_score first.'
                 ELSE N'Flat workload. Individual query tuning has limited ROI. Consider systemic improvements (indexing strategy, caching, architecture).'
             END;
-
-    /*
-    A Parameter Sensitive Plan variant has its own sql_handle, so no
-    object row matches it. Its text names the object it belongs to.
-    */
-    UPDATE
-        s
-    SET
-        s.object_name =
-            ISNULL
-            (
-                QUOTENAME(OBJECT_SCHEMA_NAME(o.object_id, s.database_id)) +
-                N'.' +
-                QUOTENAME(OBJECT_NAME(o.object_id, s.database_id)),
-                N'object_id ' +
-                CONVERT(nvarchar(11), o.object_id) +
-                N' (no permission to see its name, or it was dropped)'
-            )
-    FROM #scored AS s
-    CROSS APPLY sys.dm_exec_sql_text(s.sample_sql_handle) AS st
-    CROSS APPLY
-    (
-        SELECT
-            position =
-                CHARINDEX
-                (
-                    N'PLAN PER VALUE(ObjectID = ',
-                    st.text COLLATE Latin1_General_BIN2,
-                    s.sample_statement_start / 2 + 1
-                )
-    ) AS p
-    CROSS APPLY
-    (
-        /* 26 is the length of the text searched for */
-        SELECT
-            object_id =
-                TRY_CONVERT
-                (
-                    integer,
-                    LEFT
-                    (
-                        SUBSTRING(st.text, p.position + 26, 11),
-                        CHARINDEX(N',', SUBSTRING(st.text, p.position + 26, 11) + N',') - 1
-                    )
-                )
-    ) AS o
-    WHERE s.query_type = 'Statement'
-    AND   s.object_name IS NULL
-    AND   s.impact_score >= @impact_threshold
-    AND   p.position > 0
-    AND   (s.sample_statement_end = -1 OR p.position <= s.sample_statement_end / 2)
-    AND   o.object_id > 0
-    OPTION(RECOMPILE);
 
     /*
     ╔══════════════════════════════════════════════════╗

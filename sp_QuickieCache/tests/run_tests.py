@@ -936,7 +936,7 @@ def group_rows(server, password, R):
     # C16 PSP and C23: the text names the object; 123 is an object that does not exist
     for number, object_id in ((5, "OBJECT_ID(N'dbo.made_function')"), (7, "123")):
         T.sql("UPDATE t SET t.text = CONCAT(N'SELECT 1 option (PLAN PER VALUE(ObjectID = ', %s, "
-              "N', QueryVariantID = 1))') FROM dbo.made_texts AS t WHERE t.handle IN "
+              "N', QueryVariantID = 1, predicate_range([a].[dbo].[b].[k] = @k, 100.0, 1000.0)))') FROM dbo.made_texts AS t WHERE t.handle IN "
               "(SELECT s.sql_handle FROM dbo.made_query_stats AS s WHERE s.query_hash = 0x%016X);"
               % (object_id, number))
     T.sql("UPDATE dbo.made_query_stats SET sql_handle = 0x03000000 + plan_handle "
@@ -951,6 +951,42 @@ def group_rows(server, password, R):
     check("C16 PSP variant", text(5, "object_name") == "[dbo].[made_function]", got.get(5))
     check("C23 PSP variant of an unseen object", text(7, "object_name") == lost, got.get(7))
     check("C23 unseen object", lost in got, sorted(map(str, got)))
+
+    # Variants in two objects, one with a hint of its own; a plan of no object
+    # costs most; a query that only mentions the words
+    hint = ("PLAN PER VALUE(ObjectID = %d, QueryVariantID = 1, "
+            "predicate_range([a].[dbo].[b].[k] = @k, 100.0, 1000.0))")
+    ids = T.rows("SELECT a = OBJECT_ID(N'dbo.made_function'), b = OBJECT_ID(N'dbo.made_trigger')")[0]
+    mention = "SELECT 'option (PLAN PER VALUE(ObjectID = 5,';"
+    proc = T.workload(rows + [
+        row(hash=20, plan=300, sql=300, cpu=900, text="SELECT 2 option (%s)" % (hint % ids["a"])),
+        row(hash=20, plan=301, sql=301, cpu=100,
+            text="SELECT 2 OPTION ( %s, MAXDOP 1)" % (hint % ids["b"])),
+        row(hash=21, plan=210, sql=210, cpu=10),
+        row(hash=21, plan=211, sql=211, cpu=20),
+        row(hash=21, plan=302, sql=302, cpu=900, text="SELECT 3;"),
+        row(hash=22, plan=303, sql=303, cpu=800, text=mention),
+        row(hash=23, plan=304, sql=304, cpu=800,
+            text="SELECT 'PLAN PER VALUE(ObjectID = 5, QueryVariantID = 1)' OPTION (MAXDOP 1);"),
+    ])
+    got = read()
+    check("C16 two variants", "In 2 objects" in text(20)
+          and text(20, "object_name") == "[dbo].[made_function]", got.get(20))
+    check("C12 shown plan of no object", "Also in 2 objects" in text(21)
+          and "most CPU is shown" not in text(21) and not text(21, "object_name"), got.get(21))
+    for number in (22, 23):
+        check("C16 a mention is no hint %d" % number,
+              number in got and not text(number, "object_name") and "objects" not in text(number),
+              got.get(number))
+
+    # TRY_CONVERT and the like do not compile at compatibility level 100
+    level = T.rows("SELECT l = compatibility_level FROM sys.databases WHERE name = DB_NAME()")[0]["l"]
+    T.sql("ALTER DATABASE CURRENT SET COMPATIBILITY_LEVEL = 100;")
+    try:
+        T.install(proc.split(".")[1], MADE)
+        ran(check, "compatibility level 100", T.run_proc("@impact_threshold = 0", proc), 3)
+    finally:
+        T.sql("ALTER DATABASE CURRENT SET COMPATIBILITY_LEVEL = %d;" % level)
 
     # A view without the spill columns
     T.sql("ALTER TABLE dbo.made_procedure_stats DROP COLUMN total_spills, min_spills, max_spills;")
