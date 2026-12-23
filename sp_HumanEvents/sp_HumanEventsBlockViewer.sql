@@ -2245,6 +2245,18 @@ BEGIN
                 query_text =
                 CASE
                     WHEN kheb.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+                    /* another database can have this id by now */
+                    AND  DB_NAME(TRY_CONVERT(integer, SUBSTRING(kheb.query_text_pre, CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14, CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)))) =
+                         ISNULL
+                         (
+                             CASE
+                                 WHEN TRY_CONVERT(integer, SUBSTRING(kheb.query_text_pre, CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14, CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)))
+                                    = kheb.blocked_process_report.value('(//process/@currentdb)[1]', 'integer')
+                                 THEN kheb.currentdbname
+                                 ELSE DB_NAME(TRY_CONVERT(integer, SUBSTRING(kheb.query_text_pre, CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14, CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14))))
+                             END,
+                             DB_NAME(TRY_CONVERT(integer, SUBSTRING(kheb.query_text_pre, CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14, CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14))))
+                         )
                     THEN
                         (
                             SELECT
@@ -2572,7 +2584,10 @@ BEGIN
         ap.total_rows,
         ap.sql_handle,
         ap.statement_start_offset,
-        ap.statement_end_offset
+        ap.statement_end_offset,
+        ap.plan_handle,
+        query_text_sort = ap.query_text
+    INTO #plan_results_sh
     FROM
     (
         SELECT
@@ -2601,6 +2616,7 @@ BEGIN
             c.max_used_threads,
             c.total_rows,
             c.query_plan,
+            c.has_plan_text,
             c.max_worker_time_ms,
             c.max_elapsed_time_ms
         FROM #available_plans_sh AS ap
@@ -2609,7 +2625,9 @@ BEGIN
             SELECT
                 deqs.*,
                 query_plan =
-                    TRY_CAST(deps.query_plan AS xml)
+                    TRY_CAST(deps.query_plan AS xml),
+                has_plan_text =
+                    CASE WHEN deps.query_plan IS NOT NULL THEN 1 ELSE 0 END
             FROM #dm_exec_query_stats_sh AS deqs
             OUTER APPLY sys.dm_exec_text_query_plan
             (
@@ -2622,7 +2640,51 @@ BEGIN
             AND   deqs.statement_end_offset = ap.stmtend
         ) AS c
     ) AS ap
-    WHERE ap.query_plan IS NOT NULL
+    WHERE ap.has_plan_text = 1
+    OPTION(RECOMPILE, LOOP JOIN, HASH JOIN);
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #plan_results_sh AS ap
+        WHERE ap.query_plan IS NULL
+    )
+    BEGIN
+        RAISERROR('A plan is too deeply nested for the xml type, so its query_plan is NULL. To get it as text: SELECT p.query_plan FROM sys.dm_exec_query_stats AS s CROSS APPLY sys.dm_exec_text_query_plan(s.plan_handle, s.statement_start_offset, s.statement_end_offset) AS p WHERE s.sql_handle = the sql_handle of the row AND s.statement_start_offset = its statement_start_offset;', 10, 1) WITH NOWAIT;
+    END;
+
+    SELECT
+        ap.available_plans,
+        ap.currentdbname,
+        ap.query_text,
+        ap.query_plan,
+        ap.creation_time,
+        ap.last_execution_time,
+        ap.execution_count,
+        ap.executions_per_second,
+        ap.total_worker_time_ms,
+        ap.avg_worker_time_ms,
+        ap.max_worker_time_ms,
+        ap.total_elapsed_time_ms,
+        ap.avg_elapsed_time_ms,
+        ap.max_elapsed_time_ms,
+        ap.total_logical_reads_mb,
+        ap.total_physical_reads_mb,
+        ap.total_logical_writes_mb,
+        ap.min_grant_mb,
+        ap.max_grant_mb,
+        ap.min_used_grant_mb,
+        ap.max_used_grant_mb,
+        ap.min_reserved_threads,
+        ap.max_reserved_threads,
+        ap.min_used_threads,
+        ap.max_used_threads,
+        ap.total_rows,
+        ap.sql_handle,
+        ap.statement_start_offset,
+        ap.statement_end_offset
+    FROM #plan_results_sh AS ap
     /*
     Plans with the same average CPU tie, so the rest of the plan key
     follows: the statement, its plan, and the report row it came from.
@@ -2634,8 +2696,8 @@ BEGIN
         ap.statement_end_offset,
         ap.plan_handle,
         ap.currentdbname,
-        ap.query_text
-    OPTION(RECOMPILE, LOOP JOIN, HASH JOIN);
+        ap.query_text_sort
+    OPTION(RECOMPILE);
     RETURN;
     /*End system health section, skips checks because most of them won't run*/
 END;
@@ -3925,6 +3987,19 @@ BEGIN TRY
             query_text =
             CASE
                 WHEN kheb.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+                /* another database can have this id by now */
+                AND  DB_NAME(TRY_CONVERT(integer, SUBSTRING(kheb.query_text_pre, CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14, CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)))) =
+                     ISNULL
+                     (
+                         CASE TRY_CONVERT(integer, SUBSTRING(kheb.query_text_pre, CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14, CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14)))
+                             WHEN kheb.database_id
+                             THEN kheb.database_name
+                             WHEN kheb.currentdbid
+                             THEN kheb.currentdbname
+                             ELSE DB_NAME(TRY_CONVERT(integer, SUBSTRING(kheb.query_text_pre, CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14, CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14))))
+                         END,
+                         DB_NAME(TRY_CONVERT(integer, SUBSTRING(kheb.query_text_pre, CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14, CHARINDEX(N'Object Id', kheb.query_text_pre) - (CHARINDEX(N'Database Id = ', kheb.query_text_pre) + 14))))
+                     )
                 THEN
                     (
                         SELECT
@@ -4021,10 +4096,12 @@ Resolve the contended object from wait_resource. The blocked_process_report even
 object_id is unreliable for KEY/PAGE/RID lock waits (it reports 0 or a non-object id),
 so decode the lock resource string instead:
     KEY:    db:hobt (hash)    -> sys.partitions(hobt_id) -> object_id (per contended db)
+    HOBT:   db:hobt           -> as KEY
+    ROWGROUP: db:hobt:group   -> as KEY
     OBJECT: db:objid[:part]   -> object_id directly
     PAGE:   db:file:page      -> sys.dm_db_page_info -> object_id (2019+, VIEW DATABASE STATE)
     RID:    db:file:page:slot -> as PAGE
-Anything else (DATABASE, XACT, METADATA, APPLICATION, HOBT, ...) has no user object and
+Anything else (DATABASE, XACT, METADATA, APPLICATION, ...) has no user object and
 keeps the 'Unresolved' sentinel the findings/output logic depends on. Compound resources
 ('XACT: ... KEY: ...') resolve off the embedded KEY/PAGE token. The resolved value stays
 plain schema.object so the @object_name filter still matches.
@@ -4040,6 +4117,8 @@ SET
             WHEN b.wait_resource LIKE N'%OBJECT: %' THEN 'OBJECT'
             WHEN b.wait_resource LIKE N'%RID: %'    THEN 'RID'
             WHEN b.wait_resource LIKE N'%PAGE: %'   THEN 'PAGE'
+            WHEN b.wait_resource LIKE N'%HOBT: %'   THEN 'HOBT'
+            WHEN b.wait_resource LIKE N'%ROWGROUP: %' THEN 'ROWGROUP'
             ELSE LEFT(UPPER(LEFT(b.wait_resource, CHARINDEX(N':', b.wait_resource + N':') - 1)), 32)
         END
 FROM #blocks AS b
@@ -4059,7 +4138,7 @@ SET
             1024
         )
 FROM #blocks AS b
-WHERE b.lock_type IN ('KEY', 'OBJECT', 'RID', 'PAGE')
+WHERE b.lock_type IN ('KEY', 'OBJECT', 'RID', 'PAGE', 'HOBT', 'ROWGROUP')
 OPTION(RECOMPILE);
 
 /* Database id = first token of the fragment. */
@@ -4072,19 +4151,41 @@ FROM #blocks AS b
 WHERE b.frag IS NOT NULL
 OPTION(RECOMPILE);
 
-/* KEY: hobt id is token 2, up to the space before the row hash. */
+/*
+A report can be read after its database is dropped and the id reused.
+Use the id only when it still has the name the report gives for it.
+*/
+UPDATE
+    b
+SET
+    b.resource_database_id = NULL
+FROM #blocks AS b
+WHERE
+(
+      b.resource_database_id = b.database_id
+  AND ISNULL(DB_NAME(b.resource_database_id), N'') <> b.database_name
+)
+OR
+(
+      b.resource_database_id = b.currentdbid
+  AND b.resource_database_id <> ISNULL(b.database_id, 0)
+  AND ISNULL(DB_NAME(b.resource_database_id), N'') <> b.currentdbname
+)
+OPTION(RECOMPILE);
+
+/* KEY, HOBT, ROWGROUP: hobt id is token 2, up to a space, a colon, or the end. */
 UPDATE
     b
 SET
     b.resource_hobt_id =
-        TRY_CONVERT(bigint, LTRIM(LEFT(r.rest, CHARINDEX(N' ', r.rest + N' ') - 1)))
+        TRY_CONVERT(bigint, LEFT(r.rest, PATINDEX(N'%[ :]%', r.rest + N' ') - 1))
 FROM #blocks AS b
 CROSS APPLY
 (
     SELECT
-        rest = SUBSTRING(b.frag, CHARINDEX(N':', b.frag) + 1, 1024)
+        rest = LTRIM(SUBSTRING(b.frag, CHARINDEX(N':', b.frag) + 1, 1024))
 ) AS r
-WHERE b.lock_type = 'KEY'
+WHERE b.lock_type IN ('KEY', 'HOBT', 'ROWGROUP')
 OPTION(RECOMPILE);
 
 /* OBJECT: object id is token 2. */
@@ -4124,7 +4225,7 @@ CROSS APPLY
 WHERE b.lock_type IN ('PAGE', 'RID')
 OPTION(RECOMPILE);
 
-/* KEY -> object_id via sys.partitions, per contended database (no cross-db form of the view). */
+/* KEY / HOBT / ROWGROUP -> object_id via sys.partitions, per contended database (no cross-db form of the view). */
 SET @key_resolution_dbs =
     CURSOR
     LOCAL FAST_FORWARD
@@ -4132,7 +4233,7 @@ SET @key_resolution_dbs =
     SELECT DISTINCT
         b.resource_database_id
     FROM #blocks AS b
-    WHERE b.lock_type = 'KEY'
+    WHERE b.lock_type IN ('KEY', 'HOBT', 'ROWGROUP')
     AND   b.resource_database_id IS NOT NULL
     AND   b.resource_hobt_id IS NOT NULL;
 
@@ -4152,7 +4253,7 @@ BEGIN
             FROM #blocks AS b
             JOIN ' + QUOTENAME(DB_NAME(@resolve_database_id)) + N'.sys.partitions AS p
               ON p.hobt_id = b.resource_hobt_id
-            WHERE b.lock_type = ''KEY''
+            WHERE b.lock_type IN (''KEY'', ''HOBT'', ''ROWGROUP'')
             AND   b.resource_database_id = @resolve_database_id
             OPTION(RECOMPILE);
         END TRY
@@ -4275,6 +4376,11 @@ BEGIN
     SET @lock_timeout_changed = 1;
 END;
 
+DECLARE
+    @name_timeouts integer = 0,
+    @name_database_id integer,
+    @name_object_id integer;
+
 BEGIN TRY
     UPDATE
         b
@@ -4284,6 +4390,7 @@ BEGIN TRY
             (
                 CASE
                     WHEN b.resource_object_id > 0
+                    AND  b.resource_database_id IS NOT NULL
                     AND  OBJECT_NAME(b.resource_object_id, b.resource_database_id) IS NOT NULL
                     THEN CONCAT
                          (
@@ -4294,7 +4401,14 @@ BEGIN TRY
                 END,
                 CASE
                     WHEN b.object_id > 0
+                    AND  DB_NAME(b.database_id) = b.database_name
                     AND  OBJECT_NAME(b.object_id, b.database_id) IS NOT NULL
+                    /* a KEY or HOBT report's object_id can be a number that is a system table's id */
+                    AND
+                    (
+                         ISNULL(b.lock_type, '') NOT IN ('KEY', 'HOBT')
+                      OR OBJECT_SCHEMA_NAME(b.object_id, b.database_id) <> N'sys'
+                    )
                     THEN CONCAT
                          (
                              OBJECT_SCHEMA_NAME(b.object_id, b.database_id),
@@ -4319,26 +4433,141 @@ BEGIN CATCH
         THROW;
     END;
 
+    /*
+    One locked object fails the whole set based UPDATE, so look the names
+    up one at a time and lose only the locked ones. After five time-outs the
+    rest are not tried, which bounds the total wait.
+    lookup_state: 0 = not looked up, 1 = done, 2 = timed out.
+    */
+    SELECT DISTINCT
+        n.database_id,
+        n.object_id,
+        object_name = CONVERT(nvarchar(261), NULL),
+        lookup_state = CONVERT(tinyint, 0)
+    INTO #object_names
+    FROM #blocks AS b
+    CROSS APPLY
+    (
+        VALUES
+            (b.resource_database_id, b.resource_object_id),
+            (CASE WHEN DB_NAME(b.database_id) = b.database_name THEN b.database_id END, b.object_id)
+    ) AS n (database_id, object_id)
+    WHERE n.object_id > 0
+    AND   n.database_id IS NOT NULL
+    OPTION(RECOMPILE);
+
+    /* the caller can have a longer time-out of its own: then stop at the first one */
+    IF @@LOCK_TIMEOUT > 1000
+    BEGIN
+        SET @name_timeouts = 4;
+    END;
+
+    WHILE @name_timeouts < 5
+    BEGIN
+        SELECT
+            @name_database_id = NULL,
+            @name_object_id = NULL;
+
+        SELECT TOP (1)
+            @name_database_id = o.database_id,
+            @name_object_id = o.object_id
+        FROM #object_names AS o
+        WHERE o.lookup_state = 0
+        OPTION(RECOMPILE);
+
+        IF @name_object_id IS NULL
+        BEGIN
+            BREAK;
+        END;
+
+        BEGIN TRY
+            UPDATE
+                o
+            SET
+                o.object_name =
+                    CASE
+                        WHEN OBJECT_NAME(o.object_id, o.database_id) IS NOT NULL
+                        THEN CONCAT
+                             (
+                                 OBJECT_SCHEMA_NAME(o.object_id, o.database_id),
+                                 N'.',
+                                 OBJECT_NAME(o.object_id, o.database_id)
+                             )
+                    END,
+                o.lookup_state = 1
+            FROM #object_names AS o
+            WHERE o.database_id = @name_database_id
+            AND   o.object_id = @name_object_id
+            OPTION(RECOMPILE);
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() <> 1222
+            BEGIN
+                THROW;
+            END;
+
+            SET @name_timeouts += 1;
+
+            UPDATE
+                o
+            SET
+                o.lookup_state = 2
+            FROM #object_names AS o
+            WHERE o.database_id = @name_database_id
+            AND   o.object_id = @name_object_id
+            OPTION(RECOMPILE);
+        END CATCH;
+    END;
+
     UPDATE
         b
     SET
         b.contentious_object =
-            N'Unresolved: ' +
             CASE
-                WHEN b.lock_type IS NULL
-                THEN N''
-                ELSE LOWER(b.lock_type) + N' lock, '
-            END +
-            CASE
-                WHEN b.resource_object_id > 0
-                THEN N'object id: ' + CONVERT(nvarchar(20), b.resource_object_id) + N' (name lookup timed out), '
-                WHEN b.object_id > 0
-                THEN N'object id: ' + CONVERT(nvarchar(20), b.object_id) + N' (name lookup timed out), '
-                ELSE N''
-            END +
-            N'database: ' + ISNULL(b.database_name, N'unknown')
+                WHEN r.lookup_state = 1
+                AND  r.object_name IS NOT NULL
+                THEN r.object_name
+                WHEN ISNULL(r.lookup_state, 1) = 1
+                AND  e.object_name IS NOT NULL
+                AND  (ISNULL(b.lock_type, '') NOT IN ('KEY', 'HOBT') OR e.object_name NOT LIKE N'sys.%')
+                THEN e.object_name
+                ELSE
+                    N'Unresolved: ' +
+                    CASE
+                        WHEN b.lock_type IS NULL
+                        THEN N''
+                        ELSE LOWER(b.lock_type) + N' lock, '
+                    END +
+                    CASE
+                        WHEN r.lookup_state <> 1
+                        THEN N'object id: ' + CONVERT(nvarchar(20), r.object_id) + N' (name lookup timed out), '
+                        WHEN e.lookup_state <> 1
+                        THEN N'object id: ' + CONVERT(nvarchar(20), e.object_id) + N' (name lookup timed out), '
+                        ELSE N''
+                    END +
+                    N'database: ' + ISNULL(b.database_name, N'unknown')
+            END
     FROM #blocks AS b
+    LEFT JOIN #object_names AS r
+      ON  r.database_id = b.resource_database_id
+      AND r.object_id = b.resource_object_id
+    LEFT JOIN #object_names AS e
+      ON  e.database_id = b.database_id
+      AND e.object_id = b.object_id
+      AND DB_NAME(b.database_id) = b.database_name
     OPTION(RECOMPILE);
+
+    IF  @object_name IS NOT NULL
+    AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #object_names AS o
+        WHERE o.lookup_state <> 1
+    )
+    BEGIN
+        RAISERROR('A name lookup timed out on a locked object, so the @object_name filter can miss rows. Run again when the schema change on that object has finished.', 10, 1) WITH NOWAIT;
+    END;
 END CATCH;
 
 IF @lock_timeout_changed = 1
@@ -4615,7 +4844,6 @@ BEGIN
             b.database_id,
             b.currentdbname,
             b.currentdbid,
-            b.contentious_object,
             query_text =
                 b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
             sql_handle =
@@ -4652,7 +4880,6 @@ BEGIN
             b.database_id,
             b.currentdbname,
             b.currentdbid,
-            b.contentious_object,
             query_text =
                 b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
             sql_handle =
@@ -4810,7 +5037,12 @@ BEGIN
         ap.total_rows,
         ap.sql_handle,
         ap.statement_start_offset,
-        ap.statement_end_offset
+        ap.statement_end_offset,
+        ap.plan_handle,
+        ap.database_id,
+        ap.currentdbid,
+        query_text_sort = ap.query_text
+    INTO #plan_results
     FROM
     (
 
@@ -4840,29 +5072,100 @@ BEGIN
             c.max_used_threads,
             c.total_rows,
             c.query_plan,
+            c.has_plan_text,
             c.max_worker_time_ms,
             c.max_elapsed_time_ms
         FROM #available_plans AS ap
         OUTER APPLY
         (
+            /*
+            A call that crosses databases leaves the caller's plan compiled
+            in neither database of the report. Plans from the report's
+            databases win. With none, the statement's other plans are shown,
+            when they are all from one database: the same text can be cached in
+            many databases that have nothing to do with the report.
+            */
             SELECT
-                deqs.*,
-                query_plan =
-                    TRY_CAST(deps.query_plan AS xml)
-            FROM #dm_exec_query_stats AS deqs
-            OUTER APPLY sys.dm_exec_text_query_plan
+                x.*
+            FROM
             (
-                deqs.plan_handle,
-                deqs.statement_start_offset,
-                deqs.statement_end_offset
-            ) AS deps
-            WHERE deqs.sql_handle = ap.sql_handle
-            AND   deqs.statement_start_offset = ap.stmtstart
-            AND   deqs.statement_end_offset = ap.stmtend
-            AND   deps.dbid IN (ap.database_id, ap.currentdbid)
+                SELECT
+                    deqs.*,
+                    query_plan =
+                        TRY_CAST(deps.query_plan AS xml),
+                    has_plan_text =
+                        CASE WHEN deps.query_plan IS NOT NULL THEN 1 ELSE 0 END,
+                    database_match =
+                        CASE WHEN deps.dbid IN (ap.database_id, ap.currentdbid) THEN 1 ELSE 0 END,
+                    any_database_match =
+                        MAX(CASE WHEN deps.dbid IN (ap.database_id, ap.currentdbid) THEN 1 ELSE 0 END) OVER (),
+                    one_database =
+                        CASE WHEN MIN(deps.dbid) OVER () = MAX(deps.dbid) OVER () THEN 1 ELSE 0 END
+                FROM #dm_exec_query_stats AS deqs
+                OUTER APPLY sys.dm_exec_text_query_plan
+                (
+                    deqs.plan_handle,
+                    deqs.statement_start_offset,
+                    deqs.statement_end_offset
+                ) AS deps
+                WHERE deqs.sql_handle = ap.sql_handle
+                AND   deqs.statement_start_offset = ap.stmtstart
+                AND   deqs.statement_end_offset = ap.stmtend
+            ) AS x
+            WHERE x.database_match = 1
+            OR
+            (
+                  x.any_database_match = 0
+              AND x.one_database = 1
+            )
         ) AS c
     ) AS ap
-    WHERE ap.query_plan IS NOT NULL
+    WHERE ap.has_plan_text = 1
+    OPTION(RECOMPILE, LOOP JOIN, HASH JOIN);
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #plan_results AS ap
+        WHERE ap.query_plan IS NULL
+    )
+    BEGIN
+        RAISERROR('A plan is too deeply nested for the xml type, so its query_plan is NULL. To get it as text: SELECT p.query_plan FROM sys.dm_exec_query_stats AS s CROSS APPLY sys.dm_exec_text_query_plan(s.plan_handle, s.statement_start_offset, s.statement_end_offset) AS p WHERE s.sql_handle = the sql_handle of the row AND s.statement_start_offset = its statement_start_offset;', 10, 1) WITH NOWAIT;
+    END;
+
+    SELECT
+        ap.available_plans,
+        ap.database_name,
+        ap.currentdbname,
+        ap.query_text,
+        ap.query_plan,
+        ap.creation_time,
+        ap.last_execution_time,
+        ap.execution_count,
+        ap.executions_per_second,
+        ap.total_worker_time_ms,
+        ap.avg_worker_time_ms,
+        ap.max_worker_time_ms,
+        ap.total_elapsed_time_ms,
+        ap.avg_elapsed_time_ms,
+        ap.max_elapsed_time_ms,
+        ap.total_logical_reads_mb,
+        ap.total_physical_reads_mb,
+        ap.total_logical_writes_mb,
+        ap.min_grant_mb,
+        ap.max_grant_mb,
+        ap.min_used_grant_mb,
+        ap.max_used_grant_mb,
+        ap.min_reserved_threads,
+        ap.max_reserved_threads,
+        ap.min_used_threads,
+        ap.max_used_threads,
+        ap.total_rows,
+        ap.sql_handle,
+        ap.statement_start_offset,
+        ap.statement_end_offset
+    FROM #plan_results AS ap
     /*
     Plans with the same average CPU tie, so the rest of the plan key
     follows: the statement, its plan, and the report row it came from.
@@ -4877,9 +5180,8 @@ BEGIN
         ap.database_id,
         ap.currentdbname,
         ap.currentdbid,
-        ap.contentious_object,
-        ap.query_text
-    OPTION(RECOMPILE, LOOP JOIN, HASH JOIN);
+        ap.query_text_sort
+    OPTION(RECOMPILE);
 
     BlockingRollup:
 
