@@ -6397,13 +6397,17 @@ BEGIN
 END;
 
 /*
-A cached plan's statement text can start with the BEGIN of the block, or of
-the TRY or CATCH block, that the statement is the first one in. Running it
-fails, so the repro starts after it. BEGIN TRANSACTION and the other
-statements that start with BEGIN stay. Query Store keeps no such BEGIN
+A cached plan's statement text can start with the BEGIN of a block, with the
+END of the block before it, or with ELSE. Running it fails, so the repro
+starts after them. BEGIN TRANSACTION, END CONVERSATION and the other
+statements that start with those words stay. Query Store keeps none of these
 */
 IF @query_plan_xml IS NOT NULL
 BEGIN
+    DECLARE
+        @rest_at_end nvarchar(max),
+        @block_word bit = 0;
+
     DECLARE
         @rest nvarchar(max),
         @rest_at_begin nvarchar(max),
@@ -6439,6 +6443,10 @@ BEGIN
                 CASE
                     WHEN UNICODE(@rest) IN (9, 10, 13, 32)
                     THEN 1
+                    /*The semicolon after END or ELSE*/
+                    WHEN UNICODE(@rest) = 59
+                    AND  (@block_word = 1 OR @rest_at_end IS NOT NULL)
+                    THEN 1
                     WHEN @rest LIKE N'--%'
                     THEN ISNULL(NULLIF(CHARINDEX(NCHAR(10), @rest), 0), 0)
                     WHEN @rest LIKE N'/*%'
@@ -6455,13 +6463,15 @@ BEGIN
                 BEGIN
                     SELECT
                         @skip = 3,
-                        @rest_at_begin = NULL;
+                        @rest_at_begin = NULL,
+                        @block_word = 1;
                 END;
                 ELSE IF @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'CATCH[^a-z0-9_]%'
                 BEGIN
                     SELECT
                         @skip = 5,
-                        @rest_at_begin = NULL;
+                        @rest_at_begin = NULL,
+                        @block_word = 1;
                 END;
                 ELSE IF @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'TRAN[^a-z0-9_]%'
                      OR @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'TRANSACTION[^a-z0-9_]%'
@@ -6479,8 +6489,34 @@ BEGIN
                 ELSE
                 BEGIN
                     SELECT
-                        @rest_at_begin = NULL;
+                        @rest_at_begin = NULL,
+                        @block_word = 1;
                 END;
+            END;
+
+            /*The word after END: TRY and CATCH go with it*/
+            IF  @skip = 0
+            AND @rest_at_end IS NOT NULL
+            BEGIN
+                IF @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'CONVERSATION[^a-z0-9_]%'
+                BEGIN
+                    SELECT
+                        @rest = @rest_at_end;
+
+                    BREAK;
+                END;
+
+                SELECT
+                    @skip =
+                        CASE
+                            WHEN @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'TRY[^a-z0-9_]%'
+                            THEN 3
+                            WHEN @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'CATCH[^a-z0-9_]%'
+                            THEN 5
+                            ELSE 0
+                        END,
+                    @rest_at_end = NULL,
+                    @block_word = 1;
             END;
 
             IF  @skip = 0
@@ -6490,6 +6526,20 @@ BEGIN
                     @rest_at_begin = @rest,
                     @skip = 5;
             END;
+            ELSE IF  @skip = 0
+                 AND @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'END[^a-z0-9_]%'
+            BEGIN
+                SELECT
+                    @rest_at_end = @rest,
+                    @skip = 3;
+            END;
+            ELSE IF  @skip = 0
+                 AND @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'ELSE[^a-z0-9_]%'
+            BEGIN
+                SELECT
+                    @block_word = 1,
+                    @skip = 4;
+            END;
         END;
 
         SELECT
@@ -6497,10 +6547,10 @@ BEGIN
         WHERE @skip > 0;
     END;
 
-    /*Only a text whose BEGIN went changes*/
+    /*Only a text that lost BEGIN, END or ELSE changes*/
     IF  @rest <> N''
     AND DATALENGTH(@rest) / 2 < @rest_length
-    AND SUBSTRING(@synthetic_query_text, DATALENGTH(@synthetic_query_text) / 2 - @rest_length + 1, @rest_length) COLLATE Latin1_General_100_CI_AS LIKE N'%BEGIN%'
+    AND @block_word = 1
     BEGIN
         UPDATE
             rts
@@ -6991,6 +7041,240 @@ BEGIN
 END;
 
 /*
+Checks of a plan passed as XML: whether it is a parameter sensitive plan
+variant, whether it has a statement with a query plan, and whether its text
+has variables that nothing declares.
+*/
+DECLARE
+    @xml_variant bit = 0;
+
+IF @query_plan_xml IS NOT NULL
+BEGIN
+    SELECT
+        @current_table = N'checking the plan passed as XML';
+
+    DECLARE
+        @xml_text nvarchar(max),
+        @xml_text_length bigint,
+        @xml_hint_start bigint,
+        @xml_at bigint = 1,
+        @xml_next bigint,
+        @xml_close bigint,
+        @xml_character nchar(1),
+        @xml_declare bit = 0,
+        @xml_variable bit = 0;
+
+    /*The statement of the repro, upper cased, without trailing blanks and semicolons*/
+    SELECT
+        @xml_text =
+            UPPER
+            (
+                SUBSTRING
+                (
+                    @synthetic_query_text,
+                    ISNULL
+                    (
+                        (
+                            SELECT
+                                rts.text_start
+                            FROM #repro_text_starts AS rts
+                            WHERE rts.query_text_id = @synthetic_query_text_id
+                        ),
+                        1
+                    ),
+                    DATALENGTH(@synthetic_query_text) / 2
+                )
+            ) COLLATE Latin1_General_100_BIN2;
+
+    SELECT
+        @xml_text_length =
+            DATALENGTH(@xml_text) / 2 + 1 -
+            PATINDEX
+            (
+                N'%[^ ;' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']%',
+                REVERSE(@xml_text)
+            );
+
+    SELECT
+        @xml_text = LEFT(@xml_text, @xml_text_length),
+        @xml_hint_start =
+            @xml_text_length -
+            NULLIF(CHARINDEX(REVERSE(N'PLAN PER VALUE('), REVERSE(LEFT(@xml_text, @xml_text_length))), 0) -
+            LEN(N'PLAN PER VALUE(') + 2,
+        @xml_declare =
+            CASE
+                WHEN @xml_text LIKE N'DECLARE[^A-Z0-9_]%'
+                THEN 1
+                ELSE 0
+            END;
+
+    /*
+    A variant: its plan says so, or its text ends in the hint. The words
+    inside a string do not end a statement that way.
+    */
+    IF @query_plan_xml.exist
+       (
+           N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+             (//StmtSimple[QueryPlan])[1]/QueryPlan[@QueryVariantID]'
+       ) = 1
+    OR
+    (
+          @xml_hint_start > 8
+      AND SUBSTRING(@xml_text, @xml_hint_start - 8, 8) = N'OPTION ('
+      AND CHARINDEX(N'))', @xml_text, @xml_hint_start) = @xml_text_length - 2
+      AND RIGHT(@xml_text, 3) = N')))'
+    )
+    BEGIN
+        SELECT
+            @xml_variant = 1;
+    END;
+
+    IF @query_plan_xml.exist
+       (
+           N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+             //StmtSimple[QueryPlan]'
+       ) = 0
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'no usable plan',
+            N'No statement in this plan document has a query plan that the script can use, so it holds the first statement. ' +
+            ISNULL
+            (
+                N'The document has a cursor, ' +
+                @query_plan_xml.value
+                (
+                    N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                      (//StmtCursor/CursorPlan/@CursorName)[1]',
+                    N'nvarchar(128)'
+                ) +
+                N', whose query is not in the script. ',
+                N''
+            ) +
+            N'Pass the plan of the statement that you want to run.'
+        );
+    END;
+
+    /*
+    Without a parameter list, an @name outside strings, names and comments is
+    a variable that the script does not declare. A header declares its own.
+    */
+    IF  NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #query_parameters AS qp
+            WHERE qp.plan_id = @synthetic_plan_id
+        )
+    AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #reproduction_warnings AS rw
+            WHERE rw.plan_id = @synthetic_plan_id
+            AND   rw.warning_type = N'object header in statement text'
+        )
+    AND CHARINDEX(N'@', @xml_text) > 0
+    BEGIN
+        WHILE @xml_variable = 0
+        BEGIN
+            SELECT
+                @xml_next =
+                    PATINDEX
+                    (
+                        N'%[[''"@/-]%',
+                        SUBSTRING(@xml_text, @xml_at, @xml_text_length)
+                    );
+
+            IF @xml_next = 0
+            BEGIN
+                BREAK;
+            END;
+
+            SELECT
+                @xml_at = @xml_at + @xml_next - 1;
+
+            SELECT
+                @xml_character = SUBSTRING(@xml_text, @xml_at, 1);
+
+            /*Where the string, name, comment or @name that starts here ends*/
+            SELECT
+                @xml_close =
+                    CASE
+                        WHEN @xml_character IN (N'''', N'"')
+                        THEN CHARINDEX(@xml_character, @xml_text, @xml_at + 1)
+                        WHEN @xml_character = N'['
+                        THEN CHARINDEX(N']', @xml_text, @xml_at + 1)
+                        WHEN SUBSTRING(@xml_text, @xml_at, 2) = N'--'
+                        THEN CHARINDEX(NCHAR(10), @xml_text, @xml_at + 2)
+                        WHEN SUBSTRING(@xml_text, @xml_at, 2) = N'/*'
+                        THEN NULLIF(CHARINDEX(N'*/', @xml_text, @xml_at + 2), 0) + 1
+                        WHEN SUBSTRING(@xml_text, @xml_at, 2) = N'@@'
+                        THEN @xml_at + 1
+                        ELSE @xml_at
+                    END;
+
+            IF  @xml_character = N'@'
+            AND SUBSTRING(@xml_text, @xml_at + 1, 1) LIKE N'[A-Z_#]'
+            AND
+            (
+                 @xml_at = 1
+              OR SUBSTRING(@xml_text, @xml_at - 1, 1) NOT LIKE N'[A-Z0-9_@$#.]'
+            )
+            BEGIN
+                /*The variable that a DECLARE names is declared*/
+                SELECT
+                    @xml_variable =
+                        CASE
+                            WHEN @xml_declare = 1
+                            THEN 0
+                            ELSE 1
+                        END,
+                    @xml_declare = 0;
+            END;
+
+            /*An unclosed string or comment runs to the end*/
+            IF ISNULL(@xml_close, 0) < @xml_at
+            BEGIN
+                BREAK;
+            END;
+
+            SELECT
+                @xml_at = @xml_close + 1;
+        END;
+
+        IF @xml_variable = 1
+        BEGIN
+            INSERT
+                #reproduction_warnings
+            WITH
+                (TABLOCK)
+            (
+                plan_id,
+                warning_type,
+                warning_message
+            )
+            VALUES
+            (
+                @synthetic_plan_id,
+                N'local variables',
+                N'The statement text has variables that the plan has no values for. Declare them by hand, with their values, before running the script.'
+            );
+        END;
+    END;
+END;
+
+/*
 A parameter sensitive plan variant query carries the hint that ties it to
 its dispatcher in its text, as OPTION (PLAN PER VALUE(...)). That hint can't
 be run (Msg 102), so the repro is built without it; see psp below.
@@ -7005,7 +7289,8 @@ the PSP-free text, so each text was searched about six times under the
 column collation.
 
 Only a query that is a parameter sensitive plan variant, with a row in
-#query_store_query_variant, has the hint taken out. A query whose own text
+#query_store_query_variant or marked so above for a plan passed as XML, has
+the hint taken out. A query whose own text
 holds the characters PLAN PER VALUE( inside a string literal is left alone,
 and where sys.query_store_query_variant does not exist (before SQL Server
 2022) the table is empty and no text is changed.
@@ -7026,7 +7311,10 @@ SELECT
         LEN(N'PLAN PER VALUE(') + 2
 FROM #query_store_query_text AS qsqt
 WHERE CHARINDEX(N'PLAN PER VALUE(', qsqt.query_sql_text) > 0
-AND   EXISTS
+AND
+(
+      @xml_variant = 1
+   OR EXISTS
       (
           SELECT
               1/0
@@ -7035,6 +7323,7 @@ AND   EXISTS
             ON qsqv.query_variant_query_id = qsq.query_id
           WHERE qsq.query_text_id = qsqt.query_text_id
       )
+)
 OPTION(RECOMPILE);
 
 /*
@@ -7106,7 +7395,7 @@ SELECT DISTINCT
     warning_message =
         N'Query is a parameter sensitive plan variant' +
         ISNULL(N' of parent query ' + RTRIM(qsqv.parent_query_id), N'') +
-        N'. The PLAN PER VALUE hint Query Store keeps in its text cannot be run, so it was removed from the repro. ' +
+        N'. The PLAN PER VALUE hint in its text cannot be run, so it was removed from the repro. ' +
         N'SQL Server picks the variant again when the repro runs.'
 FROM #query_store_plan AS qsp
 JOIN #query_store_query AS qsq
