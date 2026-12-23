@@ -360,12 +360,82 @@ def split_top_values(s):
 
 # ------------------------------------------------------------------ test battery
 
+XT_NO_PLAN = "No statement in this plan document has a query plan"
+XT_VARIABLES = "The statement text has variables that the plan has no values for"
+
+
 def build_cases():
     cases = []
 
     def add(name, plan, checks, echo=False, note=""):
         cases.append({"name": name, "plan": plan, "checks": checks,
                       "echo": echo, "note": note})
+
+    # ---------- The statement of a plan given as XML (xmltext) ---------------
+    for label, stmt in (
+        ("end", "END; SELECT c = 1;"),
+        ("end_no_semicolon", "END SELECT c = 1;"),
+        ("else", "ELSE SELECT c = 1;"),
+        ("end_try", "END TRY\r\nBEGIN CATCH\r\n    SELECT c = 1;"),
+        ("end_catch", "END CATCH;\r\nSELECT c = 1;"),
+        ("mixed", "end /* a */ ; -- b\r\nElSe\r\nbegin SELECT c = 1;"),
+        ("end_else", "END\r\nELSE\r\nSELECT c = 1;"),
+    ):
+        add("xmltext:%s_removed" % label, make_plan(stmt),
+            {"must_exec": True, "repro_contains": "SELECT c = 1;",
+             "values_absent": ["END;", "END SELECT", "ELSE", "END TRY", "END CATCH", "ElSe"]})
+
+    for label, stmt in (
+        ("end_word", "EndTime: SELECT c = 1;"),
+        ("else_word", "ElseWhere: SELECT c = 1;"),
+        ("end_conversation", "END CONVERSATION 'x';"),
+    ):
+        add("xmltext:%s_kept" % label, make_plan(stmt), {"repro_contains": stmt})
+
+    hint = ("option (PLAN PER VALUE(ObjectID = 1, QueryVariantID = 1, "
+            "predicate_range([d].[dbo].[t].[v] = @v, 100.0, 1000.0)))")
+    add("xmltext:hint_at_end_is_removed",
+        make_plan("SELECT c = 1 " + hint, params=[("@v", "int", "(5)")]),
+        {"must_exec": True, "values_absent": ["PLAN PER VALUE("],
+         "repro_contains": "parameter sensitive plan variant"})
+    add("xmltext:variant_plan_hint_is_removed",
+        make_plan("SELECT c = 1 OPTION (PLAN PER VALUE(ObjectID = 1, QueryVariantID = 1, "
+                  "predicate_range([d].[dbo].[t].[v] = @v, 100.0, 1000.0)), MAXDOP 1)",
+                  params=[("@v", "int", "(5)")]).replace("<QueryPlan>", '<QueryPlan QueryVariantID="1">'),
+        {"must_exec": True, "values_absent": ["PLAN PER VALUE("],
+         "repro_contains": "parameter sensitive plan variant"})
+    add("xmltext:hint_in_a_string_stays",
+        make_plan("SELECT c = 'option (PLAN PER VALUE(x))'"),
+        {"must_exec": True, "repro_contains": "'option (PLAN PER VALUE(x))'",
+         "values_absent": ["parameter sensitive plan variant"]})
+
+    no_plan = make_plan("SELECT 1;").split("<StmtSimple")[0]
+    end = "</Statements></Batch></BatchSequence></ShowPlanXML>"
+    add("xmltext:no_usable_plan_warns",
+        no_plan + '<StmtSimple StatementText="SET NOCOUNT ON;"/>' + end,
+        {"repro_contains": XT_NO_PLAN, "values_absent": ["has a cursor"]})
+    add("xmltext:no_usable_plan_names_the_cursor",
+        no_plan + '<StmtSimple StatementText="SET NOCOUNT ON;"/>'
+        '<StmtCursor StatementText="DECLARE xt_cur CURSOR FOR SELECT 1;">'
+        '<CursorPlan CursorName="xt_cur"/></StmtCursor>' + end,
+        {"repro_contains": "The document has a cursor, xt_cur,"})
+
+    for label, stmt in (
+        ("variable", "SELECT c = 1 WHERE 1 = @x;"),
+        ("variable_after_string", "SELECT c = 'a@b' WHERE 'it''s' = @x;"),
+        ("declare_uses_another", "DECLARE @i int = @x;"),
+    ):
+        add("xmltext:%s_warns" % label, make_plan(stmt), {"repro_contains": XT_VARIABLES})
+
+    for label, stmt in (
+        ("global", "SELECT c = @@SPID;"),
+        ("email_and_strings", "SELECT c = 1 WHERE 'a@b.com' LIKE '%@b.com' AND N'@x' <> N'';"),
+        ("comments_and_names", "SELECT [@a] = 1, \"@b\" = 2 /* @c */ -- @d"),
+        ("declare_own", "DECLARE @i int = 1;"),
+    ):
+        add("xmltext:%s_no_warning" % label, make_plan(stmt),
+            {"must_exec": True, "values_absent": [XT_VARIABLES]})
+
 
     # ---------- Parameterized, scaled/precision and edge types --------------
     # Each embeds the authentic ParameterCompiledValue for its type and asserts
@@ -1899,6 +1969,134 @@ def wait_window_setup(server, password):
     return {"start": start, "slot_a_end": end}, None
 
 
+# Real cached plans: whole procedure plans whose first statement with a plan
+# follows END or ELSE, and a parameter sensitive plan variant (2022 and later).
+XT_SETUP = """\
+SET NOCOUNT ON;
+IF DB_ID(N'qrb_xmltext_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_xmltext_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_xmltext_db;
+END;
+CREATE DATABASE qrb_xmltext_db;
+GO
+USE qrb_xmltext_db;
+GO
+CREATE TABLE dbo.t (id integer IDENTITY PRIMARY KEY, v integer NOT NULL, f char(100) NOT NULL DEFAULT 'x');
+INSERT dbo.t (v)
+SELECT TOP (400000)
+    CASE WHEN x.n <= 1000 THEN x.n ELSE 5000 END
+FROM
+(
+    SELECT n = ROW_NUMBER() OVER (ORDER BY (SELECT 1/0))
+    FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b
+) AS x
+ORDER BY x.n;
+CREATE INDEX v ON dbo.t (v);
+UPDATE STATISTICS dbo.t WITH FULLSCAN;
+/*Evenly spread, so SQL Server 2022 does not make variants of its queries*/
+CREATE TABLE dbo.s (v integer NOT NULL);
+INSERT dbo.s (v) VALUES (1), (2), (3), (4), (5);
+GO
+CREATE PROCEDURE dbo.p_if @a integer AS
+IF @a IS NULL BEGIN SET @a = 5; END; SELECT CONCAT('XT|', COUNT_BIG(*)) FROM dbo.s WHERE v = @a;
+GO
+CREATE PROCEDURE dbo.p_else @a integer AS
+IF @a IS NULL SET @a = 1; ELSE SELECT CONCAT('XT|', COUNT_BIG(*)) FROM dbo.s WHERE v = @a;
+GO
+CREATE PROCEDURE dbo.p_while @a integer AS
+DECLARE @i integer = 0; WHILE @i < 3 BEGIN SET @i += 1; END; SELECT CONCAT('XT|', COUNT_BIG(*)) FROM dbo.s WHERE v = @a;
+GO
+CREATE PROCEDURE dbo.p_try @a integer AS
+BEGIN TRY SET @a += 0; END TRY BEGIN CATCH SELECT CONCAT('XT|', COUNT_BIG(*)) FROM dbo.s WHERE v = @a; END CATCH;
+GO
+CREATE PROCEDURE dbo.p_psp @a integer AS
+SELECT CONCAT('XT|', COUNT_BIG(*), '|', MAX(f)) FROM dbo.t WHERE v = @a;
+GO
+EXECUTE dbo.p_if 5;
+EXECUTE dbo.p_else 5;
+EXECUTE dbo.p_while 5;
+EXECUTE dbo.p_try 5;
+GO
+"""
+
+XT_GENERATE = """\
+USE qrb_xmltext_db;
+GO
+DECLARE @x xml = ({source});
+EXECUTE master.dbo.sp_QueryReproBuilder @query_plan_xml = @x;
+"""
+
+XT_PROC_PLAN = """SELECT TOP (1) p.query_plan FROM sys.dm_exec_procedure_stats AS s
+CROSS APPLY sys.dm_exec_query_plan(s.plan_handle) AS p
+WHERE s.database_id = DB_ID() AND s.object_id = OBJECT_ID(N'dbo.{proc}')"""
+
+XT_VARIANT_PLAN = """SELECT TOP (1) CONVERT(xml, p.query_plan) FROM sys.dm_exec_query_stats AS s
+CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t
+CROSS APPLY sys.dm_exec_text_query_plan(s.plan_handle, 0, -1) AS p
+WHERE p.dbid = DB_ID() AND t.text LIKE N'%PLAN PER VALUE%' AND t.text LIKE N'%XT|%'
+AND t.text NOT LIKE N'%dm[_]exec%'"""
+
+
+def run_xmltext_cases(server, password, only=None, verbose=False):
+    """Returns (results, setup error or None)."""
+    names = ["xmltext:cached_plan_%s" % n for n in ("if", "else", "while", "try", "psp")]
+    names = [n for n in names if not only or only in n]
+    if not names:
+        return [], None
+    results = []
+
+    try:
+        errs = find_sql_errors(_run_inline(server, password, XT_SETUP, "xt_setup"))
+        if errs:
+            return [], "could not build the xmltext fixture: %s" % errs[:2]
+
+        for name in names:
+            proc = "p_" + name.rsplit("_", 1)[1]
+            expect = "XT|1"
+            if proc == "p_psp":
+                out = _run_inline(server, password, "SET NOCOUNT ON;\n"
+                                  "SELECT 'MAJOR|' + CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));",
+                                  "xt_version")
+                if int(re.search(r"MAJOR\|(\d+)", out).group(1)) < 16:
+                    print("SKIP  %s (SQL Server 2022 and later)" % name)
+                    continue
+                _run_inline(server, password, "USE qrb_xmltext_db;\nGO\n"
+                            "EXECUTE dbo.p_psp 5000;\nEXECUTE dbo.p_psp 5;\nEXECUTE dbo.p_psp 5000;\n",
+                            "xt_psp")
+                source = XT_VARIANT_PLAN
+                expect = None
+            else:
+                source = XT_PROC_PLAN.format(proc=proc)
+
+            out = _run_inline(server, password, XT_GENERATE.format(source=source), "xt_gen")
+            m = re.search(r"<\?_(.*?)\?>", out, re.DOTALL)
+            repro = m.group(1).strip() if m else ""
+            ran = _run_inline(server, password, "USE qrb_xmltext_db;\nGO\n" + repro + "\n", "xt_run") if repro else ""
+            rows = re.findall(r"^XT\|[^\r\n]*", ran, re.MULTILINE)
+
+            checks = [(bool(repro), "repro built", out[:300]),
+                      (not find_sql_errors(ran), "repro runs", str(find_sql_errors(ran)[:2]))]
+            if expect:
+                checks.append((rows == [expect], "same row as the procedure", str(rows)))
+            else:
+                checks.append((len(rows) == 1 and "parameter sensitive plan variant" in repro,
+                               "one row, with the variant warning", str(rows)))
+            for ok, label, detail in checks:
+                results.append((name, ok, label, detail))
+            failed = [c for c in checks if not c[0]]
+            print("%s  %s" % ("FAIL" if failed else "PASS", name))
+            for _ok, label, detail in failed:
+                print("        - %s :: %s" % (label, detail))
+    finally:
+        _run_inline(server, password,
+                    "IF DB_ID(N'qrb_xmltext_db') IS NOT NULL BEGIN "
+                    "ALTER DATABASE qrb_xmltext_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+                    "DROP DATABASE qrb_xmltext_db; END;", "xt_teardown")
+
+    return results, None
+
+
 def run_wait_window_cases(server, password, state):
     """Slot B, then a whole-window run checked against Query Store's own
     numbers. Returns (results, setup error or None)."""
@@ -2659,6 +2857,13 @@ def main():
                         print("        - %s" % label)
     finally:
         _run_inline(args.server, args.password, FIXTURE_TEARDOWN, "fixture_teardown")
+
+    xt_results, xt_setup_error = run_xmltext_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if xt_setup_error:
+        print("ERROR: " + xt_setup_error)
+        sys.exit(1)
+    results.extend(xt_results)
 
     if ww_state:
         ww_results, ww_error = run_wait_window_cases(args.server, args.password, ww_state)
