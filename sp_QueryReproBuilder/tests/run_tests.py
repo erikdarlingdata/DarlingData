@@ -1988,6 +1988,22 @@ CREATE PROCEDURE sales.p_bare AS SELECT /*schema_bare*/ COUNT_BIG(*) FROM t;
 GO
 CREATE PROCEDURE sales.p_full AS SELECT /*schema_full*/ COUNT_BIG(*) FROM sales.t AS x;
 GO
+CREATE TABLE sales.[order details] (id integer NOT NULL PRIMARY KEY, t integer NULL);
+GO
+CREATE PROCEDURE sales.p_names @a integer, @b integer AS
+SELECT /*schema_join*/ COUNT_BIG(*) FROM sales.t AS x JOIN [order details] AS y ON y.id = x.id WHERE x.id > @a AND x.id < @b;
+SELECT /*schema_alias*/ COUNT_BIG(*) FROM sales.t AS t WHERE t.id > @a AND t.id < @b;
+SELECT /*schema_column*/ COUNT_BIG(t) AS t FROM sales.t AS x JOIN sales.[order details] AS y ON y.t = x.id WHERE x.id > @a AND x.id < @b;
+WITH t AS (SELECT /*schema_cte*/ x.id FROM sales.t AS x WHERE x.id > @a AND x.id < @b) SELECT COUNT_BIG(*) FROM t;
+WITH z (id) AS (SELECT /*schema_ctelist*/ x.id FROM sales.t AS x WHERE x.id > @a), t (id) AS (SELECT z.id FROM z WHERE z.id < @b) SELECT COUNT_BIG(*) FROM t;
+SELECT /*schema_comment read from t */ COUNT_BIG(*) FROM sales.t AS x WHERE x.id > @a AND x.id < @b;
+SELECT /*schema_string*/ N'read from t ' AS s, COUNT_BIG(*) FROM sales.t AS x WHERE x.id > @a AND x.id < @b;
+SELECT /*schema_dot*/ COUNT_BIG(*) FROM sales./*x*/t AS x WHERE x.id > @a AND x.id < @b;
+UPDATE t SET t.c = N'/*schema_updalias*/' FROM sales.t AS t WHERE t.id > @a AND t.id < @b;
+UPDATE t SET c = N'/*schema_update*/' WHERE id > @a AND id < @b;
+DELETE t WHERE c = N'/*schema_delete*/' AND id > @a AND id < @b;
+INSERT INTO t (id, c) SELECT x.id + 100, N'/*schema_insert*/' FROM sales.t AS x WHERE x.id > @a AND x.id < @b;
+GO
 CREATE PROCEDURE dbo.p_guide AS SELECT /*guide_proc*/ COUNT_BIG(*) FROM dbo.t AS a JOIN dbo.t AS b ON a.id = b.id;
 GO
 CREATE PROCEDURE dbo.p_forced AS SELECT /*forced_proc*/ COUNT_BIG(*) FROM dbo.t AS a;
@@ -1997,13 +2013,34 @@ EXECUTE sys.sp_create_plan_guide @name = N'notes_guide_proc', @type = N'OBJECT',
 EXECUTE sys.sp_create_plan_guide @name = N'notes_guide_adhoc', @type = N'SQL',
     @stmt = N'SELECT /*guide_adhoc*/ COUNT_BIG(*) FROM dbo.t AS a WHERE a.id > @p', @params = N'@p integer',
     @hints = N'OPTION (MAXDOP 1)';
+EXECUTE sys.sp_create_plan_guide @name = N'notes_guide_batch', @type = N'SQL',
+    @stmt = N'SELECT /*guide_batch*/ COUNT_BIG(*) FROM dbo.t AS a WHERE a.id > @p AND a.id < @z;',
+    @module_or_batch = N'SELECT 1 AS y; SELECT /*guide_batch*/ COUNT_BIG(*) FROM dbo.t AS a WHERE a.id > @p AND a.id < @z;',
+    @params = N'@p integer,@z integer', @hints = N'OPTION (MAXDOP 1)';
 GO
-SELECT 1;
-GO
-SELECT 2;
+/*Query Store can miss the first runs after it is turned on: wait until it keeps one*/
+DECLARE @i integer = 0;
+WHILE @i < 40
+AND   NOT EXISTS
+      (
+          SELECT 1/0
+          FROM sys.query_store_query_text AS t
+          JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+          JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+          JOIN sys.query_store_runtime_stats AS r ON r.plan_id = p.plan_id
+          WHERE t.query_sql_text LIKE N'%AS notes[_]first%'
+      )
+BEGIN
+    EXECUTE(N'SELECT c = COUNT_BIG(*) FROM dbo.t AS notes_first;');
+    EXECUTE sys.sp_query_store_flush_db;
+    WAITFOR DELAY '00:00:00.200';
+    SET @i += 1;
+END;
+IF @i = 40 RAISERROR('Query Store of qrb_notes_db did not keep the query', 16, 1);
 GO
 EXECUTE sales.p_bare;
 EXECUTE sales.p_full;
+EXECUTE sales.p_names 0, 9;
 EXECUTE dbo.p_guide;
 EXECUTE dbo.p_forced;
 GO
@@ -2030,7 +2067,10 @@ GO
 SELECT /*rc_off*/ a.id FROM dbo.t AS a;
 GO
 EXECUTE sys.sp_executesql N'SELECT /*guide_adhoc*/ COUNT_BIG(*) FROM dbo.t AS a WHERE a.id > @p', N'@p integer', @p = 0;
-EXECUTE sys.sp_executesql N'SELECT /*forced_adhoc*/ COUNT_BIG(*) FROM dbo.t AS a WHERE a.id > @p', N'@p integer', @p = 0;
+EXECUTE sys.sp_executesql N'SELECT /*forced_adhoc*/ COUNT_BIG(*) FROM dbo.t AS a WHERE a.id > @p AND a.id < @z', N'@p integer,@z integer', @p = 0, @z = 9;
+EXECUTE sys.sp_executesql N'SELECT 1 AS y; SELECT /*guide_batch*/ COUNT_BIG(*) FROM dbo.t AS a WHERE a.id > @p AND a.id < @z;', N'@p integer,@z integer', @p = 0, @z = 9;
+EXECUTE sys.sp_executesql N'SELECT /*forced_noparam*/ COUNT_BIG(*) FROM dbo.t AS a';
+EXECUTE sys.sp_executesql N'SELECT /*plain_two*/ COUNT_BIG(*) FROM dbo.t AS a WHERE a.id > @p AND a.id < @z', N'@p integer,@z integer', @p = 0, @z = 9;
 GO
 DECLARE @s nvarchar(max) =
     N'SELECT /*odd_ffff x' + NCHAR(65535) + NCHAR(65534) + N'y*/ COUNT_BIG(*) FROM dbo.t;';
@@ -2059,6 +2099,20 @@ JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
 JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
 WHERE t.query_sql_text LIKE N'%forced[_]adhoc%';
 EXECUTE sys.sp_query_store_force_plan @q, @p;
+SELECT @q = q.query_id, @p = p.plan_id
+FROM sys.query_store_query_text AS t
+JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+WHERE t.query_sql_text LIKE N'%forced[_]noparam%';
+EXECUTE sys.sp_query_store_force_plan @q, @p;
+IF SERVERPROPERTY('ProductMajorVersion') >= 16
+BEGIN
+    SELECT @q = q.query_id
+    FROM sys.query_store_query_text AS t
+    JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+    WHERE t.query_sql_text LIKE N'SELECT /*fp[_]off*/%';
+    EXECUTE(N'EXECUTE sys.sp_query_store_set_hints @query_id = ' + @q + N', @query_hints = N''OPTION(MAXDOP 1)'';');
+END;
 GO
 """
 
@@ -2070,7 +2124,7 @@ EXECUTE dbo.sp_QueryReproBuilder @database_name = N'qrb_notes_db', @top = 100;
 NOTES_TEXTS = {
     "schema": "Names without a schema were read in schema sales",
     "rowcount": "SET ROWCOUNT",
-    "hints": "The repro is another query to SQL Server",
+    "hints": "The repro gets it only when SQL Server sees it as the same query with the same settings.",
     "odd": "characters that XML cannot show",
     "end": "which would end the clickable XML",
 }
@@ -2078,10 +2132,14 @@ NOTES_TEXTS = {
 # marker: the notes its script must have; every other note must be absent
 NOTES_EXPECT = {
     "schema_bare": ["schema"], "schema_full": [], "schema_user": ["schema"],
+    "schema_join": ["schema"], "schema_alias": [], "schema_column": [], "schema_cte": [],
+    "schema_ctelist": [], "schema_comment": [], "schema_string": [], "schema_dot": [],
+    "schema_updalias": [], "schema_update": ["schema"], "schema_delete": ["schema"],
+    "schema_insert": ["schema"],
     "fp_on": [], "fp_off": [],
     "rc_on": ["rowcount"], "rc_off": [],
-    "guide_proc": ["hints"], "guide_adhoc": [],
-    "forced_proc": ["hints"], "forced_adhoc": [],
+    "guide_proc": ["hints"], "guide_adhoc": ["hints"], "guide_batch": ["hints"],
+    "forced_proc": ["hints"], "forced_adhoc": ["hints"], "forced_noparam": ["hints"], "plain_two": [],
     "odd_ffff": ["odd"], "odd_half": ["odd"], "odd_whole": [],
     "end_mark": ["end"], "end_none": [],
 }
@@ -2090,7 +2148,7 @@ NOTES_EXPECT = {
 def run_notes_cases(server, password, only=None, verbose=False):
     """What the script says about what it does not carry over, and texts
     that XML cannot hold. Returns (results, setup error or None)."""
-    names = ["notes:" + m for m in sorted(NOTES_EXPECT) + ["xml_attributes"]]
+    names = ["notes:" + m for m in sorted(NOTES_EXPECT) + ["xml_attributes", "xml_end_mark"]]
     if only and not any(only in n for n in names):
         return [], None
     results = []
@@ -2106,6 +2164,9 @@ def run_notes_cases(server, password, only=None, verbose=False):
         errs = find_sql_errors(_run_inline(server, password, NOTES_SETUP, "notes_setup"))
         if errs:
             return [], "could not build the notes fixture: %s" % errs[:2]
+        has_hints = "HINTS:1" in _run_inline(
+            server, password, "SELECT 'HINTS:' + CASE WHEN SERVERPROPERTY('ProductMajorVersion') >= 16 "
+            "THEN '1' ELSE '0' END;", "notes_version")
         out = _run_pipe(server, password, NOTES_RUN, "notes_run")
         errors = find_sql_errors(out)
         repros = [r.strip("\r\n").lstrip() for r in
@@ -2119,8 +2180,13 @@ def run_notes_cases(server, password, only=None, verbose=False):
             if found:
                 repro = found[0]
                 got = sorted(k for k, t in NOTES_TEXTS.items() if t in repro)
-                checks.append((got == NOTES_EXPECT[marker], "notes",
-                               "got %s expected %s" % (got, NOTES_EXPECT[marker])))
+                expected = NOTES_EXPECT[marker]
+                if marker == "fp_off" and "the Query Store hint OPTION(MAXDOP 1)" in repro:
+                    # the fixture gives it a Query Store hint on 2022 and later
+                    expected = ["hints"]
+                elif marker == "fp_off" and has_hints:
+                    checks.append((False, "the Query Store hint is named", repro[:600]))
+                checks.append((got == expected, "notes", "got %s expected %s" % (got, expected)))
                 lines = ("SET FORCEPLAN ON;" in repro, "SET FORCEPLAN OFF;" in repro)
                 want = marker == "fp_on"
                 checks.append((lines == (want, want), "FORCEPLAN lines", str(lines)))
@@ -2163,6 +2229,22 @@ def run_notes_cases(server, password, only=None, verbose=False):
             repro = generate(server, password, plan)["repro"] or ""
             record(name, [("the Query Store hint OPTION(MAXDOP 1); the plan guide g&1" in repro,
                            "hint and guide named", repro[:600])])
+
+        name = "notes:xml_end_mark"
+        if not only or only in name:
+            checks = []
+            for literal, marked in (("?>", True), ("? >", False)):
+                plan = make_plan("(@p int,@z int)SELECT COUNT_BIG(*) FROM sys.objects AS o "
+                                 "WHERE o.name <> N'%s' AND o.object_id > @p AND o.object_id < @z" % literal,
+                                 params=[("@p", "int", "(1)"), ("@z", "int", "(9)")])
+                gen = generate(server, password, plan)
+                repro = gen["repro"] or ""
+                checks.append((("which would end the clickable XML" in repro) == marked,
+                               "the note for %s" % literal, repro[:600]))
+                checks.append(("? >" in repro and "@z" in repro, "the whole script for %s" % literal, repro[-300:]))
+                ex = execute(server, password, repro)
+                checks.append((ex["exec_result"] == "PASS", "the script for %s runs" % literal, ex["exec_result"]))
+            record(name, checks)
     finally:
         _run_inline(server, password, NOTES_TEARDOWN, "notes_teardown")
     return results, None

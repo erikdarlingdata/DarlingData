@@ -153,7 +153,7 @@ Warnings are displayed in the executable_query script header and indicate potent
 * **end mark**: The query text or a parameter value has `?>`, which would end the clickable XML. It was written as `? >` in the repro
 * **default schema**: Names without a schema were read in a default schema other than `dbo`
 * **rowcount**: The query ran under `SET ROWCOUNT`. Query Store does not keep the number
-* **hints and plan guides**: The original had a Query Store hint, a plan guide, or a forced plan, and the repro is another query to SQL Server
+* **hints and plan guides**: The original had a Query Store hint, a plan guide, or a forced plan, which the repro gets only when SQL Server sees it as the same query with the same settings. Compare the plans, and add the hints by hand if they are missing
 * **internal query**: The query is an internal statistics update (StatMan) or a full-text index population query. The repro fails, because only SQL Server can run it
 * **declarations from plan**: The query text has no parameter declarations, so the repro declares the parameters from the plan. Local variables must be declared by hand
 
