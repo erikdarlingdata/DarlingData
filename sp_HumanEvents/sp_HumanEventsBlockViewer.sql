@@ -734,6 +734,7 @@ BEGIN
 END;
 
 IF  @object_name NOT LIKE N'%.%'
+AND @object_name NOT LIKE N'Unresolved%'
 AND @session_name NOT LIKE N'system%health'
 BEGIN
     RAISERROR(N'Warning: @object_name needs a schema, like dbo.%s, so nothing will match it.', 10, 1, @object_name) WITH NOWAIT;
@@ -1335,7 +1336,7 @@ BEGIN
         AND   dxs.create_time IS NOT NULL
     )
     BEGIN
-        IF ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DATABASE STATE'), 0) = 0
+        IF ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N'DATABASE', N'VIEW DATABASE STATE'), 0) = 0
         BEGIN
             SELECT
                 @missing_permission = N'VIEW DATABASE STATE';
@@ -2731,7 +2732,7 @@ IF  @log_to_table = 1
 AND @max_blocking_events > 0
 AND (SELECT COUNT_BIG(*) FROM #blocking_xml AS bx) >= @max_blocking_events
 BEGIN
-    RAISERROR(N'Warning: @max_blocking_events (%d) was reached, so older reports were skipped and will not be logged. Use a higher @max_blocking_events or run this more often.', 10, 1, @max_blocking_events) WITH NOWAIT;
+    RAISERROR(N'Warning: @max_blocking_events (%d) was reached, so older reports may have been skipped and will not be logged. Use a higher @max_blocking_events or run this more often.', 10, 1, @max_blocking_events) WITH NOWAIT;
 END;
 
 IF @debug = 1

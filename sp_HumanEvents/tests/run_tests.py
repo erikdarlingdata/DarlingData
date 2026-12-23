@@ -2202,6 +2202,9 @@ def group_blockviewer_sources(server, password, R, caps):
         R.check(group, "@object_name in brackets matches", "(1 total events" in o, o[-400:])
         o = viewer(table_args + ", @object_name = N't1'")
         R.check(group, "@object_name without a schema warns", "needs a schema" in o, o[-400:])
+        o = viewer(table_args + ", @object_name = N'Unresolved: key lock, database: x'")
+        R.check(group, "@object_name with an Unresolved value does not warn", "needs a schema" not in o
+                and not find_sql_errors(o), o[-400:])
 
         # --- @timestamp_column
         execute("SET NOCOUNT ON; SELECT b.x, d = CONVERT(date, SYSUTCDATETIME()), "
@@ -2216,11 +2219,11 @@ def group_blockviewer_sources(server, password, R, caps):
         log_args = (table_args + ", @log_to_table = 1, @log_database_name = N'" + db + "', "
                     "@log_schema_name = N'dbo', @log_retention_days = 0, @max_blocking_events = ")
         o = viewer(log_args + "1")
-        R.check(group, "logging: a reached limit warns", "older reports were skipped" in o, o[-400:])
+        R.check(group, "logging: a reached limit warns", "older reports may have been skipped" in o, o[-400:])
         execute("SET NOCOUNT ON; DROP TABLE IF EXISTS dbo.HumanEventsBlockViewer_BlockedProcessReport;")
         o = viewer(log_args + "100")
         R.check(group, "logging: no warning under the limit",
-                "older reports were skipped" not in o and not find_sql_errors(o), o[-400:])
+                "older reports may have been skipped" not in o and not find_sql_errors(o), o[-400:])
 
         # --- targets
         o = execute(
