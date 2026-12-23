@@ -1223,14 +1223,33 @@ SET NOCOUNT ON;
 CREATE TABLE dbo.as_t (id integer NOT NULL PRIMARY KEY, v integer NOT NULL);
 INSERT dbo.as_t (id, v)
 SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_columns;
-DECLARE @i integer = 0, @n bigint;
-WHILE @i < 5
+/* Query Store can miss the first executions after it starts, so go on until it has all three */
+DECLARE @i integer = 0, @n bigint, @have integer = 0, @stop datetime2 = DATEADD(SECOND, 20, SYSUTCDATETIME());
+WHILE @i < 5 OR (@have < 3 AND SYSUTCDATETIME() < @stop)
 BEGIN
     EXECUTE sys.sp_executesql N'SELECT /*as_q1*/ @n = COUNT_BIG(*) FROM dbo.as_t AS t WHERE t.v > 0;', N'@n bigint OUTPUT', @n OUTPUT;
     EXECUTE sys.sp_executesql N'SELECT /*as_q2*/ @n = SUM(t.v) FROM dbo.as_t AS t;', N'@n bigint OUTPUT', @n OUTPUT;
     EXECUTE sys.sp_executesql N'SELECT /*as_q3*/ @n = MAX(t.id) FROM dbo.as_t AS t WHERE t.id % 3 = 0;', N'@n bigint OUTPUT', @n OUTPUT;
     SET @i += 1;
+    IF @i >= 5
+    BEGIN
+        EXECUTE sys.sp_query_store_flush_db;
+        SELECT @have = COUNT(DISTINCT q.query_id)
+        FROM sys.query_store_query AS q
+        JOIN sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+        JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+        JOIN sys.query_store_runtime_stats AS r ON r.plan_id = p.plan_id
+        WHERE t.query_sql_text LIKE N'%/*as[_]q[123]*/%';
+        IF @have < 3
+        BEGIN
+            ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE;
+            WAITFOR DELAY '00:00:00.250';
+        END;
+    END;
 END;
+IF @have < 3 RAISERROR(N'Query Store has %d of the 3 workload queries', 16, 1, @have);
+/* Nothing new from here on, or a monitoring tool changes the store between two calls that are compared */
+ALTER DATABASE CURRENT SET QUERY_STORE (QUERY_CAPTURE_MODE = NONE);
 EXECUTE sys.sp_query_store_flush_db;
 """
 
@@ -1288,6 +1307,11 @@ def as_wait_closed(server, password):
     return False
 
 
+# A monitoring tool on the server leaves its own queries in these databases, and
+# they can fill the default top 10, so the checks that look for one ask for more.
+AS_TOP = ", @top = 100"
+
+
 def as_messages(text):
     return re.findall(r"Msg \d+, Level \d+[^\n]*", text)[:2]
 
@@ -1335,7 +1359,7 @@ def access_state_tests(server, password, R):
                     and "does not exist" not in combined and not as_messages(combined),
                     combined.strip()[:200])
         closed = as_wait_closed(server, password)
-        out, combined = run_qs(server, password, database_name=AS_AUTO)
+        out, combined = run_qs(server, password, AS_TOP, database_name=AS_AUTO)
         R.check(group, "a closed AUTO_CLOSE database is read",
                 closed and completed(out) and "as_q1" in out
                 and "does not exist" not in combined,
@@ -1345,13 +1369,13 @@ def access_state_tests(server, password, R):
         out, err = _sqlcmd(
             server, password,
             "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
-            "@include_databases = N'%s';" % AS_AUTO)
+            "@include_databases = N'%s'%s;" % (AS_AUTO, AS_TOP))
         R.check(group, "a closed AUTO_CLOSE database is in @get_all_databases",
                 closed and completed(out) and "as_q1" in out
                 and "skipped: None" in out and "does not exist" not in out + err,
                 "closed=%s completed=%s %s" % (closed, completed(out),
                                                (out + err).strip()[:200]))
-        out, combined = run_qs(server, password, database_name=AS_EMERGENCY)
+        out, combined = run_qs(server, password, AS_TOP, database_name=AS_EMERGENCY)
         R.check(group, "an emergency database is still read",
                 completed(out) and "as_q1" in out and "is not online" not in combined,
                 combined.strip()[:200])
@@ -1361,10 +1385,15 @@ def access_state_tests(server, password, R):
                          "SET NOCOUNT ON; SELECT 'QSON:' + d.name FROM sys.databases AS d "
                          "WHERE d.is_query_store_on = 1;")
         qs_on = set(re.findall(r"QSON:(\S+)", out))
-        out, err = _sqlcmd(server, password,
-                           AS_ALL_DATABASES_SQL.format(excluded=AS_PREFIX, before="", after=""),
-                           width=4000)
-        footer = out[out.find("skipped: "):].split("\t")[0]
+        # The AUTO_CLOSE database can close while its options are read, and then
+        # has none, so a run that meets that is done again.
+        for _ in range(3):
+            out, err = _sqlcmd(server, password,
+                               AS_ALL_DATABASES_SQL.format(excluded=AS_PREFIX, before="", after=""),
+                               width=4000)
+            footer = out[out.find("skipped: "):].split("\t")[0]
+            if "%s (Query Store not enabled)" % AS_AUTO not in footer:
+                break
         R.check(group, "@get_all_databases with databases to skip completes",
                 completed(out) and not find_sql_errors(out + err), str(as_messages(out + err)))
         wanted = [(AS_RO, "Database is read-only")]
@@ -1430,7 +1459,7 @@ def access_state_tests(server, password, R):
                 rows(plain) > 0 and rows(out) == rows(plain)
                 and summary(out) == summary(plain),
                 "without=%d with=%d" % (rows(plain), rows(out)))
-        out, err = _sqlcmd(server, password, call % (AS_DATA, ""))
+        out, err = _sqlcmd(server, password, call % (AS_DATA, AS_TOP))
         R.check(group, "SET ROWCOUNT 1 does not break the normal mode",
                 completed(out) and "as_q1" in out and "as_q3" in out
                 and not as_messages(out + err), str(as_messages(out + err)))
@@ -5016,6 +5045,25 @@ END;
 """
 
 
+# Query Store adds up executions in the background, so wait until it has them all.
+RD_WAIT_SQL = """
+SET NOCOUNT ON;
+DECLARE @stop datetime2 = DATEADD(SECOND, 30, SYSUTCDATETIME()), @n bigint = 0;
+WHILE @n < {total} AND SYSUTCDATETIME() < @stop
+BEGIN
+    SELECT @n = SUM(r.count_executions)
+    FROM sys.query_store_runtime_stats AS r
+    JOIN sys.query_store_plan AS p ON p.plan_id = r.plan_id
+    JOIN sys.query_store_query AS q ON q.query_id = p.query_id
+    JOIN sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+    WHERE t.query_sql_text LIKE N'SELECT /*rd[_]exec*/%';
+    SET @n = ISNULL(@n, 0);
+    IF @n < {total} WAITFOR DELAY '00:00:00.250';
+END;
+IF @n < {total} RAISERROR(N'Query Store has %I64d of {total} rd_exec executions', 16, 1, @n);
+"""
+
+
 def regression_date_tests(server, password, R):
     """Regression comparisons (executions, relative change from 0, overlapping
     periods, hash totals per period) and the dates (long intervals, a replaced
@@ -5042,12 +5090,14 @@ def regression_date_tests(server, password, R):
         for db, minutes in ((RD_DB, 60), (RD_DAY_DB, 1440)):
             out, err = _sqlcmd(server, password, RD_CREATE_SQL.format(db=db, minutes=minutes))
             errs += find_sql_errors(out + "\n" + err)
+            errs += qs_warm_up(server, password, db)
         out, err = _sqlcmd(server, password, RD_SCHEMA_SQL, database=RD_DB)
         errs += find_sql_errors(out + "\n" + err)
         now = "SELECT 'RD|' + CONVERT(varchar(40), SYSDATETIMEOFFSET(), 121);"
         begin = value(now)
         out, err = _sqlcmd(server, password,
                            RD_RUN_SQL.format(new=0, new2=0, grow=200, fall=1600, count=3)
+                           + RD_WAIT_SQL.format(total=3)
                            + "EXECUTE sys.sp_query_store_flush_db;", database=RD_DB)
         errs += find_sql_errors(out + "\n" + err)
         # Of the two changes from 0, the larger goes to the larger query_hash
@@ -5060,7 +5110,8 @@ def regression_date_tests(server, password, R):
         split = value("WAITFOR DELAY '00:00:00.100'; " + now)
         out, err = _sqlcmd(server, password,
                            "WAITFOR DELAY '00:00:00.100';"
-                           + RD_RUN_SQL.format(grow=400, fall=200, count=60, **sizes),
+                           + RD_RUN_SQL.format(grow=400, fall=200, count=60, **sizes)
+                           + RD_WAIT_SQL.format(total=63),
                            database=RD_DB)
         errs += find_sql_errors(out + "\n" + err)
         end = value("SELECT 'RD|' + CONVERT(varchar(40), DATEADD(MINUTE, 5, SYSDATETIMEOFFSET()), 121);")
@@ -5964,12 +6015,57 @@ def sm_cleanup(server, password):
         _sqlcmd(server, password, CLEANUP_SQL.replace(TEST_DB, db))
 
 
+QS_WARM_UP_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 0, @s nvarchar(max), @stop datetime2 = DATEADD(SECOND, 30, SYSUTCDATETIME());
+WHILE @i >= 0 AND SYSUTCDATETIME() < @stop
+BEGIN
+    SET @s = N'SELECT warm_up_' + CONVERT(nvarchar(10), @i) + N' = COUNT_BIG(*) FROM sys.schemas AS s;';
+    EXECUTE {db}.sys.sp_executesql @s;
+    EXECUTE {db}.sys.sp_query_store_flush_db;
+    SET @i += 1;
+    IF EXISTS
+    (
+        SELECT 1/0
+        FROM {db}.sys.query_store_query_text AS qsqt
+        JOIN {db}.sys.query_store_query AS qsq ON qsq.query_text_id = qsqt.query_text_id
+        JOIN {db}.sys.query_store_plan AS qsp ON qsp.query_id = qsq.query_id
+        JOIN {db}.sys.query_store_runtime_stats AS qsrs ON qsrs.plan_id = qsp.plan_id
+        WHERE qsqt.query_sql_text LIKE N'SELECT warm[_]up[_]%'
+    )
+    BEGIN
+        SET @i = -1;
+    END;
+    ELSE
+    BEGIN
+        WAITFOR DELAY '00:00:00.200';
+    END;
+END;
+IF @i >= 0 RAISERROR(N'Query Store in {db} records nothing', 16, 1);
+SET @s = N'';
+SELECT @s += N'EXECUTE {db}.sys.sp_query_store_remove_query ' + CONVERT(nvarchar(20), qsq.query_id) + N';'
+FROM {db}.sys.query_store_query AS qsq
+JOIN {db}.sys.query_store_query_text AS qsqt ON qsqt.query_text_id = qsq.query_text_id
+WHERE qsqt.query_sql_text LIKE N'SELECT warm[_]up[_]%';
+EXECUTE (@s);
+"""
+
+
+def qs_warm_up(server, password, db):
+    """Errors, after waiting until Query Store records. It can lose what runs
+    right after it is turned on. This runs from master and removes its own
+    queries, so it leaves nothing in the store."""
+    out, err = _sqlcmd(server, password, QS_WARM_UP_SQL.format(db=db))
+    return find_sql_errors(out + "\n" + err)
+
+
 def sm_build(server, password, R, db, minutes):
     out, err = _sqlcmd(server, password, SM_CREATE_SQL.format(db=db))
     errs = find_sql_errors(out + "\n" + err)
     out, err = _sqlcmd(server, password, SM_TABLES_SQL.format(minutes=minutes),
                        database=db)
     errs += find_sql_errors(out + "\n" + err)
+    errs += qs_warm_up(server, password, db)
     R.check("SpecialModes", "%s is built" % db, not errs, str(errs[:2]))
     return not errs
 
