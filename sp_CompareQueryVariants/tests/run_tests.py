@@ -512,6 +512,25 @@ def session_cases():
     return cases
 
 
+def level_cases():
+    """A variant runs through USE of the calling database (#1179). These two
+    did the same before that."""
+    return [
+        Case(
+            "level: a variant with its own USE runs in that database",
+            [(1, "original", "SELECT d = CONVERT(sysname, N'tempdb')"),
+             (2, "own USE", "USE tempdb; SELECT d = CONVERT(sysname, DB_NAME())"),
+             (3, "after it", "SELECT d = CONVERT(sysname, DB_NAME())")],
+            checks=[matches(2), mismatch(3)]),
+        Case(
+            "level: a variant reads and is described from the caller's temp table",
+            [(1, "original", "SELECT m.a FROM #cqv_mine AS m"),
+             (2, "same", "SELECT m.a FROM #cqv_mine AS m WHERE m.a > 0")],
+            pre_exec=("CREATE TABLE #cqv_mine (a integer NOT NULL);\n"
+                      "INSERT #cqv_mine VALUES (1), (2);"),
+            checks=[matches(2)])]
+
+
 def make_cases():
     cases = []
 
@@ -949,7 +968,10 @@ def make_cases():
                 order_is(3, "order differs", "NO"),
                 control_is("yes")]))
 
-    return cases + session_cases()
+    cases += level_cases()
+    cases += session_cases()
+
+    return cases
 
 
 def run_case(case, server, password, res):
@@ -1110,6 +1132,129 @@ def session_tests(server, password, res):
                 .format(db), "drop_session_db.sql")
 
 
+def level_tests(server, password, res):
+    """The procedure is in master, and the calling database has another
+    compatibility level (#1179). At 120 there is no STRING_SPLIT, and a
+    datetime equals the datetime2 it is converted to; from 130 on it does not."""
+    old, own = "cqv_test_level o'l]d", "cqv_test_level_own"
+    split = "SELECT a = CONVERT(integer, s.value) FROM STRING_SPLIT('1', ',') AS s"
+    # The describe skips the first branch at 120, where it can't be resolved.
+    # From 130 on it finds two branches with different types, and gives up.
+    branch = ("IF 1 = 0 BEGIN " + split.replace("integer", "bigint") +
+              "; END; ELSE BEGIN SELECT a = 1; END;")
+    rounded = ("DECLARE @d datetime = '20260101 00:00:00.003'; SELECT a = CASE "
+               "WHEN @d = CONVERT(datetime2(7), '2026-01-01 00:00:00.0030000') "
+               "THEN 1 ELSE 0 END;")
+
+    def bracket(name):
+        return "[" + name.replace("]", "]]") + "]"
+
+    def drop(name):
+        return ("IF DB_ID({0}) IS NOT NULL BEGIN ALTER DATABASE {1} SET "
+                "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {1}; END;\n"
+                .format(q(name), bracket(name)))
+
+    def call(name, variants, before="", after=""):
+        values = ", ".join("({}, {}, {})".format(i, q(n), q(s))
+                           for (i, n, s) in variants)
+        out = run_sql(server, password, """SET NOCOUNT ON;
+USE {};
+{}
+CREATE TABLE #variants
+(
+    variant_id integer NOT NULL,
+    variant_name nvarchar(100) NULL,
+    variant_sql nvarchar(max) NOT NULL
+);
+INSERT #variants (variant_id, variant_name, variant_sql) VALUES {};
+EXECUTE dbo.sp_CompareQueryVariants @runs = 1;
+{}
+""".format(bracket(name), before, values, after), "level.sql")
+        return out, by_id(parse_rows(out))
+
+    def result(rows, variant_id, column="results_match"):
+        return rows.get(variant_id, {}).get(column)
+
+    try:
+        run_sql(server, password,
+                drop(old) + drop(own) +
+                "CREATE DATABASE {0};\nCREATE DATABASE {1};\nGO\n"
+                "ALTER DATABASE {0} SET COMPATIBILITY_LEVEL = 120;\n"
+                .format(bracket(old), bracket(own)), "level_setup.sql")
+        variants = [(1, "original", "SELECT a = 1"), (2, "split", split),
+                    (3, "branch", branch), (4, "rounded", rounded),
+                    (5, "name", "SELECT a = CASE WHEN DB_NAME() = {} THEN 1 "
+                                "ELSE 0 END".format(q(old)))]
+
+        print("case: level: called from a database at 120")
+        out, rows = call(old, variants)
+        res.check("STRING_SPLIT is an error at 120",
+                  result(rows, 2) == "error"
+                  and "STRING_SPLIT" in result(rows, 2, "error_message"), out[-900:])
+        res.check("a variant is described at 120",
+                  result(rows, 3) == "yes"
+                  and result(rows, 3, "types_match") == "yes", out[-900:])
+        res.check("datetime against datetime2 follows the rule of 120",
+                  result(rows, 4) == "yes", out[-900:])
+        res.check("DB_NAME() is the calling database", result(rows, 5) == "yes",
+                  out[-900:])
+        res.check("USE adds no message", out.count("Changed database context") <= 1, out[-900:])
+
+        out, rows = call(old, [(1, "original", split), (2, "same", "SELECT a = 1")])
+        res.check("the original is described at 120",
+                  not rows and "Couldn't work out the result shape" in out
+                  and "STRING_SPLIT" in out, out[-900:])
+
+        print("case: level: called from a database at the server's level")
+        out, rows = call(own, variants)
+        res.check("STRING_SPLIT runs, and is described",
+                  result(rows, 2) == "yes"
+                  and result(rows, 2, "types_match") == "yes", out[-900:])
+        res.check("a variant is described at the server's level",
+                  result(rows, 3, "types_match") == "not checked", out[-900:])
+        res.check("datetime against datetime2 follows the rule from 130 on",
+                  result(rows, 4) == "NO", out[-900:])
+
+        for name in ("master", "tempdb"):
+            print("case: level: called from " + name)
+            out, rows = call(name, [
+                (1, "original", "SELECT d = CONVERT(sysname, {})".format(q(name))),
+                (2, "name", "SELECT d = CONVERT(sysname, DB_NAME())")])
+            res.check("the variant runs in " + name, result(rows, 2) == "yes",
+                      out[-900:])
+
+        # Installed in the database too, so that these need no rights in master.
+        run_file(server, password, PROC_FILE, own)
+        secret = "Cqv!" + os.urandom(12).hex()
+        run_sql(server, password, """CREATE TABLE dbo.t (a integer NOT NULL);
+INSERT dbo.t VALUES (1), (2);
+CREATE USER cqv_user WITHOUT LOGIN;
+CREATE APPLICATION ROLE cqv_app WITH PASSWORD = '{}';
+GRANT SELECT ON dbo.t TO cqv_user, cqv_app;
+GRANT EXECUTE ON dbo.sp_CompareQueryVariants TO cqv_user, cqv_app;
+""".format(secret), "level_users.sql", own)
+        table = [(1, "original", "SELECT t.a FROM dbo.t AS t"),
+                 (2, "same", "SELECT t.a FROM dbo.t AS t WHERE t.a > 0")]
+        no_use = "this session can't run USE"
+
+        print("case: level: the procedure in the database itself")
+        out, rows = call(own, table)
+        res.check("sa gets a match", result(rows, 2) == "yes"
+                  and no_use not in out, out[-900:])
+        out, rows = call(own, table, "EXECUTE AS USER = N'cqv_user';", "REVERT;")
+        res.check("a user without login gets a match", result(rows, 2) == "yes"
+                  and no_use not in out, out[-900:])
+        out, rows = call(
+            own, table,
+            "DECLARE @c varbinary(8000);\nEXECUTE sys.sp_setapprole N'cqv_app', "
+            "'{}', @fCreateCookie = 1, @cookie = @c OUTPUT;".format(secret),
+            "EXECUTE sys.sp_unsetapprole @c;")
+        res.check("an application role gets a match and the message about USE",
+                  result(rows, 2) == "yes" and no_use in out, out[-900:])
+    finally:
+        run_sql(server, password, drop(old) + drop(own), "level_drop.sql")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -1156,6 +1301,8 @@ def main():
             run_help_and_source(server, password, res)
         if not args.only or args.only.lower() in "session":
             session_tests(server, password, res)
+        if not args.only or args.only.lower() in "level":
+            level_tests(server, password, res)
     finally:
         run_sql(server, password,
                 "IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET "

@@ -124,7 +124,7 @@ BEGIN
     SELECT 'how to use me:' UNION ALL
     SELECT '1. create #variants: variant_id integer, variant_name nvarchar(100), variant_sql nvarchar(max)' UNION ALL
     SELECT '2. put the original query in the row with the lowest variant_id, and each rewrite in its own row' UNION ALL
-    SELECT '3. run me from the database the queries belong to; every variant runs in the database you call me from' UNION ALL
+    SELECT '3. run me from the database the queries belong to; every variant runs in the database you call me from, at its compatibility level' UNION ALL
     SELECT '   call me as dbo.sp_CompareQueryVariants: a call as master.dbo.sp_CompareQueryVariants runs every variant in master' UNION ALL
     SELECT '' UNION ALL
     SELECT 'run me on a test copy of the database, never on production:' UNION ALL
@@ -513,6 +513,75 @@ BEGIN
 END;
 
 /*
+Dynamic SQL runs at the compatibility level of the database that holds the
+procedure, so from master a variant would get master's level. USE puts it
+at the level of the calling database. Azure SQL Database has no USE, and
+the procedure is in the calling database there.
+*/
+DECLARE
+    @use_sql nvarchar(max) =
+        CASE
+            WHEN CONVERT(integer, SERVERPROPERTY('EngineEdition')) = 5
+            THEN N''
+            ELSE N'USE ' + QUOTENAME(DB_NAME()) + N';'
+        END,
+    @use_error nvarchar(4000) = NULL,
+    @run_sql nvarchar(max) = N'',
+    @describe_sql nvarchar(max) = N'';
+
+/*
+A session with an application role can't run USE, not even for the database
+it is in. There the variants run without it.
+*/
+BEGIN TRY
+    EXECUTE sys.sp_executesql
+        @use_sql;
+END TRY
+BEGIN CATCH
+    SELECT
+        @use_sql = N'',
+        @use_error = ERROR_MESSAGE();
+
+    RAISERROR(N'The variants run at the compatibility level of the database I am installed in, because this session can''t run USE: %s', 0, 1, @use_error) WITH NOWAIT;
+END CATCH;
+
+SET @run_sql = @use_sql + N'
+EXECUTE sys.sp_executesql
+    @variant_sql;';
+
+SET @describe_sql = @use_sql + N'
+TRUNCATE TABLE #cqv_described;
+
+INSERT INTO
+    #cqv_described
+WITH
+    (TABLOCK)
+(
+    column_ordinal,
+    is_hidden,
+    system_type_name,
+    collation_name,
+    error_message
+)
+SELECT
+    d.column_ordinal,
+    d.is_hidden,
+    d.system_type_name,
+    d.collation_name,
+    d.error_message
+FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d;';
+
+CREATE TABLE
+    #cqv_described
+(
+    column_ordinal integer NULL,
+    is_hidden bit NULL,
+    system_type_name nvarchar(256) NULL,
+    collation_name sysname NULL,
+    error_message nvarchar(4000) NULL
+);
+
+/*
 Work out the shape of the results from the original.
 Columns get positional names (c1, c2, ...) because
 the comparison is positional anyway, and because
@@ -520,9 +589,14 @@ the same alias on two columns is easy to do by accident.
 */
 IF @result_columns IS NULL
 BEGIN
+    EXECUTE sys.sp_executesql
+        @describe_sql,
+        N'@variant_sql nvarchar(max)',
+        @original_sql;
+
     SELECT TOP (1)
         @describe_error = d.error_message
-    FROM sys.dm_exec_describe_first_result_set(@original_sql, NULL, 0) AS d
+    FROM #cqv_described AS d
     WHERE d.error_message IS NOT NULL;
 
     IF @describe_error IS NOT NULL
@@ -558,7 +632,7 @@ BEGIN
                         */
                         ISNULL(N' COLLATE ' + d.collation_name, N'') +
                         N' NULL'
-                    FROM sys.dm_exec_describe_first_result_set(@original_sql, NULL, 0) AS d
+                    FROM #cqv_described AS d
                     WHERE d.is_hidden = 0
                     ORDER BY
                         d.column_ordinal
@@ -1364,6 +1438,8 @@ BEGIN
             WITH
                 (TABLOCK)
             EXECUTE sys.sp_executesql
+                @run_sql,
+                N'@variant_sql nvarchar(max)',
                 @variant_sql;
 
             SELECT
@@ -1634,6 +1710,11 @@ ORDER BY
 
             SET @type_error = @original_type_error;
 
+            EXECUTE sys.sp_executesql
+                @describe_sql,
+                N'@variant_sql nvarchar(max)',
+                @variant_sql;
+
             INSERT INTO
                 #cqv_variant_types
             WITH
@@ -1662,7 +1743,7 @@ ORDER BY
                     END,
                 d.collation_name,
                 d.error_message
-            FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d
+            FROM #cqv_described AS d
             WHERE d.is_hidden = 0
             OR    d.error_message IS NOT NULL;
 
@@ -1759,6 +1840,8 @@ ORDER BY
             WITH
                 (TABLOCK)
             EXECUTE sys.sp_executesql
+                @run_sql,
+                N'@variant_sql nvarchar(max)',
                 @variant_sql;
 
             SELECT
@@ -1906,6 +1989,8 @@ ORDER BY
             WITH
                 (TABLOCK)
             EXECUTE sys.sp_executesql
+                @run_sql,
+                N'@variant_sql nvarchar(max)',
                 @variant_sql;
 
             SET @end_time = SYSDATETIME();
