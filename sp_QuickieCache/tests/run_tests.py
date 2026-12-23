@@ -741,9 +741,26 @@ def group_totals(server, password, R):
           [filler, caller("INSERT #t (c) EXECUTE dbo.made_ie;", 800)] + proc)
     total("a procedure's name without INSERT ... EXECUTE takes nothing", 1700,
           [filler, caller("SELECT c FROM dbo.made_ie;", 800)] + proc)
+    # A trigger is named by its table, so this one is real.
+    T.sql("DROP TABLE IF EXISTS dbo.made_tt; CREATE TABLE dbo.made_tt (c integer);")
+    T.sql("CREATE OR ALTER TRIGGER dbo.made_tr ON dbo.made_tt AFTER INSERT AS RETURN;")
+    trigger = module("trigger", "dbo.made_tr", 101, 600)
     total("a trigger", 800,
-          [filler, caller("INSERT dbo.t (c) VALUES (1);", 700)]
-          + module("trigger", "dbo.made_tr", 101, 600))
+          [filler, caller("INSERT dbo.made_tt (c) VALUES (1);", 700)] + trigger)
+    total("a data change of another table is no caller of a trigger", 1400,
+          [filler, caller("UPDATE dbo.made_tt2 SET c = 1;", 700)] + trigger)
+    total("a call after character 4,000 is not found", 1900,
+          [filler, caller("SELECT " + "1, " * 1500 + "dbo.made_fa(1);", 900)] + fn)
+    for text in ("SELECT made_fa = SUM(c) FROM dbo.t;", "SELECT t.made_fa FROM dbo.t AS t WHERE made_fa IN (1);"):
+        total("an alias or a column is no caller of a function: " + text[:22], 1900,
+              [filler, caller(text, 900)] + fn)
+    for text in ("SELECT [dbo].[made_fa] (1);", 'SELECT "dbo"."made_fa"(1);'):
+        total("a quoted function name: " + text, 1000, [filler, caller(text, 900)] + fn)
+    # One run of a caller holds no more than one average run of the module.
+    total("a caller holds at most an average run for each of its runs", 1720,
+          [filler, caller("INSERT dbo.t (c) VALUES (N'EXEC dbo.made_ie');", 900, execs=1)] + proc)
+    total("the same for a trigger", 1540,
+          [filler, caller("INSERT dbo.made_tt (c) VALUES (1);", 900, execs=1)] + trigger)
     total("a nested function", 1100,
           [filler, caller("SELECT dbo.made_outer(1);", 1000),
            s(101, 900, plan=101, obj="dbo.made_outer", text="SELECT @r = dbo.made_inner(1);"),

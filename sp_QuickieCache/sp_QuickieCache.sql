@@ -2433,20 +2433,36 @@ OPTION(RECOMPILE, MAXDOP 1);';
             s.total_worker_time * 1.0E0 * op.execution_count DESC
     ) AS c
     CROSS APPLY sys.dm_exec_sql_text(c.sql_handle) AS st
-    WHERE N' ' +
-          SUBSTRING
+    CROSS APPLY
+    (
+        /* The statement's last offset, and its last 4,000 characters, where a hint is */
+        SELECT
+            last_offset =
+                CASE c.statement_end_offset
+                    WHEN -1
+                    THEN DATALENGTH(st.text)
+                    ELSE c.statement_end_offset
+                END
+    ) AS o
+    WHERE UPPER
           (
-              st.text,
-              (c.statement_start_offset / 2) + 1,
+              N' ' +
+              SUBSTRING
               (
-                  CASE c.statement_end_offset
-                      WHEN -1
-                      THEN DATALENGTH(st.text)
-                      ELSE c.statement_end_offset
-                  END - c.statement_start_offset
-              ) / 2 + 1
-          ) +
-          N' ' COLLATE Latin1_General_100_CI_AS LIKE N'%[^a-z0-9_@#$]RECOMPILE[^a-z0-9_@#$]%'
+                  st.text,
+                  CASE
+                      WHEN o.last_offset - c.statement_start_offset > 7998
+                      THEN (o.last_offset - 7998) / 2 + 1
+                      ELSE (c.statement_start_offset / 2) + 1
+                  END,
+                  CASE
+                      WHEN o.last_offset - c.statement_start_offset > 7998
+                      THEN 4000
+                      ELSE (o.last_offset - c.statement_start_offset) / 2 + 1
+                  END
+              ) +
+              N' '
+          ) COLLATE Latin1_General_100_BIN2 LIKE N'%[^A-Z0-9_@#$]RECOMPILE[^A-Z0-9_@#$]%'
     OPTION(RECOMPILE);
 
     WITH
@@ -2683,10 +2699,15 @@ OPTION(RECOMPILE, MAXDOP 1);';
     /*
     Take from a function, trigger, or procedure what a cached caller is
     shown to hold. A caller is a statement of another batch or object
-    whose text has the object's name; a procedure's name has to come after
-    INSERT and EXEC, and a trigger's caller is any data change. Without
-    such a caller, as with a view or SET, the work counts by itself.
-    Grants, spills, and executions are kept.
+    that names it: a function's name has to be followed by a parenthesis,
+    a procedure's name has to come after INSERT and EXEC, and a trigger's
+    caller is a data change that names the trigger's table or view. Only
+    the first 4,000 characters of a caller are read. For a trigger or a
+    procedure one caller holds at most an average run for each of its own
+    runs. Without such a caller, as with a view or SET, the work counts by
+    itself. One heavy query that calls a function once, beside SET that
+    calls it often, is taken to hold that work too: the DMVs don't show
+    the split. Grants, spills, and executions are kept.
     */
     CREATE TABLE
         #held_objects
@@ -2696,9 +2717,16 @@ OPTION(RECOMPILE, MAXDOP 1);';
         elapsed_time bigint NOT NULL,
         physical_reads bigint NOT NULL,
         logical_writes bigint NOT NULL,
-        name_pattern nvarchar(600) COLLATE Latin1_General_100_CI_AS NULL,
+        database_id integer NULL,
+        object_id integer NULL,
+        object_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NULL,
+        name_pattern nvarchar(600) COLLATE Latin1_General_100_BIN2 NULL,
         is_procedure bit NOT NULL,
-        is_trigger bit NOT NULL
+        is_trigger bit NOT NULL,
+        average_worker_time float NULL,
+        average_elapsed_time float NULL,
+        average_physical_reads float NULL,
+        average_logical_writes float NULL
     );
 
     WITH
@@ -2744,9 +2772,15 @@ OPTION(RECOMPILE, MAXDOP 1);';
         elapsed_time,
         physical_reads,
         logical_writes,
-        name_pattern,
+        database_id,
+        object_id,
+        object_name,
         is_procedure,
-        is_trigger
+        is_trigger,
+        average_worker_time,
+        average_elapsed_time,
+        average_physical_reads,
+        average_logical_writes
     )
     SELECT
         l.sql_handle,
@@ -2754,36 +2788,54 @@ OPTION(RECOMPILE, MAXDOP 1);';
         l.elapsed_time,
         l.physical_reads,
         l.logical_writes,
-        name_pattern =
-            N'%[^a-z0-9_@#$]' +
-            REPLACE(REPLACE(REPLACE(OBJECT_NAME(st.objectid, st.dbid), N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') +
-            N'[^a-z0-9_@#$]%',
+        st.dbid,
+        st.objectid,
+        /* A trigger is named by its table, read further down */
+        object_name =
+            CASE
+                WHEN ts.executions IS NULL
+                THEN UPPER(OBJECT_NAME(st.objectid, st.dbid))
+            END,
         is_procedure =
             CASE
-                WHEN EXISTS
-                     (
-                         SELECT
-                             1/0
-                         FROM sys.dm_exec_procedure_stats AS ps
-                         WHERE ps.sql_handle = l.sql_handle
-                     )
+                WHEN ps.executions IS NOT NULL
                 THEN 1
                 ELSE 0
             END,
         is_trigger =
             CASE
-                WHEN EXISTS
-                     (
-                         SELECT
-                             1/0
-                         FROM sys.dm_exec_trigger_stats AS ts
-                         WHERE ts.sql_handle = l.sql_handle
-                     )
+                WHEN ts.executions IS NOT NULL
                 THEN 1
                 ELSE 0
-            END
+            END,
+        average_worker_time = ISNULL(ps.worker_time, ts.worker_time),
+        average_elapsed_time = ISNULL(ps.elapsed_time, ts.elapsed_time),
+        average_physical_reads = ISNULL(ps.physical_reads, ts.physical_reads),
+        average_logical_writes = ISNULL(ps.logical_writes, ts.logical_writes)
     FROM large_objects AS l
     CROSS APPLY sys.dm_exec_sql_text(l.sql_handle) AS st
+    OUTER APPLY
+    (
+        SELECT
+            executions = SUM(x.execution_count),
+            worker_time = SUM(x.total_worker_time) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            elapsed_time = SUM(x.total_elapsed_time) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            physical_reads = SUM(x.total_physical_reads) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            logical_writes = SUM(x.total_logical_writes) * 1.0E0 / NULLIF(SUM(x.execution_count), 0)
+        FROM sys.dm_exec_procedure_stats AS x
+        WHERE x.sql_handle = l.sql_handle
+    ) AS ps
+    OUTER APPLY
+    (
+        SELECT
+            executions = SUM(x.execution_count),
+            worker_time = SUM(x.total_worker_time) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            elapsed_time = SUM(x.total_elapsed_time) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            physical_reads = SUM(x.total_physical_reads) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            logical_writes = SUM(x.total_logical_writes) * 1.0E0 / NULLIF(SUM(x.execution_count), 0)
+        FROM sys.dm_exec_trigger_stats AS x
+        WHERE x.sql_handle = l.sql_handle
+    ) AS ts
     OPTION(RECOMPILE);
 
     IF EXISTS
@@ -2801,7 +2853,10 @@ OPTION(RECOMPILE, MAXDOP 1);';
             elapsed_time bigint NOT NULL,
             physical_reads bigint NOT NULL,
             logical_writes bigint NOT NULL,
-            statement_text nvarchar(max) COLLATE Latin1_General_100_CI_AS NULL
+            execution_count bigint NOT NULL,
+            statement_text nvarchar(4000) COLLATE Latin1_General_100_BIN2 NULL,
+            exec_position integer NOT NULL DEFAULT 0,
+            is_data_change bit NOT NULL DEFAULT 0
         );
 
         INSERT
@@ -2814,6 +2869,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             elapsed_time,
             physical_reads,
             logical_writes,
+            execution_count,
             statement_text
         )
         SELECT
@@ -2822,21 +2878,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             c.elapsed_time,
             c.physical_reads,
             c.logical_writes,
-            statement_text =
-                N' ' +
-                SUBSTRING
-                (
-                    st.text,
-                    (c.statement_start_offset / 2) + 1,
-                    (
-                        CASE c.statement_end_offset
-                            WHEN -1
-                            THEN DATALENGTH(st.text)
-                            ELSE c.statement_end_offset
-                        END - c.statement_start_offset
-                    ) / 2 + 1
-                ) +
-                N' '
+            c.execution_count,
+            x.statement_text
         FROM
         (
             SELECT TOP (1000)
@@ -2846,12 +2889,157 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 w.worker_time,
                 w.elapsed_time,
                 w.physical_reads,
-                w.logical_writes
+                w.logical_writes,
+                w.execution_count
             FROM #statement_work AS w
             ORDER BY
                 w.worker_time DESC
         ) AS c
         CROSS APPLY sys.dm_exec_sql_text(c.sql_handle) AS st
+        CROSS APPLY
+        (
+            SELECT
+                characters =
+                (
+                    CASE c.statement_end_offset
+                        WHEN -1
+                        THEN DATALENGTH(st.text)
+                        ELSE c.statement_end_offset
+                    END - c.statement_start_offset
+                ) / 2 + 1
+        ) AS n
+        CROSS APPLY
+        (
+            SELECT
+                statement_text =
+                    UPPER
+                    (
+                        N' ' +
+                        SUBSTRING
+                        (
+                            st.text,
+                            (c.statement_start_offset / 2) + 1,
+                            CASE
+                                WHEN n.characters > 3998
+                                THEN 3998
+                                ELSE n.characters
+                            END
+                        ) +
+                        N' '
+                    ) COLLATE Latin1_General_100_BIN2
+        ) AS x
+        OPTION(RECOMPILE);
+
+        /* The words of each caller, found once and from the stored text */
+        UPDATE
+            c
+        SET
+            c.exec_position =
+                CASE
+                    WHEN i.insert_position > 0
+                    THEN ISNULL
+                         (
+                             NULLIF(PATINDEX(N'%[^A-Z0-9_@#$]EXEC%', SUBSTRING(c.statement_text, i.insert_position + 7, 4000)), 0) +
+                             i.insert_position + 6,
+                             0
+                         )
+                    ELSE 0
+                END,
+            c.is_data_change =
+                CASE
+                    WHEN i.insert_position > 0
+                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]UPDATE[^A-Z0-9_@#$]%'
+                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]DELETE[^A-Z0-9_@#$]%'
+                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]MERGE[^A-Z0-9_@#$]%'
+                    THEN 1
+                    ELSE 0
+                END
+        FROM #callers AS c
+        CROSS APPLY
+        (
+            SELECT
+                insert_position = PATINDEX(N'%[^A-Z0-9_@#$]INSERT[^A-Z0-9_@#$]%', c.statement_text)
+        ) AS i
+        OPTION(RECOMPILE);
+
+        /* A trigger's table or view, from its own database */
+        DECLARE
+            @trigger_database_name sysname,
+            @trigger_object_id integer,
+            @trigger_table_name sysname,
+            @trigger_sql nvarchar(max),
+            @triggers CURSOR;
+
+        SET @triggers =
+            CURSOR
+            LOCAL
+            FAST_FORWARD
+        FOR
+        SELECT
+            DB_NAME(ho.database_id),
+            ho.object_id
+        FROM #held_objects AS ho
+        WHERE ho.is_trigger = 1
+        AND   HAS_DBACCESS(DB_NAME(ho.database_id)) = 1;
+
+        OPEN @triggers;
+
+        FETCH NEXT
+        FROM @triggers
+        INTO
+            @trigger_database_name,
+            @trigger_object_id;
+
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SELECT
+                @trigger_table_name = NULL,
+                @trigger_sql = N'
+                SELECT
+                    @trigger_table_name = o.name
+                FROM ' + QUOTENAME(@trigger_database_name) + N'.sys.triggers AS t
+                JOIN ' + QUOTENAME(@trigger_database_name) + N'.sys.objects AS o
+                  ON o.object_id = t.parent_id
+                WHERE t.object_id = @trigger_object_id;';
+
+            BEGIN TRY
+                EXECUTE sys.sp_executesql
+                    @trigger_sql,
+                    N'@trigger_object_id integer, @trigger_table_name sysname OUTPUT',
+                    @trigger_object_id,
+                    @trigger_table_name OUTPUT;
+            END TRY
+            BEGIN CATCH
+                IF @debug = 1
+                BEGIN
+                    RAISERROR(N'A trigger''s table could not be read: its work counts by itself.', 0, 1) WITH NOWAIT;
+                END;
+            END CATCH;
+
+            UPDATE
+                ho
+            SET
+                ho.object_name = UPPER(@trigger_table_name)
+            FROM #held_objects AS ho
+            WHERE ho.is_trigger = 1
+            AND   ho.object_id = @trigger_object_id
+            AND   DB_NAME(ho.database_id) = @trigger_database_name
+            OPTION(RECOMPILE);
+
+            FETCH NEXT
+            FROM @triggers
+            INTO
+                @trigger_database_name,
+                @trigger_object_id;
+        END;
+
+        UPDATE
+            ho
+        SET
+            ho.name_pattern =
+                N'%[^A-Z0-9_@#$]' +
+                REPLACE(REPLACE(REPLACE(ho.object_name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]')
+        FROM #held_objects AS ho
         OPTION(RECOMPILE);
 
         /* What each object keeps of its work, one measure at a time */
@@ -2860,34 +3048,75 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (
             SELECT
                 ho.sql_handle,
-                worker_time = SUM(c.worker_time) * 1.0E0 / NULLIF(MAX(ho.worker_time), 0),
-                elapsed_time = SUM(c.elapsed_time) * 1.0E0 / NULLIF(MAX(ho.elapsed_time), 0),
-                physical_reads = SUM(c.physical_reads) * 1.0E0 / NULLIF(MAX(ho.physical_reads), 0),
-                logical_writes = SUM(c.logical_writes) * 1.0E0 / NULLIF(MAX(ho.logical_writes), 0)
+                worker_time =
+                    SUM
+                    (
+                        CASE
+                            WHEN c.worker_time > ho.average_worker_time * c.execution_count
+                            THEN ho.average_worker_time * c.execution_count
+                            ELSE c.worker_time
+                        END
+                    ) / NULLIF(MAX(ho.worker_time), 0),
+                elapsed_time =
+                    SUM
+                    (
+                        CASE
+                            WHEN c.elapsed_time > ho.average_elapsed_time * c.execution_count
+                            THEN ho.average_elapsed_time * c.execution_count
+                            ELSE c.elapsed_time
+                        END
+                    ) / NULLIF(MAX(ho.elapsed_time), 0),
+                physical_reads =
+                    SUM
+                    (
+                        CASE
+                            WHEN c.physical_reads > ho.average_physical_reads * c.execution_count
+                            THEN ho.average_physical_reads * c.execution_count
+                            ELSE c.physical_reads * 1.0E0
+                        END
+                    ) / NULLIF(MAX(ho.physical_reads), 0),
+                logical_writes =
+                    SUM
+                    (
+                        CASE
+                            WHEN c.logical_writes > ho.average_logical_writes * c.execution_count
+                            THEN ho.average_logical_writes * c.execution_count
+                            ELSE c.logical_writes * 1.0E0
+                        END
+                    ) / NULLIF(MAX(ho.logical_writes), 0)
             FROM #held_objects AS ho
             JOIN #callers AS c
               ON c.sql_handle <> ho.sql_handle
             WHERE
-            (
-                    ho.is_trigger = 1
-                AND
-                (
-                     c.statement_text LIKE N'%[^a-z0-9_@#$]INSERT[^a-z0-9_@#$]%'
-                  OR c.statement_text LIKE N'%[^a-z0-9_@#$]UPDATE[^a-z0-9_@#$]%'
-                  OR c.statement_text LIKE N'%[^a-z0-9_@#$]DELETE[^a-z0-9_@#$]%'
-                  OR c.statement_text LIKE N'%[^a-z0-9_@#$]MERGE[^a-z0-9_@#$]%'
-                )
-            )
-            OR
-            (
-                    ho.is_trigger = 0
-                AND c.statement_text LIKE ho.name_pattern
-                AND
-                (
-                     ho.is_procedure = 0
-                  OR c.statement_text LIKE N'%[^a-z0-9_@#$]INSERT[^a-z0-9_@#$]%[^a-z0-9_@#$]EXEC' + ho.name_pattern
-                )
-            )
+                /* CHARINDEX first: it is much cheaper than LIKE */
+                CASE
+                    WHEN ISNULL(CHARINDEX(ho.object_name, c.statement_text), 0) = 0
+                    THEN 0
+                    WHEN ho.is_trigger = 1
+                    THEN
+                        CASE
+                            WHEN c.is_data_change = 1
+                            AND  c.statement_text LIKE ho.name_pattern + N'[^A-Z0-9_@#$]%'
+                            THEN 1
+                            ELSE 0
+                        END
+                    WHEN ho.is_procedure = 1
+                    THEN
+                        CASE
+                            WHEN c.exec_position > 0
+                            AND  SUBSTRING(c.statement_text, c.exec_position + 5, 4000) LIKE ho.name_pattern + N'[^A-Z0-9_@#$]%'
+                            THEN 1
+                            ELSE 0
+                        END
+                    WHEN c.statement_text LIKE ho.name_pattern + N'(%'
+                    OR   c.statement_text LIKE ho.name_pattern + N' (%'
+                    OR   c.statement_text LIKE ho.name_pattern + N'](%'
+                    OR   c.statement_text LIKE ho.name_pattern + N'] (%'
+                    OR   c.statement_text LIKE ho.name_pattern + N'"(%'
+                    OR   c.statement_text LIKE ho.name_pattern + N'" (%'
+                    THEN 1
+                    ELSE 0
+                END = 1
             GROUP BY
                 ho.sql_handle
         )
