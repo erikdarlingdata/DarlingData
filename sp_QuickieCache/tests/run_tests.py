@@ -561,7 +561,7 @@ def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
     plans = set().union(*[e["plans"] for e in surfaced if e["kind"] != "statement"])
     captured = [r for r in statements if "0x%016X" % r["hash"] in hashes or r["plan"] in plans]
     shown = {d: max([percent(sum(r[d] for r in captured), totals[d])]
-                    + [e["shares"][d] for e in surfaced])
+                    + [e["shares"][d] for e in surfaced if e["shares"][d] is not None])
              for d in ("cpu", "reads", "dur", "writes", "grant")}
     # Reads and writes count from 10,000 pages, grants from 100 MB.
     counted = [shown[d] for d, least in (("cpu", 0), ("dur", 0), ("reads", 10000),
