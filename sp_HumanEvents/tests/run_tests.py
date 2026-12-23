@@ -5107,6 +5107,17 @@ def group_xml_end_mark(server, password, R, caps):
     hold = ("BEGIN TRANSACTION; UPDATE dbo.t SET v += 1 /*hp_end?> ?>>*/; "
             "WAITFOR DELAY '00:00:12'; ROLLBACK;")
     wait = "SELECT /*hp_end?> ?>>*/ COUNT_BIG(*) FROM dbo.t AS t;"
+    # the session is running, and it is the one of the sample started here
+    started = ("SELECT 'RESULT|ready' FROM sys.dm_xe_sessions AS s JOIN sys.dm_exec_sessions AS es "
+               "ON s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id) "
+               "WHERE es.host_name = N'he_xml';")
+    # the update of the holder has its row lock
+    locked = ("SELECT TOP (1) 'RESULT|ready' FROM sys.dm_tran_locks AS l WHERE l.resource_database_id = DB_ID(N'" +
+              db + "') AND l.resource_type = N'RID' AND l.request_mode = N'X' AND l.request_status = N'GRANT';")
+
+    def ready(sql, proc):
+        return _f1039_wait(lambda: "RESULT|ready" in run(sql), 60, proc)
+
     cases = [("query", "@query_duration_ms = 0", 10), ("recompiles", "@seconds_sample = 8", 8)]
     if caps["compile_events"]:
         cases.append(("compiles", "@seconds_sample = 8", 8))
@@ -5118,10 +5129,11 @@ def group_xml_end_mark(server, password, R, caps):
             if "@seconds_sample" not in extra:
                 call += ", @seconds_sample = %d" % seconds
             p = _f1039_start(server, password, "SET NOCOUNT ON; " + call + ", " + extra + ";", "he_xml")
-            time.sleep(3)
+            R.check(G, "%s: the event session starts" % et, ready(started, p), "not seen")
+            time.sleep(1)  # the session is listed before its events are on
             if et in ("blocking", "waits"):
                 holder = _sqlcmd_popen(server, password, hold, database=db)
-                time.sleep(1)
+                R.check(G, "%s: the holder has its lock" % et, ready(locked, holder), "not seen")
                 run(wait, db)
                 holder.communicate(timeout=60)
             else:
