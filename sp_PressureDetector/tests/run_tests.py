@@ -761,6 +761,247 @@ def group_blocking(server, password, R):
     check("no blocking gives no rows", not out.errors and not rows, (out.errors[:3], rows))
 
 
+def group_blocking_chains(server, password, R):
+    T, check = begin(server, password, R, "blocking_chains")
+
+    # A copy that reads made-up sessions, so the shapes are exact.
+    fake = T.install("sp_pd_blocking_fake", {"sys.sysprocesses": "dbo.fake_processes",
+                                             "sys.dm_os_waiting_tasks AS wt": "dbo.fake_waits AS wt"})
+    T.sql("DROP TABLE IF EXISTS dbo.fake_processes, dbo.fake_waits;\n"
+          "CREATE TABLE dbo.fake_processes (spid smallint NOT NULL, ecid smallint NOT NULL DEFAULT 0,"
+          " request_id integer NOT NULL DEFAULT 0, blocked smallint NOT NULL, waittime bigint NOT NULL DEFAULT 0,"
+          " lastwaittype nchar(32) NOT NULL DEFAULT N'', waitresource nchar(256) NOT NULL DEFAULT N'',"
+          " dbid smallint NOT NULL DEFAULT 1, cpu integer NOT NULL DEFAULT 0, physical_io bigint NOT NULL DEFAULT 0,"
+          " memusage integer NOT NULL DEFAULT 0, open_tran smallint NOT NULL DEFAULT 0,"
+          " status nchar(30) NOT NULL DEFAULT N'sleeping', cmd nchar(16) NOT NULL DEFAULT N'',"
+          " sql_handle varbinary(64) NULL, stmt_start integer NOT NULL DEFAULT 0, stmt_end integer NOT NULL DEFAULT 0,"
+          " loginame nchar(128) NOT NULL DEFAULT N'', hostname nchar(128) NOT NULL DEFAULT N'',"
+          " program_name nchar(128) NOT NULL DEFAULT N'', login_time datetime NOT NULL DEFAULT GETDATE(),"
+          " last_batch datetime NOT NULL DEFAULT GETDATE());\n"
+          "CREATE TABLE dbo.fake_waits (session_id smallint NULL, blocking_session_id smallint NULL,"
+          " wait_duration_ms bigint NOT NULL DEFAULT 60000);")
+
+    def fill(pairs, waits=(), waited=60000):
+        sql = "TRUNCATE TABLE dbo.fake_processes;\nTRUNCATE TABLE dbo.fake_waits;\n"
+        sql += "INSERT dbo.fake_processes (spid, blocked, waittime) VALUES %s;\n" % ", ".join(
+            "(%d, %d, %d)" % (p + (waited,)) for p in pairs)
+        if waits:
+            sql += "INSERT dbo.fake_waits (session_id, blocking_session_id) VALUES %s;\n" % ", ".join(
+                "(%d, %d)" % p for p in waits)
+        T.sql(sql)
+
+    def report(parameters=""):
+        out = T.run_proc("@troubleshoot_blocking = 1" + parameters, procedure=fake)
+        sets = [s for s in out.with_columns("blocking_chain", "query_plan")]
+        return out, {r["session_id"]: r for s in sets for r in s}
+
+    def shape(found):
+        return {k: (r["blocking_level"], r["blocking_chain"], r["blocked_session_count"])
+                for k, r in found.items()}
+
+    fill([(20000, 0), (20001, 20000), (20002, 20001)])
+    out, found = report()
+    check("a plain chain keeps its text",
+          not out.errors and shape(found) == {
+              20000: (0, "20000 lead blocker", 2),
+              20001: (1, " > 20000 blocking 20001", 1),
+              20002: (2, " >  > 20001 blocking 20002", 0)}, (out.errors[:3], shape(found)))
+
+    fill([(20000, 0), (20001, 0), (20002, 20000)], [(20002, 20000), (20002, 20001)])
+    out, found = report()
+    check("two blockers of one session are both leads that hold it",
+          {k: (r["blocking_level"], r["blocked_session_count"]) for k, r in found.items()}
+          == {20000: (0, 1), 20001: (0, 1), 20002: (1, 0)}, (out.errors[:3], shape(found)))
+
+    fill([(20000, 20001), (20001, 20000), (20002, 20001)])
+    out, found = report()
+    check("an unresolved deadlock is shown",
+          shape(found) == {
+              20000: (0, "20000 blocking cycle (deadlock)", 2),
+              20001: (1, " > 20000 blocking 20001", 2),
+              20002: (2, " >  > 20001 blocking 20002", 0)}, (out.errors[:3], shape(found)))
+
+    fill([(20005, 20010), (20007, 20005), (20010, 20011), (20011, 20010)])
+    out, found = report()
+    check("the anchor of a cycle is in the cycle, not in the queue behind it",
+          len(found) == 4 and found[20010]["blocking_chain"] == "20010 blocking cycle (deadlock)"
+          and found[20010]["blocked_session_count"] == 3 and found[20005]["blocking_level"] == 1,
+          (out.errors[:3], shape(found)))
+
+    fill([(20000, 20001), (20001, 20000), (20002, 20001)], waited=999)
+    out, found = report()
+    check("a cycle of short waits is not a deadlock",
+          shape(found) == {
+              20000: (0, "20000 lead blocker", 2),
+              20001: (1, " > 20000 blocking 20001", 2),
+              20002: (2, " >  > 20001 blocking 20002", 0)}, (out.errors[:3], shape(found)))
+
+    # A waiting task that is younger than the snapshot closes a cycle with it.
+    fill([(20000, 0), (20001, 20000)])
+    T.sql("INSERT dbo.fake_waits (session_id, blocking_session_id, wait_duration_ms) VALUES (20000, 20001, -1);")
+    out, found = report()
+    check("a wait that began after the snapshot is not an edge",
+          shape(found) == {
+              20000: (0, "20000 lead blocker", 1),
+              20001: (1, " > 20000 blocking 20001", 0)}, (out.errors[:3], shape(found)))
+
+    # A parallel victim: the main thread waits on its workers, one worker on a lock.
+    T.sql("TRUNCATE TABLE dbo.fake_processes;\nTRUNCATE TABLE dbo.fake_waits;\n"
+          "INSERT dbo.fake_processes (spid, ecid, blocked, waittime, lastwaittype, waitresource) VALUES "
+          "(20000, 0, 0, 0, N'', N''), (20001, 0, 0, 0, N'', N''), (20002, 0, 0, 90000, N'CXPACKET', N''), "
+          "(20002, 1, 20001, 60000, N'LCK_M_S', N'PAG: 1:1:1');\n"
+          "INSERT dbo.fake_waits (session_id, blocking_session_id, wait_duration_ms) VALUES "
+          "(20002, 20000, 80000), (20002, 20001, 60000);")
+    out, found = report()
+    victim = found.get(20002, {})
+    check("a parallel victim of two blockers keeps its lock wait",
+          (victim.get("blocking_session_id"), str(victim.get("wait_type")).strip(),
+           str(victim.get("wait_resource")).strip()) == (20001, "LCK_M_S", "PAG: 1:1:1"),
+          (out.errors[:3], victim))
+
+    # A start time after now, and one 30 days ago.
+    fill([(20000, 0), (20001, 20000)])
+    T.sql("UPDATE dbo.fake_processes SET last_batch = DATEADD(MINUTE, 1, GETDATE()) WHERE spid = 20000;\n"
+          "UPDATE dbo.fake_processes SET last_batch = DATEADD(DAY, -30, GETDATE()) WHERE spid = 20001;")
+    out, found = report()
+    elapsed = [str(found.get(i, {}).get("dd hh:mm:ss.mss")) for i in (20000, 20001)]
+    check("elapsed time is never negative",
+          elapsed[0] == "00  00:00:00.000" and re.match(r"30  00:0\d:\d\d\.000$", elapsed[1]),
+          (out.errors[:3], elapsed))
+
+    fill([(20000, -2), (20001, -3), (20002, -4), (20003, -5)])
+    out, found = report()
+    check("sessions blocked by no session are shown",
+          {k: (r["blocking_session_id"], r["blocking_chain"]) for k, r in found.items()} == {
+              20000: (-2, "20000 blocked by an orphaned distributed transaction"),
+              20001: (-3, "20001 blocked by deferred recovery"),
+              20002: (-4, "20002 blocked by an unknown latch owner"),
+              20003: (-5, "20003 blocked by an unknown latch owner")}, (out.errors[:3], shape(found)))
+
+    T.sql("TRUNCATE TABLE dbo.fake_processes;\nTRUNCATE TABLE dbo.fake_waits;\n"
+          "INSERT dbo.fake_processes (spid, blocked) SELECT TOP (500) 20000 + x.n, "
+          "CASE x.n WHEN 0 THEN 0 ELSE 19999 + x.n END FROM (SELECT n = ROW_NUMBER() OVER "
+          "(ORDER BY 1/0) - 1 FROM sys.all_columns) AS x ORDER BY x.n;")
+    start = time.monotonic()
+    out, found = report()
+    seconds = time.monotonic() - start
+    # 11 seconds before the loop; the limit leaves room for a busy server.
+    check("a chain of 500 is fast",
+          not out.errors and len(found) == 500 and found[20000]["blocked_session_count"] == 499
+          and found[20499]["blocking_level"] == 499 and seconds < 6,
+          (out.errors[:3], len(found), seconds))
+
+    fill([(20000, 0), (20001, 20000)])
+    out, found = report(", @log_to_table = 1, @sample_seconds = 5, @what_to_check = 'cpu'")
+    check("ignored parameters get one message",
+          len(found) == 2 and [m["text"] for m in out.messages if "ignores" in m["text"]]
+          == ["@troubleshoot_blocking = 1 ignores these parameters: "
+              "@log_to_table, @sample_seconds, @what_to_check"], out.messages)
+    out = T.run_proc("@troubleshoot_blocking = 1, @debug = 1", procedure=fake)
+    names = [s[0]["table_name"] for s in out.with_columns("table_name") if s]
+    check("@debug = 1 shows the edges and the chain",
+          names == ["@blocking_edges", "@blocking_chain"], (out.errors[:3], names))
+
+    # Real sessions from here on.
+    T.sql("DROP TABLE IF EXISTS dbo.chain_me;\n"
+          "CREATE TABLE dbo.chain_me (id integer NOT NULL PRIMARY KEY, x integer NOT NULL);\n"
+          "INSERT dbo.chain_me (id, x) VALUES (1, 0);")
+    T.sql("CREATE OR ALTER PROCEDURE dbo.chain_victim AS UPDATE dbo.chain_me SET x = 2 WHERE id = 1;")
+    spid = "SELECT s.session_id FROM sys.dm_exec_sessions AS s WHERE s.program_name = N'{app}'"
+    holds = spid + " AND s.open_transaction_count > 0 AND s.status = N'sleeping'"
+    blocked = (spid + " AND EXISTS (SELECT 1/0 FROM sys.dm_exec_requests AS r "
+               "WHERE r.session_id = s.session_id AND r.blocking_session_id > 0)")
+
+    def session(app):
+        return T.rows(spid.replace("{app}", app))[0]["session_id"]
+
+    def real(parameters=""):
+        out = T.run_proc("@troubleshoot_blocking = 1" + parameters)
+        return out, {r["session_id"]: r for s in out.with_columns("blocking_chain") for r in s}
+
+    reader = ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; BEGIN TRANSACTION; "
+              "SELECT x FROM dbo.chain_me WHERE id = 1;")
+    with T.background("reader1", reader, holds) as one, \
+         T.background("reader2", reader, holds) as two, \
+         T.background("writer", "UPDATE dbo.chain_me SET x = 9 WHERE id = 1;", blocked) as three:
+        ids = [session(a) for a in (one, two, three)]
+        out, found = real()
+    check("a writer behind two readers is counted under both",
+          [(found.get(i, {}).get("blocking_level"), found.get(i, {}).get("blocked_session_count"))
+           for i in ids] == [(0, 1), (0, 1), (1, 0)], (out.errors[:3], ids, shape(found)))
+
+    # A NUL in front of the statement, half of an emoji and U+FFFE inside it.
+    odd = ("DECLARE @s nvarchar(max) = N'/*' + NCHAR(0) + N'*/ UPDATE dbo.chain_me SET x = 2 /*' "
+           "+ NCHAR(55357) + N'|' + NCHAR(65534) + N'*/ WHERE id = 1 OPTION (MAXDOP 1);'; EXECUTE (@s);")
+    with T.background("holder", "BEGIN TRANSACTION; UPDATE dbo.chain_me SET x = 1;", holds):
+        with T.background("odd", odd, blocked) as app:
+            victim = session(app)
+            out, found = real()
+            text_of = str(found.get(victim, {}).get("query_text"))
+            check("half a surrogate pair, a NUL and U+FFFE become ?",
+                  not out.errors and "UPDATE dbo.chain_me SET x = 2 /*?|?*/ WHERE id = 1" in text_of,
+                  (out.errors[:3], text_of))
+            out, found = real(", @skip_plan_xml = 1")
+            check("@skip_plan_xml = 1 reads no plans",
+                  len(found) >= 2 and all(r.get("query_plan") is None for r in found.values())
+                  and found.get(victim, {}).get("query_text"), (out.errors[:3], shape(found)))
+
+    # The lead blocker alters the procedure that the blocked session runs.
+    holder = ("BEGIN TRANSACTION; UPDATE dbo.chain_me SET x = 1; WAITFOR DELAY '00:00:04'; "
+              "EXECUTE (N'ALTER PROCEDURE dbo.chain_victim AS RETURN;');")
+    with T.background("holder", holder, spid + " AND s.open_transaction_count > 0") as lead:
+        with T.background("victim", "EXECUTE dbo.chain_victim;", blocked) as app:
+            ids = [session(lead), session(app)]
+            deadline = time.monotonic() + 30
+            while not T.rows(holds.replace("{app}", lead)) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            start = time.monotonic()
+            out = T.sql("SET LOCK_TIMEOUT 8000; SET XACT_ABORT ON;\n"
+                        "BEGIN TRANSACTION;\n"
+                        "EXECUTE dbo.sp_PressureDetector @troubleshoot_blocking = 1;\n"
+                        "SELECT lock_timeout = @@LOCK_TIMEOUT, xact_abort = @@OPTIONS & 16384, "
+                        "state = XACT_STATE();\nROLLBACK TRANSACTION;", check=False)
+            seconds = time.monotonic() - start
+    found = {r["session_id"]: r for s in out.with_columns("blocking_chain") for r in s}
+    check("the chain comes back when the text waits on a lock",
+          not out.errors and set(ids) <= set(found) and found[ids[1]]["query_text"] is None
+          and seconds < 30, (out.errors[:3], ids, shape(found), seconds, found.get(ids[1], {}).get("query_text"), out.messages))
+    check("one message for the text that was not read",
+          len([m for m in out.messages if "could not be read" in m["text"]]) == 1, out.messages)
+    after = out.with_columns("lock_timeout")
+    check("the caller keeps LOCK_TIMEOUT, XACT_ABORT and a usable transaction",
+          after and after[0][0] == {"lock_timeout": 8000, "xact_abort": 16384, "state": 1}, after)
+
+    # The same, in a copy that says which plans it reads.
+    T.sql("CREATE OR ALTER FUNCTION dbo.fake_plan (@h varbinary(64), @s integer, @e integer) "
+          "RETURNS table AS RETURN SELECT query_plan = N'<read />';")
+    counting = T.install("sp_pd_count_plans", {"sys.dm_exec_text_query_plan": "dbo.fake_plan"})
+    with T.background("holder", holder.replace("AS RETURN;", "AS SELECT 1 AS x;"),
+                      spid + " AND s.open_transaction_count > 0") as lead:
+        with T.background("victim", "EXECUTE dbo.chain_victim;", blocked) as app:
+            victim = session(app)
+            deadline = time.monotonic() + 30
+            while not T.rows(holds.replace("{app}", lead)) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            out = T.run_proc("@troubleshoot_blocking = 1", procedure=counting)
+    found = {r["session_id"]: r for s in out.with_columns("blocking_chain") for r in s}
+    check("no plan is read when the text could not be read",
+          not out.errors and victim in found and found[victim]["query_plan"] is None,
+          (out.errors[:3], found.get(victim)))
+
+    # A caller with the SET options that XML methods do not take.
+    wrong = []
+    for option in ("ANSI_WARNINGS OFF", "ANSI_PADDING OFF", "CONCAT_NULL_YIELDS_NULL OFF",
+                   "NUMERIC_ROUNDABORT ON"):
+        out = T.sql("SET %s;\nSELECT o = @@OPTIONS;\n"
+                    "EXECUTE dbo.sp_PressureDetector @what_to_check = 'memory';\n"
+                    "SELECT o = @@OPTIONS;" % option, check=False)
+        options = [s[0]["o"] for s in out.with_columns("o")]
+        if out.errors or len(options) != 2 or options[0] != options[1]:
+            wrong.append((option, out.errors[:2], options))
+    check("runs with the caller's SET options and gives them back", not wrong, wrong)
+
+
 def group_logging(server, password, R):
     T, check = begin(server, password, R, "logging")
     tables = ["PressureDetector_" + t for t in (
@@ -1226,6 +1467,7 @@ GROUPS = [
     group_sample,
     group_waits_disk_perfmon,
     group_blocking,
+    group_blocking_chains,
     group_logging,
     group_memory,
     group_queries,

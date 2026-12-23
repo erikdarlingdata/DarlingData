@@ -76,6 +76,11 @@ SET NOCOUNT ON;
 SET XACT_ABORT ON;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET LANGUAGE us_english;
+SET ANSI_WARNINGS ON;
+SET ANSI_PADDING ON;
+SET CONCAT_NULL_YIELDS_NULL ON;
+SET ARITHABORT ON;
+SET NUMERIC_ROUNDABORT OFF;
 
 SELECT
     @version = '7.0',
@@ -123,7 +128,7 @@ BEGIN
                 WHEN N'@log_table_name_prefix' THEN N'prefix for all logging tables'
                 WHEN N'@log_retention_days' THEN N'how many days of data to retain'
                 WHEN N'@help' THEN N'how you got here'
-                WHEN N'@troubleshoot_blocking' THEN N'show blocking chains instead of pressure analysis'
+                WHEN N'@troubleshoot_blocking' THEN N'show blocking chains instead of pressure analysis; @log_to_table, @sample_seconds and @what_to_check are ignored'
                 WHEN N'@debug' THEN N'prints dynamic sql, displays parameter and variable values, and table contents'
                 WHEN N'@version' THEN N'OUTPUT; for support'
                 WHEN N'@version_date' THEN N'OUTPUT; for support'
@@ -215,6 +220,24 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
     RETURN;
 END; /*End help section*/
+
+/*
+Half of a surrogate pair (half an emoji), found under a binary collation.
+Set before the GOTO: the main path and the blocking path both use these.
+*/
+DECLARE
+    @surrogate_any nvarchar(10) =
+        N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_high_unpaired nvarchar(20) =
+        N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+        N'[^' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_low_unpaired nvarchar(20) =
+        N'%[^' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+        N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_high_at_end nvarchar(10) =
+        N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']',
+    @surrogate_low_at_start nvarchar(10) =
+        N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%';
 
 /*
 If @troubleshoot_blocking = 1, skip all other analysis and go directly to blocking analysis
@@ -3097,20 +3120,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @tempdb_space_used xml,
             @tempdb_activity_sql nvarchar(max) = N'',
             @tempdb_query_activity xml,
-            @version_store_blockers xml,
-            /* Half of a surrogate pair, found under a binary collation */
-            @surrogate_any nvarchar(10) =
-                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
-            @surrogate_high_unpaired nvarchar(20) =
-                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
-                N'[^' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
-            @surrogate_low_unpaired nvarchar(20) =
-                N'%[^' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
-                N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
-            @surrogate_high_at_end nvarchar(10) =
-                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']',
-            @surrogate_low_at_start nvarchar(10) =
-                N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%';
+            @version_store_blockers xml;
 
         /*
         The snapshot transactions are read on their own first, so that the
@@ -6004,357 +6014,981 @@ OPTION(MAXDOP 1, RECOMPILE);',
     BEGIN
         /*
         Blocking chain analysis - mimics sp_WhoIsActive @find_block_leaders = 1
-        Uses sys.sysprocesses to find both active and idle blockers
-        Uses recursive CTE to walk blocking chains
-        */
-
-        /*
-        Table variable to hold lead blockers (anchor rows)
-        This improves performance by materializing the anchor set once
+        Uses sys.sysprocesses to find both active and idle blockers,
+        and sys.dm_os_waiting_tasks for sessions that wait on more than one
         */
         DECLARE
-            @lead_blockers table
-        (
-            session_id smallint NOT NULL
-                PRIMARY KEY WITH (IGNORE_DUP_KEY = ON),
-            blocking_session_id smallint NOT NULL,
-            blocking_chain nvarchar(4000) NOT NULL
-        );
+            @blocking_level integer = 0,
+            @rows bigint = 0,
+            @distance integer = 1,
+            @handle varbinary(64),
+            @session_id smallint,
+            @unread_sessions bigint = 0,
+            @unread_reason nvarchar(2048),
+            @snapshot_start datetime2(7),
+            @minimum_wait bigint = 1000,
+            @ignored_parameters nvarchar(200);
+
+        SELECT
+            @skip_plan_xml = ISNULL(@skip_plan_xml, 0),
+            @ignored_parameters =
+                STUFF
+                (
+                    CASE
+                        WHEN @log_to_table = 1
+                        THEN N', @log_to_table'
+                        ELSE N''
+                    END +
+                    CASE
+                        WHEN @sample_seconds > 0
+                        THEN N', @sample_seconds'
+                        ELSE N''
+                    END +
+                    CASE
+                        WHEN @what_to_check <> 'all'
+                        THEN N', @what_to_check'
+                        ELSE N''
+                    END,
+                    1,
+                    2,
+                    N''
+                );
+
+        IF @ignored_parameters IS NOT NULL
+        BEGIN
+            RAISERROR(N'@troubleshoot_blocking = 1 ignores these parameters: %s', 10, 1, @ignored_parameters) WITH NOWAIT;
+        END;
 
         /*
-        Table variable to hold who blocks whom, one row per session pair.
-        sys.sysprocesses has one row per execution context, so a parallel
-        query with two threads waiting on the same blocker shows up twice;
-        walking sysprocesses directly repeated the session once per thread
-        and counted it more than once in blocked_session_count.
+        One snapshot of sysprocesses, so every step sees the same sessions
+        */
+        SELECT
+            @snapshot_start = SYSDATETIME();
+
+        SELECT
+            sp.spid,
+            sp.ecid,
+            sp.request_id,
+            sp.blocked,
+            sp.waittime,
+            sp.lastwaittype,
+            sp.waitresource,
+            sp.dbid,
+            sp.cpu,
+            sp.physical_io,
+            sp.memusage,
+            sp.open_tran,
+            sp.status,
+            sp.cmd,
+            sp.sql_handle,
+            sp.stmt_start,
+            sp.stmt_end,
+            sp.loginame,
+            sp.hostname,
+            sp.program_name,
+            sp.login_time,
+            sp.last_batch
+        INTO #blocking_processes
+        FROM sys.sysprocesses AS sp;
+
+        CREATE CLUSTERED INDEX
+            c
+        ON #blocking_processes
+            (spid, ecid);
+
+        /*
+        Who blocks whom, one row per session pair. sysprocesses has one row per
+        thread with one blocker; dm_os_waiting_tasks has every blocker of a task.
+        Negative blocked values are not sessions, and are handled below.
         */
         DECLARE
             @blocking_edges table
         (
             session_id smallint NOT NULL,
             blocking_session_id smallint NOT NULL,
+            wait_time bigint NOT NULL,
+            in_sysprocesses integer NOT NULL,
             PRIMARY KEY
                 (blocking_session_id, session_id)
         );
 
-        /*
-        blocked > 0 only: sysprocesses reports negative values for sessions that wait
-        on no session (-2 orphaned distributed transaction, -3 deferred recovery,
-        -4 latch owner not known). Kept as edges they made a lead blocker look blocked.
-        */
         INSERT
             @blocking_edges
         (
             session_id,
-            blocking_session_id
+            blocking_session_id,
+            wait_time,
+            in_sysprocesses
         )
-        SELECT DISTINCT
-            session_id = sp.spid,
-            blocking_session_id = sp.blocked
-        FROM sys.sysprocesses AS sp
-        WHERE sp.blocked > 0
-        AND   sp.blocked <> sp.spid;
+        SELECT
+            e.session_id,
+            e.blocking_session_id,
+            wait_time = MAX(e.wait_time),
+            in_sysprocesses = MAX(e.in_sysprocesses)
+        FROM
+        (
+            SELECT
+                session_id = bp.spid,
+                blocking_session_id = bp.blocked,
+                wait_time = CONVERT(bigint, bp.waittime),
+                in_sysprocesses = 1
+            FROM #blocking_processes AS bp
+            WHERE bp.blocked > 0
+            AND   bp.blocked <> bp.spid
+
+            UNION ALL
+
+            SELECT
+                session_id = wt.session_id,
+                blocking_session_id = wt.blocking_session_id,
+                wait_time = wt.wait_duration_ms,
+                in_sysprocesses = 0
+            FROM sys.dm_os_waiting_tasks AS wt
+            WHERE wt.blocking_session_id > 0
+            AND   wt.blocking_session_id <> wt.session_id
+            /*
+            Only waits that had begun when the snapshot did: edges of
+            two different moments can make a cycle that never existed
+            */
+            AND   wt.wait_duration_ms >= DATEDIFF(MILLISECOND, @snapshot_start, SYSDATETIME())
+            /*
+            Both sessions must be in the snapshot
+            */
+            AND   EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #blocking_processes AS bp
+                      WHERE bp.spid = wt.session_id
+                  )
+            AND   EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #blocking_processes AS bp
+                      WHERE bp.spid = wt.blocking_session_id
+                  )
+        ) AS e
+        GROUP BY
+            e.session_id,
+            e.blocking_session_id;
 
         /*
-        Find lead blockers: sessions that are blocking others
-        but not blocked themselves (includes idle sessions with open transactions).
-        A session is blocked when the edge list has it as a blocked session.
-        Its own sysprocesses blocked value is not tested: it is 0 for a plain
-        head, but negative for a head waiting on an orphaned distributed
-        transaction, deferred recovery or an unknown latch owner, and equal to
-        its own session id on some latch waits, and none of those have an edge.
-        Likewise a parallel query whose main thread (blocked = 0) waits on its
-        workers, while a worker waits on another session, is blocked, and only
-        the edge list shows it. The head's own blocked value is kept as its
-        blocking_session_id so the output shows why it waits.
+        The chain: each session once, with the parent, lead and level
+        it has the first time that it is reached
+        */
+        DECLARE
+            @blocking_chain table
+        (
+            session_id smallint NOT NULL
+                PRIMARY KEY,
+            blocking_session_id smallint NOT NULL,
+            blocking_level integer NOT NULL,
+            top_level_blocker smallint NOT NULL,
+            blocking_chain nvarchar(4000) NOT NULL,
+            blocked_session_count bigint NOT NULL
+                DEFAULT 0,
+            UNIQUE
+                (blocking_level, session_id)
+        );
+
+        /*
+        Lead blockers: sessions that block others and have no blocker in the
+        edge list. Their own blocked value can be negative or their own id,
+        and is kept so the output shows why they wait.
         */
         INSERT
-            @lead_blockers
+            @blocking_chain
         (
             session_id,
             blocking_session_id,
+            blocking_level,
+            top_level_blocker,
             blocking_chain
         )
         SELECT
-            session_id = sp.spid,
-            blocking_session_id = sp.blocked,
-            blocking_chain =
-                CONVERT
-                (
-                    nvarchar(4000),
-                    CONVERT(nvarchar(20), sp.spid) + N' lead blocker'
-                )
-        FROM sys.sysprocesses AS sp
+            session_id = bp.spid,
+            blocking_session_id =
+                CASE
+                    WHEN MIN(bp.blocked) < 0
+                    THEN MIN(bp.blocked)
+                    ELSE MAX(bp.blocked)
+                END,
+            blocking_level = 0,
+            top_level_blocker = bp.spid,
+            blocking_chain = CONVERT(nvarchar(20), bp.spid) + N' lead blocker'
+        FROM #blocking_processes AS bp
         WHERE EXISTS
               (
                   SELECT
                       1/0
                   FROM @blocking_edges AS be
-                  WHERE be.blocking_session_id = sp.spid
+                  WHERE be.blocking_session_id = bp.spid
               )
         AND   NOT EXISTS
               (
                   SELECT
                       1/0
                   FROM @blocking_edges AS be
-                  WHERE be.session_id = sp.spid
-              );
+                  WHERE be.session_id = bp.spid
+              )
+        GROUP BY
+            bp.spid;
 
         /*
-        Recursive CTE to walk blocking chains
-        Anchor: lead blockers from table variable
-        Recursive: sessions blocked by current level
+        Walk down one level at a time
         */
-        WITH
-            blockers
-        (
-            session_id,
-            blocking_session_id,
-            blocking_level,
-            top_level_blocker,
-            blocking_chain,
-            visited_path
-        ) AS
-        (
-            /*
-            Anchor: Lead blockers from table variable
-            */
+        WHILE 1 = 1
+        BEGIN
+            INSERT
+                @blocking_chain
+            (
+                session_id,
+                blocking_session_id,
+                blocking_level,
+                top_level_blocker,
+                blocking_chain
+            )
             SELECT
-                session_id = lb.session_id,
-                blocking_session_id = lb.blocking_session_id,
-                blocking_level = 0,
-                top_level_blocker = lb.session_id,
-                blocking_chain = lb.blocking_chain,
-                visited_path =
-                    CONVERT
-                    (
-                        nvarchar(4000),
-                        N'.' + CONVERT(nvarchar(20), lb.session_id) + N'.'
-                    )
-            FROM @lead_blockers AS lb
-
-            UNION ALL
-
-            /*
-            Recursive: Walk down the blocking chain
-            */
-            SELECT
-                session_id = be.session_id,
-                blocking_session_id = be.blocking_session_id,
-                blocking_level = b.blocking_level + 1,
-                top_level_blocker = b.top_level_blocker,
+                x.session_id,
+                x.blocking_session_id,
+                blocking_level = @blocking_level + 1,
+                x.top_level_blocker,
                 blocking_chain =
-                    CONVERT
-                    (
-                        nvarchar(4000),
-                        REPLICATE(N' > ', b.blocking_level + 1) +
-                        CONVERT(nvarchar(20), be.blocking_session_id) +
-                        N' blocking ' +
-                        CONVERT(nvarchar(20), be.session_id)
-                    ),
-                visited_path =
-                    CONVERT
-                    (
-                        nvarchar(4000),
-                        b.visited_path + CONVERT(nvarchar(20), be.session_id) + N'.'
-                    )
-            FROM blockers AS b
-            JOIN @blocking_edges AS be
-              ON be.blocking_session_id = b.session_id
-            WHERE b.visited_path NOT LIKE
-                  N'%.' + CONVERT(nvarchar(20), be.session_id) + N'.%'
-        ),
-            blocking_info
-        (
-            session_id,
-            blocking_session_id,
-            blocking_level,
-            top_level_blocker,
-            blocking_chain,
-            blocked_session_count,
-            last_batch,
-            status,
-            wait_type,
-            wait_time,
-            wait_resource,
-            cpu_time,
-            physical_io,
-            memusage,
-            open_transaction_count,
-            database_name,
-            command,
-            sql_handle,
-            statement_start_offset,
-            statement_end_offset,
-            login_name,
-            host_name,
-            program_name,
-            login_time,
-            request_id,
-            session_row
-        ) AS
-        (
-            /*
-            Join blocking chain results to sysprocesses for session details
-            SQL text and query plans are NOT retrieved here - done in final SELECT
-            */
-            SELECT
-                b.session_id,
-                b.blocking_session_id,
-                b.blocking_level,
-                b.top_level_blocker,
-                b.blocking_chain,
-                blocked_session_count =
-                (
-                    SELECT
-                        COUNT_BIG(DISTINCT b2.session_id)
-                    FROM blockers AS b2
-                    WHERE b2.visited_path LIKE
-                          N'%.' + CONVERT(nvarchar(20), b.session_id) + N'.%'
-                    AND   b2.session_id <> b.session_id
-                ),
-                sp.last_batch,
-                sp.status,
-                wait_type = ISNULL(w.lastwaittype, sp.lastwaittype),
-                wait_time = ISNULL(w.waittime, sp.waittime),
-                wait_resource = ISNULL(w.waitresource, sp.waitresource),
-                cpu_time = sp.cpu,
-                physical_io = sp.physical_io,
-                sp.memusage,
-                open_transaction_count = sp.open_tran,
-                database_name = DB_NAME(sp.dbid),
-                command = sp.cmd,
-                sp.sql_handle,
-                statement_start_offset = sp.stmt_start,
-                statement_end_offset = sp.stmt_end,
-                login_name = sp.loginame,
-                host_name = sp.hostname,
-                program_name = sp.program_name,
-                sp.login_time,
-                sp.request_id,
-                /*
-                A session with two blockers is in the chain twice.
-                Keep the row with the longest wait
-                */
-                session_row =
-                    ROW_NUMBER() OVER
+                    REPLICATE(N' > ', @blocking_level + 1) +
+                    CONVERT(nvarchar(20), x.blocking_session_id) +
+                    N' blocking ' +
+                    CONVERT(nvarchar(20), x.session_id)
+            FROM
+            (
+                SELECT
+                    be.session_id,
+                    be.blocking_session_id,
+                    bc.top_level_blocker,
+                    /*
+                    With several parents: the one in sysprocesses, longest wait, lowest blocker
+                    */
+                    n =
+                        ROW_NUMBER() OVER
                         (
                             PARTITION BY
-                                b.session_id
+                                be.session_id
                             ORDER BY
-                                ISNULL(w.waittime, sp.waittime) DESC,
-                                b.blocking_level,
-                                b.blocking_session_id
+                                be.in_sysprocesses DESC,
+                                be.wait_time DESC,
+                                be.blocking_session_id
                         )
-            FROM blockers AS b
+                FROM @blocking_chain AS bc
+                JOIN @blocking_edges AS be
+                  ON be.blocking_session_id = bc.session_id
+                WHERE bc.blocking_level = @blocking_level
+                AND   NOT EXISTS
+                      (
+                          SELECT
+                              1/0
+                          FROM @blocking_chain AS bc2
+                          WHERE bc2.session_id = be.session_id
+                      )
+            ) AS x
+            WHERE x.n = 1;
+
+            SELECT
+                @rows = ROWCOUNT_BIG();
+
+            IF @rows > 0
+            BEGIN
+                SELECT
+                    @blocking_level += 1;
+
+                CONTINUE;
+            END;
+
             /*
-            Session details come from the main thread (ecid 0), which is the
-            only one with the sql_handle and statement offsets. The wait
-            details come from the thread that is blocked by blocking_session_id,
-            which for a parallel query is a worker thread, not ecid 0.
+            What is blocked and not reached is in a cycle, or behind one.
+            Drop the sessions that block none of the others, then start
+            again from the lowest session_id that is left. A cycle is a
+            deadlock only if each wait in it has lasted @minimum_wait;
+            after those, the rest get a plain lead blocker.
             */
-            /*
-            A session with several active requests (MARS) has a main thread
-            for each one: take one request, the blocked one if there is one
-            */
-            CROSS APPLY
+            DECLARE
+                @cycle table
             (
-                SELECT TOP (1)
-                    spm.*
-                FROM sys.sysprocesses AS spm
-                WHERE spm.spid = b.session_id
-                AND   spm.ecid = 0
-                ORDER BY
+                session_id smallint NOT NULL
+                    PRIMARY KEY
+            );
+
+            DELETE
+                c
+            FROM @cycle AS c;
+
+            INSERT
+                @cycle
+            (
+                session_id
+            )
+            SELECT DISTINCT
+                be.session_id
+            FROM @blocking_edges AS be
+            WHERE be.wait_time >= @minimum_wait
+            AND   NOT EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM @blocking_chain AS bc
+                      WHERE bc.session_id = be.session_id
+                  );
+
+            SELECT
+                @rows = ROWCOUNT_BIG();
+
+            WHILE @rows > 0
+            BEGIN
+                DELETE
+                    c
+                FROM @cycle AS c
+                WHERE NOT EXISTS
+                      (
+                          SELECT
+                              1/0
+                          FROM @blocking_edges AS be
+                          JOIN @cycle AS c2
+                            ON c2.session_id = be.session_id
+                          WHERE be.blocking_session_id = c.session_id
+                          AND   be.wait_time >= @minimum_wait
+                      );
+
+                SELECT
+                    @rows = ROWCOUNT_BIG();
+            END;
+
+            SELECT
+                @session_id = MIN(c.session_id),
+                @blocking_level = 0
+            FROM @cycle AS c
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #blocking_processes AS bp
+                      WHERE bp.spid = c.session_id
+                  );
+
+            IF @session_id IS NULL
+            BEGIN
+                IF @minimum_wait > 0
+                BEGIN
+                    SELECT
+                        @minimum_wait = 0;
+
+                    CONTINUE;
+                END;
+
+                BREAK;
+            END;
+
+            INSERT
+                @blocking_chain
+            (
+                session_id,
+                blocking_session_id,
+                blocking_level,
+                top_level_blocker,
+                blocking_chain
+            )
+            SELECT
+                session_id = @session_id,
+                blocking_session_id =
                     CASE
-                        WHEN EXISTS
-                             (
-                                 SELECT
-                                     1/0
-                                 FROM sys.sysprocesses AS spb
-                                 WHERE spb.spid = spm.spid
-                                 AND   spb.request_id = spm.request_id
-                                 AND   spb.blocked = b.blocking_session_id
-                             )
-                        THEN 0
-                        ELSE 1
+                        WHEN MIN(bp.blocked) < 0
+                        THEN MIN(bp.blocked)
+                        ELSE MAX(bp.blocked)
                     END,
-                    spm.waittime DESC,
-                    spm.request_id
-            ) AS sp
-            OUTER APPLY
-            (
-                SELECT TOP (1)
-                    spw.lastwaittype,
-                    spw.waittime,
-                    spw.waitresource
-                FROM sys.sysprocesses AS spw
-                WHERE spw.spid = b.session_id
-                AND   spw.request_id = sp.request_id
-                AND   spw.blocked = b.blocking_session_id
-                ORDER BY
-                    spw.ecid
-            ) AS w
-        )
+                blocking_level = 0,
+                top_level_blocker = @session_id,
+                blocking_chain =
+                    CONVERT(nvarchar(20), @session_id) +
+                    CASE
+                        WHEN @minimum_wait > 0
+                        THEN N' blocking cycle (deadlock)'
+                        ELSE N' lead blocker'
+                    END
+            FROM #blocking_processes AS bp
+            WHERE bp.spid = @session_id;
+
+            SELECT
+                @minimum_wait = 1000;
+        END;
+
         /*
-        Final SELECT: retrieve SQL text and query plans last for performance
+        Sessions that block nobody and wait on something that is not a session
+        */
+        INSERT
+            @blocking_chain
+        (
+            session_id,
+            blocking_session_id,
+            blocking_level,
+            top_level_blocker,
+            blocking_chain
+        )
+        SELECT
+            session_id = bp.spid,
+            blocking_session_id = MIN(bp.blocked),
+            blocking_level = 0,
+            top_level_blocker = bp.spid,
+            blocking_chain =
+                CONVERT(nvarchar(20), bp.spid) +
+                CASE MIN(bp.blocked)
+                    WHEN -2
+                    THEN N' blocked by an orphaned distributed transaction'
+                    WHEN -3
+                    THEN N' blocked by deferred recovery'
+                    ELSE N' blocked by an unknown latch owner'
+                END
+        FROM #blocking_processes AS bp
+        WHERE bp.blocked IN (-2, -3, -4, -5)
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM @blocking_chain AS bc
+                  WHERE bc.session_id = bp.spid
+              )
+        GROUP BY
+            bp.spid;
+
+        /*
+        Every session under each session, through any edge, each once
+        */
+        DECLARE
+            @blocked_under table
+        (
+            session_id smallint NOT NULL,
+            under_session_id smallint NOT NULL,
+            distance integer NOT NULL,
+            PRIMARY KEY
+                (distance, session_id, under_session_id),
+            UNIQUE
+                (session_id, under_session_id)
+        );
+
+        INSERT
+            @blocked_under
+        (
+            session_id,
+            under_session_id,
+            distance
+        )
+        SELECT
+            session_id = be.blocking_session_id,
+            under_session_id = be.session_id,
+            distance = @distance
+        FROM @blocking_edges AS be;
+
+        SELECT
+            @rows = ROWCOUNT_BIG();
+
+        WHILE @rows > 0
+        BEGIN
+            INSERT
+                @blocked_under
+            (
+                session_id,
+                under_session_id,
+                distance
+            )
+            SELECT DISTINCT
+                bu.session_id,
+                be.session_id,
+                @distance + 1
+            FROM @blocked_under AS bu
+            JOIN @blocking_edges AS be
+              ON be.blocking_session_id = bu.under_session_id
+            WHERE bu.distance = @distance
+            AND   NOT EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM @blocked_under AS bu2
+                      WHERE bu2.session_id = bu.session_id
+                      AND   bu2.under_session_id = be.session_id
+                  )
+            OPTION(LOOP JOIN, FORCE ORDER);
+
+            SELECT
+                @rows = ROWCOUNT_BIG(),
+                @distance += 1;
+        END;
+
+        UPDATE
+            bc
+        SET
+            bc.blocked_session_count = c.blocked_session_count
+        FROM @blocking_chain AS bc
+        JOIN
+        (
+            SELECT
+                bu.session_id,
+                blocked_session_count = COUNT_BIG(*)
+            FROM @blocked_under AS bu
+            WHERE bu.under_session_id <> bu.session_id
+            GROUP BY
+                bu.session_id
+        ) AS c
+          ON c.session_id = bc.session_id;
+
+        IF @debug = 1
+        BEGIN
+            SELECT
+                table_name = '@blocking_edges',
+                be.*
+            FROM @blocking_edges AS be
+            ORDER BY
+                be.blocking_session_id,
+                be.session_id;
+
+            SELECT
+                table_name = '@blocking_chain',
+                bc.*
+            FROM @blocking_chain AS bc
+            ORDER BY
+                bc.top_level_blocker,
+                bc.blocking_level,
+                bc.session_id;
+        END;
+
+        /*
+        Session details, without the text and plans: those can wait on a lock
+        */
+        SELECT
+            bc.session_id,
+            bc.blocking_session_id,
+            bc.blocking_level,
+            bc.top_level_blocker,
+            bc.blocking_chain,
+            bc.blocked_session_count,
+            sp.last_batch,
+            sp.status,
+            wait_type = ISNULL(w.lastwaittype, sp.lastwaittype),
+            wait_time = ISNULL(w.waittime, sp.waittime),
+            wait_resource = ISNULL(w.waitresource, sp.waitresource),
+            cpu_time = ISNULL(der.cpu_time, sp.cpu),
+            used_memory = ISNULL(der.granted_query_memory, sp.memusage),
+            /*
+            With no active request these are the session's totals
+            */
+            reads = ISNULL(der.reads, ISNULL(ses.reads, 0)),
+            writes = ISNULL(der.writes, ISNULL(ses.writes, 0)),
+            logical_reads = ISNULL(der.logical_reads, ISNULL(ses.logical_reads, 0)),
+            open_transaction_count = sp.open_tran,
+            database_name = DB_NAME(sp.dbid),
+            sp.sql_handle,
+            statement_start_offset = sp.stmt_start,
+            statement_end_offset = sp.stmt_end,
+            der.plan_handle,
+            plan_start_offset = der.statement_start_offset,
+            plan_end_offset = der.statement_end_offset,
+            login_name = sp.loginame,
+            host_name = sp.hostname,
+            program_name = sp.program_name,
+            sp.login_time,
+            elapsed_time_ms =
+                CASE
+                    WHEN DATEDIFF(HOUR, ISNULL(der.start_time, sp.last_batch), SYSDATETIME()) > 576
+                    THEN DATEDIFF(SECOND, ISNULL(der.start_time, sp.last_batch), SYSDATETIME())
+                    /* a request that started after SYSDATETIME() was read */
+                    WHEN ISNULL(der.start_time, sp.last_batch) > SYSDATETIME()
+                    THEN 0
+                    ELSE DATEDIFF(MILLISECOND, ISNULL(der.start_time, sp.last_batch), SYSDATETIME())
+                END,
+            is_seconds =
+                CASE
+                    WHEN DATEDIFF(HOUR, ISNULL(der.start_time, sp.last_batch), SYSDATETIME()) > 576
+                    THEN 1
+                    ELSE 0
+                END,
+            text_unread = CONVERT(bit, 0),
+            query_text = CONVERT(nvarchar(max), NULL) COLLATE Latin1_General_BIN2,
+            query_plan = CONVERT(nvarchar(max), NULL)
+        INTO #blocking_report
+        FROM @blocking_chain AS bc
+        /*
+        Session details come from the main thread (ecid 0), which is the
+        only one with the sql_handle and statement offsets. The wait
+        details come from the thread that is blocked by blocking_session_id,
+        which for a parallel query is a worker thread, not ecid 0.
+        A session with several active requests (MARS) has a main thread
+        for each one: take one request, the blocked one if there is one
+        */
+        CROSS APPLY
+        (
+            SELECT TOP (1)
+                spm.*
+            FROM #blocking_processes AS spm
+            WHERE spm.spid = bc.session_id
+            AND   spm.ecid = 0
+            ORDER BY
+                CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #blocking_processes AS spb
+                             WHERE spb.spid = spm.spid
+                             AND   spb.request_id = spm.request_id
+                             AND
+                             (
+                                  spb.blocked = bc.blocking_session_id
+                               OR spb.lastwaittype LIKE N'LCK[_]%'
+                             )
+                         )
+                    THEN 0
+                    ELSE 1
+                END,
+                spm.waittime DESC,
+                spm.request_id
+        ) AS sp
+        OUTER APPLY
+        (
+            SELECT TOP (1)
+                spw.lastwaittype,
+                spw.waittime,
+                spw.waitresource
+            FROM #blocking_processes AS spw
+            WHERE spw.spid = bc.session_id
+            AND   spw.request_id = sp.request_id
+            AND
+            (
+                 spw.blocked = bc.blocking_session_id
+              OR spw.lastwaittype LIKE N'LCK[_]%'
+            )
+            /*
+            A lock wait says more than a parallelism wait
+            */
+            ORDER BY
+                CASE
+                    WHEN spw.lastwaittype LIKE N'LCK[_]%'
+                    THEN 0
+                    ELSE 1
+                END,
+                CASE
+                    WHEN spw.blocked = bc.blocking_session_id
+                    THEN 0
+                    ELSE 1
+                END,
+                spw.ecid
+        ) AS w
+        LEFT JOIN sys.dm_exec_requests AS der
+          ON  der.session_id = bc.session_id
+          AND der.request_id = sp.request_id
+        LEFT JOIN sys.dm_exec_sessions AS ses
+          ON ses.session_id = bc.session_id;
+
+        CREATE CLUSTERED INDEX
+            c
+        ON #blocking_report
+            (top_level_blocker, blocking_level, session_id);
+
+        /*
+        Text and plans, all at once. A lead blocker that altered a procedure
+        holds a lock that this waits on, so give up and go one at a time.
+        XACT_ABORT is off so a lock timeout does not doom a caller's transaction.
+        */
+        SET XACT_ABORT OFF;
+        SET LOCK_TIMEOUT 1000;
+
+        BEGIN TRY
+            UPDATE
+                br
+            SET
+                br.query_text =
+                    SUBSTRING
+                    (
+                        dest.text COLLATE Latin1_General_BIN2,
+                        (br.statement_start_offset / 2) + 1,
+                        (
+                            (
+                                CASE br.statement_end_offset
+                                    WHEN -1
+                                    THEN DATALENGTH(dest.text)
+                                    ELSE br.statement_end_offset
+                                END - br.statement_start_offset
+                            ) / 2
+                        ) + 1
+                    )
+            FROM #blocking_report AS br
+            CROSS APPLY sys.dm_exec_sql_text(br.sql_handle) AS dest;
+
+            IF @skip_plan_xml = 0
+            BEGIN
+                UPDATE
+                    br
+                SET
+                    br.query_plan = deqp.query_plan
+                FROM #blocking_report AS br
+                CROSS APPLY sys.dm_exec_text_query_plan
+                (
+                    br.plan_handle,
+                    br.plan_start_offset,
+                    br.plan_end_offset
+                ) AS deqp;
+            END;
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() <> 1222
+            BEGIN
+                SET XACT_ABORT ON;
+                THROW;
+            END;
+
+            SET LOCK_TIMEOUT 100;
+
+            /*
+            Text, one statement per sql_handle
+            */
+            DECLARE
+                @text_handles table
+            (
+                sql_handle varbinary(64) NOT NULL
+                    PRIMARY KEY
+            );
+
+            INSERT
+                @text_handles
+            (
+                sql_handle
+            )
+            SELECT DISTINCT
+                br.sql_handle
+            FROM #blocking_report AS br
+            WHERE br.sql_handle IS NOT NULL;
+
+            WHILE 1 = 1
+            BEGIN
+                SELECT
+                    @handle = NULL;
+
+                SELECT TOP (1)
+                    @handle = th.sql_handle
+                FROM @text_handles AS th
+                ORDER BY
+                    th.sql_handle;
+
+                IF @handle IS NULL
+                BEGIN
+                    BREAK;
+                END;
+
+                BEGIN TRY
+                    UPDATE
+                        br
+                    SET
+                        br.query_text =
+                            SUBSTRING
+                            (
+                                dest.text COLLATE Latin1_General_BIN2,
+                                (br.statement_start_offset / 2) + 1,
+                                (
+                                    (
+                                        CASE br.statement_end_offset
+                                            WHEN -1
+                                            THEN DATALENGTH(dest.text)
+                                            ELSE br.statement_end_offset
+                                        END - br.statement_start_offset
+                                    ) / 2
+                                ) + 1
+                            )
+                    FROM #blocking_report AS br
+                    CROSS APPLY sys.dm_exec_sql_text(@handle) AS dest
+                    WHERE br.sql_handle = @handle;
+                END TRY
+                BEGIN CATCH
+                    SELECT
+                        @unread_reason = ERROR_MESSAGE();
+
+                    UPDATE
+                        br
+                    SET
+                        br.text_unread = 1
+                    FROM #blocking_report AS br
+                    WHERE br.sql_handle = @handle;
+
+                    SELECT
+                        @unread_sessions += ROWCOUNT_BIG();
+                END CATCH;
+
+                DELETE
+                    th
+                FROM @text_handles AS th
+                WHERE th.sql_handle = @handle;
+            END;
+
+            /*
+            Plans, one statement per session
+            */
+            SELECT
+                @session_id = MIN(br.session_id)
+            FROM #blocking_report AS br
+            WHERE br.plan_handle IS NOT NULL
+            AND   br.text_unread = 0
+            AND   @skip_plan_xml = 0;
+
+            WHILE @session_id IS NOT NULL
+            BEGIN
+                BEGIN TRY
+                    UPDATE
+                        br
+                    SET
+                        br.query_plan = deqp.query_plan
+                    FROM #blocking_report AS br
+                    CROSS APPLY sys.dm_exec_text_query_plan
+                    (
+                        br.plan_handle,
+                        br.plan_start_offset,
+                        br.plan_end_offset
+                    ) AS deqp
+                    WHERE br.session_id = @session_id;
+                END TRY
+                BEGIN CATCH
+                    /* the plan stays NULL */
+                END CATCH;
+
+                SELECT
+                    @session_id = MIN(br.session_id)
+                FROM #blocking_report AS br
+                WHERE br.plan_handle IS NOT NULL
+                AND   br.text_unread = 0
+                AND   br.session_id > @session_id;
+            END;
+        END CATCH;
+
+        /*
+        The caller's LOCK_TIMEOUT comes back when the procedure returns
+        */
+        SET XACT_ABORT ON;
+
+        IF @unread_sessions > 0
+        BEGIN
+            RAISERROR(N'The query text of %I64d blocking session(s) could not be read: %s', 10, 1, @unread_sessions, @unread_reason) WITH NOWAIT;
+        END;
+
+        /*
+        Half of a surrogate pair (half an emoji) makes FOR XML fail with error 6841.
+        Replace a half with ?, rebuilding the text from the hex of its characters.
+        */
+        UPDATE
+            br
+        SET
+            br.query_text =
+                CONVERT(nvarchar(max), CONVERT(varbinary(max), x.hex, 2))
+        FROM #blocking_report AS br
+        CROSS APPLY
+        (
+            SELECT
+                hex =
+                (
+                    SELECT
+                        CASE
+                            /* a high half with no low half after it */
+                            WHEN u.this_unit BETWEEN 55296 AND 56319
+                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                            THEN '3F00'
+                            /* a low half with no high half before it */
+                            WHEN u.this_unit BETWEEN 56320 AND 57343
+                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                            THEN '3F00'
+                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(br.query_text, n.n, 1)), 2)
+                        END
+                    FROM
+                    (
+                        SELECT TOP (DATALENGTH(br.query_text) / 2)
+                            n =
+                                ROW_NUMBER() OVER
+                                (
+                                    ORDER BY
+                                        1/0
+                                )
+                        FROM sys.all_columns AS ac1
+                        CROSS JOIN sys.all_columns AS ac2
+                    ) AS n
+                    CROSS APPLY
+                    (
+                        SELECT
+                            previous_unit = UNICODE(SUBSTRING(br.query_text, n.n - 1, 1)),
+                            this_unit = UNICODE(SUBSTRING(br.query_text, n.n, 1)),
+                            next_unit = UNICODE(SUBSTRING(br.query_text, n.n + 1, 1))
+                    ) AS u
+                    ORDER BY
+                        n.n
+                    FOR
+                        XML
+                        PATH(''),
+                        TYPE
+                ).value('.', 'varchar(max)')
+        ) AS x
+        WHERE CASE
+                  WHEN PATINDEX(@surrogate_any, br.query_text) = 0
+                  THEN 0
+                  WHEN PATINDEX(@surrogate_high_unpaired, br.query_text) > 0
+                  OR   PATINDEX(@surrogate_low_unpaired, br.query_text) > 0
+                  OR   PATINDEX(@surrogate_high_at_end, br.query_text) > 0
+                  OR   PATINDEX(@surrogate_low_at_start, br.query_text) > 0
+                  THEN 1
+                  ELSE 0
+              END = 1
+        OPTION(RECOMPILE);
+
+        /*
+        Final SELECT
         Column order matches sp_WhoIsActive where possible
         */
         SELECT
             [dd hh:mm:ss.mss] =
                 CASE
-                    WHEN e.elapsed_time_ms < 0
-                    THEN CASE WHEN (-1 * e.elapsed_time_ms) / 86400 < 10 THEN '0' ELSE '' END +
-                         CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400) +
+                    WHEN br.is_seconds = 1
+                    THEN CASE WHEN br.elapsed_time_ms / 86400 < 10 THEN '0' ELSE '' END +
+                         CONVERT(varchar(10), br.elapsed_time_ms / 86400) +
                          ' ' +
-                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, (-1 * e.elapsed_time_ms), 0), 120), 9) +
+                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, br.elapsed_time_ms, 0), 120), 9) +
                          '.000'
-                    ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN '0' ELSE '' END +
-                         CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
+                    ELSE CASE WHEN br.elapsed_time_ms / 86400000 < 10 THEN '0' ELSE '' END +
+                         CONVERT(varchar(10), br.elapsed_time_ms / 86400000) +
                          ' ' +
-                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, e.elapsed_time_ms / 1000, 0), 120), 9) +
+                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, br.elapsed_time_ms / 1000, 0), 120), 9) +
                          '.' +
-                         RIGHT('000' + CONVERT(varchar(3), e.elapsed_time_ms % 1000), 3)
+                         RIGHT('000' + CONVERT(varchar(3), br.elapsed_time_ms % 1000), 3)
                 END,
-            bi.session_id,
-            blocking_session_id = NULLIF(bi.blocking_session_id, 0),
-            bi.blocking_level,
-            bi.top_level_blocker,
-            bi.blocking_chain,
-            bi.blocked_session_count,
+            br.session_id,
+            blocking_session_id = NULLIF(br.blocking_session_id, 0),
+            br.blocking_level,
+            br.top_level_blocker,
+            br.blocking_chain,
+            br.blocked_session_count,
             query_text =
             (
                 SELECT
                     [processing-instruction(query)] =
-                        SUBSTRING
-                        (
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            REPLACE(
-                                dest.text COLLATE Latin1_General_BIN2,
-                            NCHAR(31), N'?'), NCHAR(30), N'?'), NCHAR(29), N'?'), NCHAR(28), N'?'), NCHAR(27), N'?'), NCHAR(26), N'?'), NCHAR(25), N'?'), NCHAR(24), N'?'), NCHAR(23), N'?'), NCHAR(22), N'?'),
-                            NCHAR(21), N'?'), NCHAR(20), N'?'), NCHAR(19), N'?'), NCHAR(18), N'?'), NCHAR(17), N'?'), NCHAR(16), N'?'), NCHAR(15), N'?'), NCHAR(14), N'?'), NCHAR(12), N'?'),
-                            NCHAR(11), N'?'), NCHAR(8), N'?'), NCHAR(7), N'?'), NCHAR(6), N'?'), NCHAR(5), N'?'), NCHAR(4), N'?'), NCHAR(3), N'?'), NCHAR(2), N'?'), NCHAR(1), N'?'), NCHAR(0), N''),
-                            N'<?', N'??'), N'?>', N'??'),
-                            (bi.statement_start_offset / 2) + 1,
-                            (
-                                (
-                                    CASE bi.statement_end_offset
-                                        WHEN -1
-                                        THEN DATALENGTH(dest.text)
-                                        ELSE bi.statement_end_offset
-                                    END - bi.statement_start_offset
-                                ) / 2
-                            ) + 1
-                        )
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        REPLACE(REPLACE(REPLACE(
+                            br.query_text,
+                        NCHAR(65535), N'?'), NCHAR(65534), N'?'),
+                        NCHAR(31), N'?'), NCHAR(30), N'?'), NCHAR(29), N'?'), NCHAR(28), N'?'), NCHAR(27), N'?'), NCHAR(26), N'?'), NCHAR(25), N'?'), NCHAR(24), N'?'), NCHAR(23), N'?'), NCHAR(22), N'?'),
+                        NCHAR(21), N'?'), NCHAR(20), N'?'), NCHAR(19), N'?'), NCHAR(18), N'?'), NCHAR(17), N'?'), NCHAR(16), N'?'), NCHAR(15), N'?'), NCHAR(14), N'?'), NCHAR(12), N'?'),
+                        NCHAR(11), N'?'), NCHAR(8), N'?'), NCHAR(7), N'?'), NCHAR(6), N'?'), NCHAR(5), N'?'), NCHAR(4), N'?'), NCHAR(3), N'?'), NCHAR(2), N'?'), NCHAR(1), N'?'), NCHAR(0), N'?'),
+                        N'<?', N'??'), N'?>', N'??')
+                WHERE br.query_text IS NOT NULL
                 FOR XML PATH(''),
                     TYPE
             ),
             query_plan =
                 CASE
-                    WHEN TRY_CAST(deqp.query_plan AS xml) IS NOT NULL
-                    THEN TRY_CAST(deqp.query_plan AS xml)
-                    WHEN TRY_CAST(deqp.query_plan AS xml) IS NULL
+                    WHEN br.query_plan IS NULL
+                    THEN NULL
+                    WHEN TRY_CAST(br.query_plan AS xml) IS NOT NULL
+                    THEN TRY_CAST(br.query_plan AS xml)
+                    WHEN TRY_CAST(br.query_plan AS xml) IS NULL
                     THEN
                     (
                         SELECT
@@ -6363,60 +6997,33 @@ OPTION(MAXDOP 1, RECOMPILE);',
                                 N'-- This is a huge query plan.' + NCHAR(13) + NCHAR(10) +
                                 N'-- Remove the headers and footers, save it as a .sqlplan file, and re-open it.' + NCHAR(13) + NCHAR(10) +
                                 NCHAR(13) + NCHAR(10) +
-                                REPLACE(deqp.query_plan, N'<RelOp', NCHAR(13) + NCHAR(10) + N'<RelOp') +
+                                REPLACE(br.query_plan, N'<RelOp', NCHAR(13) + NCHAR(10) + N'<RelOp') +
                                 NCHAR(13) + NCHAR(10) COLLATE Latin1_General_Bin2
                         FOR XML PATH(N''),
                             TYPE
                     )
                 END,
-            bi.login_name,
-            wait_time_ms = bi.wait_time,
-            wait_type = NULLIF(bi.wait_type, N'MISCELLANEOUS'),
-            bi.wait_resource,
-            /*
-            With no active request these are the session's totals
-            */
-            reads = ISNULL(der.reads, ISNULL(ses.reads, 0)),
-            writes = ISNULL(der.writes, ISNULL(ses.writes, 0)),
-            logical_reads = ISNULL(der.logical_reads, ISNULL(ses.logical_reads, 0)),
-            cpu_time = ISNULL(der.cpu_time, bi.cpu_time),
-            used_memory = ISNULL(der.granted_query_memory, bi.memusage),
-            bi.status,
-            bi.open_transaction_count,
-            bi.host_name,
-            bi.database_name,
-            bi.program_name,
-            bi.last_batch,
-            bi.login_time
-        FROM blocking_info AS bi
-        LEFT JOIN sys.dm_exec_requests AS der
-          ON  der.session_id = bi.session_id
-          AND der.request_id = bi.request_id
-        LEFT JOIN sys.dm_exec_sessions AS ses
-          ON ses.session_id = bi.session_id
-        OUTER APPLY
-        (
-            SELECT
-                elapsed_time_ms =
-                    CASE
-                        WHEN DATEDIFF(HOUR, ISNULL(der.start_time, bi.last_batch), SYSDATETIME()) > 576
-                        THEN DATEDIFF(SECOND, SYSDATETIME(), ISNULL(der.start_time, bi.last_batch))
-                        ELSE DATEDIFF(MILLISECOND, ISNULL(der.start_time, bi.last_batch), SYSDATETIME())
-                    END
-        ) AS e
-        OUTER APPLY sys.dm_exec_sql_text(bi.sql_handle) AS dest
-        OUTER APPLY sys.dm_exec_text_query_plan
-        (
-            der.plan_handle,
-            der.statement_start_offset,
-            der.statement_end_offset
-        ) AS deqp
-        WHERE bi.session_row = 1
+            br.login_name,
+            wait_time_ms = br.wait_time,
+            wait_type = NULLIF(br.wait_type, N'MISCELLANEOUS'),
+            br.wait_resource,
+            br.reads,
+            br.writes,
+            br.logical_reads,
+            br.cpu_time,
+            br.used_memory,
+            br.status,
+            br.open_transaction_count,
+            br.host_name,
+            br.database_name,
+            br.program_name,
+            br.last_batch,
+            br.login_time
+        FROM #blocking_report AS br
         ORDER BY
-            bi.top_level_blocker,
-            bi.blocking_level,
-            bi.session_id
-        OPTION(MAXRECURSION 0);
+            br.top_level_blocker,
+            br.blocking_level,
+            br.session_id;
 
         RETURN;
     END; /*End troubleshoot_blocking*/
