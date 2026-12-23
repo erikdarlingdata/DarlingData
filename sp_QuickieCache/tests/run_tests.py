@@ -1140,10 +1140,13 @@ def group_text(server, password, R):
         6: ("N'SELECT /*' + %s + N' <a> & ]]> */ 1;'" % nchars(55357, 56832),
             "SELECT /*%s <a> & ]]> */ 1;" % emoji),
         # The mark that ends an XML processing instruction, in the text and made by the repair.
-        8: ("N'SELECT ''<?x --a?>'' + ''<'' /*' + NCHAR(1) + N'>*/;'", "SELECT '<?x --a??' + '<' /*??*/;"),
-        9: ("N'SELECT ''a?>'' /*' + NCHAR(65534) + N'>*/;'", "SELECT 'a??' /*??*/;"),
+        8: ("N'SELECT ''<?x --a?>'' + ''<'' /*' + NCHAR(1) + N'>*/;'", "SELECT '<?x --a? >' + '<' /*? >*/;"),
+        9: ("N'SELECT ''a?>>'' /*' + NCHAR(65534) + N'>>*/;'", "SELECT 'a? >>' /*? >>*/;"),
         # The statement starts in the middle of the batch.
         7: ("N'SELECT 1; SELECT /*c' + NCHAR(65534) + N'd*/ 2;'", "SELECT /*c?d*/ 2;"),
+        # More bad characters than are replaced one at a time.
+        10: ("N'SELECT /*' + %s + REPLICATE(NCHAR(65534), 60) + NCHAR(55357) + N'*/ 1;'"
+             % nchars(55357, 56832), "SELECT /*%s%s*/ 1;" % (emoji, "?" * 61)),
     }
     long_text = ("REPLICATE(CONVERT(nvarchar(max), N'x'), 50000) + NCHAR(55357) + "
                  "REPLICATE(CONVERT(nvarchar(max), N'y'), 50000)")
@@ -1185,6 +1188,19 @@ def group_text(server, password, R):
               got == ["<?query %s?>" % long_want] and seconds < 60,
               "%.1fs, lengths %s" % (seconds, [len(g) for g in got]))
 
+    # One very long text, and many long ones.
+    huge = ("REPLICATE(CONVERT(nvarchar(max), N'x'), 125000) + NCHAR(55357) + "
+            "REPLICATE(CONVERT(nvarchar(max), N'y'), 125000)")
+    got, seconds = texts(modes[0], [row(hash=1, cpu=10)], {1: huge})
+    check("250,000 characters with half a pair",
+          got == ["<?query %s?>" % ("x" * 125000 + "?" + "y" * 125000)] and seconds < 20,
+          "%.1fs, lengths %s" % (seconds, [len(g) for g in got]))
+    many = {n: "REPLICATE(N'x', 3990) + NCHAR(65534) + N'%d'" % n for n in range(1, 101)}
+    got, seconds = texts(modes[0], [row(hash=n, cpu=10) for n in many], many)
+    want = sorted("<?query %s?%d?>" % ("x" * 3990, n) for n in many)
+    check("100 long texts with a bad character",
+          sorted(got) == want and seconds < 20, "%.1fs, %d texts" % (seconds, len(got)))
+
     # The caller's SET options: no effect on the answer, and they come back.
     proc = T.workload([row(hash=n, plan=n * 10 + i, sql=n, execs=1 if n > 3 else 10, cpu=100,
                            dur=100) for n in range(1, 6) for i in range(2 if n < 4 else 1)])
@@ -1201,6 +1217,15 @@ def group_text(server, password, R):
                 "SELECT r = SESSIONPROPERTY('NUMERIC_ROUNDABORT');" % (options, proc), check=False)
     check("SET options of the caller come back",
           len(out.sets[-2]) == 1 and out.sets[-1][0]["r"] == 1, out.sets[-2:])
+    # A caller's temp tables are visible in the procedure: one with a name that it uses breaks it.
+    names = ("query_stats", "scored", "candidates", "callers", "dm_exec_query_stats",
+             "dm_exec_object_stats", "plan_cache_health", "health_plans", "single_use_plans",
+             "single_use_statements", "duplicate_plans", "duplicate_rows", "list_texts")
+    tables = " ".join("CREATE TABLE #%s (x integer NULL);" % n for n in names)
+    for name, parameters in (("results", ""), ("both lists", "@find_single_use_plans = 1, @find_duplicate_plans = 1")):
+        plain, out = T.run_proc(parameters, proc), T.run_proc(parameters, proc, before=tables)
+        check("temp tables of the caller: %s" % name,
+              not out.errors and [len(s) for s in out.sets] == [len(s) for s in plain.sets], out.errors[:2])
     check("@top still limits the rows", len(T.run_proc(
         "@find_single_use_plans = 1, @top = 1", proc).sets[0]) == 1)
 

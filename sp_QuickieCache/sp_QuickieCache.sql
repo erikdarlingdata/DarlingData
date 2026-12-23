@@ -405,6 +405,162 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%';
 
     /*
+    The texts that a list shows, and the code that makes them safe for
+    FOR XML. Each list fills the table with what it shows, then runs it.
+    */
+    CREATE TABLE
+        #quickie_cache_list_texts
+    (
+        list_key integer NULL,
+        plan_handle varbinary(64) NULL,
+        query_text nvarchar(max) COLLATE Latin1_General_BIN2 NULL
+    );
+
+    DECLARE
+        @clean_texts nvarchar(max) = N'
+    DECLARE
+        @rounds integer = 0,
+        @rows bigint = 1;
+
+    /* One bad character of each text becomes ? in each round */
+    WHILE @rows > 0
+    AND   @rounds < 50
+    BEGIN
+        UPDATE
+            lt
+        SET
+            lt.query_text = STUFF(lt.query_text, b.position, 1, N''?'')
+        FROM #quickie_cache_list_texts AS lt
+        CROSS APPLY
+        (
+            SELECT
+                has_surrogate = PATINDEX(@surrogate_any, lt.query_text)
+        ) AS h
+        CROSS APPLY
+        (
+            SELECT
+                position = MIN(v.position)
+            FROM
+            (
+                VALUES
+                    (NULLIF(PATINDEX(@nonchar_any, lt.query_text), 0)),
+                    (CASE WHEN h.has_surrogate > 0 THEN NULLIF(PATINDEX(@surrogate_high_unpaired, lt.query_text), 0) END),
+                    (CASE WHEN h.has_surrogate > 0 THEN NULLIF(PATINDEX(@surrogate_low_unpaired, lt.query_text), 0) + 1 END),
+                    (CASE WHEN h.has_surrogate > 0 THEN NULLIF(PATINDEX(@surrogate_high_at_end, lt.query_text), 0) END),
+                    (CASE WHEN h.has_surrogate > 0 THEN NULLIF(PATINDEX(@surrogate_low_at_start, lt.query_text), 0) END)
+            ) AS v (position)
+            WHERE v.position IS NOT NULL
+        ) AS b
+        WHERE b.position IS NOT NULL
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        SELECT
+            @rows = ROWCOUNT_BIG(),
+            @rounds += 1;
+    END;
+
+    /* A text that still has bad characters is rebuilt from the hex of its characters */
+    IF @rows > 0
+    BEGIN
+        UPDATE
+            lt
+        SET
+            lt.query_text =
+                CONVERT
+                (
+                    nvarchar(max),
+                    CONVERT
+                    (
+                        varbinary(max),
+                        (
+                            SELECT
+                                CASE
+                                    WHEN u.this_unit = 0
+                                    THEN ''''
+                                    /* control characters, U+FFFE and U+FFFF */
+                                    WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
+                                        22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
+                                    THEN ''3F00''
+                                    /* a high half with no low half after it */
+                                    WHEN u.this_unit BETWEEN 55296 AND 56319
+                                    AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                    THEN ''3F00''
+                                    /* a low half with no high half before it */
+                                    WHEN u.this_unit BETWEEN 56320 AND 57343
+                                    AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                    THEN ''3F00''
+                                    ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(lt.query_text, n.n, 1)), 2)
+                                END
+                            FROM
+                            (
+                                SELECT TOP (DATALENGTH(lt.query_text) / 2)
+                                    n =
+                                        ROW_NUMBER() OVER
+                                            (
+                                                ORDER BY
+                                                    1/0
+                                            )
+                                /* up to 16 million characters, with no catalog views in the plan */
+                                FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                            ) AS n
+                            CROSS APPLY
+                            (
+                                SELECT
+                                    previous_unit = UNICODE(SUBSTRING(lt.query_text, n.n - 1, 1)),
+                                    this_unit = UNICODE(SUBSTRING(lt.query_text, n.n, 1)),
+                                    next_unit = UNICODE(SUBSTRING(lt.query_text, n.n + 1, 1))
+                            ) AS u
+                            ORDER BY
+                                n.n
+                            FOR
+                                XML
+                                PATH('''')
+                        ),
+                        2
+                    )
+                )
+        FROM #quickie_cache_list_texts AS lt
+        WHERE PATINDEX(@nonchar_any, lt.query_text) > 0
+        OR    PATINDEX(@surrogate_high_unpaired, lt.query_text) > 0
+        OR    PATINDEX(@surrogate_low_unpaired, lt.query_text) > 0
+        OR    PATINDEX(@surrogate_high_at_end, lt.query_text) > 0
+        OR    PATINDEX(@surrogate_low_at_start, lt.query_text) > 0
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /* Control characters, and the mark that ends the XML instruction. ?? would make a new mark out of ?>> */
+    UPDATE
+        lt
+    SET
+        lt.query_text =
+            REPLACE
+            (
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    lt.query_text,
+                NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
+                NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
+                NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
+                N''?>'',
+                N''? >''
+            )
+    FROM #quickie_cache_list_texts AS lt
+    OPTION(RECOMPILE, MAXDOP 1);',
+        @clean_texts_parameters nvarchar(400) = N'
+        @nonchar_any nvarchar(10),
+        @surrogate_any nvarchar(10),
+        @surrogate_high_unpaired nvarchar(20),
+        @surrogate_low_unpaired nvarchar(20),
+        @surrogate_high_at_end nvarchar(10),
+        @surrogate_low_at_start nvarchar(10)';
+
+    /*
     ╔══════════════════════════════════════════════════╗
     ║  Single-use plans mode                           ║
     ╚══════════════════════════════════════════════════╝
@@ -422,13 +578,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         hoc batch of 24 statements that ran once came back as 24 rows with
         the same plan_handle, size, and text, so @top = 50 could show two
         plans. A plan is single-use when sys.dm_exec_cached_plans has
-        usecounts = 1 for it, which is also what the single-use health
-        check counts, so the plans come from there. Each DMV is read once:
+        usecounts = 1 for it, so the plans come from there. The health
+        check counts the same plans, but only those with execution stats.
+        Each DMV is read once:
         the statements of those plans only supply the compile and
         execution times and the hashes of the first statement.
         */
         CREATE TABLE
-            #single_use_plans
+            #quickie_cache_single_use_plans
         (
             plan_handle varbinary(64) NOT NULL PRIMARY KEY,
             database_id integer NULL,
@@ -436,7 +593,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         );
 
         CREATE TABLE
-            #single_use_statements
+            #quickie_cache_single_use_statements
         (
             plan_handle varbinary(64) NOT NULL PRIMARY KEY,
             sql_handle varbinary(64) NULL,
@@ -447,7 +604,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         );
 
         INSERT
-            #single_use_plans
+            #quickie_cache_single_use_plans
         WITH
             (TABLOCK)
         (
@@ -464,7 +621,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         CROSS APPLY
         (
             SELECT TOP (1)
-                value = pa.value
+                value = CONVERT(integer, pa.value)
             FROM sys.dm_exec_plan_attributes(cp.plan_handle) AS pa
             WHERE pa.attribute = N'dbid'
         ) AS pa
@@ -477,7 +634,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         OPTION(RECOMPILE, MAXDOP 1);
 
         INSERT
-            #single_use_statements
+            #quickie_cache_single_use_statements
         WITH
             (TABLOCK)
         (
@@ -527,12 +684,44 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (
                 SELECT
                     1/0
-                FROM #single_use_plans AS sup
+                FROM #quickie_cache_single_use_plans AS sup
                 WHERE sup.plan_handle = qs.plan_handle
             )
         ) AS x
         WHERE x.n = 1
         OPTION(RECOMPILE, MAXDOP 1);
+
+        /* The texts of the plans that the list shows */
+        INSERT
+            #quickie_cache_list_texts
+        WITH
+            (TABLOCK)
+        (
+            plan_handle,
+            query_text
+        )
+        SELECT TOP (@top)
+            sup.plan_handle,
+            st.text
+        FROM #quickie_cache_single_use_plans AS sup
+        LEFT JOIN #quickie_cache_single_use_statements AS sus
+          ON sus.plan_handle = sup.plan_handle
+        OUTER APPLY sys.dm_exec_sql_text(sup.plan_handle) AS st
+        WHERE (@start_date IS NULL OR sus.creation_time >= @start_date)
+        AND   (@end_date   IS NULL OR sus.creation_time <  @end_date)
+        ORDER BY
+            sup.size_in_bytes DESC
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        EXECUTE sys.sp_executesql
+            @clean_texts,
+            @clean_texts_parameters,
+            @nonchar_any,
+            @surrogate_any,
+            @surrogate_high_unpaired,
+            @surrogate_low_unpaired,
+            @surrogate_high_at_end,
+            @surrogate_low_at_start;
 
         SELECT TOP (@top)
             database_name =
@@ -569,100 +758,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     SELECT
                         [processing-instruction(query)] =
-                            /* A query text with the mark that ends the instruction would break the XML */
-                            REPLACE
-                            (
-                                CASE
-                                    /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
-                                    WHEN CASE
-                                            WHEN PATINDEX(@nonchar_any, v.t) > 0
-                                            THEN 1
-                                            WHEN PATINDEX(@surrogate_any, v.t) = 0
-                                            THEN 0
-                                            WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
-                                            OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
-                                            OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
-                                            OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
-                                            THEN 1
-                                            ELSE 0
-                                        END = 1
-                                    THEN CONVERT
-                                        (
-                                            nvarchar(max),
-                                            CONVERT
-                                            (
-                                                varbinary(max),
-                                                (
-                                                    SELECT
-                                                        CASE
-                                                            WHEN u.this_unit = 0
-                                                            THEN ''
-                                                            /* control characters, U+FFFE and U+FFFF */
-                                                            WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
-                                                                22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
-                                                            THEN '3F00'
-                                                            /* a high half with no low half after it */
-                                                            WHEN u.this_unit BETWEEN 55296 AND 56319
-                                                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
-                                                            THEN '3F00'
-                                                            /* a low half with no high half before it */
-                                                            WHEN u.this_unit BETWEEN 56320 AND 57343
-                                                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
-                                                            THEN '3F00'
-                                                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
-                                                        END
-                                                    FROM
-                                                    (
-                                                        SELECT TOP (DATALENGTH(v.t) / 2)
-                                                            n =
-                                                                ROW_NUMBER() OVER
-                                                                    (
-                                                                        ORDER BY
-                                                                            1/0
-                                                                    )
-                                                        /* up to 16 million characters, with no catalog views in the plan */
-                                                        FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
-                                                    ) AS n
-                                                    CROSS APPLY
-                                                    (
-                                                        SELECT
-                                                            previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
-                                                            this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)),
-                                                            next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n + 1, 1))
-                                                    ) AS u
-                                                    ORDER BY
-                                                        n.n
-                                                    FOR
-                                                        XML
-                                                        PATH('')
-                                                ),
-                                                2
-                                            )
-                                        )
-                                    ELSE
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                            v.t,
-                                        NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                                        NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                                        NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
-                                END,
-                                N'?>',
-                                N'??'
-                            )
-                    FROM
-                    (
-                        VALUES
-                        (
-                            st.text COLLATE Latin1_General_BIN2
-                        )
-                    ) AS v (t)
+                            lt.query_text
                     FOR
                         XML
                         PATH(N''),
@@ -693,15 +789,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             sus.query_plan_hash,
             sus.sql_handle,
             sup.plan_handle
-        FROM #single_use_plans AS sup
+        FROM #quickie_cache_single_use_plans AS sup
         /*
         A batch that only calls a procedure has a cached plan and no
         query stats. The health check counts it, so list it too, with
         no times or hashes. Its text comes from the plan handle.
         */
-        LEFT JOIN #single_use_statements AS sus
+        LEFT JOIN #quickie_cache_single_use_statements AS sus
           ON sus.plan_handle = sup.plan_handle
-        OUTER APPLY sys.dm_exec_sql_text(sup.plan_handle) AS st
+        JOIN #quickie_cache_list_texts AS lt
+          ON lt.plan_handle = sup.plan_handle
         /*
         One elapsed-minutes figure per age, taken from a seconds
         DATEDIFF, then split into days, hours and minutes. DATEDIFF
@@ -762,150 +859,40 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     IF @find_duplicate_plans = 1
     BEGIN
         SELECT
-            d.database_name,
-            d.query_hash,
-            d.plan_count,
-            d.total_executions,
-            d.total_cpu_ms,
-            d.total_duration_ms,
-            d.total_logical_reads,
-            d.total_logical_writes,
-            d.total_physical_reads,
-            d.total_rows,
-            d.min_rows,
-            d.max_rows,
-            d.total_cached_size_mb,
-            d.oldest_plan,
-            d.newest_plan,
-            sample_query_text =
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            /* A query text with the mark that ends the instruction would break the XML */
-                            REPLACE
-                            (
-                                CASE
-                                    /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
-                                    WHEN CASE
-                                            WHEN PATINDEX(@nonchar_any, v.t) > 0
-                                            THEN 1
-                                            WHEN PATINDEX(@surrogate_any, v.t) = 0
-                                            THEN 0
-                                            WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
-                                            OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
-                                            OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
-                                            OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
-                                            THEN 1
-                                            ELSE 0
-                                        END = 1
-                                    THEN CONVERT
-                                        (
-                                            nvarchar(max),
-                                            CONVERT
-                                            (
-                                                varbinary(max),
-                                                (
-                                                    SELECT
-                                                        CASE
-                                                            WHEN u.this_unit = 0
-                                                            THEN ''
-                                                            /* control characters, U+FFFE and U+FFFF */
-                                                            WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
-                                                                22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
-                                                            THEN '3F00'
-                                                            /* a high half with no low half after it */
-                                                            WHEN u.this_unit BETWEEN 55296 AND 56319
-                                                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
-                                                            THEN '3F00'
-                                                            /* a low half with no high half before it */
-                                                            WHEN u.this_unit BETWEEN 56320 AND 57343
-                                                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
-                                                            THEN '3F00'
-                                                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
-                                                        END
-                                                    FROM
-                                                    (
-                                                        SELECT TOP (DATALENGTH(v.t) / 2)
-                                                            n =
-                                                                ROW_NUMBER() OVER
-                                                                    (
-                                                                        ORDER BY
-                                                                            1/0
-                                                                    )
-                                                        /* up to 16 million characters, with no catalog views in the plan */
-                                                        FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
-                                                    ) AS n
-                                                    CROSS APPLY
-                                                    (
-                                                        SELECT
-                                                            previous_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
-                                                            this_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)),
-                                                            next_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n + 1, 1))
-                                                    ) AS u
-                                                    ORDER BY
-                                                        n.n
-                                                    FOR
-                                                        XML
-                                                        PATH('')
-                                                ),
-                                                2
-                                            )
-                                        )
-                                    ELSE
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                            v.t,
-                                        NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                                        NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                                        NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
-                                END,
-                                N'?>',
-                                N'??'
-                            )
-                    FROM
-                    (
-                        VALUES
-                        (
-                            d.sample_query_text COLLATE Latin1_General_BIN2
-                        )
-                    ) AS v (t)
-                    FOR
-                        XML
-                        PATH(N''),
-                        TYPE
-                )
+            d.*,
+            list_key =
+                IDENTITY(integer, 1, 1)
+        INTO #quickie_cache_duplicate_rows
         FROM
         (
+            /*
+            FORMAT returns nvarchar(4000). At that size the sort of the last
+            SELECT asks for far more memory than it uses.
+            */
             SELECT TOP (@top)
                 database_name =
                     DB_NAME(CONVERT(integer, pa.value)),
                 qs.query_hash,
                 plan_count =
-                    FORMAT(COUNT_BIG(DISTINCT qs.plan_handle), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(COUNT_BIG(DISTINCT qs.plan_handle), N'N0')),
                 total_executions =
-                    FORMAT(SUM(qs.execution_count), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.execution_count), N'N0')),
                 total_cpu_ms =
-                    FORMAT(SUM(qs.total_worker_time) / 1000.0, N'N3'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_worker_time) / 1000.0, N'N3')),
                 total_duration_ms =
-                    FORMAT(SUM(qs.total_elapsed_time) / 1000.0, N'N3'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_elapsed_time) / 1000.0, N'N3')),
                 total_logical_reads =
-                    FORMAT(SUM(qs.total_logical_reads), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_logical_reads), N'N0')),
                 total_logical_writes =
-                    FORMAT(SUM(qs.total_logical_writes), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_logical_writes), N'N0')),
                 total_physical_reads =
-                    FORMAT(SUM(qs.total_physical_reads), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_physical_reads), N'N0')),
                 total_rows =
-                    FORMAT(SUM(qs.total_rows), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_rows), N'N0')),
                 min_rows =
-                    FORMAT(MIN(qs.min_rows), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(MIN(qs.min_rows), N'N0')),
                 max_rows =
-                    FORMAT(MAX(qs.max_rows), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(MAX(qs.max_rows), N'N0')),
                 /*
                 size_in_bytes is an integer, so SUM() over it overflows
                 past 2 GB for one group. It is also a per-plan value on a
@@ -914,17 +901,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 statement row of each (query_hash, plan) pair counts it.
                 */
                 total_cached_size_mb =
-                    FORMAT
+                    CONVERT
                     (
-                        SUM
+                        nvarchar(40),
+                        FORMAT
                         (
-                            CASE
-                                WHEN qs.plan_row = 1
-                                THEN CONVERT(bigint, cp.size_in_bytes)
-                                ELSE 0
-                            END
-                        ) / 1048576.0,
-                        N'N2'
+                            SUM
+                            (
+                                CASE
+                                    WHEN qs.plan_row = 1
+                                    THEN CONVERT(bigint, cp.size_in_bytes)
+                                    ELSE 0
+                                END
+                            ) / 1048576.0,
+                            N'N2'
+                        )
                     ),
                 oldest_plan =
                     MIN(qs.creation_time),
@@ -1002,7 +993,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             CROSS APPLY
             (
                 SELECT TOP (1)
-                    value = pa.value
+                    value = CONVERT(integer, pa.value)
                 FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa
                 WHERE pa.attribute = N'dbid'
             ) AS pa
@@ -1024,6 +1015,64 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 COUNT_BIG(DISTINCT qs.plan_handle) DESC,
                 SUM(qs.total_worker_time) DESC
         ) AS d
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /* The single-use list may have filled it */
+        TRUNCATE TABLE #quickie_cache_list_texts;
+
+        INSERT
+            #quickie_cache_list_texts
+        WITH
+            (TABLOCK)
+        (
+            list_key,
+            query_text
+        )
+        SELECT
+            d.list_key,
+            d.sample_query_text
+        FROM #quickie_cache_duplicate_rows AS d
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        EXECUTE sys.sp_executesql
+            @clean_texts,
+            @clean_texts_parameters,
+            @nonchar_any,
+            @surrogate_any,
+            @surrogate_high_unpaired,
+            @surrogate_low_unpaired,
+            @surrogate_high_at_end,
+            @surrogate_low_at_start;
+
+        SELECT
+            d.database_name,
+            d.query_hash,
+            d.plan_count,
+            d.total_executions,
+            d.total_cpu_ms,
+            d.total_duration_ms,
+            d.total_logical_reads,
+            d.total_logical_writes,
+            d.total_physical_reads,
+            d.total_rows,
+            d.min_rows,
+            d.max_rows,
+            d.total_cached_size_mb,
+            d.oldest_plan,
+            d.newest_plan,
+            sample_query_text =
+                (
+                    SELECT
+                        [processing-instruction(query)] =
+                            lt.query_text
+                    FOR
+                        XML
+                        PATH(N''),
+                        TYPE
+                )
+        FROM #quickie_cache_duplicate_rows AS d
+        JOIN #quickie_cache_list_texts AS lt
+          ON lt.list_key = d.list_key
         ORDER BY
             d.sort_plan_count DESC,
             d.sort_cpu DESC
@@ -1072,7 +1121,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @sql nvarchar(max) = N'';
 
     CREATE TABLE
-        #dm_exec_query_stats
+        #quickie_cache_dm_exec_query_stats
     (
         database_id integer NULL,
         query_hash binary(8) NULL,
@@ -1111,7 +1160,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     SELECT
         @sql = N'
 INSERT
-    #dm_exec_query_stats
+    #quickie_cache_dm_exec_query_stats
 WITH
     (TABLOCK)
 (
@@ -1202,7 +1251,7 @@ FROM sys.dm_exec_query_stats AS qs
 CROSS APPLY
 (
     SELECT TOP (1)
-        value = pa.value
+        value = CONVERT(integer, pa.value)
     FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa
     WHERE pa.attribute = N''dbid''
 ) AS pa
@@ -1253,7 +1302,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT
             @dmv_rows = COUNT_BIG(*)
-        FROM #dm_exec_query_stats AS s;
+        FROM #quickie_cache_dm_exec_query_stats AS s;
 
         RAISERROR(N'Plan cache rows materialized: %I64d', 0, 1, @dmv_rows) WITH NOWAIT;
     END;
@@ -1267,7 +1316,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     independent of individual query analysis.
     */
     CREATE TABLE
-        #plan_cache_health
+        #quickie_cache_plan_cache_health
     (
         id integer NOT NULL IDENTITY(1, 1),
         finding_group nvarchar(100) NOT NULL,
@@ -1286,13 +1335,13 @@ OPTION(RECOMPILE, MAXDOP 1);';
     sys.dm_exec_cached_plans — the number the user actually sees in the
     cache — so the finding reconciles with what they observe. The age
     buckets are computed at plan grain (DISTINCT plan_handle) from
-    #dm_exec_query_stats, the only source with per-plan compile
+    #quickie_cache_dm_exec_query_stats, the only source with per-plan compile
     times. Counting raw query_stats rows (statement grain) inflated
     every number, because a multi-statement plan contributes one row
     per statement; @total_plans is now distinct plans with execution
     stats, the consistent denominator for the recency percentages.
 
-    The database filters were already applied when #dm_exec_query_stats
+    The database filters were already applied when #quickie_cache_dm_exec_query_stats
     was populated, so there is nothing left to filter here. The date
     filters are deliberately NOT applied: this measures the health of
     the whole cache, not of the slice the caller asked to analyze.
@@ -1333,7 +1382,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     CROSS APPLY
     (
         SELECT TOP (1)
-            value = pa.value
+            value = CONVERT(integer, pa.value)
         FROM sys.dm_exec_plan_attributes(cp.plan_handle) AS pa
         WHERE pa.attribute = N'dbid'
     ) AS pa
@@ -1359,7 +1408,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     and for the single-use plans.
     */
     CREATE TABLE
-        #health_plans
+        #quickie_cache_health_plans
     (
         plan_handle varbinary(64) NULL,
         newest_compile datetime NULL,
@@ -1367,7 +1416,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     );
 
     INSERT
-        #health_plans
+        #quickie_cache_health_plans
     WITH
         (TABLOCK)
     (
@@ -1379,7 +1428,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         s.plan_handle,
         newest_compile = MAX(s.creation_time),
         oldest_compile = MIN(s.creation_time)
-    FROM #dm_exec_query_stats AS s
+    FROM #quickie_cache_dm_exec_query_stats AS s
     GROUP BY
         s.plan_handle
     OPTION(RECOMPILE);
@@ -1415,7 +1464,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     letting a cache that churns through statement-level recompiles —
     exactly what this check exists to catch — report as healthy.
 
-    @oldest_plan_date still wants the true minimum, so #health_plans
+    @oldest_plan_date still wants the true minimum, so #quickie_cache_health_plans
     carries both ends.
     */
     /*
@@ -1466,7 +1515,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 0
             ),
         @oldest_plan_date = MIN(p.oldest_compile)
-    FROM #health_plans AS p
+    FROM #quickie_cache_health_plans AS p
     OPTION(RECOMPILE);
 
     IF @total_plans > 0
@@ -1480,7 +1529,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     IF @pct_24h > 75
     BEGIN
         INSERT
-            #plan_cache_health
+            #quickie_cache_plan_cache_health
         (
             finding_group,
             finding,
@@ -1519,7 +1568,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     ELSE IF @total_plans = 0
     BEGIN
         INSERT
-            #plan_cache_health
+            #quickie_cache_plan_cache_health
         (
             finding_group,
             finding,
@@ -1538,7 +1587,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     ELSE
     BEGIN
         INSERT
-            #plan_cache_health
+            #quickie_cache_plan_cache_health
         (
             finding_group,
             finding,
@@ -1584,7 +1633,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     left out: optimize for ad hoc workloads is already the answer.
     */
     CREATE TABLE
-        #single_use_databases
+        #quickie_cache_single_use_databases
     (
         database_id integer NOT NULL,
         total_count bigint NOT NULL,
@@ -1594,7 +1643,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     );
 
     INSERT
-        #single_use_databases
+        #quickie_cache_single_use_databases
     WITH
         (TABLOCK)
     (
@@ -1650,11 +1699,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
     CROSS APPLY
     (
         SELECT TOP (1)
-            value = pa.value
+            value = CONVERT(integer, pa.value)
         FROM sys.dm_exec_plan_attributes(cp.plan_handle) AS pa
         WHERE pa.attribute = N'dbid'
     ) AS pa
-    LEFT JOIN #health_plans AS hp
+    LEFT JOIN #quickie_cache_health_plans AS hp
       ON hp.plan_handle = cp.plan_handle
     WHERE cp.cacheobjtype = N'Compiled Plan'
     AND   pa.value IS NOT NULL
@@ -1670,7 +1719,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     single-use plans.
     */
     INSERT
-        #plan_cache_health
+        #quickie_cache_plan_cache_health
     (
         finding_group,
         finding,
@@ -1710,7 +1759,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                      N' more have no execution stats: most often SQL Server already parameterized them, or they only call a procedure.'
                 ELSE N''
             END
-    FROM #single_use_databases AS x
+    FROM #quickie_cache_single_use_databases AS x
     CROSS APPLY
     (
         SELECT
@@ -1733,7 +1782,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     One row for the databases over the limit that are not shown.
     */
     INSERT
-        #plan_cache_health
+        #quickie_cache_plan_cache_health
     (
         finding_group,
         finding,
@@ -1768,7 +1817,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                         s.single_use_count DESC,
                         s.database_id
                 )
-        FROM #single_use_databases AS s
+        FROM #quickie_cache_single_use_databases AS s
         WHERE s.single_use_pct > 10
     ) AS x
     WHERE x.n > 5
@@ -1799,7 +1848,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     handles even when they come from different procedures.
     */
     CREATE TABLE
-        #duplicate_plans
+        #quickie_cache_duplicate_plans
     (
         database_id integer NOT NULL,
         duplicate_hashes bigint NOT NULL,
@@ -1808,7 +1857,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     );
 
     INSERT
-        #duplicate_plans
+        #quickie_cache_duplicate_plans
     WITH
         (TABLOCK)
     (
@@ -1835,7 +1884,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 s.database_id,
                 s.query_hash,
                 o.object_handle
-            FROM #dm_exec_query_stats AS s
+            FROM #quickie_cache_dm_exec_query_stats AS s
             CROSS APPLY
             (
                 SELECT
@@ -1854,7 +1903,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             HAVING
                 COUNT_BIG(DISTINCT s.plan_handle) > 5
         ) AS x
-        JOIN #dm_exec_query_stats AS s
+        JOIN #quickie_cache_dm_exec_query_stats AS s
           ON  s.database_id = x.database_id
           AND s.query_hash = x.query_hash
           AND x.object_handle =
@@ -1871,7 +1920,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         SELECT
             s.database_id,
             total_plans = COUNT_BIG(DISTINCT s.plan_handle)
-        FROM #dm_exec_query_stats AS s
+        FROM #quickie_cache_dm_exec_query_stats AS s
         GROUP BY
             s.database_id
     ) AS p
@@ -1883,7 +1932,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     duplicate plans.
     */
     INSERT
-        #plan_cache_health
+        #quickie_cache_plan_cache_health
     (
         finding_group,
         finding,
@@ -1918,7 +1967,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             CONVERT(nvarchar(10), dp.pct_duplicate) +
             N'% of its plans with execution stats). ' +
             N'Most likely unparameterized queries. SET option differences between sessions can also cause this. Consider Forced Parameterization.'
-    FROM #duplicate_plans AS dp
+    FROM #quickie_cache_duplicate_plans AS dp
     CROSS APPLY
     (
         SELECT
@@ -1941,7 +1990,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     One row for the databases over the limit that are not shown.
     */
     INSERT
-        #plan_cache_health
+        #quickie_cache_plan_cache_health
     (
         finding_group,
         finding,
@@ -1976,7 +2025,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                         dp.duplicate_plans DESC,
                         dp.database_id
                 )
-        FROM #duplicate_plans AS dp
+        FROM #quickie_cache_duplicate_plans AS dp
         WHERE dp.pct_duplicate > 5
     ) AS x
     WHERE x.n > 5
@@ -2021,7 +2070,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     AND (@tokenperm_mb / @buffer_pool_mb) * 100.0 >= 10.0
     BEGIN
         INSERT
-            #plan_cache_health
+            #quickie_cache_plan_cache_health
         (
             finding_group,
             finding,
@@ -2065,7 +2114,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             @debug_msg =
                 N'Duplicates, highest database: ' +
                 CONVERT(nvarchar(10), ISNULL(MAX(dp.pct_duplicate), 0)) + N'%'
-        FROM #duplicate_plans AS dp;
+        FROM #quickie_cache_duplicate_plans AS dp;
 
         RAISERROR(N'%s', 0, 1, @debug_msg) WITH NOWAIT;
 
@@ -2094,7 +2143,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @object_sql nvarchar(max) = N'';
 
     CREATE TABLE
-        #query_stats
+        #quickie_cache_query_stats
     (
         id integer NOT NULL IDENTITY(1, 1),
         query_type varchar(20) NOT NULL,
@@ -2139,7 +2188,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     /*
     ╔══════════════════════════════════════════════════╗
     ║  Step 1a: Collect statement-level stats          ║
-    ║  (#dm_exec_query_stats, grouped by hash)         ║
+    ║  (read once, then grouped by hash)               ║
     ╚══════════════════════════════════════════════════╝
 
     A group is one query_hash in one database. The same statement text
@@ -2165,7 +2214,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     handing an aggregate a NULL. The object path in Step 1b does the
     same thing for the same reason.
 
-    Reading #dm_exec_query_stats twice — once for totals, once for the
+    Reading #quickie_cache_dm_exec_query_stats twice — once for totals, once for the
     winner — is safe precisely BECAUSE it is a temp table. It holds
     still between the two reads. Do not repoint either side of this join
     at sys.dm_exec_query_stats directly: a DMV gets no statement-level
@@ -2183,7 +2232,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     filtered out, and then show its text and its plan.
     */
     INSERT
-        #query_stats
+        #quickie_cache_query_stats
     WITH
         (TABLOCK)
     (
@@ -2344,7 +2393,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             oldest_plan_creation = MIN(s.creation_time),
             newest_plan_creation = MAX(s.creation_time),
             last_execution_time = MAX(s.last_execution_time)
-        FROM #dm_exec_query_stats AS s
+        FROM #quickie_cache_dm_exec_query_stats AS s
         /* @minimum_execution_count is enforced ONLY in the HAVING
            SUM(execution_count) below — applying it per-row here
            filtered out individual plans whose single-plan execution_count
@@ -2353,7 +2402,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
            few times that add up to a lot). Same reasoning applies to
            the procedure / function / trigger paths further down.
            The database filters were already applied when
-           #dm_exec_query_stats was populated. */
+           #quickie_cache_dm_exec_query_stats was populated. */
         WHERE s.query_hash <> 0x0000000000000000
         AND   s.creation_time >= ISNULL(@start_date, s.creation_time)
         AND   s.creation_time < ISNULL(@end_date, DATEADD(DAY, 1, s.creation_time))
@@ -2392,7 +2441,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                         s.statement_start_offset,
                         s.plan_handle
                 )
-        FROM #dm_exec_query_stats AS s
+        FROM #quickie_cache_dm_exec_query_stats AS s
         WHERE s.query_hash <> 0x0000000000000000
         AND   s.creation_time >= ISNULL(@start_date, s.creation_time)
         AND   s.creation_time < ISNULL(@end_date, DATEADD(DAY, 1, s.creation_time))
@@ -2409,7 +2458,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT
             @stmt_count = COUNT_BIG(*)
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         WHERE qs.query_type = 'Statement';
 
         RAISERROR(N'Statement query_hash groups collected: %I64d', 0, 1, @stmt_count) WITH NOWAIT;
@@ -2447,7 +2496,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     apart.
     */
     CREATE TABLE
-        #dm_exec_object_stats
+        #quickie_cache_dm_exec_object_stats
     (
         query_type varchar(20) NOT NULL,
         database_id integer NULL,
@@ -2516,7 +2565,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     SELECT
         @object_sql = N'
 INSERT
-    #dm_exec_object_stats
+    #quickie_cache_dm_exec_object_stats
 WITH
     (TABLOCK)
 (
@@ -2660,8 +2709,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 CONVERT(nvarchar(11), o.object_id) +
                 N' (no permission to see its name, or it was dropped)'
             )
-    FROM #query_stats AS qs
-    JOIN #dm_exec_object_stats AS o
+    FROM #quickie_cache_query_stats AS qs
+    JOIN #quickie_cache_dm_exec_object_stats AS o
       ON o.sql_handle = qs.sample_sql_handle
     WHERE qs.query_type = 'Statement'
     OPTION(RECOMPILE, MAXDOP 1);
@@ -2671,14 +2720,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
     step before the diagnostics reads it.
     */
     CREATE TABLE
-        #object_handles
+        #quickie_cache_object_handles
     (
         sql_handle varbinary(64) NULL,
         object_id integer NULL
     );
 
     INSERT
-        #object_handles
+        #quickie_cache_object_handles
     WITH
         (TABLOCK)
     (
@@ -2688,13 +2737,13 @@ OPTION(RECOMPILE, MAXDOP 1);';
     SELECT DISTINCT
         os.sql_handle,
         os.object_id
-    FROM #dm_exec_object_stats AS os
+    FROM #quickie_cache_dm_exec_object_stats AS os
     OPTION(RECOMPILE, MAXDOP 1);
 
     /* Now the date filter for the object rows */
     DELETE
         os
-    FROM #dm_exec_object_stats AS os
+    FROM #quickie_cache_dm_exec_object_stats AS os
     WHERE os.cached_time < @start_date
     OR    os.cached_time >= @end_date
     OPTION(RECOMPILE, MAXDOP 1);
@@ -2706,7 +2755,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     one row so the text and the plan always describe the same plan.
     */
     INSERT
-        #query_stats
+        #quickie_cache_query_stats
     WITH
         (TABLOCK)
     (
@@ -2795,7 +2844,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             oldest_plan_creation = MIN(os.cached_time),
             newest_plan_creation = MAX(os.cached_time),
             last_execution_time = MAX(os.last_execution_time)
-        FROM #dm_exec_object_stats AS os
+        FROM #quickie_cache_dm_exec_object_stats AS os
         GROUP BY
             os.query_type,
             os.database_id,
@@ -2824,7 +2873,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                         os.sql_handle,
                         os.plan_handle
                 )
-        FROM #dm_exec_object_stats AS os
+        FROM #quickie_cache_dm_exec_object_stats AS os
     ) AS winner
       ON  winner.query_type = totals.query_type
       AND winner.database_id = totals.database_id
@@ -2841,7 +2890,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         /*
         ISNULL because SUM over ZERO rows returns NULL, not 0 — the
-        ELSE 0 only guards against NULL inputs, not against #query_stats
+        ELSE 0 only guards against NULL inputs, not against #quickie_cache_query_stats
         being empty, which it is whenever the filters match nothing.
         Without this these print "(null)" where the three separate
         COUNT_BIG(*) reads they replaced printed "0".
@@ -2853,7 +2902,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 ISNULL(SUM(CASE WHEN qs.query_type = 'Function' THEN 1 ELSE 0 END), 0),
             @trig_count =
                 ISNULL(SUM(CASE WHEN qs.query_type = 'Trigger' THEN 1 ELSE 0 END), 0)
-        FROM #query_stats AS qs;
+        FROM #quickie_cache_query_stats AS qs;
 
         RAISERROR(N'Procedure objects collected: %I64d', 0, 1, @proc_count) WITH NOWAIT;
         RAISERROR(N'Function objects collected: %I64d', 0, 1, @func_count) WITH NOWAIT;
@@ -2867,7 +2916,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         SELECT
             1/0
-        FROM #query_stats
+        FROM #quickie_cache_query_stats
     )
     BEGIN
         RAISERROR(N'No queries found in the plan cache matching the filter criteria.', 10, 1) WITH NOWAIT;
@@ -2882,7 +2931,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             pch.database_name,
             pch.priority,
             pch.details
-        FROM #plan_cache_health AS pch
+        FROM #quickie_cache_plan_cache_health AS pch
         ORDER BY
             pch.priority,
             pch.finding_group,
@@ -2922,7 +2971,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     hold them to, so they get no estimate.
     */
     CREATE TABLE
-        #statement_work
+        #quickie_cache_statement_work
     (
         database_id integer NULL,
         query_hash binary(8) NULL,
@@ -2942,7 +2991,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
     /* The statements that may get an estimate by plan generation */
     CREATE TABLE
-        #recompile_statements
+        #quickie_cache_recompile_statements
     (
         plan_handle varbinary(64) NULL,
         sql_handle varbinary(64) NULL,
@@ -2950,7 +2999,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     );
 
     INSERT
-        #recompile_statements
+        #quickie_cache_recompile_statements
     WITH
         (TABLOCK)
     (
@@ -2969,14 +3018,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
             s.sql_handle,
             s.statement_start_offset,
             s.statement_end_offset
-        FROM #dm_exec_query_stats AS s
+        FROM #quickie_cache_dm_exec_query_stats AS s
         JOIN
         (
             SELECT
                 os.plan_handle,
                 os.sql_handle,
                 execution_count = SUM(os.execution_count)
-            FROM #dm_exec_object_stats AS os
+            FROM #quickie_cache_dm_exec_object_stats AS os
             GROUP BY
                 os.plan_handle,
                 os.sql_handle
@@ -3040,7 +3089,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             total_elapsed_time = SUM(os.total_elapsed_time),
             total_physical_reads = SUM(os.total_physical_reads),
             total_logical_writes = SUM(os.total_logical_writes)
-        FROM #dm_exec_object_stats AS os
+        FROM #quickie_cache_dm_exec_object_stats AS os
         GROUP BY
             os.plan_handle,
             os.sql_handle
@@ -3084,7 +3133,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                          (
                              SELECT
                                  1/0
-                             FROM #recompile_statements AS rs
+                             FROM #quickie_cache_recompile_statements AS rs
                              WHERE rs.plan_handle = s.plan_handle
                              AND   rs.sql_handle = s.sql_handle
                              AND   rs.statement_start_offset = s.statement_start_offset
@@ -3131,7 +3180,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                         s.plan_handle,
                         s.sql_handle
                 )
-        FROM #dm_exec_query_stats AS s
+        FROM #quickie_cache_dm_exec_query_stats AS s
         LEFT JOIN object_plans AS op
           ON  op.plan_handle = s.plan_handle
           AND op.sql_handle = s.sql_handle
@@ -3185,7 +3234,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM estimates AS e
     )
     INSERT
-        #statement_work
+        #quickie_cache_statement_work
     WITH
         (TABLOCK)
     (
@@ -3274,7 +3323,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     the split. Grants, spills, and executions are kept.
     */
     CREATE TABLE
-        #held_objects
+        #quickie_cache_held_objects
     (
         sql_handle varbinary(64) NOT NULL,
         worker_time bigint NOT NULL,
@@ -3302,21 +3351,35 @@ OPTION(RECOMPILE, MAXDOP 1);';
             elapsed_time = SUM(w.elapsed_time),
             physical_reads = SUM(w.physical_reads),
             logical_writes = SUM(w.logical_writes),
-            all_worker_time = SUM(SUM(w.worker_time)) OVER (),
-            all_elapsed_time = SUM(SUM(w.elapsed_time)) OVER (),
-            all_physical_reads = SUM(SUM(w.physical_reads)) OVER (),
-            all_logical_writes = SUM(SUM(w.logical_writes)) OVER ()
-        FROM #statement_work AS w
+            a.all_worker_time,
+            a.all_elapsed_time,
+            a.all_physical_reads,
+            a.all_logical_writes
+        FROM #quickie_cache_statement_work AS w
+        CROSS JOIN
+        (
+            /* Totals over every statement, read apart so only objects are grouped */
+            SELECT
+                all_worker_time = SUM(w.worker_time),
+                all_elapsed_time = SUM(w.elapsed_time),
+                all_physical_reads = SUM(w.physical_reads),
+                all_logical_writes = SUM(w.logical_writes)
+            FROM #quickie_cache_statement_work AS w
+        ) AS a
+        WHERE SUBSTRING(w.sql_handle, 1, 1) = 0x03
         GROUP BY
-            w.sql_handle
+            w.sql_handle,
+            a.all_worker_time,
+            a.all_elapsed_time,
+            a.all_physical_reads,
+            a.all_logical_writes
     ),
         large_objects AS
     (
         SELECT TOP (20)
             h.*
         FROM handles AS h
-        WHERE SUBSTRING(h.sql_handle, 1, 1) = 0x03
-        AND
+        WHERE
         (
              (h.worker_time > 0 AND h.worker_time >= h.all_worker_time / 100.0)
           OR (h.elapsed_time > 0 AND h.elapsed_time >= h.all_elapsed_time / 100.0)
@@ -3327,7 +3390,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             h.worker_time DESC
     )
     INSERT
-        #held_objects
+        #quickie_cache_held_objects
     WITH
         (TABLOCK)
     (
@@ -3406,11 +3469,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         SELECT
             1/0
-        FROM #held_objects AS ho
+        FROM #quickie_cache_held_objects AS ho
     )
     BEGIN
         CREATE TABLE
-            #callers
+            #quickie_cache_callers
         (
             sql_handle varbinary(64) NULL,
             worker_time bigint NOT NULL,
@@ -3424,7 +3487,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         );
 
         INSERT
-            #callers
+            #quickie_cache_callers
         WITH
             (TABLOCK)
         (
@@ -3455,7 +3518,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 w.physical_reads,
                 w.logical_writes,
                 w.execution_count
-            FROM #statement_work AS w
+            FROM #quickie_cache_statement_work AS w
             ORDER BY
                 w.worker_time DESC
         ) AS c
@@ -3512,17 +3575,37 @@ OPTION(RECOMPILE, MAXDOP 1);';
             c.is_data_change =
                 CASE
                     WHEN i.insert_position > 0
-                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]UPDATE[^A-Z0-9_@#$]%'
-                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]DELETE[^A-Z0-9_@#$]%'
-                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]MERGE[^A-Z0-9_@#$]%'
+                    OR   CASE
+                             WHEN CHARINDEX(N'UPDATE', c.statement_text) = 0
+                             THEN 0
+                             WHEN c.statement_text LIKE N'%[^A-Z0-9_@#$]UPDATE[^A-Z0-9_@#$]%'
+                             THEN 1
+                         END = 1
+                    OR   CASE
+                             WHEN CHARINDEX(N'DELETE', c.statement_text) = 0
+                             THEN 0
+                             WHEN c.statement_text LIKE N'%[^A-Z0-9_@#$]DELETE[^A-Z0-9_@#$]%'
+                             THEN 1
+                         END = 1
+                    OR   CASE
+                             WHEN CHARINDEX(N'MERGE', c.statement_text) = 0
+                             THEN 0
+                             WHEN c.statement_text LIKE N'%[^A-Z0-9_@#$]MERGE[^A-Z0-9_@#$]%'
+                             THEN 1
+                         END = 1
                     THEN 1
                     ELSE 0
                 END
-        FROM #callers AS c
+        FROM #quickie_cache_callers AS c
         CROSS APPLY
         (
             SELECT
-                insert_position = PATINDEX(N'%[^A-Z0-9_@#$]INSERT[^A-Z0-9_@#$]%', c.statement_text)
+                insert_position =
+                    CASE
+                        WHEN CHARINDEX(N'INSERT', c.statement_text) > 0
+                        THEN PATINDEX(N'%[^A-Z0-9_@#$]INSERT[^A-Z0-9_@#$]%', c.statement_text)
+                        ELSE 0
+                    END
         ) AS i
         OPTION(RECOMPILE);
 
@@ -3542,7 +3625,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         SELECT
             DB_NAME(ho.database_id),
             ho.object_id
-        FROM #held_objects AS ho
+        FROM #quickie_cache_held_objects AS ho
         WHERE ho.is_trigger = 1
         AND   HAS_DBACCESS(DB_NAME(ho.database_id)) = 1;
 
@@ -3584,7 +3667,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 ho
             SET
                 ho.object_name = UPPER(@trigger_table_name COLLATE Latin1_General_100_BIN2)
-            FROM #held_objects AS ho
+            FROM #quickie_cache_held_objects AS ho
             WHERE ho.is_trigger = 1
             AND   ho.object_id = @trigger_object_id
             AND   DB_NAME(ho.database_id) = @trigger_database_name
@@ -3603,7 +3686,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             ho.name_pattern =
                 N'%[^A-Z0-9_@#$]' +
                 REPLACE(REPLACE(REPLACE(ho.object_name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]')
-        FROM #held_objects AS ho
+        FROM #quickie_cache_held_objects AS ho
         OPTION(RECOMPILE);
 
         /* What each object keeps of its work, one measure at a time */
@@ -3648,8 +3731,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
                             ELSE c.logical_writes * 1.0E0
                         END
                     ) / NULLIF(MAX(ho.logical_writes), 0)
-            FROM #held_objects AS ho
-            JOIN #callers AS c
+            FROM #quickie_cache_held_objects AS ho
+            JOIN #quickie_cache_callers AS c
               ON c.sql_handle <> ho.sql_handle
             WHERE
                 /* CHARINDEX first: it is much cheaper than LIKE */
@@ -3715,7 +3798,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     THEN 0
                     ELSE 1.0E0 - ISNULL(h.logical_writes, 0)
                 END
-        FROM #statement_work AS w
+        FROM #quickie_cache_statement_work AS w
         JOIN held AS h
           ON h.sql_handle = w.sql_handle
         OPTION(RECOMPILE);
@@ -3739,7 +3822,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
     SELECT
         @total_entries = COUNT_BIG(*)
-    FROM #query_stats AS qs
+    FROM #quickie_cache_query_stats AS qs
     OPTION(RECOMPILE);
 
     /*
@@ -3756,7 +3839,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @total_grant_mb = ISNULL(SUM(w.grant_kb), 0) / 1024.0,
         @total_spills = ISNULL(SUM(w.spills), 0),
         @total_executions = ISNULL(SUM(w.execution_count), 0)
-    FROM #statement_work AS w
+    FROM #quickie_cache_statement_work AS w
     OPTION(RECOMPILE);
 
     /*
@@ -3773,7 +3856,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             @total_grant_mb = SUM(qs.total_grant_mb),
             @total_spills = SUM(qs.total_spills),
             @total_executions = SUM(qs.total_executions)
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         OPTION(RECOMPILE);
     END;
 
@@ -3795,7 +3878,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     ╚══════════════════════════════════════════════════╝
     */
     CREATE TABLE
-        #candidates
+        #quickie_cache_candidates
     (
         id integer NOT NULL
     );
@@ -3804,7 +3887,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     Union of top N by each metric dimension
     */
     INSERT
-        #candidates
+        #quickie_cache_candidates
     WITH
         (TABLOCK)
     (
@@ -3816,7 +3899,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         SELECT TOP (@top)
             qs.id
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         ORDER BY
             qs.total_cpu_ms DESC,
             qs.id
@@ -3825,7 +3908,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT TOP (@top)
             qs.id
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         ORDER BY
             qs.total_duration_ms DESC,
             qs.id
@@ -3834,7 +3917,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT TOP (@top)
             qs.id
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         WHERE qs.total_physical_reads > 0
         ORDER BY
             qs.total_physical_reads DESC,
@@ -3844,7 +3927,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT TOP (@top)
             qs.id
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         WHERE qs.total_logical_writes > 0
         ORDER BY
             qs.total_logical_writes DESC,
@@ -3854,7 +3937,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT TOP (@top)
             qs.id
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         WHERE qs.total_grant_mb > 0
         ORDER BY
             qs.total_grant_mb DESC,
@@ -3864,7 +3947,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT TOP (@top)
             qs.id
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         WHERE qs.total_spills > 0
         ORDER BY
             qs.total_spills DESC,
@@ -3874,7 +3957,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT TOP (@top)
             qs.id
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         ORDER BY
             qs.total_executions DESC,
             qs.id
@@ -3884,7 +3967,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         /* A large share of the workload is listed whatever its score */
         SELECT
             qs.id
-        FROM #query_stats AS qs
+        FROM #quickie_cache_query_stats AS qs
         WHERE (@total_cpu_ms > 0 AND qs.total_cpu_ms >= @total_cpu_ms * 0.195)
         OR    (@total_physical_reads >= 10000 AND qs.total_physical_reads >= @total_physical_reads * 0.195)
     ) AS x
@@ -3897,7 +3980,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         SELECT
             @candidate_count = COUNT_BIG(*)
-        FROM #candidates;
+        FROM #quickie_cache_candidates;
 
         RAISERROR(N'Unique candidates: %I64d', 0, 1, @candidate_count) WITH NOWAIT;
     END;
@@ -3909,7 +3992,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     ╚══════════════════════════════════════════════════╝
     */
     CREATE TABLE
-        #scored
+        #quickie_cache_scored
     (
         id integer NOT NULL,
         query_type varchar(20) NOT NULL,
@@ -3981,7 +4064,155 @@ OPTION(RECOMPILE, MAXDOP 1);';
         sample_statement_end integer NULL
     );
 
+    /*
+    The percentile is PERCENT_RANK over every row in #quickie_cache_query_stats:
+    (rows with a smaller value) / (rows - 1). Only rows with 0.1% or more of a
+    measure's total get one, and every other row has a smaller value than all
+    of those, so the other rows are counted rather than sorted. That keeps the
+    sort, and its memory grant, small.
+    */
+    DECLARE
+        @ranked_rows bigint;
+
+    SELECT
+        @ranked_rows = COUNT_BIG(*)
+    FROM #quickie_cache_query_stats AS qs
+    OPTION(RECOMPILE);
+
     WITH
+        qualified AS
+    (
+        SELECT
+            qs.id,
+            measure = 1,
+            value = CONVERT(decimal(38, 2), qs.total_cpu_ms)
+        FROM #quickie_cache_query_stats AS qs
+        WHERE @total_cpu_ms > 0
+        AND   qs.total_cpu_ms >= @total_cpu_ms * 0.0009
+        AND   qs.total_cpu_ms * 1.0 / NULLIF(@total_cpu_ms, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 2,
+            value = CONVERT(decimal(38, 2), qs.total_duration_ms)
+        FROM #quickie_cache_query_stats AS qs
+        WHERE @total_duration_ms > 0
+        AND   qs.total_duration_ms >= @total_duration_ms * 0.0009
+        AND   qs.total_duration_ms * 1.0 / NULLIF(@total_duration_ms, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 3,
+            value = CONVERT(decimal(38, 2), qs.total_physical_reads)
+        FROM #quickie_cache_query_stats AS qs
+        WHERE @total_physical_reads > 0
+        AND   qs.total_physical_reads >= @total_physical_reads * 0.0009
+        AND   qs.total_physical_reads * 1.0 / NULLIF(@total_physical_reads, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 4,
+            value = CONVERT(decimal(38, 2), qs.total_logical_writes)
+        FROM #quickie_cache_query_stats AS qs
+        WHERE @total_logical_writes > 0
+        AND   qs.total_logical_writes >= @total_logical_writes * 0.0009
+        AND   qs.total_logical_writes * 1.0 / NULLIF(@total_logical_writes, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 5,
+            value = CONVERT(decimal(38, 2), qs.total_grant_mb)
+        FROM #quickie_cache_query_stats AS qs
+        WHERE @total_grant_mb > 0
+        AND   qs.total_grant_mb >= @total_grant_mb * 0.0009
+        AND   qs.total_grant_mb * 1.0 / NULLIF(@total_grant_mb, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 6,
+            value = CONVERT(decimal(38, 2), qs.total_spills)
+        FROM #quickie_cache_query_stats AS qs
+        WHERE @total_spills > 0
+        AND   qs.total_spills >= @total_spills * 0.0009
+        AND   qs.total_spills * 1.0 / NULLIF(@total_spills, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 7,
+            value = CONVERT(decimal(38, 2), qs.total_executions)
+        FROM #quickie_cache_query_stats AS qs
+        WHERE @total_executions > 0
+        AND   qs.total_executions >= @total_executions * 0.0009
+        AND   qs.total_executions * 1.0 / NULLIF(@total_executions, 0) >= 0.001
+    ),
+        measure_ranks AS
+    (
+        SELECT
+            q.id,
+            q.measure,
+            pctl =
+                CASE
+                    WHEN @total_entries = 1
+                    THEN 1
+                    ELSE
+                        ISNULL
+                        (
+                            CONVERT
+                            (
+                                float,
+                                @ranked_rows -
+                                COUNT_BIG(*) OVER
+                                (
+                                    PARTITION BY
+                                        q.measure
+                                ) +
+                                RANK() OVER
+                                (
+                                    PARTITION BY
+                                        q.measure
+                                    ORDER BY
+                                        q.value
+                                ) - 1
+                            ) / NULLIF(@ranked_rows - 1, 0),
+                            0
+                        )
+                END
+        FROM qualified AS q
+    ),
+        percentiles AS
+    (
+        SELECT
+            r.id,
+            cpu_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 1 THEN r.pctl ELSE -1 END), -1),
+            duration_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 2 THEN r.pctl ELSE -1 END), -1),
+            reads_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 3 THEN r.pctl ELSE -1 END), -1),
+            writes_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 4 THEN r.pctl ELSE -1 END), -1),
+            grant_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 5 THEN r.pctl ELSE -1 END), -1),
+            spills_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 6 THEN r.pctl ELSE -1 END), -1),
+            executions_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 7 THEN r.pctl ELSE -1 END), -1)
+        FROM measure_ranks AS r
+        GROUP BY
+            r.id
+    ),
         ranked AS
     (
         SELECT
@@ -3993,136 +4224,19 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     WHEN 'Trigger' THEN @has_trigger_spills
                     ELSE 0
                 END,
-            cpu_pctl =
-                CASE
-                    WHEN @total_cpu_ms > 0
-                    AND  qs.total_cpu_ms * 1.0 / @total_cpu_ms >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_cpu_ms
-                                )
-                        END
-                    ELSE NULL
-                END,
-            duration_pctl =
-                CASE
-                    WHEN @total_duration_ms > 0
-                    AND  qs.total_duration_ms * 1.0 / @total_duration_ms >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_duration_ms
-                                )
-                        END
-                    ELSE NULL
-                END,
-            reads_pctl =
-                CASE
-                    WHEN @total_physical_reads > 0
-                    AND  qs.total_physical_reads * 1.0 / @total_physical_reads >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_physical_reads
-                                )
-                        END
-                    ELSE NULL
-                END,
-            writes_pctl =
-                CASE
-                    WHEN @total_logical_writes > 0
-                    AND  qs.total_logical_writes * 1.0 / @total_logical_writes >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_logical_writes
-                                )
-                        END
-                    ELSE NULL
-                END,
-            grant_pctl =
-                CASE
-                    WHEN @total_grant_mb > 0
-                    AND  qs.total_grant_mb * 1.0 / @total_grant_mb >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_grant_mb
-                                )
-                        END
-                    ELSE NULL
-                END,
-            spills_pctl =
-                CASE
-                    WHEN @total_spills > 0
-                    AND  qs.total_spills * 1.0 / @total_spills >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_spills
-                                )
-                        END
-                    ELSE NULL
-                END,
-            executions_pctl =
-                CASE
-                    WHEN @total_executions > 0
-                    AND  qs.total_executions * 1.0 / @total_executions >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_executions
-                                )
-                        END
-                    ELSE NULL
-                END
-        /*
-        PERCENT_RANK has to run here, over every row in #query_stats, before
-        the #candidates filter below narrows the rows down. Computing it
-        after that filter ranked candidates only against each other, not
-        against the full workload the comment below always said this was
-        measuring.
-        */
-        FROM #query_stats AS qs
+            p.cpu_pctl,
+            p.duration_pctl,
+            p.reads_pctl,
+            p.writes_pctl,
+            p.grant_pctl,
+            p.spills_pctl,
+            p.executions_pctl
+        FROM #quickie_cache_query_stats AS qs
+        LEFT JOIN percentiles AS p
+          ON p.id = qs.id
     )
     INSERT
-        #scored
+        #quickie_cache_scored
     WITH
         (TABLOCK)
     (
@@ -4307,7 +4421,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         /*
         Already ranked in the CTE above, over the full workload, before the
-        #candidates filter below narrowed the rows down.
+        #quickie_cache_candidates filter below narrowed the rows down.
         */
         cpu_pctl = r.cpu_pctl,
         duration_pctl = r.duration_pctl,
@@ -4367,7 +4481,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         SELECT
             1/0
-        FROM #candidates AS c
+        FROM #quickie_cache_candidates AS c
         WHERE c.id = r.id
     )
     OPTION(RECOMPILE);
@@ -4416,7 +4530,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             CASE WHEN s.grant_pctl      >= 0.80 THEN N'memory, '     ELSE N'' END +
             CASE WHEN s.spills_pctl     >= 0.80 THEN N'spills, '     ELSE N'' END +
             CASE WHEN s.executions_pctl >= 0.80 THEN N'executions, ' ELSE N'' END
-    FROM #scored AS s
+    FROM #quickie_cache_scored AS s
     OPTION(RECOMPILE);
 
     /*
@@ -4431,7 +4545,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 THEN NULL
                 ELSE LEFT(s.high_signals, LEN(s.high_signals) - 1)
             END
-    FROM #scored AS s
+    FROM #quickie_cache_scored AS s
     OPTION(RECOMPILE);
 
     /*
@@ -4442,7 +4556,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         s
     SET
         s.surfaced = 1
-    FROM #scored AS s
+    FROM #quickie_cache_scored AS s
     WHERE s.impact_score >= @impact_threshold
     OR    s.cpu_share >= 20.0
     OR
@@ -4457,7 +4571,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     for each place a statement is in the cache.
     */
     CREATE TABLE
-        #shown_statements
+        #quickie_cache_shown_statements
     (
         database_id integer NULL,
         query_hash binary(8) NULL,
@@ -4468,7 +4582,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     );
 
     INSERT
-        #shown_statements
+        #quickie_cache_shown_statements
     WITH
         (TABLOCK)
     (
@@ -4484,8 +4598,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         w.sql_handle,
         w.statement_start_offset,
         w.statement_end_offset
-    FROM #statement_work AS w
-    JOIN #scored AS s
+    FROM #quickie_cache_statement_work AS w
+    JOIN #quickie_cache_scored AS s
       ON  s.database_id = w.database_id
       AND s.query_hash = w.query_hash
     WHERE w.in_date_range = 1
@@ -4497,8 +4611,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         ss
     SET
         ss.object_id = o.object_id
-    FROM #shown_statements AS ss
-    JOIN #object_handles AS o
+    FROM #quickie_cache_shown_statements AS ss
+    JOIN #quickie_cache_object_handles AS o
       ON o.sql_handle = ss.sql_handle
     OPTION(RECOMPILE, MAXDOP 1);
 
@@ -4523,27 +4637,38 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     CHARINDEX(N',', SUBSTRING(h.hint, 24, 11) + N',') - 1
                 ) AS integer
             )
-    FROM #shown_statements AS ss
+    FROM #quickie_cache_shown_statements AS ss
     CROSS APPLY sys.dm_exec_sql_text(ss.sql_handle) AS st
     CROSS APPLY
     (
-        /* The statement with no white space or semicolons */
         SELECT
             text =
-                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                    SUBSTRING
+                SUBSTRING
+                (
+                    st.text,
+                    ss.statement_start_offset / 2 + 1,
                     (
-                        st.text,
-                        ss.statement_start_offset / 2 + 1,
-                        (
-                            CASE ss.statement_end_offset
-                                WHEN -1
-                                THEN DATALENGTH(st.text)
-                                ELSE ss.statement_end_offset
-                            END - ss.statement_start_offset
-                        ) / 2 + 1
-                    ) COLLATE Latin1_General_BIN2,
-                N' ', N''), NCHAR(9), N''), NCHAR(10), N''), NCHAR(13), N''), N';', N'')
+                        CASE ss.statement_end_offset
+                            WHEN -1
+                            THEN DATALENGTH(st.text)
+                            ELSE ss.statement_end_offset
+                        END - ss.statement_start_offset
+                    ) / 2 + 1
+                ) COLLATE Latin1_General_BIN2
+    ) AS o
+    CROSS APPLY
+    (
+        /*
+        The statement with no white space or semicolons. That is slow for
+        a long one, and the hint cannot be there without its second name.
+        */
+        SELECT
+            text =
+                CASE
+                    WHEN CHARINDEX(N'QueryVariantID', o.text) > 0
+                    THEN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(o.text,
+                         N' ', N''), NCHAR(9), N''), NCHAR(10), N''), NCHAR(13), N''), N';', N'')
+                END
     ) AS q
     CROSS APPLY
     (
@@ -4575,8 +4700,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 CONVERT(nvarchar(11), ss.object_id) +
                 N' (no permission to see its name, or it was dropped)'
             )
-    FROM #scored AS s
-    JOIN #shown_statements AS ss
+    FROM #quickie_cache_scored AS s
+    JOIN #quickie_cache_shown_statements AS ss
       ON  ss.sql_handle = s.sample_sql_handle
       AND ss.statement_start_offset = s.sample_statement_start
       AND ss.statement_end_offset = s.sample_statement_end
@@ -4590,14 +4715,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
         s
     SET
         s.object_count = x.object_count
-    FROM #scored AS s
+    FROM #quickie_cache_scored AS s
     JOIN
     (
         SELECT
             ss.database_id,
             ss.query_hash,
             object_count = COUNT_BIG(DISTINCT ss.object_id)
-        FROM #shown_statements AS ss
+        FROM #quickie_cache_shown_statements AS ss
         WHERE ss.object_id > 0
         GROUP BY
             ss.database_id,
@@ -4802,7 +4927,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                      N'/min); '
                 ELSE N''
             END
-    FROM #scored AS s
+    FROM #quickie_cache_scored AS s
     CROSS APPLY
     (
         /*
@@ -4839,7 +4964,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 THEN NULL
                 ELSE LEFT(s.diagnostics, LEN(s.diagnostics) - 1)
             END
-    FROM #scored AS s
+    FROM #quickie_cache_scored AS s
     OPTION(RECOMPILE);
 
     /*
@@ -4866,14 +4991,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
         s.diagnostics =
             N'Listed for its share (under @impact_threshold)' +
             ISNULL(N'; ' + s.diagnostics, N'')
-    FROM #scored AS s
+    FROM #quickie_cache_scored AS s
     WHERE s.surfaced = 1
     AND   ISNULL(s.impact_score, 0) < @impact_threshold
     OPTION(RECOMPILE);
 
     SELECT
         @surfaced_count = COUNT_BIG(*)
-    FROM #scored AS s
+    FROM #quickie_cache_scored AS s
     WHERE s.surfaced = 1
     OPTION(RECOMPILE);
 
@@ -4931,7 +5056,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     THEN ISNULL(SUM(w.logical_writes), 0) * 100.0 / @total_logical_writes
                     ELSE 0
                 END
-        FROM #statement_work AS w
+        FROM #quickie_cache_statement_work AS w
         WHERE
         (
                 w.in_date_range = 1
@@ -4939,7 +5064,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 (
                     SELECT
                         1/0
-                    FROM #scored AS s
+                    FROM #quickie_cache_scored AS s
                     WHERE s.query_type = 'Statement'
                     AND   s.database_id = w.database_id
                     AND   s.query_hash = w.query_hash
@@ -4950,8 +5075,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (
             SELECT
                 1/0
-            FROM #scored AS s
-            JOIN #dm_exec_object_stats AS os
+            FROM #quickie_cache_scored AS s
+            JOIN #quickie_cache_dm_exec_object_stats AS os
               ON  os.query_type = s.query_type
               AND os.database_id = s.database_id
               AND os.object_id = s.object_id
@@ -4995,7 +5120,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     THEN 100
                     ELSE ISNULL(SUM(ISNULL(s.writes_share, 0)), 0)
                 END
-        FROM #scored AS s
+        FROM #quickie_cache_scored AS s
         WHERE s.surfaced = 1
         OPTION(RECOMPILE);
     END;
@@ -5032,7 +5157,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 THEN MAX(s.writes_share)
                 ELSE @surfaced_writes_pct
             END
-    FROM #scored AS s
+    FROM #quickie_cache_scored AS s
     WHERE s.surfaced = 1
     OPTION(RECOMPILE);
 
@@ -5045,14 +5170,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         SELECT
             worker_time = SUM(w.worker_time)
-        FROM #statement_work AS w
+        FROM #quickie_cache_statement_work AS w
         WHERE w.in_date_range = 1
         AND   NOT EXISTS
               (
                   SELECT
                       1/0
-                  FROM #dm_exec_object_stats AS os
-                  JOIN #query_stats AS qs
+                  FROM #quickie_cache_dm_exec_object_stats AS os
+                  JOIN #quickie_cache_query_stats AS qs
                     ON  qs.query_type = os.query_type
                     AND qs.database_id = os.database_id
                     AND qs.object_id = os.object_id
@@ -5173,6 +5298,50 @@ OPTION(RECOMPILE, MAXDOP 1);';
     ║  Result set 2: High-impact queries               ║
     ╚══════════════════════════════════════════════════╝
     */
+    /* The texts of the queries that are shown: one statement, or the object */
+    TRUNCATE TABLE #quickie_cache_list_texts;
+
+    INSERT
+        #quickie_cache_list_texts
+    WITH
+        (TABLOCK)
+    (
+        list_key,
+        query_text
+    )
+    SELECT
+        s.id,
+        CASE
+            WHEN s.query_type = 'Statement'
+            THEN SUBSTRING
+                 (
+                     st.text,
+                     (s.sample_statement_start / 2) + 1,
+                     (
+                         CASE s.sample_statement_end
+                             WHEN -1
+                             THEN DATALENGTH(st.text)
+                             ELSE s.sample_statement_end
+                         END - s.sample_statement_start
+                     ) / 2 + 1
+                 )
+            ELSE st.text
+        END
+    FROM #quickie_cache_scored AS s
+    OUTER APPLY sys.dm_exec_sql_text(s.sample_sql_handle) AS st
+    WHERE s.surfaced = 1
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    EXECUTE sys.sp_executesql
+        @clean_texts,
+        @clean_texts_parameters,
+        @nonchar_any,
+        @surrogate_any,
+        @surrogate_high_unpaired,
+        @surrogate_low_unpaired,
+        @surrogate_high_at_end,
+        @surrogate_low_at_start;
+
     SELECT
         s.database_name,
         s.query_type,
@@ -5181,126 +5350,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             (
                 SELECT
                     [processing-instruction(query)] =
-                        /* A query text with the mark that ends the instruction would break the XML */
-                        REPLACE
-                        (
-                            CASE
-                                /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
-                                WHEN CASE
-                                        WHEN PATINDEX(@nonchar_any, v.t) > 0
-                                        THEN 1
-                                        WHEN PATINDEX(@surrogate_any, v.t) = 0
-                                        THEN 0
-                                        WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
-                                        OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
-                                        OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
-                                        OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
-                                        THEN 1
-                                        ELSE 0
-                                    END = 1
-                                THEN CONVERT
-                                    (
-                                        nvarchar(max),
-                                        CONVERT
-                                        (
-                                            varbinary(max),
-                                            (
-                                                SELECT
-                                                    CASE
-                                                        WHEN u.this_unit = 0
-                                                        THEN ''
-                                                        /* control characters, U+FFFE and U+FFFF */
-                                                        WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
-                                                            22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
-                                                        THEN '3F00'
-                                                        /* a high half with no low half after it */
-                                                        WHEN u.this_unit BETWEEN 55296 AND 56319
-                                                        AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
-                                                        THEN '3F00'
-                                                        /* a low half with no high half before it */
-                                                        WHEN u.this_unit BETWEEN 56320 AND 57343
-                                                        AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
-                                                        THEN '3F00'
-                                                        ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)), 2)
-                                                    END
-                                                FROM
-                                                (
-                                                    SELECT TOP (DATALENGTH(v.t) / 2)
-                                                        n =
-                                                            ROW_NUMBER() OVER
-                                                                (
-                                                                    ORDER BY
-                                                                        1/0
-                                                                )
-                                                    /* up to 16 million characters, with no catalog views in the plan */
-                                                    FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
-                                                ) AS n
-                                                /* the statement is read in place: a copy for each character is too slow */
-                                                CROSS APPLY
-                                                (
-                                                    SELECT
-                                                        skipped =
-                                                            CASE
-                                                                WHEN s.query_type = 'Statement'
-                                                                THEN s.sample_statement_start / 2
-                                                                ELSE 0
-                                                            END
-                                                ) AS b
-                                                CROSS APPLY
-                                                (
-                                                    SELECT
-                                                        previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n - 1, 1)),
-                                                        this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)),
-                                                        next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n + 1, 1))
-                                                ) AS u
-                                                ORDER BY
-                                                    n.n
-                                                FOR
-                                                    XML
-                                                    PATH('')
-                                            ),
-                                            2
-                                        )
-                                    )
-                                ELSE
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        v.t,
-                                    NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                                    NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                                    NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
-                            END,
-                            N'?>',
-                            N'??'
-                        )
-                FROM
-                (
-                    VALUES
-                    (
-                        CASE
-                            WHEN s.query_type = 'Statement'
-                            THEN SUBSTRING
-                                 (
-                                     st.text,
-                                     (s.sample_statement_start / 2) + 1,
-                                     (
-                                         CASE s.sample_statement_end
-                                             WHEN -1
-                                             THEN DATALENGTH(st.text)
-                                             ELSE s.sample_statement_end
-                                         END - s.sample_statement_start
-                                     ) / 2 + 1
-                                 )
-                            ELSE st.text
-                        END COLLATE Latin1_General_BIN2
-                    )
-                ) AS v (t)
+                        lt.query_text
                 FOR
                     XML
                     PATH(N''),
@@ -5345,8 +5395,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
         s.last_execution_time,
         s.sample_sql_handle,
         s.sample_plan_handle
-    FROM #scored AS s
-    OUTER APPLY sys.dm_exec_sql_text(s.sample_sql_handle) AS st
+    FROM #quickie_cache_scored AS s
+    JOIN #quickie_cache_list_texts AS lt
+      ON lt.list_key = s.id
     OUTER APPLY sys.dm_exec_text_query_plan
     (
         s.sample_plan_handle,
@@ -5364,7 +5415,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             WHEN 'memory'     THEN s.grant_share
             WHEN 'spills'     THEN s.spills_share
             WHEN 'executions' THEN s.executions_share
-        END DESC
+        END DESC,
+        s.id
     OPTION(RECOMPILE);
 
     /*
@@ -5378,7 +5430,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         pch.database_name,
         pch.priority,
         pch.details
-    FROM #plan_cache_health AS pch
+    FROM #quickie_cache_plan_cache_health AS pch
     ORDER BY
         pch.priority,
         pch.finding_group,
