@@ -2764,6 +2764,7 @@ AND   ca.utc_timestamp < @end_date';
     AND NOT EXISTS (SELECT 1/0 FROM #sp_server_diagnostics_component_result AS x)
     AND NOT EXISTS (SELECT 1/0 FROM #xml_deadlock_report AS x)
     AND NOT EXISTS (SELECT 1/0 FROM #scheduler_monitor AS x)
+    AND NOT EXISTS (SELECT 1/0 FROM #scheduler_problem AS x)
     AND NOT EXISTS (SELECT 1/0 FROM #error_reported AS x)
     AND NOT EXISTS (SELECT 1/0 FROM #memory_broker AS x)
     AND NOT EXISTS (SELECT 1/0 FROM #memory_node_oom AS x)
@@ -6199,10 +6200,35 @@ AND   ca.utc_timestamp < @end_date';
                 sql_cpu_utilization = sp.scheduler_problem.value('(/event/data[@name="process_utilization"]/value)[1]', 'integer'),
                 system_idle = sp.scheduler_problem.value('(/event/data[@name="system_idle"]/value)[1]', 'integer'),
                 worker_utilization = sp.scheduler_problem.value('(/event/data[@name="worker_utilization"]/value)[1]', 'bigint'),
-                user_mode_time_ms = sp.scheduler_problem.value('(/event/data[@name="user_mode_time"]/value)[1]', 'bigint') / 10000,
-                kernel_mode_time_ms = sp.scheduler_problem.value('(/event/data[@name="kernel_mode_time"]/value)[1]', 'bigint') / 10000
+                user_mode_time_ms =
+                    CONVERT
+                    (
+                        bigint,
+                        CASE
+                            WHEN t.user_mode_time > 9223372036854775807
+                            THEN t.user_mode_time - 18446744073709551616
+                            ELSE t.user_mode_time
+                        END / 10000
+                    ),
+                kernel_mode_time_ms =
+                    CONVERT
+                    (
+                        bigint,
+                        CASE
+                            WHEN t.kernel_mode_time > 9223372036854775807
+                            THEN t.kernel_mode_time - 18446744073709551616
+                            ELSE t.kernel_mode_time
+                        END / 10000
+                    )
             INTO #scheduler_problem_info
             FROM #scheduler_problem AS sp
+            CROSS APPLY
+            (
+                /* Unsigned in the event: a small negative number is written as a huge one */
+                SELECT
+                    user_mode_time = sp.scheduler_problem.value('(/event/data[@name="user_mode_time"]/value)[1]', 'decimal(20, 0)'),
+                    kernel_mode_time = sp.scheduler_problem.value('(/event/data[@name="kernel_mode_time"]/value)[1]', 'decimal(20, 0)')
+            ) AS t
             OPTION(RECOMPILE, MAXDOP 1);
 
             SET @dsql = N'

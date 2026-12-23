@@ -42,10 +42,10 @@ def cpu_event(utc, state, pending, unresolvable=0, deadlocked=0):
 def scheduler_event(name, utc, opcode, extra=None):
     data = {"id": 0, "timestamp": 0, "opcode": (str(opcode), "Begin" if opcode == 0 else "End"),
             "node_id": 0}
-    data.update(extra or {})
     data.update({"process_utilization": 90, "system_idle": 4, "user_mode_time": 156250,
                  "kernel_mode_time": 0, "page_faults": 5, "working_set_delta": 0,
                  "memory_utilization": 100})
+    data.update(extra or {})
     return plain_event("scheduler_monitor_%s_ring_buffer_recorded" % name, utc, data)
 
 
@@ -134,6 +134,14 @@ def scheduler_problem_tests(T, R):
             (row.get("node_id"), row.get("scheduler"), row.get("sql_cpu_utilization"),
              row.get("system_idle"), row.get("worker_utilization")) == (0, "0x1", 90, 4, 7), row)
     R.check(G, "End is shown", ("deadlocked schedulers", "End") in by_name, list(by_name))
+
+    T.events([scheduler_event("deadlock", "2026-11-10T01:00:00", 0,
+                              {"user_mode_time": 18446744073709451616})])
+    found, out = T.run("@what_to_check = 'cpu', " + DAY)
+    rows = found.get("scheduler problems", [])
+    R.check(G, "a CPU time below zero, written as unsigned, keeps the row",
+            [r["user_mode_time_ms"] for r in rows] == [-10] and not find_sql_errors(out),
+            (rows, find_sql_errors(out)[:2]))
 
     T.events([cpu_event("2026-11-10T01:00:00", "CLEAN", 0)])
     found, out = T.run("@what_to_check = 'system', " + DAY)
