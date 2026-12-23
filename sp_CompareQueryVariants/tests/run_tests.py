@@ -1530,6 +1530,8 @@ EXECUTE dbo.sp_CompareQueryVariants {};
         run_sql(server, password, """CREATE TABLE dbo.big (id integer NOT NULL, g integer NOT NULL, v char(100) NOT NULL);
 INSERT dbo.big WITH (TABLOCK) SELECT TOP (200000) x.n, x.n % 1000, CONVERT(char(36), NEWID())
 FROM (SELECT n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b) AS x;
+CREATE TABLE dbo.keyed (id integer NOT NULL PRIMARY KEY, x integer NOT NULL);
+INSERT dbo.keyed SELECT TOP (1000) b.id, 1 FROM dbo.big AS b ORDER BY b.id;
 CREATE TABLE dbo.locked (a integer NOT NULL);
 INSERT dbo.locked VALUES (1);
 CREATE SEQUENCE dbo.calls AS integer START WITH 1;
@@ -1595,6 +1597,48 @@ CREATE SEQUENCE dbo.calls AS integer START WITH 1;
                   rows.get(2, {}).get("plan_type") == "none: OPTION(RECOMPILE)"
                   and rows[1]["plan_type"] in ("actual", "estimated")
                   and rows[3]["plan_type"] != "none: OPTION(RECOMPILE)", str(rows))
+
+        # Two values, one parameterized plan: the variants run it in turns.
+        lookup = "SELECT k.x FROM dbo.keyed AS k WHERE k.id = {};"
+        lookups = [(1, "seven", lookup.format(7)), (2, "eight", lookup.format(8))]
+
+        def parameterized(label, variants):
+            out, rows, runs = call(variants)
+            res.check(label + ": the times come from the plan cache",
+                      len(rows) == 2 and len(runs) == 6 and cache not in out
+                      and all(r["dop"] == "1" for r in runs), out[-900:])
+            res.check(label + ": the plan is there", len(rows) == 2 and all(
+                r["query_plan"].startswith("<ShowPlanXML") for r in rows.values()), str(rows))
+
+        print("case: runs: a one-row lookup, which gets parameters")
+        parameterized("lookup", lookups)
+        out, rows, runs = call([(1, "one", lookup.format(7)),
+                                (2, "delay", "WAITFOR DELAY '00:00:00.200'; " + lookup.format(7))])
+        res.check("a delay before a lookup goes to the clock",
+                  cache in out and (number(rows.get(2, {}).get("duration_ms_min")) or 0) > 150, out[-900:])
+
+        print("case: runs: another session runs the same parameterized query")
+        path = os.path.join(WORKDIR, "runs_busy.sql")
+        with open(path, "w", encoding="utf-8-sig") as f:
+            f.write("SET NOCOUNT ON; DECLARE @i integer = 0, @end datetime2(7) = DATEADD(SECOND, 8, SYSDATETIME()); "
+                    "CREATE TABLE #r (x integer NULL); WHILE SYSDATETIME() < @end BEGIN "
+                    "INSERT #r EXECUTE sys.sp_executesql N'SELECT k.x FROM dbo.keyed AS k WHERE k.id = 9;'; END;")
+        busy = subprocess.Popen(
+            [*sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password, "-d", db, "-i", path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            run_sql(server, password, "WAITFOR DELAY '00:00:02';")
+            out, rows, runs = call(lookups, "@runs = 20")
+        finally:
+            busy.wait(timeout=60)
+        res.check("the mixed numbers are not used", many is False or (
+            cache in out and "shares its parameterized plan" in out), out[-900:])
+
+        print("case: runs: a database with PARAMETERIZATION FORCED")
+        run_sql(server, password, "ALTER DATABASE [{}] SET PARAMETERIZATION FORCED;".format(db))
+        join = "SELECT n = COUNT_BIG(*) FROM dbo.big AS b JOIN dbo.keyed AS k ON k.id = b.id WHERE b.g < {}"
+        parameterized("forced", [(1, "ten", join.format(10)), (2, "twenty", join.format(20))])
+        run_sql(server, password, "ALTER DATABASE [{}] SET PARAMETERIZATION SIMPLE;".format(db))
 
         print("case: runs: a plan too deep for xml")
         deep = ("SELECT n = COUNT_BIG(*) FROM dbo.big AS b JOIN dbo.big AS c ON c.id = b.id WHERE b.g < "

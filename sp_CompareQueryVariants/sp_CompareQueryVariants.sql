@@ -1823,6 +1823,8 @@ AND   REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(pg.scope_batch, pg.query_te
     @run_order integer = 0,
     @searched_since datetime2(7) = NULL,
     @plan_handle varbinary(64) = NULL,
+    @is_parameterized bit = 0,
+    @shell_searched bit = 0,
     @cache_readable bit = 1,
     @cache_error nvarchar(4000) = NULL,
     @batch_text nvarchar(max) = NULL,
@@ -1845,6 +1847,8 @@ CREATE TABLE
     started datetime2(7) NOT NULL,
     run_position integer NULL,
     plan_handle varbinary(64) NULL,
+    is_parameterized bit NOT NULL DEFAULT 0,
+    shell_searched bit NOT NULL DEFAULT 0,
     is_recompile bit NOT NULL,
     has_plan_guide bit NOT NULL,
     query_plan xml NULL,
@@ -2653,6 +2657,8 @@ BEGIN
             @tagged_sql = ct.variant_sql,
             @tag = ct.tag,
             @plan_handle = ct.plan_handle,
+            @is_parameterized = ct.is_parameterized,
+            @shell_searched = ct.shell_searched,
             @searched_since = ct.started
         FROM #cqv_tagged AS ct
         WHERE ct.run_position = (@run + @runnable - 1 + @position) % @runnable + 1
@@ -2676,6 +2682,55 @@ BEGIN
         END;
 
         BEGIN TRY
+            /*
+            Another query can use a parameterized plan too, so read its numbers
+            again right before the run
+            */
+            IF  @run > 0
+            AND @is_parameterized = 1
+            AND @cache_readable = 1
+            BEGIN
+                BEGIN TRY
+                    DELETE
+                        sb
+                    FROM #cqv_statements_before AS sb
+                    WHERE sb.variant_id = @variant_id;
+
+                    INSERT INTO
+                        #cqv_statements_before
+                    WITH
+                        (TABLOCK)
+                    (
+                        variant_id,
+                        plan_handle,
+                        sql_handle,
+                        statement_start_offset,
+                        statement_end_offset,
+                        plan_generation_num,
+                        creation_time,
+                        execution_count,
+                        total_worker_time,
+                        total_elapsed_time
+                    )
+                    SELECT
+                        @variant_id,
+                        deqs.plan_handle,
+                        deqs.sql_handle,
+                        deqs.statement_start_offset,
+                        deqs.statement_end_offset,
+                        deqs.plan_generation_num,
+                        deqs.creation_time,
+                        deqs.execution_count,
+                        deqs.total_worker_time,
+                        deqs.total_elapsed_time
+                    FROM sys.dm_exec_query_stats AS deqs
+                    WHERE deqs.plan_handle = @plan_handle;
+                END TRY
+                BEGIN CATCH
+                    SET @cache_error = ERROR_MESSAGE();
+                END CATCH;
+            END;
+
             /*
             Everything lands in #cqv_variant_results, the original included,
             so every variant pays the same cost for the insert. CPU comes from
@@ -2861,6 +2916,59 @@ BEGIN
                             CROSS APPLY sys.dm_exec_sql_text(h.sql_handle) AS dest
                             WHERE RIGHT(dest.text, LEN(@tag)) = @tag COLLATE Latin1_General_100_BIN2;
 
+                            /*
+                            SQL Server can replace the values of a query with parameters.
+                            The numbers are then with the parameterized plan, and the text
+                            with the tag only has a shell that points to it. This reads the
+                            text of every ad hoc plan, so it is done once for a variant. A
+                            batch with more statements is left out: its sum can't be checked.
+                            */
+                            IF  @plan_handle IS NULL
+                            AND @shell_searched = 0
+                            BEGIN
+                                SET @shell_searched = 1;
+
+                                TRUNCATE TABLE #cqv_handles;
+
+                                INSERT INTO
+                                    #cqv_handles
+                                WITH
+                                    (TABLOCK)
+                                (
+                                    plan_handle,
+                                    sql_handle
+                                )
+                                SELECT TOP (1)
+                                    decp.plan_handle,
+                                    decp.plan_handle
+                                FROM sys.dm_exec_cached_plans AS decp
+                                CROSS APPLY sys.dm_exec_sql_text(decp.plan_handle) AS dest
+                                WHERE decp.objtype = N'Adhoc'
+                                AND   RIGHT(dest.text, LEN(@tag)) = @tag COLLATE Latin1_General_100_BIN2;
+
+                                WITH
+                                    XMLNAMESPACES
+                                (
+                                    DEFAULT 'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+                                )
+                                SELECT
+                                    @plan_handle =
+                                        CONVERT
+                                        (
+                                            varbinary(64),
+                                            deqp.query_plan.value('(//StmtSimple/@ParameterizedPlanHandle)[1]', 'varchar(130)'),
+                                            1
+                                        )
+                                FROM #cqv_handles AS h
+                                CROSS APPLY sys.dm_exec_query_plan(h.plan_handle) AS deqp
+                                WHERE deqp.query_plan.value('count(//Statements/*)', 'integer') = 1;
+
+                                IF @plan_handle IS NOT NULL
+                                BEGIN
+                                    SET @is_parameterized = 1;
+                                END;
+                            END;
+
                             IF @plan_handle IS NULL
                             BEGIN
                                 BREAK;
@@ -2932,6 +3040,28 @@ BEGIN
                           AND sb.plan_generation_num = sa.plan_generation_num
                           AND sb.creation_time = sa.creation_time;
 
+                        /*
+                        One more execution is this run. More than that means that
+                        another session ran the same plan, and the numbers are mixed.
+                        */
+                        IF @is_parameterized = 1
+                        BEGIN
+                            UPDATE
+                                sa
+                            SET
+                                sa.is_new = 0
+                            FROM #cqv_statements_after AS sa
+                            LEFT JOIN #cqv_statements_before AS sb
+                              ON  sb.variant_id = @variant_id
+                              AND sb.plan_handle = sa.plan_handle
+                              AND sb.sql_handle = sa.sql_handle
+                              AND sb.statement_start_offset = sa.statement_start_offset
+                              AND sb.statement_end_offset = sa.statement_end_offset
+                              AND sb.plan_generation_num = sa.plan_generation_num
+                              AND sb.creation_time = sa.creation_time
+                            WHERE sa.execution_count - ISNULL(sb.execution_count, 0) <> 1;
+                        END;
+
                         IF EXISTS
                         (
                             SELECT
@@ -2940,6 +3070,7 @@ BEGIN
                             WHERE sa.is_new = 1
                         )
                         OR @searched_since IS NULL
+                        OR @is_parameterized = 1
                         BEGIN
                             BREAK;
                         END;
@@ -2950,7 +3081,9 @@ BEGIN
                     UPDATE
                         ct
                     SET
-                        ct.plan_handle = @plan_handle
+                        ct.plan_handle = @plan_handle,
+                        ct.is_parameterized = @is_parameterized,
+                        ct.shell_searched = @shell_searched
                     FROM #cqv_tagged AS ct
                     WHERE ct.variant_id = @variant_id;
 
@@ -3395,6 +3528,8 @@ BEGIN
                 THEN N'has a plan guide, so I can''t mark its text to find it in the plan cache'
                 WHEN ct.is_recompile = 1
                 THEN N'is not in the plan cache, because of OPTION(RECOMPILE)'
+                WHEN ct.is_parameterized = 1
+                THEN N'shares its parameterized plan with other queries, and the numbers of one of its runs can''t be told apart'
                 ELSE N'is not in the plan cache'
             END
     FROM #cqv_timings AS t

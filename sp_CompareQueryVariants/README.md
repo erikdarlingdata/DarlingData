@@ -16,14 +16,15 @@ You put the original query and one or more rewrites in a temp table called `#var
 **Where the times come from.** When every timed run of every variant that did not fail has its row in the plan cache (`sys.dm_exec_query_stats`), CPU and duration come from there, in microseconds. If one does not, all of them come from the clock and the session's CPU time, because times from two sources can't be compared, and a message says which variant and why. The clock moves in steps of about 15.6 ms on some servers. These go to the clock:
 
 * a query with `OPTION(RECOMPILE)`, which leaves no row;
-* a query without a table, and one simple enough for SQL Server to replace its values with parameters by itself, such as `SELECT t.a FROM dbo.t AS t WHERE t.id = 1`: its row has other text;
+* a query without a table;
+* a query that shares its parameterized plan with another session that runs it at the same moment, because the numbers are then mixed;
 * a variant with a statement that has no row of its own, such as `WAITFOR` or `EXECUTE`;
 * a query with a plan guide of type `SQL` for its text: see "The tag";
 * everything, for a login that can't read the plan cache (`VIEW SERVER STATE`, or `VIEW SERVER PERFORMANCE STATE` on SQL Server 2022 and later).
 
 **The times include work on the rows.** From the plan cache, the time has the work of reading the rows and handing them over, but not all of the work of storing them in a temp table. From the clock it has all of it, and compile time too. That work is the same for every variant, so with a large result `duration_vs_original` is closer to 1 than it would be for the queries alone.
 
-**The tag.** To find a variant in the plan cache, the procedure adds a line with a comment such as `/*cqv <guid>*/` at the end of its text, after the last statement. The text of the statement in the plan stays the same. Text with a syntax error, or with a `SQL` plan guide, gets no tag, so its error message and the guide stay as they are.
+**The tag.** To find a variant in the plan cache, the procedure adds a line with a comment such as `/*cqv <guid>*/` at the end of its text, after the last statement. The text of the statement in the plan stays the same. SQL Server can replace the values of a query with parameters (a simple lookup such as `WHERE t.id = 1`, or most queries in a database with `PARAMETERIZATION FORCED`). The procedure then follows the tagged text to the parameterized plan, and shows that plan. A batch of several statements where that happened goes to the clock. Text with a syntax error, or with a `SQL` plan guide, gets no tag, so its error message and the guide stay as they are.
 
 ## The check on the comparison
 
