@@ -6261,10 +6261,11 @@ AND   ca.utc_timestamp < @end_date';
                         empty($r/blocking-process/process/@spid)
                     and
                     (
-                        substring($w, 1, 4) = ("KEY:", "RID:") or
+                        substring($w, 1, 4) = ("KEY:", "RID:", "OIB:") or
                         substring($w, 1, 5) = ("PAGE:", "FILE:", "XACT:", "HOBT:") or
                         substring($w, 1, 7) = ("OBJECT:", "EXTENT:") or
-                        substring($w, 1, 9) = ("DATABASE:", "METADATA:") or
+                        substring($w, 1, 9) = ("DATABASE:", "METADATA:", "ROWGROUP:") or
+                        substring($w, 1, 10) = ("ROW_GROUP:") or
                         substring($w, 1, 12) = ("APPLICATION:") or
                         substring($w, 1, 16) = ("ALLOCATION_UNIT:")
                     ))
@@ -7636,6 +7637,9 @@ AND   ca.utc_timestamp < @end_date';
         SELECT
             ap.finding,
             ap.currentdbname,
+            /* Only ad hoc and prepared plans carry a database_id */
+            plan_database_name =
+                DB_NAME(ap.database_id),
             query_text =
                 (
                     SELECT
@@ -7696,6 +7700,7 @@ AND   ca.utc_timestamp < @end_date';
                 c.min_used_threads,
                 c.max_used_threads,
                 c.total_rows,
+                c.database_id,
                 c.query_plan
             FROM #available_plans AS ap
             OUTER APPLY
@@ -7713,18 +7718,33 @@ AND   ca.utc_timestamp < @end_date';
                                     CONVERT(xml, N'<?query_plan the plan cannot be shown as XML, read it with sys.dm_exec_text_query_plan ?>')
                                 )
                         END
-                FROM #dm_exec_query_stats_sh AS deqs
+                FROM
+                (
+                    /*
+                    The plans of the process's database, or every plan when
+                    that database has none. An ad hoc plan's database is where
+                    the batch was compiled, not always where it ran.
+                    */
+                    SELECT TOP (1) WITH TIES
+                        deqs.*
+                    FROM #dm_exec_query_stats_sh AS deqs
+                    WHERE deqs.sql_handle = ap.sql_handle
+                    AND   deqs.statement_start_offset = ap.stmtstart
+                    AND   deqs.statement_end_offset = ap.stmtend
+                    ORDER BY
+                        CASE
+                            WHEN deqs.database_id IS NULL
+                            OR   deqs.database_id = ap.currentdb
+                            THEN 0
+                            ELSE 1
+                        END
+                ) AS deqs
                 OUTER APPLY sys.dm_exec_text_query_plan
                 (
                     deqs.plan_handle,
                     deqs.statement_start_offset,
                     deqs.statement_end_offset
                 ) AS deps
-                WHERE deqs.sql_handle = ap.sql_handle
-                AND   deqs.statement_start_offset = ap.stmtstart
-                AND   deqs.statement_end_offset = ap.stmtend
-                AND  (deqs.database_id IS NULL
-                      OR deqs.database_id = ap.currentdb)
             ) AS c
         ) AS ap
         WHERE ap.query_plan IS NOT NULL

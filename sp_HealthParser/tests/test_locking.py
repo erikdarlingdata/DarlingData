@@ -63,7 +63,7 @@ def report_filter_tests(T, R):
     dropped = [(51, None, None), (52, "2:3:130", None), (53, "NESTING_TRANSACTION_FULL (0x0)", None),
                (54, "SPACEMGR_ALLOCEXTENT_CACHE (0x0)", None), (55, None, 55), (56, key, 56)]
     locks = ["KEY", "PAGE", "RID", "OBJECT", "APPLICATION", "DATABASE", "FILE", "EXTENT",
-             "METADATA", "HOBT", "ALLOCATION_UNIT", "XACT"]
+             "METADATA", "HOBT", "ALLOCATION_UNIT", "XACT", "ROWGROUP", "ROW_GROUP", "OIB"]
     kept = [(60 + i, "%s: 201:1" % name, None) for i, name in enumerate(locks)]
     kept += [(80, key, 81), (82, None, 83)]
     T.events([blocking_event(*[
@@ -186,8 +186,12 @@ def plan_tests(T, R):
         for kind in ("blocking", "deadlocks"):
             rows = found.get("available plans for " + kind, [])
             plans = [r for r in rows if "hp_lock_same" in r["query_text"]]
-            R.check(G, "one plan for the ad hoc query of one database (%s)" % kind,
-                    len(plans) == 1 and plans[0]["currentdbname"] == DB_A, rows)
+            R.check(G, "with both cached, only the plan of the process's database (%s)" % kind,
+                    len(plans) == 1 and plans[0].get("plan_database_name") == DB_A, rows)
+            names = list(rows[0]) if rows else []
+            R.check(G, "plan_database_name comes after currentdbname (%s)" % kind,
+                    "plan_database_name" in names
+                    and names[names.index("currentdbname") + 1] == "plan_database_name", names)
         rows = found.get("available plans for deadlocks", [])
         R.check(G, "the plan of a procedure shows its name",
                 any("dbo.p" in r["query_text"] and "Proc [" not in r["query_text"] for r in rows),
@@ -195,6 +199,29 @@ def plan_tests(T, R):
         texts = [r["query_text"] for r in found.get(DEADLOCKS, [])]
         R.check(G, "the deadlock result shows the same name",
                 any("dbo.p" in t and "Proc [" not in t for t in texts), texts)
+
+        R.check(G, "a procedure's plan has no plan_database_name",
+                [r.get("plan_database_name", "missing") for r in rows if "dbo.p" in r["query_text"]] == [None], rows)
+
+        # A plan cached only in another database, and a process without a currentdb
+        other = "SELECT /*hp_lock_other*/ COUNT_BIG(*) FROM dbo.t AS t;"
+        T.sql("EXECUTE sys.sp_executesql N'%s';" % other, DB_B)
+        unknown = mine(51, DB_A, [same], adhoc).replace(
+            ' currentdb="%d"' % ids["a"], "").replace(" currentdbname=%s" % quoteattr(DB_A), "")
+        T.events([
+            blocking_event(report(mine(61, DB_A, [frame(T, DB_B, "hp_lock_other")], other),
+                                  process(62))),
+            deadlock_event(unknown)])
+        found, out = T.run(DAY)
+
+        def shown(kind):
+            return sorted(str(r.get("plan_database_name"))
+                          for r in found.get("available plans for " + kind, []))
+
+        R.check(G, "with no plan in its database, the other one is shown with its name",
+                shown("blocking") == [DB_B], found.get("available plans for blocking"))
+        R.check(G, "a process without a currentdb gets the plans",
+                shown("deadlocks") == [DB_A, DB_B], found.get("available plans for deadlocks"))
 
         deep_frame = frame(T, DB_A, "hp_lock_deep")
         T.events([blocking_event(report(mine(61, DB_A, [deep_frame], "deep"), process(62)))])
