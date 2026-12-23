@@ -1682,10 +1682,34 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (N'Memory', N'Information unavailable (requires VIEW SERVER STATE permission)');
     END;
 
-    /* Check for important events in default trace (Windows only for now) */
+    DECLARE
+        @can_read_trace bit = 0,
+        @trace_has_dbcc_database bit = 0;
+
+    /* Check for important events in default trace */
     IF  @azure_sql_db = 0
     BEGIN
+        /*
+        Ask for the permission first. A failed read of sys.traces is caught
+        below, but it dooms a transaction that the caller has open.
+
+        Before SQL Server 2022 the trace records master as the database of
+        every DBCC command. Managed Instance reports major version 12, but
+        runs a current engine.
+        */
+        SELECT
+            @can_read_trace =
+                ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'ALTER TRACE'), 0),
+            @trace_has_dbcc_database =
+                CASE
+                    WHEN @product_version_major >= 16
+                    OR   @azure_managed_instance = 1
+                    THEN 1
+                    ELSE 0
+                END;
+
         /* Get default trace path */
+        IF @can_read_trace = 1
         BEGIN TRY
             SELECT
                 @trace_path =
@@ -1696,7 +1720,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             REVERSE(t.path),
                             CHARINDEX
                             (
-                                CHAR(92),
+                                /* A Linux path starts with a slash, and has no backslash */
+                                CASE
+                                    WHEN LEFT(t.path, 1) = N'/'
+                                    THEN N'/'
+                                    ELSE NCHAR(92)
+                                END,
                                 REVERSE(t.path)
                             ),
                             260
@@ -1706,8 +1735,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             WHERE t.is_default = 1;
         END TRY
         BEGIN CATCH
-            SET @trace_path = NULL;
+            SELECT
+                @trace_path = NULL,
+                @can_read_trace = 0;
+        END CATCH;
 
+        IF @can_read_trace = 0
+        BEGIN
             INSERT
                 #results
             (
@@ -1730,10 +1764,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N'System Trace',
                 N'Access to sys.traces is only available to accounts with elevated privileges, or when explicitly granted',
                 N'GRANT ALTER TRACE TO ' +
-                SUSER_NAME() +
+                QUOTENAME(SUSER_NAME()) +
                 N';'
             );
-        END CATCH;
+        END;
 
         IF @trace_path IS NOT NULL
         BEGIN
@@ -1754,118 +1788,159 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (137, N'Server Memory Change',  N'Server');
 
             /*
-            Get relevant events from the default trace. On Linux SQL Server
-            sys.traces still lists a default trace, but fn_trace_gettable cannot
-            read it there and raises Msg 19049; the same guard also covers a
+            Get relevant events from the default trace. The guard covers a
             missing or unreadable trace file. On failure, leave #trace_events
             empty - the trace-based checks below then simply find nothing - and
             record one informational note, rather than letting the error abort
             the whole procedure before it returns any findings.
             */
-            BEGIN TRY
-                INSERT INTO
-                    #trace_events
-                (
-                    event_time,
-                    event_class,
-                    event_subclass,
-                    database_name,
-                    database_id,
-                    file_name,
-                    object_name,
-                    object_type,
-                    duration_ms,
-                    severity,
-                    success,
-                    error,
-                    text_data,
-                    file_growth,
-                    is_auto,
-                    spid
-                )
-                SELECT
-                    event_time = t.StartTime,
-                    event_class = t.EventClass,
-                    event_subclass = t.EventSubClass,
-                    /*
-                    DB_NAME is NULL for a database dropped since the event was
-                    logged, and the NOT NULL database_name in #results then
-                    raises Msg 515 and ends the run. Fall back to the name the
-                    trace row carries, then to the id.
-                    */
-                    database_name =
-                        COALESCE
-                        (
-                            DB_NAME(t.DatabaseID),
-                            t.DatabaseName,
-                            N'database_id ' + CONVERT(nvarchar(11), t.DatabaseID),
-                            N'N/A'
-                        ),
-                    database_id = t.DatabaseID,
-                    file_name = t.FileName,
-                    object_name = t.ObjectName,
-                    object_type = t.ObjectType,
-                    duration_ms = t.Duration / 1000, /* Duration is in microseconds, convert to ms */
-                    severity = t.Severity,
-                    success = t.Success,
-                    error = t.Error,
-                    text_data = t.TextData,
-                    file_growth = t.IntegerData, /* Size of growth in Data/Log Auto Grow event */
-                    is_auto = t.IsSystem,
-                    spid = t.SPID
-                FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t
-                WHERE
-                (
-                    /* Auto-grow and auto-shrink events */
-                    t.EventClass IN (92, 93, 94, 95)
-                    /* DBCC Events */
-                    OR
+            /*
+            On Linux, the read can fail for some seconds with error 568 (unexpected
+            end of trace file), while SQL Server writes to that file. Try again.
+            */
+            DECLARE
+                @trace_attempt integer = 0;
+
+            WHILE @trace_attempt < 6
+            BEGIN
+                SET @trace_attempt += 1;
+
+                BEGIN TRY
+                    INSERT INTO
+                        #trace_events
                     (
-                          t.EventClass = 116
-                      AND
-                      (
-                             t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
-                      )
+                        event_time,
+                        event_class,
+                        event_subclass,
+                        database_name,
+                        database_id,
+                        file_name,
+                        object_name,
+                        object_type,
+                        duration_ms,
+                        severity,
+                        success,
+                        error,
+                        text_data,
+                        file_growth,
+                        is_auto,
+                        spid
                     )
-                    /* Server memory change events */
-                    OR t.EventClass = 137
-                    /* Deadlock events - typically not in default trace but including for completeness */
-                    OR t.EventClass = 148
-                )
-                /* Look back at the past 7 days of events at most */
-                AND t.StartTime > DATEADD(DAY, -7, SYSDATETIME())
-                AND (t.DatabaseID = @filter_database_id OR @filter_database_id IS NULL);
-            END TRY
-            BEGIN CATCH
-                INSERT INTO
-                    #results
-                (
-                    check_id,
-                    priority,
-                    category,
-                    finding,
-                    details,
-                    url
-                )
-                VALUES
-                (
-                    5004,
-                    50, /* Informational: platform limitation, not a problem */
-                    N'Default Trace',
-                    N'Default Trace Not Readable',
-                    N'The default trace is registered but could not be read (' +
-                    ERROR_MESSAGE() +
-                    N'). Its auto-grow, auto-shrink, and DBCC findings are ' +
-                    N'unavailable. This is expected on Linux SQL Server, where ' +
-                    N'the default trace cannot be read via fn_trace_gettable.',
-                    N'https://erikdarling.com/sp_perfcheck/'
-                );
-            END CATCH;
+                    SELECT
+                        event_time = t.StartTime,
+                        event_class = t.EventClass,
+                        event_subclass = t.EventSubClass,
+                        /*
+                        The name that the trace row carries comes first: the id may
+                        belong to another database now. The last fallbacks keep this
+                        from being NULL, because database_name in #results is NOT
+                        NULL, and Msg 515 would end the run.
+                        */
+                        database_name =
+                            COALESCE
+                            (
+                                t.DatabaseName,
+                                DB_NAME(t.DatabaseID),
+                                N'database_id ' + CONVERT(nvarchar(11), t.DatabaseID),
+                                N'N/A'
+                            ),
+                        database_id = t.DatabaseID,
+                        file_name = t.FileName,
+                        object_name = t.ObjectName,
+                        object_type = t.ObjectType,
+                        duration_ms = t.Duration / 1000, /* Duration is in microseconds, convert to ms */
+                        severity = t.Severity,
+                        success = t.Success,
+                        error = t.Error,
+                        text_data = t.TextData,
+                        file_growth = t.IntegerData, /* Size of growth in Data/Log Auto Grow event */
+                        is_auto = t.IsSystem,
+                        spid = t.SPID
+                    FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t
+                    WHERE
+                    (
+                        /* Auto-grow and auto-shrink events */
+                        t.EventClass IN (92, 93, 94, 95)
+                        /* DBCC Events */
+                        OR
+                        (
+                              t.EventClass = 116
+                          AND
+                          (
+                                 t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
+                          )
+                        )
+                        /* Server memory change events */
+                        OR t.EventClass = 137
+                        /* Deadlock events - typically not in default trace but including for completeness */
+                        OR t.EventClass = 148
+                    )
+                    /* Look back at the past 7 days of events at most */
+                    AND t.StartTime > DATEADD(DAY, -7, SYSDATETIME())
+                    AND
+                    (
+                        @filter_database_id IS NULL
+                        /* An id can be reused, so the recorded name has to match too */
+                        OR
+                        (
+                              t.DatabaseID = @filter_database_id
+                          AND ISNULL(t.DatabaseName, @database_name) = @database_name
+                        )
+                        /* The database of a DBCC command is not known, so keep them all */
+                        OR
+                        (
+                              t.EventClass = 116
+                          AND @trace_has_dbcc_database = 0
+                        )
+                    );
+
+                    BREAK;
+                END TRY
+                BEGIN CATCH
+                    IF  ERROR_NUMBER() = 568
+                    AND XACT_STATE() <> -1
+                    AND @trace_attempt < 6
+                    BEGIN
+                        WAITFOR DELAY '00:00:01.500';
+                        CONTINUE;
+                    END;
+
+                    INSERT INTO
+                        #results
+                    (
+                        check_id,
+                        priority,
+                        category,
+                        finding,
+                        details,
+                        url
+                    )
+                    VALUES
+                    (
+                        5004,
+                        50, /* Informational: skipped check, not a problem */
+                        N'Default Trace',
+                        N'Default Trace Not Readable',
+                        N'The default trace is registered but could not be read (' +
+                        ERROR_MESSAGE() +
+                        N'). Its auto-grow, auto-shrink, and DBCC findings are ' +
+                        N'unavailable.' +
+                        CASE
+                            WHEN ERROR_NUMBER() = 568
+                            THEN N' SQL Server was writing to the file. Run this again to get them.'
+                            ELSE N''
+                        END,
+                        N'https://erikdarling.com/sp_perfcheck/'
+                    );
+
+                    BREAK;
+                END CATCH;
+            END;
 
             /* Update event names from map */
             UPDATE
@@ -1993,16 +2068,37 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     END,
                 N'System Management',
                 N'Potentially Disruptive DBCC Commands',
-                MAX(te.database_name),
+                /* Name a database only when every command of the row ran in it */
+                CASE
+                    WHEN @trace_has_dbcc_database = 1
+                    AND  COUNT_BIG(DISTINCT te.database_name) = 1
+                    THEN MAX(te.database_name)
+                    ELSE N'N/A'
+                END,
                 N'Found ' +
                 CONVERT(nvarchar(20), COUNT_BIG(*)) +
                 N' instances of "' +
                 dbcc_cmd.dbcc_pattern +
-                N'" between ' +
+                N'"' +
+                CASE
+                    WHEN @trace_has_dbcc_database = 1
+                    AND  COUNT_BIG(DISTINCT te.database_name) > 1
+                    THEN N' in ' +
+                         CONVERT(nvarchar(20), COUNT_BIG(DISTINCT te.database_name)) +
+                         N' databases'
+                    ELSE N''
+                END +
+                N' between ' +
                 CONVERT(nvarchar(30), MIN(te.event_time), 120) +
                 N' and ' +
                 CONVERT(nvarchar(30), MAX(te.event_time), 120) +
-                N'. These commands can impact server performance or database integrity. ' +
+                N'. ' +
+                CASE
+                    WHEN @trace_has_dbcc_database = 0
+                    THEN N'This version of SQL Server does not record the database they ran in. '
+                    ELSE N''
+                END +
+                N'These commands can impact server performance or database integrity. ' +
                 N'Review why these commands are being executed, especially if on a production system.',
                 N'https://erikdarling.com/sp_perfcheck/#DisruptiveDBCC'
             FROM #trace_events AS te
