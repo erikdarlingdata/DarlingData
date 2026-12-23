@@ -5483,6 +5483,7 @@ def regression_date_tests(server, password, R):
         for db, minutes in ((RD_DB, 60), (RD_DAY_DB, 1440)):
             out, err = _sqlcmd(server, password, RD_CREATE_SQL.format(db=db, minutes=minutes))
             errs += find_sql_errors(out + "\n" + err)
+            errs += qs_warm_up(server, password, db)
         out, err = _sqlcmd(server, password, RD_SCHEMA_SQL, database=RD_DB)
         errs += find_sql_errors(out + "\n" + err)
         now = "SELECT 'RD|' + CONVERT(varchar(40), SYSDATETIMEOFFSET(), 121);"
@@ -6407,12 +6408,57 @@ def sm_cleanup(server, password):
         _sqlcmd(server, password, CLEANUP_SQL.replace(TEST_DB, db))
 
 
+QS_WARM_UP_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 0, @s nvarchar(max), @stop datetime2 = DATEADD(SECOND, 30, SYSUTCDATETIME());
+WHILE @i >= 0 AND SYSUTCDATETIME() < @stop
+BEGIN
+    SET @s = N'SELECT warm_up_' + CONVERT(nvarchar(10), @i) + N' = COUNT_BIG(*) FROM sys.schemas AS s;';
+    EXECUTE {db}.sys.sp_executesql @s;
+    EXECUTE {db}.sys.sp_query_store_flush_db;
+    SET @i += 1;
+    IF EXISTS
+    (
+        SELECT 1/0
+        FROM {db}.sys.query_store_query_text AS qsqt
+        JOIN {db}.sys.query_store_query AS qsq ON qsq.query_text_id = qsqt.query_text_id
+        JOIN {db}.sys.query_store_plan AS qsp ON qsp.query_id = qsq.query_id
+        JOIN {db}.sys.query_store_runtime_stats AS qsrs ON qsrs.plan_id = qsp.plan_id
+        WHERE qsqt.query_sql_text LIKE N'SELECT warm[_]up[_]%'
+    )
+    BEGIN
+        SET @i = -1;
+    END;
+    ELSE
+    BEGIN
+        WAITFOR DELAY '00:00:00.200';
+    END;
+END;
+IF @i >= 0 RAISERROR(N'Query Store in {db} records nothing', 16, 1);
+SET @s = N'';
+SELECT @s += N'EXECUTE {db}.sys.sp_query_store_remove_query ' + CONVERT(nvarchar(20), qsq.query_id) + N';'
+FROM {db}.sys.query_store_query AS qsq
+JOIN {db}.sys.query_store_query_text AS qsqt ON qsqt.query_text_id = qsq.query_text_id
+WHERE qsqt.query_sql_text LIKE N'SELECT warm[_]up[_]%';
+EXECUTE (@s);
+"""
+
+
+def qs_warm_up(server, password, db):
+    """Errors, after waiting until Query Store records. It can lose what runs
+    right after it is turned on. This runs from master and removes its own
+    queries, so it leaves nothing in the store."""
+    out, err = _sqlcmd(server, password, QS_WARM_UP_SQL.format(db=db))
+    return find_sql_errors(out + "\n" + err)
+
+
 def sm_build(server, password, R, db, minutes):
     out, err = _sqlcmd(server, password, SM_CREATE_SQL.format(db=db))
     errs = find_sql_errors(out + "\n" + err)
     out, err = _sqlcmd(server, password, SM_TABLES_SQL.format(minutes=minutes),
                        database=db)
     errs += find_sql_errors(out + "\n" + err)
+    errs += qs_warm_up(server, password, db)
     R.check("SpecialModes", "%s is built" % db, not errs, str(errs[:2]))
     return not errs
 
