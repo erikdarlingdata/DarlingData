@@ -24,6 +24,7 @@ Exits 1 if any assertion fails.
 
 import argparse
 import atexit
+import json
 import os
 import re
 import shlex
@@ -43,6 +44,7 @@ COLUMNS = [
     "variant_id", "variant_name", "results_match", "types_match",
     "type_differences", "control_caught", "original_repeats",
     "result_rows", "missing_rows", "extra_rows", "counts_differ",
+    "difference_summary", "difference_sample",
     "order_matches",
     "cpu_ms_avg", "cpu_ms_min", "cpu_ms_median", "cpu_ms_max",
     "duration_ms_avg", "duration_ms_min", "duration_ms_median",
@@ -105,7 +107,7 @@ def q(text):
 
 
 def parse_rows(out):
-    """The procedure's final result set: lines with 22 | separated fields."""
+    """The procedure's final result set: lines with 24 | separated fields."""
     rows = []
     for line in out.splitlines():
         parts = line.split("|")
@@ -734,6 +736,265 @@ def level_cases():
             checks=[matches(2)])]
 
 
+def difference_is(variant_id, summary, sample, verdict="NO"):
+    """difference_summary is exactly this, and difference_sample is this JSON
+    (a list of rows, compared with the names in order)."""
+    def check(rows):
+        r = by_id(rows).get(variant_id)
+        if r is None:
+            return False, "variant {} missing from results".format(variant_id)
+        try:
+            found = json.loads(r["difference_sample"],
+                               object_pairs_hook=lambda pairs: pairs)
+        except ValueError:
+            found = r["difference_sample"]
+        wanted = [list(row.items()) for row in sample]
+        ok = (r["results_match"] == verdict
+              and r["difference_summary"] == summary and found == wanted)
+        return ok, "summary={!r} sample={!r}".format(
+            r["difference_summary"], r["difference_sample"])
+    return "variant {}: {}".format(variant_id, summary), check
+
+
+def no_difference(*variant_ids):
+    """Both columns are NULL."""
+    def check(rows):
+        seen = {i: (by_id(rows)[i]["difference_summary"],
+                    by_id(rows)[i]["difference_sample"]) for i in variant_ids}
+        return (all(v == ("NULL", "NULL") for v in seen.values()),
+                "seen={}".format(seen))
+    return "variants {} have no difference to describe".format(variant_ids), check
+
+
+def diff_cases():
+    """difference_summary and difference_sample (#1188)."""
+    cases = []
+    # sqlcmd cuts (max) columns at 256 characters by default
+    wide = ":setvar SQLCMDMAXVARTYPEWIDTH 4000\n"
+
+    def add(name, variants, checks, params="", setup=""):
+        cases.append(Case("diff: " + name, variants, setup=wide + setup,
+                          params=params, checks=checks))
+
+    def three(values):
+        return ("SELECT Id = v.a, Name = CONVERT(varchar(20), v.b), Score = v.c "
+                "FROM (VALUES {}) AS v (a, b, c)".format(values))
+
+    def row(side, *values):
+        return dict([("side", side)] + list(zip(("Id", "Name", "Score"), values)))
+
+    one, two, ten = (1, "a", 10), (2, "b", 20), (3, "c", 30)
+    original = three("(1, 'a', 10), (2, 'b', 20), (3, 'c', 30)")
+
+    add("values", [
+        (1, "original", original),
+        (2, "one value", three("(1, 'a', 10), (2, 'b', 21), (3, 'c', 30)")),
+        (3, "one column in all rows", three("(3, 'c', 31), (2, 'b', 22), (1, 'a', 13)")),
+        (4, "two columns", three("(1, 'x', 10), (2, 'b', 21), (3, 'c', 30)")),
+        (5, "case", three("(1, 'a', 10), (2, 'B', 20), (3, 'c', 30)")),
+        (6, "trailing space", three("(1, 'a', 10), (2, 'b ', 20), (3, 'c', 30)")),
+        (7, "all columns", three("(4, 'x', 40), (5, 'y', 50), (6, 'z', 60)")),
+        (8, "swap", three("(1, 'a', 20), (2, 'b', 10), (3, 'c', 30)")),
+        (9, "moved in every column", three("(1, 'b', 30), (2, 'c', 10), (3, 'a', 20)")),
+        (10, "one column, and a swap", three("(1, 'b', 10), (2, 'a', 21), (3, 'c', 30)")),
+        (11, "same", original),
+        (12, "types", "SELECT a = CONVERT(bigint, x.Id), x.Name, x.Score FROM ({}) AS x".format(original)),
+        (13, "error", "SELECT 1 / 0, 'a', 1"),
+        (14, "other values with the same sum", three("(1, 'a', 15), (2, 'b', 15), (3, 'c', 30)")),
+    ], [
+        no_difference(1, 11, 12, 13),
+        difference_is(2, "1 row missing, 1 extra. All rows match if you ignore Score.",
+                      [row("missing", *two), row("extra", 2, "b", 21)]),
+        difference_is(3, "3 rows missing, 3 extra. All rows match if you ignore Score.",
+                      [row("missing", *one), row("missing", *two), row("missing", *ten),
+                       row("extra", 1, "a", 13), row("extra", 2, "b", 22),
+                       row("extra", 3, "c", 31)]),
+        difference_is(4, "2 rows missing, 2 extra. All rows match if you ignore Name, Score.",
+                      [row("missing", *one), row("missing", *two),
+                       row("extra", 1, "x", 10), row("extra", 2, "b", 21)]),
+        difference_is(5, "1 row missing, 1 extra. All rows match if you ignore Name.",
+                      [row("missing", *two), row("extra", 2, "B", 20)]),
+        difference_is(6, "1 row missing, 1 extra. All rows match if you ignore Name.",
+                      [row("missing", *two), row("extra", 2, "b ", 20)]),
+        difference_is(7, "3 rows missing, 3 extra. Several columns differ.",
+                      [row("missing", *one), row("missing", *two), row("missing", *ten),
+                       row("extra", 4, "x", 40), row("extra", 5, "y", 50),
+                       row("extra", 6, "z", 60)]),
+        difference_is(8, "2 rows missing, 2 extra. All rows match if you ignore Score.",
+                      [row("missing", *one), row("missing", *two),
+                       row("extra", 1, "a", 20), row("extra", 2, "b", 10)]),
+        difference_is(14, "2 rows missing, 2 extra. All rows match if you ignore Score.",
+                      [row("missing", *one), row("missing", *two),
+                       row("extra", 1, "a", 15), row("extra", 2, "b", 15)]),
+        difference_is(9, "3 rows missing, 3 extra. Every column has the same values, but in other rows.",
+                      [row("missing", *one), row("missing", *two), row("missing", *ten),
+                       row("extra", 1, "b", 30), row("extra", 2, "c", 10),
+                       row("extra", 3, "a", 20)]),
+        difference_is(10, "2 rows missing, 2 extra. Several columns differ. Only Score has "
+                      "other values, and values moved between rows too.",
+                      [row("missing", *one), row("missing", *two),
+                       row("extra", 1, "b", 10), row("extra", 2, "a", 21)]),
+    ])
+
+    def failed(rows):
+        r = by_id(rows)[2]
+        return (r["results_match"] == "NO" and r["difference_sample"] == "NULL"
+                and r["duration_ms_avg"] != "NULL"
+                and r["difference_summary"].startswith(
+                    "1 row missing, 1 extra. The difference could not be described: "),
+                "row={}".format(r))
+
+    # FOR XML refuses the character in the name, which is as good as any error
+    cases.append(Case("diff: an error in the description", [
+        (1, "original", "SELECT 1"), (2, "changed", "SELECT 2")],
+        setup=wide, pre_exec="UPDATE #variants SET variant_sql = N'SELECT a = 1, [b' "
+        "+ NCHAR(1) + N'] = ' + CONVERT(nvarchar(10), variant_id);",
+        checks=[("the verdict stays NO, and the summary has the reason", failed)]))
+
+    add("rows and copies", [
+        (1, "original", three("(1, 'a', 10), (2, 'b', 20), (2, 'b', 20), (3, 'c', 30)")),
+        (2, "missing only", three("(2, 'b', 20), (2, 'b', 20)")),
+        (3, "extra only", three("(1, 'a', 10), (2, 'b', 20), (2, 'b', 20), (3, 'c', 30), (4, 'd', 40)")),
+        (4, "duplicates", three("(1, 'a', 10), (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)")),
+        (5, "one duplicate", three("(1, 'a', 10), (2, 'b', 20), (3, 'c', 30)")),
+        (6, "another number of rows", three("(1, 'a', 11), (2, 'b', 20), (2, 'b', 20)")),
+        (7, "becomes a row that is there", three("(1, 'a', 10), (2, 'b', 20), (2, 'b', 20), (2, 'b', 20)")),
+    ], [
+        difference_is(2, "2 rows missing.", [row("missing", *one), row("missing", *ten)]),
+        difference_is(3, "1 row extra.", [row("extra", 4, "d", 40)]),
+        difference_is(4, "The same distinct rows, but 2 of them come back a different number of times.",
+                      [dict(original_copies=1, variant_copies=2, Id=1, Name="a", Score=10),
+                       dict(original_copies=2, variant_copies=1, Id=2, Name="b", Score=20)]),
+        difference_is(5, "The same distinct rows, but 1 of them comes back a different number of times.",
+                      [dict(original_copies=2, variant_copies=1, Id=2, Name="b", Score=20)]),
+        difference_is(6, "2 rows missing, 1 extra. The number of rows differs too, so I did "
+                      "not look for the columns.",
+                      [row("missing", *one), row("missing", *ten), row("extra", 1, "a", 11)]),
+        difference_is(7, "1 row missing. 1 other row comes back a different number of times. "
+                      "Several columns differ.", [row("missing", *ten)]),
+    ])
+
+    add("NULL, and either of two columns", [
+        (1, "original", "SELECT a = v.a, b = CONVERT(varchar(5), v.b) FROM (VALUES (1, NULL), (2, 'x')) AS v (a, b)"),
+        (2, "empty string", "SELECT a = v.a, b = CONVERT(varchar(5), v.b) FROM (VALUES (1, ''), (2, 'x')) AS v (a, b)"),
+        (3, "swap", "SELECT a = v.a, b = CONVERT(varchar(5), v.b) FROM (VALUES (2, NULL), (1, 'x')) AS v (a, b)"),
+    ], [
+        difference_is(2, "1 row missing, 1 extra. All rows match if you ignore b.",
+                      [dict(side="missing", a=1, b=None), dict(side="extra", a=1, b="")]),
+        difference_is(3, "2 rows missing, 2 extra. All rows match if you ignore a or b.",
+                      [dict(side="missing", a=1, b=None), dict(side="missing", a=2, b="x"),
+                       dict(side="extra", a=2, b=None), dict(side="extra", a=1, b="x")]),
+    ])
+
+    ordered = "SELECT n = v.n FROM (VALUES (1), (2), (3), (4)) AS v (n) ORDER BY {}"
+    add("order", [
+        (1, "original", ordered.format("v.n")),
+        (2, "last two", ordered.format("CASE v.n WHEN 4 THEN 2.5 ELSE v.n END")),
+        (3, "same", ordered.format("v.n")),
+    ], [
+        no_difference(1, 3),
+        difference_is(2, "The same rows. The order differs from row 3 on.",
+                      [dict(side="original", row=3, n=3), dict(side="variant", row=3, n=4)],
+                      "order differs"),
+    ], params="@check_order = 1")
+
+    names = "SELECT 1, a = {}, a = 3, [x.y]]'\"z] = {}, x = 5, side = {}"
+    shown = [("column 1", 1), ("a (column 2)", 2), ("a (column 3)", 3),
+             ("x.y]'\"z", 4), ("x", 5), ("side (column 6)", 6)]
+
+    def named(side, **changed):
+        return dict([("side", side)] + [
+            (n, changed.get("c{}".format(v), v)) for n, v in shown])
+
+    add("names", [
+        (1, "original", names.format(2, 4, 6)),
+        (2, "a name that is there twice", names.format(0, 4, 6)),
+        (3, "a bracket and quotes", names.format(2, 0, 6)),
+        (4, "a name that the sample uses", names.format(2, 4, 0)),
+        (5, "no name", names.format(2, 4, 6).replace("SELECT 1", "SELECT 0")),
+    ], [
+        difference_is(2, "1 row missing, 1 extra. All rows match if you ignore a (column 2).",
+                      [named("missing"), named("extra", c2=0)]),
+        difference_is(3, "1 row missing, 1 extra. All rows match if you ignore x.y]'\"z.",
+                      [named("missing"), named("extra", c4=0)]),
+        difference_is(4, "1 row missing, 1 extra. All rows match if you ignore side (column 6).",
+                      [named("missing"), named("extra", c6=0)]),
+        difference_is(5, "1 row missing, 1 extra. All rows match if you ignore column 1.",
+                      [named("missing"), named("extra", c1=0)]),
+    ])
+
+    add("names from @result_columns", [
+        (1, "original", TEMP_ORIGINAL),
+        (2, "changed", TEMP_ORIGINAL.replace("'z'", "'y'")),
+    ], [
+        difference_is(2, "1 row missing, 1 extra. All rows match if you ignore second.",
+                      [dict(side="missing", first=3, second="z"),
+                       dict(side="extra", first=3, second="y")]),
+    ], params="@result_columns = N'first integer NULL, second varchar(10) NULL'")
+
+    typed = ("SELECT long = REPLICATE(CONVERT(varchar(max), 'w'), 9000) + '{}', "
+             "x = CONVERT(xml, N'<a>{}</a>'), v = CONVERT(sql_variant, {}), "
+             "bin = CONVERT(varbinary(200), {}), f = CONVERT(float, {}), "
+             "g = geometry::Point({}, 2, 0), d = CONVERT(datetime2(3), '20200102 03:04:05.678'), "
+             "m = CONVERT(decimal(9, 2), 0.5), u = CONVERT(bit, 1)")
+    first = ("a", "b", "1", "0x01FF", "0.1", "1")
+
+    def typed_row(side, **changed):
+        base = dict(side=side, long="w" * 97 + "...", x="<a>b</a>", v="1 (int)",
+                    bin="0x01FF", f="1.0000000000000001e-001", g="POINT (1 2)",
+                    d="2020-01-02 03:04:05.678", m=0.5, u=True)
+        base.update(changed)
+        return base
+
+    def typed_case(i, column, values, **changed):
+        return ((i, column, typed.format(*values)), difference_is(
+            i, "1 row missing, 1 extra. All rows match if you ignore {}.".format(column),
+            [typed_row("missing"), typed_row("extra", **changed)]))
+
+    pairs = [
+        typed_case(2, "long", ("z",) + first[1:]),
+        typed_case(3, "x", ("a", "c") + first[2:], x="<a>c</a>"),
+        typed_case(4, "v", ("a", "b", "CONVERT(smallmoney, 1)") + first[3:], v="1.00 (smallmoney)"),
+        typed_case(5, "v", ("a", "b", "0x0A") + first[3:], v="0x0A (varbinary)"),
+        typed_case(6, "v", ("a", "b", "CONVERT(date, '20200102')") + first[3:], v="2020-01-02 (date)"),
+        typed_case(7, "bin", first[:3] + ("0x01FF00",) + first[4:], bin="0x01FF00"),
+        typed_case(8, "bin", first[:3] + ("CONVERT(binary(100), 0)",) + first[4:],
+                   bin="0x" + "0" * 95 + "..."),
+        typed_case(9, "f", first[:4] + ("0.1e0 + 1e-17", "1"), f="1.0000000000000002e-001"),
+        typed_case(10, "g", first[:5] + ("7",), g="POINT (7 2)"),
+    ]
+    add("types", [(1, "original", typed.format(*first))] + [p[0] for p in pairs],
+        [p[1] for p in pairs])
+
+    many = "SELECT TOP (1) " + ", ".join(
+        "n{0} = {{{1}}}".format(i, 0 if i == 7 else 1) for i in range(1, 102))
+    many += " FROM sys.all_columns AS c"
+
+    def limit(columns, rows, note):
+        def check(rows_):
+            r = by_id(rows_)[2]
+            return (r["difference_summary"] == "{0} missing, {1} extra. {2}".format(
+                "1 row" if rows == 1 else "{} rows".format(rows), rows, note)
+                and r["difference_sample"].startswith('[{"side":"missing",')
+                and '"side":"extra"' in r["difference_sample"],
+                "summary={!r} sample={!r}".format(
+                    r["difference_summary"], r["difference_sample"][:200]))
+        return "the limit of {} is named".format(columns), check
+
+    add("more than 100 columns", [
+        (1, "original", many.format(1, 1)), (2, "one value", many.format(2, 1)),
+    ], [limit("columns", 1, "I did not look for the columns, because there are more than 100.")])
+
+    numbers = ("SELECT TOP (100001) n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), v = {} "
+               "FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b")
+    add("more than 100,000 rows", [
+        (1, "original", numbers.format(1)), (2, "one column", numbers.format(2)),
+    ], [limit("rows", 100001, "I did not look for the columns, because more than 100,000 rows differ.")],
+        params="@runs = 1")
+
+    return cases
+
+
 def make_cases():
     cases = []
 
@@ -1174,6 +1435,7 @@ def make_cases():
     cases += verdict_cases()
     cases += level_cases()
     cases += session_cases()
+    cases += diff_cases()
 
     return cases
 

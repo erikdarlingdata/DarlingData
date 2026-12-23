@@ -65,6 +65,12 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | `text`, `ntext`, `image`, `rowversion` in `@result_columns` | the procedure stops and names the type to use, or replaces it when the original can be described |
 | `datetimeoffset` in a `sql_variant` with another offset | `NO` |
 | an original too wide, or with too many columns, for a table | the message does not name `@result_columns` |
+| diff: one value, one or two columns, all columns, case, a trailing space, NULL against the empty string, swapped values | `difference_summary` names the columns, and `difference_sample` has the missing and the extra rows |
+| diff: only missing or extra rows, duplicates, another number of rows, another order | the summary says just that, and the sample shows the rows |
+| diff: columns without a name, with the same name, with `]`, quotes or a dot in it, named `side`, or from `@result_columns` | the names in both columns are right |
+| diff: `varchar(max)`, `xml`, `sql_variant`, `varbinary`, `float`, `geometry` | each is shown as text, cut to 100 characters, and binary as hex |
+| diff: more than 100 columns, more than 100,000 rows | the counts and a sample, and the summary says that the columns were not looked for |
+| diff: an error while the difference is described | `results_match` stays `NO`, and the summary has the reason |
 | session: `ROWCOUNT`, `TEXTSIZE`, `ANSI_WARNINGS`, `CONCAT_NULL_YIELDS_NULL`, `NUMERIC_ROUNDABORT` and `STATISTICS PROFILE` in the caller's session | the comparison is right whatever they are, and the session has its own values back after the run |
 | session: a `variant_id` that is not an integer (1.5, 3000000000, text, an empty string) | the procedure refuses with a message; '1' and '01' are the same id |
 | session: a `bigint`, `smallint`, `decimal` or string `variant_id` column with integers in it | runs, and 2 comes before 10 |

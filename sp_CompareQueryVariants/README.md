@@ -185,11 +185,22 @@ The first result set has one row per variant, in `variant_id` order (the waits c
 | missing_rows         | distinct rows in the original that are not in the variant                                                                       |
 | extra_rows           | distinct rows in the variant that are not in the original                                                                       |
 | counts_differ        | distinct rows of the original that appear a different number of times in the variant, or not at all, which finds duplicates; a row that only the variant has is in `extra_rows` |
+| difference_summary   | what the difference is, in words, when `results_match` is `NO` or `order differs`; NULL otherwise: see "What the difference is" |
+| difference_sample    | a few of the rows that differ, as JSON; NULL when `difference_summary` is                                                       |
 | order_matches        | `original` for the original; `yes`, `NO` or `not checked`: see "The check on the order"                                         |
 | cpu_ms_avg, cpu_ms_min, cpu_ms_median, cpu_ms_max | CPU time of the timed runs, in milliseconds, with the work of storing the rows                   |
 | duration_ms_avg, duration_ms_min, duration_ms_median, duration_ms_max | elapsed time of the timed runs, in milliseconds, with the work of storing the rows   |
 | duration_vs_original | average elapsed time divided by the original's; under 1 is faster; closer to 1 than for the queries alone when the result is large |
 | error_message        | the error, when `results_match` is `error`                                                                                      |
+
+## What the difference is
+
+When a rewrite gets `NO` or `order differs`, two columns say what is different, with the column names of the original (`column 2` for one without a name, and `Score (column 3)` when a name is there twice):
+
+* `difference_summary` has the number of distinct rows that are missing and extra, and, where it can be found, the columns to look at: `12 rows missing, 12 extra. All rows match if you ignore Score.` For duplicates it says how many rows come back a different number of times, and for the order the first row that is in another place.
+* `difference_sample` has at most three missing and three extra rows, as JSON: `[{"side":"missing","Id":2,"Score":20},{"side":"extra","Id":2,"Score":21}]`. When columns were named, both sides are sorted by the other columns, so a missing row and its extra partner are at the same place. For duplicates each row has `original_copies` and `variant_copies`, and for the order you get the row at that place on both sides. Values are cut to 100 characters, and binary is shown as hex.
+
+The columns are not looked for when more than 100,000 rows are missing or extra, when the result has more than 100 columns, or when the number of rows differs too. The summary says so. If the difference can't be described, the summary has the reason, and the `NO` stays.
 
 ## The waits
 
