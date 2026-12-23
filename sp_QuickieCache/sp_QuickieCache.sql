@@ -2342,21 +2342,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
     fewer times than @minimum_execution_count, and so is every statement
     of a collected procedure, function, or trigger.
 
-    A function's or trigger's statement runs inside its caller's statement,
-    which already holds its CPU, duration, reads, and writes, so those
-    rows are marked nested and left out of those four totals. Grants,
-    spills, and executions are kept. INSERT ... EXECUTE can't be told
-    apart from EXECUTE in the DMVs, so its work is counted twice.
+    A statement of a function or trigger, and a procedure run by
+    INSERT ... EXECUTE, also runs inside its caller's statement. Only the
+    work that a cached caller is shown to hold is taken from these rows,
+    further down.
 
     The cache keeps only the last execution of a statement that
     recompiles each time. For a statement of an object with
     plan_generation_num > 1, the missing executions are estimated at its
-    average: with one cached execution, each earlier plan generation
-    after the first was one run; with more, the statement ran as often
-    as the object did over the time since its last compile. The
-    estimates of one object plan are held to the difference between the
-    object's total and its cached statements. Grants and spills have no
-    object total to hold them to, so they get no estimate.
+    average: the object's executions less the statement's, or, for a
+    statement with the word RECOMPILE and one cached execution, one run
+    for each earlier plan generation after the first. The estimates of
+    one object plan are held to the difference between the object's total
+    and its cached statements. Grants and spills have no object total to
+    hold them to, so they get no estimate.
     */
     CREATE TABLE
         #statement_work
@@ -2365,8 +2364,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
         query_hash binary(8) NULL,
         plan_handle varbinary(64) NULL,
         sql_handle varbinary(64) NULL,
+        statement_start_offset integer NULL,
+        statement_end_offset integer NULL,
         in_date_range bit NOT NULL,
-        nested bit NOT NULL,
         execution_count bigint NOT NULL,
         worker_time bigint NOT NULL,
         elapsed_time bigint NOT NULL,
@@ -2375,6 +2375,79 @@ OPTION(RECOMPILE, MAXDOP 1);';
         grant_kb bigint NOT NULL,
         spills bigint NOT NULL
     );
+
+    /* The statements that may get an estimate by plan generation */
+    CREATE TABLE
+        #recompile_statements
+    (
+        plan_handle varbinary(64) NULL,
+        sql_handle varbinary(64) NULL,
+        statement_start_offset integer NULL
+    );
+
+    INSERT
+        #recompile_statements
+    WITH
+        (TABLOCK)
+    (
+        plan_handle,
+        sql_handle,
+        statement_start_offset
+    )
+    SELECT
+        c.plan_handle,
+        c.sql_handle,
+        c.statement_start_offset
+    FROM
+    (
+        SELECT TOP (1000)
+            s.plan_handle,
+            s.sql_handle,
+            s.statement_start_offset,
+            s.statement_end_offset
+        FROM #dm_exec_query_stats AS s
+        JOIN
+        (
+            SELECT
+                os.plan_handle,
+                os.sql_handle,
+                execution_count = SUM(os.execution_count)
+            FROM #dm_exec_object_stats AS os
+            GROUP BY
+                os.plan_handle,
+                os.sql_handle
+        ) AS op
+          ON  op.plan_handle = s.plan_handle
+          AND op.sql_handle = s.sql_handle
+        WHERE s.plan_generation_num > 1
+        AND
+        (
+             s.execution_count < op.execution_count
+          OR
+          (
+                  s.execution_count = 1
+              AND s.plan_generation_num > 2
+          )
+        )
+        ORDER BY
+            s.total_worker_time * 1.0E0 * op.execution_count DESC
+    ) AS c
+    CROSS APPLY sys.dm_exec_sql_text(c.sql_handle) AS st
+    WHERE N' ' +
+          SUBSTRING
+          (
+              st.text,
+              (c.statement_start_offset / 2) + 1,
+              (
+                  CASE c.statement_end_offset
+                      WHEN -1
+                      THEN DATALENGTH(st.text)
+                      ELSE c.statement_end_offset
+                  END - c.statement_start_offset
+              ) / 2 + 1
+          ) +
+          N' ' COLLATE Latin1_General_100_CI_AS LIKE N'%[^a-z0-9_@#$]RECOMPILE[^a-z0-9_@#$]%'
+    OPTION(RECOMPILE);
 
     WITH
         object_plans AS
@@ -2386,17 +2459,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             total_worker_time = SUM(os.total_worker_time),
             total_elapsed_time = SUM(os.total_elapsed_time),
             total_physical_reads = SUM(os.total_physical_reads),
-            total_logical_writes = SUM(os.total_logical_writes),
-            cached_time = MIN(os.cached_time),
-            nested =
-                MAX
-                (
-                    CASE
-                        WHEN os.query_type IN ('Function', 'Trigger')
-                        THEN 1
-                        ELSE 0
-                    END
-                )
+            total_logical_writes = SUM(os.total_logical_writes)
         FROM #dm_exec_object_stats AS os
         GROUP BY
             os.plan_handle,
@@ -2409,6 +2472,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             s.query_hash,
             s.plan_handle,
             s.sql_handle,
+            s.statement_start_offset,
+            s.statement_end_offset,
             in_date_range =
                 CASE
                     WHEN s.creation_time >= ISNULL(@start_date, s.creation_time)
@@ -2422,7 +2487,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     THEN 1
                     ELSE 0
                 END,
-            nested = ISNULL(op.nested, 0),
             s.execution_count,
             s.total_worker_time,
             s.total_elapsed_time,
@@ -2436,18 +2500,23 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     OR   s.plan_generation_num <= 1
                     THEN 0
                     WHEN s.execution_count = 1
-                    AND  s.plan_generation_num > 2
-                    THEN s.plan_generation_num - 2
-                    WHEN s.execution_count > 1
-                    AND  s.execution_count < op.execution_count
+                    AND  EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #recompile_statements AS rs
+                             WHERE rs.plan_handle = s.plan_handle
+                             AND   rs.sql_handle = s.sql_handle
+                             AND   rs.statement_start_offset = s.statement_start_offset
+                         )
                     THEN
                         CASE
-                            WHEN a.by_age <= 0
-                            THEN 0
-                            WHEN a.by_age < op.execution_count - s.execution_count
-                            THEN a.by_age
-                            ELSE op.execution_count - s.execution_count
+                            WHEN s.plan_generation_num > 2
+                            THEN s.plan_generation_num - 2
+                            ELSE 0
                         END
+                    WHEN s.execution_count < op.execution_count
+                    THEN op.execution_count - s.execution_count
                     ELSE 0
                 END,
             worker_time_gap =
@@ -2486,24 +2555,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
         LEFT JOIN object_plans AS op
           ON  op.plan_handle = s.plan_handle
           AND op.sql_handle = s.sql_handle
-        CROSS APPLY
-        (
-            /* Runs the statement would have had at its rate since it last compiled */
-            SELECT
-                by_age =
-                    s.execution_count * 1.0E0 *
-                    CASE
-                        WHEN DATEDIFF(SECOND, op.cached_time, GETDATE()) > 1
-                        THEN DATEDIFF(SECOND, op.cached_time, GETDATE())
-                        ELSE 1
-                    END /
-                    CASE
-                        WHEN DATEDIFF(SECOND, s.creation_time, GETDATE()) > 1
-                        THEN DATEDIFF(SECOND, s.creation_time, GETDATE())
-                        ELSE 1
-                    END -
-                    s.execution_count
-        ) AS a
     ),
         estimates AS
     (
@@ -2562,8 +2613,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
         query_hash,
         plan_handle,
         sql_handle,
+        statement_start_offset,
+        statement_end_offset,
         in_date_range,
-        nested,
         execution_count,
         worker_time,
         elapsed_time,
@@ -2577,8 +2629,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
         es.query_hash,
         es.plan_handle,
         es.sql_handle,
+        es.statement_start_offset,
+        es.statement_end_offset,
         es.in_date_range,
-        es.nested,
         es.execution_count,
         worker_time =
             es.total_worker_time +
@@ -2628,6 +2681,254 @@ OPTION(RECOMPILE, MAXDOP 1);';
     OPTION(RECOMPILE);
 
     /*
+    Take from a function, trigger, or procedure what a cached caller is
+    shown to hold. A caller is a statement of another batch or object
+    whose text has the object's name; a procedure's name has to come after
+    INSERT and EXEC, and a trigger's caller is any data change. Without
+    such a caller, as with a view or SET, the work counts by itself.
+    Grants, spills, and executions are kept.
+    */
+    CREATE TABLE
+        #held_objects
+    (
+        sql_handle varbinary(64) NOT NULL,
+        worker_time bigint NOT NULL,
+        elapsed_time bigint NOT NULL,
+        physical_reads bigint NOT NULL,
+        logical_writes bigint NOT NULL,
+        name_pattern nvarchar(600) COLLATE Latin1_General_100_CI_AS NULL,
+        is_procedure bit NOT NULL,
+        is_trigger bit NOT NULL
+    );
+
+    WITH
+        handles AS
+    (
+        SELECT
+            w.sql_handle,
+            worker_time = SUM(w.worker_time),
+            elapsed_time = SUM(w.elapsed_time),
+            physical_reads = SUM(w.physical_reads),
+            logical_writes = SUM(w.logical_writes),
+            all_worker_time = SUM(SUM(w.worker_time)) OVER (),
+            all_elapsed_time = SUM(SUM(w.elapsed_time)) OVER (),
+            all_physical_reads = SUM(SUM(w.physical_reads)) OVER (),
+            all_logical_writes = SUM(SUM(w.logical_writes)) OVER ()
+        FROM #statement_work AS w
+        GROUP BY
+            w.sql_handle
+    ),
+        large_objects AS
+    (
+        SELECT TOP (20)
+            h.*
+        FROM handles AS h
+        WHERE SUBSTRING(h.sql_handle, 1, 1) = 0x03
+        AND
+        (
+             (h.worker_time > 0 AND h.worker_time >= h.all_worker_time / 100.0)
+          OR (h.elapsed_time > 0 AND h.elapsed_time >= h.all_elapsed_time / 100.0)
+          OR (h.physical_reads > 0 AND h.physical_reads >= h.all_physical_reads / 100.0)
+          OR (h.logical_writes > 0 AND h.logical_writes >= h.all_logical_writes / 100.0)
+        )
+        ORDER BY
+            h.worker_time DESC
+    )
+    INSERT
+        #held_objects
+    WITH
+        (TABLOCK)
+    (
+        sql_handle,
+        worker_time,
+        elapsed_time,
+        physical_reads,
+        logical_writes,
+        name_pattern,
+        is_procedure,
+        is_trigger
+    )
+    SELECT
+        l.sql_handle,
+        l.worker_time,
+        l.elapsed_time,
+        l.physical_reads,
+        l.logical_writes,
+        name_pattern =
+            N'%[^a-z0-9_@#$]' +
+            REPLACE(REPLACE(REPLACE(OBJECT_NAME(st.objectid, st.dbid), N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') +
+            N'[^a-z0-9_@#$]%',
+        is_procedure =
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM sys.dm_exec_procedure_stats AS ps
+                         WHERE ps.sql_handle = l.sql_handle
+                     )
+                THEN 1
+                ELSE 0
+            END,
+        is_trigger =
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM sys.dm_exec_trigger_stats AS ts
+                         WHERE ts.sql_handle = l.sql_handle
+                     )
+                THEN 1
+                ELSE 0
+            END
+    FROM large_objects AS l
+    CROSS APPLY sys.dm_exec_sql_text(l.sql_handle) AS st
+    OPTION(RECOMPILE);
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #held_objects AS ho
+    )
+    BEGIN
+        CREATE TABLE
+            #callers
+        (
+            sql_handle varbinary(64) NULL,
+            worker_time bigint NOT NULL,
+            elapsed_time bigint NOT NULL,
+            physical_reads bigint NOT NULL,
+            logical_writes bigint NOT NULL,
+            statement_text nvarchar(max) COLLATE Latin1_General_100_CI_AS NULL
+        );
+
+        INSERT
+            #callers
+        WITH
+            (TABLOCK)
+        (
+            sql_handle,
+            worker_time,
+            elapsed_time,
+            physical_reads,
+            logical_writes,
+            statement_text
+        )
+        SELECT
+            c.sql_handle,
+            c.worker_time,
+            c.elapsed_time,
+            c.physical_reads,
+            c.logical_writes,
+            statement_text =
+                N' ' +
+                SUBSTRING
+                (
+                    st.text,
+                    (c.statement_start_offset / 2) + 1,
+                    (
+                        CASE c.statement_end_offset
+                            WHEN -1
+                            THEN DATALENGTH(st.text)
+                            ELSE c.statement_end_offset
+                        END - c.statement_start_offset
+                    ) / 2 + 1
+                ) +
+                N' '
+        FROM
+        (
+            SELECT TOP (1000)
+                w.sql_handle,
+                w.statement_start_offset,
+                w.statement_end_offset,
+                w.worker_time,
+                w.elapsed_time,
+                w.physical_reads,
+                w.logical_writes
+            FROM #statement_work AS w
+            ORDER BY
+                w.worker_time DESC
+        ) AS c
+        CROSS APPLY sys.dm_exec_sql_text(c.sql_handle) AS st
+        OPTION(RECOMPILE);
+
+        /* What each object keeps of its work, one measure at a time */
+        WITH
+            held AS
+        (
+            SELECT
+                ho.sql_handle,
+                worker_time = SUM(c.worker_time) * 1.0E0 / NULLIF(MAX(ho.worker_time), 0),
+                elapsed_time = SUM(c.elapsed_time) * 1.0E0 / NULLIF(MAX(ho.elapsed_time), 0),
+                physical_reads = SUM(c.physical_reads) * 1.0E0 / NULLIF(MAX(ho.physical_reads), 0),
+                logical_writes = SUM(c.logical_writes) * 1.0E0 / NULLIF(MAX(ho.logical_writes), 0)
+            FROM #held_objects AS ho
+            JOIN #callers AS c
+              ON c.sql_handle <> ho.sql_handle
+            WHERE
+            (
+                    ho.is_trigger = 1
+                AND
+                (
+                     c.statement_text LIKE N'%[^a-z0-9_@#$]INSERT[^a-z0-9_@#$]%'
+                  OR c.statement_text LIKE N'%[^a-z0-9_@#$]UPDATE[^a-z0-9_@#$]%'
+                  OR c.statement_text LIKE N'%[^a-z0-9_@#$]DELETE[^a-z0-9_@#$]%'
+                  OR c.statement_text LIKE N'%[^a-z0-9_@#$]MERGE[^a-z0-9_@#$]%'
+                )
+            )
+            OR
+            (
+                    ho.is_trigger = 0
+                AND c.statement_text LIKE ho.name_pattern
+                AND
+                (
+                     ho.is_procedure = 0
+                  OR c.statement_text LIKE N'%[^a-z0-9_@#$]INSERT[^a-z0-9_@#$]%[^a-z0-9_@#$]EXEC' + ho.name_pattern
+                )
+            )
+            GROUP BY
+                ho.sql_handle
+        )
+        UPDATE
+            w
+        SET
+            w.worker_time =
+                w.worker_time *
+                CASE
+                    WHEN h.worker_time >= 1
+                    THEN 0
+                    ELSE 1.0E0 - ISNULL(h.worker_time, 0)
+                END,
+            w.elapsed_time =
+                w.elapsed_time *
+                CASE
+                    WHEN h.elapsed_time >= 1
+                    THEN 0
+                    ELSE 1.0E0 - ISNULL(h.elapsed_time, 0)
+                END,
+            w.physical_reads =
+                w.physical_reads *
+                CASE
+                    WHEN h.physical_reads >= 1
+                    THEN 0
+                    ELSE 1.0E0 - ISNULL(h.physical_reads, 0)
+                END,
+            w.logical_writes =
+                w.logical_writes *
+                CASE
+                    WHEN h.logical_writes >= 1
+                    THEN 0
+                    ELSE 1.0E0 - ISNULL(h.logical_writes, 0)
+                END
+        FROM #statement_work AS w
+        JOIN held AS h
+          ON h.sql_handle = w.sql_handle
+        OPTION(RECOMPILE);
+    END;
+
+    /*
     ╔══════════════════════════════════════════════════╗
     ║  Compute workload totals for share calculations  ║
     ╚══════════════════════════════════════════════════╝
@@ -2655,10 +2956,10 @@ OPTION(RECOMPILE, MAXDOP 1);';
     */
     SELECT
         @statement_rows = COUNT_BIG(*),
-        @total_cpu_ms = ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.worker_time END), 0) / 1000.0,
-        @total_duration_ms = ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.elapsed_time END), 0) / 1000.0,
-        @total_physical_reads = ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.physical_reads END), 0),
-        @total_logical_writes = ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.logical_writes END), 0),
+        @total_cpu_ms = ISNULL(SUM(w.worker_time), 0) / 1000.0,
+        @total_duration_ms = ISNULL(SUM(w.elapsed_time), 0) / 1000.0,
+        @total_physical_reads = ISNULL(SUM(w.physical_reads), 0),
+        @total_logical_writes = ISNULL(SUM(w.logical_writes), 0),
         @total_grant_mb = ISNULL(SUM(w.grant_kb), 0) / 1024.0,
         @total_spills = ISNULL(SUM(w.spills), 0),
         @total_executions = ISNULL(SUM(w.execution_count), 0)
@@ -2682,54 +2983,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM #query_stats AS qs
         OPTION(RECOMPILE);
     END;
-
-    /*
-    A function or trigger with no cached caller, such as
-    SET @y = dbo.f(), is in no total above, so no total is lower than the
-    largest one of a function or trigger
-    */
-    WITH
-        nested_objects AS
-    (
-        SELECT
-            cpu_ms = SUM(os.total_worker_time) / 1000.0,
-            duration_ms = SUM(os.total_elapsed_time) / 1000.0,
-            physical_reads = SUM(os.total_physical_reads),
-            logical_writes = SUM(os.total_logical_writes)
-        FROM #dm_exec_object_stats AS os
-        WHERE os.query_type IN ('Function', 'Trigger')
-        GROUP BY
-            os.query_type,
-            os.database_id,
-            os.object_id
-    )
-    SELECT
-        @total_cpu_ms =
-            CASE
-                WHEN MAX(n.cpu_ms) > ISNULL(@total_cpu_ms, 0)
-                THEN MAX(n.cpu_ms)
-                ELSE @total_cpu_ms
-            END,
-        @total_duration_ms =
-            CASE
-                WHEN MAX(n.duration_ms) > ISNULL(@total_duration_ms, 0)
-                THEN MAX(n.duration_ms)
-                ELSE @total_duration_ms
-            END,
-        @total_physical_reads =
-            CASE
-                WHEN MAX(n.physical_reads) > ISNULL(@total_physical_reads, 0)
-                THEN MAX(n.physical_reads)
-                ELSE @total_physical_reads
-            END,
-        @total_logical_writes =
-            CASE
-                WHEN MAX(n.logical_writes) > ISNULL(@total_logical_writes, 0)
-                THEN MAX(n.logical_writes)
-                ELSE @total_logical_writes
-            END
-    FROM nested_objects AS n
-    OPTION(RECOMPILE);
 
     IF @debug = 1
     BEGIN
@@ -3625,28 +3878,28 @@ OPTION(RECOMPILE, MAXDOP 1);';
             @surfaced_cpu_pct =
                 CASE
                     WHEN @total_cpu_ms > 0
-                    AND  ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.worker_time END), 0) / 1000.0 >= @total_cpu_ms
+                    AND  ISNULL(SUM(w.worker_time), 0) / 1000.0 >= @total_cpu_ms
                     THEN 100
                     WHEN @total_cpu_ms > 0
-                    THEN ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.worker_time END), 0) / 1000.0 * 100.0 / @total_cpu_ms
+                    THEN ISNULL(SUM(w.worker_time), 0) / 1000.0 * 100.0 / @total_cpu_ms
                     ELSE 0
                 END,
             @surfaced_reads_pct =
                 CASE
                     WHEN @total_physical_reads > 0
-                    AND  ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.physical_reads END), 0) >= @total_physical_reads
+                    AND  ISNULL(SUM(w.physical_reads), 0) >= @total_physical_reads
                     THEN 100
                     WHEN @total_physical_reads > 0
-                    THEN ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.physical_reads END), 0) * 100.0 / @total_physical_reads
+                    THEN ISNULL(SUM(w.physical_reads), 0) * 100.0 / @total_physical_reads
                     ELSE 0
                 END,
             @surfaced_duration_pct =
                 CASE
                     WHEN @total_duration_ms > 0
-                    AND  ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.elapsed_time END), 0) / 1000.0 >= @total_duration_ms
+                    AND  ISNULL(SUM(w.elapsed_time), 0) / 1000.0 >= @total_duration_ms
                     THEN 100
                     WHEN @total_duration_ms > 0
-                    THEN ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.elapsed_time END), 0) / 1000.0 * 100.0 / @total_duration_ms
+                    THEN ISNULL(SUM(w.elapsed_time), 0) / 1000.0 * 100.0 / @total_duration_ms
                     ELSE 0
                 END,
             @surfaced_grant_pct =
@@ -3661,10 +3914,10 @@ OPTION(RECOMPILE, MAXDOP 1);';
             @surfaced_writes_pct =
                 CASE
                     WHEN @total_logical_writes > 0
-                    AND  ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.logical_writes END), 0) >= @total_logical_writes
+                    AND  ISNULL(SUM(w.logical_writes), 0) >= @total_logical_writes
                     THEN 100
                     WHEN @total_logical_writes > 0
-                    THEN ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.logical_writes END), 0) * 100.0 / @total_logical_writes
+                    THEN ISNULL(SUM(w.logical_writes), 0) * 100.0 / @total_logical_writes
                     ELSE 0
                 END
         FROM #statement_work AS w
@@ -3783,7 +4036,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
             worker_time = SUM(w.worker_time)
         FROM #statement_work AS w
         WHERE w.in_date_range = 1
-        AND   w.nested = 0
         AND   NOT EXISTS
               (
                   SELECT

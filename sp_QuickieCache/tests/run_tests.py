@@ -321,6 +321,7 @@ def row(kind="statement", hash=1, plan=None, execs=10, cpu=0, dur=0, reads=0, wr
     string. db None is the scratch database. plan is a number that stands for
     the plan handle; rows with one number share a plan. A statement of a
     procedure has the procedure's plan number.
+    A statement with obj is a statement of that module.
     more: sql, start, gen, shape, objtype, usecounts, size, text, cached.
     """
     r = dict(kind=kind, hash=hash, plan=hash if plan is None else plan, execs=execs, cpu=cpu,
@@ -349,7 +350,8 @@ DROP TABLE IF EXISTS dbo.made_query_stats, dbo.made_procedure_stats, dbo.made_fu
     dbo.made_memory_clerks;
 %s
 CREATE TABLE dbo.made_attributes (plan_handle varbinary(64) NOT NULL, dbid integer NOT NULL);
-CREATE TABLE dbo.made_texts (handle varbinary(64) NOT NULL, text nvarchar(max) NOT NULL);
+CREATE TABLE dbo.made_texts (handle varbinary(64) NOT NULL, dbid integer NULL, objectid integer NULL,
+    text nvarchar(max) NOT NULL);
 CREATE TABLE dbo.made_memory_clerks (type nvarchar(60) NOT NULL, pages_kb bigint NOT NULL);
 GO
 CREATE OR ALTER FUNCTION dbo.made_plan_attributes (@handle varbinary(64))
@@ -359,7 +361,7 @@ FROM dbo.made_attributes AS a WHERE a.plan_handle = @handle;
 GO
 CREATE OR ALTER FUNCTION dbo.made_sql_text (@handle varbinary(64))
 RETURNS TABLE AS RETURN
-SELECT t.text FROM dbo.made_texts AS t WHERE t.handle = @handle;
+SELECT t.dbid, t.objectid, t.text FROM dbo.made_texts AS t WHERE t.handle = @handle;
 GO
 CREATE OR ALTER FUNCTION dbo.made_query_plan (@handle varbinary(64), @start integer, @end integer)
 RETURNS TABLE AS RETURN
@@ -382,12 +384,15 @@ def workload(self, rows, replacements=None, name="qc_made"):
 
     replacements are extra changes to the source, on top of MADE.
     """
-    script, objects, plans, texts = [], {}, {}, {}
+    script, objects, plans, texts, modules = [], {}, {}, {}, {}
     for r in rows:
         plan, sql = handle("0600", r["plan"]), handle("0300", r["sql"])
         dbid = "DB_ID(N'%s')" % r["db"]
         times = {"last_execution_time": "GETDATE()"}
         texts.setdefault(sql, r["text"] or "SELECT /* made %d */ 1;" % r["sql"])
+        if r["obj"]:
+            objects[r["obj"]] = None
+            modules[sql] = ("DB_ID(N'%s')" % r["db"], "OBJECT_ID(N'%s')" % r["obj"])
         if r["cached"]:
             plans.setdefault(plan, (r, dbid))
         if r["kind"] == "statement":
@@ -408,7 +413,6 @@ def workload(self, rows, replacements=None, name="qc_made"):
                 values["min_" + column] = values["max_" + column] = total // per
             script.append(insert("made_query_stats", values))
         elif r["kind"] in OBJECT_KINDS:
-            objects[r["obj"]] = None
             script.append(insert("made_%s_stats" % r["kind"], dict(
                 database_id=dbid, object_id="OBJECT_ID(N'%s')" % r["obj"], plan_handle=plan,
                 sql_handle=sql, execution_count=r["execs"], total_worker_time=r["cpu"] * 1000,
@@ -422,7 +426,8 @@ def workload(self, rows, replacements=None, name="qc_made"):
         script.append(insert("made_attributes", dict(plan_handle=plan, dbid=dbid)))
     for sql, text in texts.items():
         literal = "N'%s'" % text.replace("'", "''")
-        script.append(insert("made_texts", dict(handle=sql, text=literal)))
+        dbid, objectid = modules.get(sql, ("NULL", "NULL"))
+        script.append(insert("made_texts", dict(handle=sql, dbid=dbid, objectid=objectid, text=literal)))
         # A plan with no stats gets its text from the plan handle.
         script.append(insert("made_texts", dict(handle=sql.replace("0x0300", "0x0600"), text=literal)))
     # Real procedures, so that OBJECT_NAME has a name to give.
@@ -696,30 +701,73 @@ def group_totals(server, password, R):
     def share(queries, key):
         return queries.get(key, {}).get("cpu_share")
 
-    for kind in ("function", "trigger"):
-        _, got = run([s(1, 1000, plan=100), s(2, 900, plan=101), s(3, 1000),
-                      obj("procedure", "dbo.made_caller", 100, 1000),
-                      obj(kind, "dbo.made_nested", 101, 900)])
-        check("a %s's work is counted once" % kind, share(got, 3) == 50.0, share(got, 3))
-    _, got = run([s(1, 10), s(2, 5000, plan=101), obj("function", "dbo.made_nested", 101, 5000)])
-    check("a function with no cached caller is the total",
-          share(got, "made_nested") == 100.0 and share(got, 1) == 0.2,
-          (share(got, "made_nested"), share(got, 1)))
+    def total(name, true_total, rows, parameters=every):
+        out = T.run_proc(parameters + ", @debug = 1", T.workload(rows))
+        found = [m.group(1) for m in (re.search(r"Workload totals .*?CPU: ([0-9.]+)", x["text"])
+                                      for x in out.messages) if m]
+        check(name, not out.errors and len(found) == 1 and float(found[0]) == true_total,
+              (found, out.errors[:2]))
 
+    def module(kind, name, plan, cpu):
+        """A module's object row and its one statement."""
+        return [s(plan, cpu, plan=plan, obj=name), obj(kind, name, plan, cpu)]
+
+    filler = s(1, 100)
+    fn = module("function", "dbo.made_fa", 101, 900)
+
+    def caller(text, cpu, number=2, **more):
+        return s(number, cpu, text=text, **more)
+
+    total("a function with no caller row counts", 1000, [filler] + fn)
+    total("three functions with no caller row count", 1000,
+          [filler] + module("function", "dbo.made_fa", 101, 300)
+          + module("function", "dbo.made_fb", 102, 300) + module("function", "dbo.made_fc", 103, 300))
+    total("a cached caller's work is counted once", 1000,
+          [filler, caller("SELECT dbo.made_fa(1);", 900)] + fn)
+    total("a caller that holds only its last run", 1000,
+          [filler, caller("SELECT dbo.MADE_FA(1);", 90)] + fn)
+    total("a caller outside @database_name", 1000,
+          [filler, caller("SELECT dbo.made_fa(1);", 900, db="master")] + fn,
+          every + ", @database_name = '%s'" % DATABASE)
+    total("a caller before @start_date", 1000,
+          [filler, caller("SELECT dbo.made_fa(1);", 900, created="20190101")] + fn,
+          every + ", @start_date = '20200101'")
+    total("a multi-statement function", 1000,
+          [filler, caller("SELECT * FROM dbo.made_ms(1);", 900),
+           s(101, 400, plan=101, obj="dbo.made_ms"),
+           s(102, 500, plan=101, obj="dbo.made_ms", start=2)])
+    proc = module("procedure", "dbo.made_ie", 101, 800)
+    total("INSERT ... EXECUTE is counted once", 900,
+          [filler, caller("INSERT #t (c) EXECUTE dbo.made_ie;", 800)] + proc)
+    total("a procedure's name without INSERT ... EXECUTE takes nothing", 1700,
+          [filler, caller("SELECT c FROM dbo.made_ie;", 800)] + proc)
+    total("a trigger", 800,
+          [filler, caller("INSERT dbo.t (c) VALUES (1);", 700)]
+          + module("trigger", "dbo.made_tr", 101, 600))
+    total("a nested function", 1100,
+          [filler, caller("SELECT dbo.made_outer(1);", 1000),
+           s(101, 900, plan=101, obj="dbo.made_outer", text="SELECT @r = dbo.made_inner(1);"),
+           obj("function", "dbo.made_outer", 101, 900)]
+          + module("function", "dbo.made_inner", 102, 800))
+    total("a name that is part of a longer name", 1000,
+          [filler, caller("SELECT dbo.made_f10(1);", 400)]
+          + module("function", "dbo.made_f1", 101, 500)
+          + module("function", "dbo.made_f10", 102, 400))
+    for name, runs in (("a statistics recompile right before the last run", 1),
+                       ("a statistics recompile two runs before the last", 2)):
+        total(name, 1000,
+              [s(1, 8 * runs, execs=runs, gen=3, plan=100), s(2, 200, execs=100, plan=100),
+               obj("procedure", "dbo.made_stats", 100, 1000, execs=100)])
+
+    hinted = "SELECT /* made */ 1 OPTION (RECOMPILE);"
     # 500 runs of an OPTION (RECOMPILE) statement in a loop: one is cached.
-    _, got = run([s(1, 8, execs=1, gen=501, plan=100), s(2, 39),
+    _, got = run([s(1, 8, execs=1, gen=501, plan=100, text=hinted), s(2, 39),
                   obj("procedure", "dbo.made_loop", 100, 4075, execs=1)])
     check("recompiles in a loop are in the total", share(got, 2) == 0.97, share(got, 2))
     # The branch ran twice in 20 calls; the rest of the gap is a called procedure.
-    _, got = run([s(1, 10, execs=1, gen=3, plan=100), s(2, 980), obj("procedure", "dbo.made_branch", 100, 1200, execs=20)])
+    _, got = run([s(1, 10, execs=1, gen=3, plan=100, text=hinted), s(2, 980),
+                  obj("procedure", "dbo.made_branch", 100, 1200, execs=20)])
     check("a rare branch adds one run", share(got, 2) == 98.0, share(got, 2))
-    # Recompiled for statistics a quarter of the way back: 50 runs cached of 200.
-    _, got = run([s(1, 500, execs=50, gen=2, plan=100, created=720), s(2, 2000),
-                  obj("procedure", "dbo.made_stats", 100, 9000, execs=200)])
-    check("a statistics recompile is estimated by age", share(got, 2) == 50.0, share(got, 2))
-    _, got = run([s(1, 500, execs=50, gen=2, plan=100), s(2, 1500),
-                  obj("procedure", "dbo.made_old", 100, 9000, execs=200)])
-    check("an old plan generation has nothing missing", share(got, 2) == 75.0, share(got, 2))
 
     flat = [s(n, 10, execs=5) for n in range(100, 200)]
     summary, got = run(flat + [obj("procedure", "dbo.made_dynamic", 500, 3000)],
