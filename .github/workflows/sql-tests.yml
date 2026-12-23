@@ -92,7 +92,6 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
@@ -116,11 +115,14 @@ jobs:
             exit 0
           fi
 
+          # Compare with the tip of the base branch, not base.sha: GitHub can
+          # keep base.sha from when the pull request was opened, and then what
+          # was merged since counts as this branch's own changes.
           # Three dots: diff against the merge base, so commits that landed on
           # the base branch after this branch was cut do not count as changes.
           # --no-renames keeps this a tree-only diff: rename detection would
           # fetch file contents from the blobless clone.
-          git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > changed_files.txt
+          git diff --name-only --no-renames "origin/$BASE_REF...$HEAD_SHA" > changed_files.txt
           echo "Changed files:"
           cat changed_files.txt
 
@@ -154,7 +156,7 @@ jobs:
                 # A change to this workflow that only touches comment lines
                 # does not change what runs, so it is not a shared input.
                 if [ "$f" = ".github/workflows/sql-tests.yml" ] \
-                  && git diff --quiet -I'^[[:space:]]*#' "$BASE_SHA...$HEAD_SHA" -- "$f"; then
+                  && git diff --quiet -I'^[[:space:]]*#' "origin/$BASE_REF...$HEAD_SHA" -- "$f"; then
                   echo "Skipped (comment-only change): $f"
                   continue
                 fi
