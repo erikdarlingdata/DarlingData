@@ -140,7 +140,7 @@ BEGIN
     SELECT 'xml columns are captured as xml and compared as their text in a binary collation, with the length of that text in bytes' UNION ALL
     SELECT 'json columns are compared the same way; vector columns too, along with the text of the vector converted to json, which shows more digits of large values' UNION ALL
     SELECT 'a client that is not told about json and vector sees both as nvarchar(max) or varchar(max): pass them as json or vector(n) in @result_columns to compare them as what they are' UNION ALL
-    SELECT 'sql_variant values are compared with their base type, precision, scale and max length, so int 1 and smallmoney 1 are different' UNION ALL
+    SELECT 'sql_variant values are compared with their base type, precision, scale and max length, and a datetimeoffset with its offset, so int 1 and smallmoney 1 are different' UNION ALL
     SELECT 'binary and varbinary values are compared with their length too, because EXCEPT ignores trailing zero bytes' UNION ALL
     SELECT 'datetimeoffset values are compared with their offset too, because EXCEPT compares them as a moment in UTC, so 10:00 +00:00 and 11:00 +01:00 are different' UNION ALL
     SELECT 'column names do not count; columns are compared by position' UNION ALL
@@ -148,6 +148,7 @@ BEGIN
     SELECT 'string columns are captured in the collation they have in the original, so characters outside tempdb''s code page are not lost' UNION ALL
     SELECT 'rowversion and timestamp columns are captured as binary(8), because a rowversion column can''t be inserted into' UNION ALL
     SELECT 'a variant''s columns are converted to the types of the original''s columns when its rows are captured, so a narrower type can hide a difference' UNION ALL
+    SELECT 'if the types in @result_columns are not the ones that the original returns, i use the original''s own and print a message; if the original can''t be described, the list is all i have' UNION ALL
     SELECT '' UNION ALL
     SELECT 'how i check the order, only with @check_order = 1:' UNION ALL
     SELECT 'every row is numbered as it arrives, and after the rows match as a set, row 1 is compared to row 1, row 2 to row 2, and so on, on the same compared values' UNION ALL
@@ -178,6 +179,8 @@ BEGIN
     SELECT 'if every value in the original is NULL, there is no value to change, and control_caught says could not run' UNION ALL
     SELECT 'with @check_order = 1 there is a fourth check: a copy of the original''s rows with the first row moved to the end must be reported as a different order' UNION ALL
     SELECT 'if every row in the original is the same, there is no order to change, and control_caught says could not run' UNION ALL
+    SELECT 'i also compare the rows of the original''s last timed run to those of its untimed run, and original_repeats says if they are the same; the order of the rows is not part of that check' UNION ALL
+    SELECT 'if they are not, a NO for a rewrite may not be the rewrite''s fault: GETDATE(), NEWID(), TOP without a unique order, a parallel SUM of a float, or a statement that changes data' UNION ALL
     SELECT '' UNION ALL
     SELECT 'how i report waits, unless you set @check_waits = 0:' UNION ALL
     SELECT 'right before and after every timed run, i read sys.dm_exec_session_wait_stats for my own session, and keep the difference for each wait type' UNION ALL
@@ -199,7 +202,7 @@ BEGIN
             CASE
                 ap.name
                 WHEN N'@runs' THEN 'timed runs per variant, after the untimed one'
-                WHEN N'@result_columns' THEN 'only when the original can''t be described, e.g. it uses temp tables'
+                WHEN N'@result_columns' THEN 'only when the original can''t be described, e.g. it uses temp tables; list the types that it returns, because a narrower one hides differences'
                 WHEN N'@check_order' THEN 'also check that the rows come back in the same order as the original''s; needs a unique ORDER BY in the original'
                 WHEN N'@check_waits' THEN 'return a second result set with the waits of each timed run, for each variant; 0 turns it off'
                 WHEN N'@help' THEN 'how you got here'
@@ -212,7 +215,7 @@ BEGIN
             CASE
                 ap.name
                 WHEN N'@runs' THEN 'an integer between 1 and 20'
-                WHEN N'@result_columns' THEN 'a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL'' (every column has to allow NULL)'
+                WHEN N'@result_columns' THEN 'a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL'' (every column has to allow NULL; decimal without a length is decimal(18, 0))'
                 WHEN N'@check_order' THEN '0 or 1; NULL is treated as 0'
                 WHEN N'@check_waits' THEN '0 or 1; NULL is treated as 1'
                 WHEN N'@help' THEN '0 or 1'
@@ -254,15 +257,16 @@ BEGIN
         VALUES
             ('variant_id', 'the variant_id from #variants'),
             ('variant_name', 'the variant_name from #variants'),
-            ('results_match', 'original for the original; yes if the results and their types are identical to the original''s; types differ if the values match but the types do not (see type_differences); order differs if the rows match but not in order (only with @check_order = 1; see order_matches); NO if the values differ; error if the variant failed; untrusted if the comparison check failed (see control_caught)'),
-            ('types_match', 'original for the original; yes if the variant''s result column types are the same as the original''s; NO if they differ; not checked if the variant could not be described (see type_differences), in which case results_match comes from the values alone'),
-            ('type_differences', 'the columns whose types differ, e.g. c2: int in the original, decimal(10,2) here; or why the types were not checked'),
+            ('results_match', 'original for the original; yes if the results and their types are identical to the original''s; types differ if the values match but the types do not (see type_differences); order differs if the rows match but not in order (only with @check_order = 1; see order_matches); NO if the values differ; error if the variant failed, or its rows do not fit the original''s columns (see type_differences for the second); untrusted if the comparison check failed (see control_caught)'),
+            ('types_match', 'original for the original; yes if the variant''s result column types are the same as the original''s; NO if they differ; not checked if the variant could not be described or failed (see type_differences); if it was not described, results_match comes from the values alone'),
+            ('type_differences', 'the columns whose types differ, e.g. c2: int in the original, decimal(10,2) here; or why the types were not checked, or that the original''s own types were not'),
             ('order_matches', 'original for the original; with @check_order = 1: yes if the rows come back in the same order as the original''s, NO if they do not, not checked if the values differ or the variant failed; not checked for every variant when @check_order = 0'),
             ('control_caught', 'yes if the comparison reported a removed row, an added row, and a changed value as different (and, with @check_order = 1, a changed order); NO if it did not, and no match can be trusted; could not run if the original returned no rows, only NULLs, or (with @check_order = 1) only identical rows'),
+            ('original_repeats', 'yes if the original returned the same rows in its last timed run as in its untimed one; NO if it did not, so a NO for a rewrite may not be the rewrite''s fault; not checked if the comparison failed (a message says why); the order of the rows is not part of it, also with @check_order = 1'),
             ('result_rows', 'rows the untimed run returned'),
             ('missing_rows', 'distinct rows in the original that are not in the variant'),
             ('extra_rows', 'distinct rows in the variant that are not in the original'),
-            ('counts_differ', 'distinct rows that appear a different number of times in the variant, which finds duplicates that EXCEPT cannot'),
+            ('counts_differ', 'distinct rows of the original that appear a different number of times in the variant, or not at all, which finds duplicates that EXCEPT cannot; a row that only the variant has is in extra_rows'),
             ('cpu_ms_avg', 'average CPU time of the timed runs, in milliseconds (SQL Server reports CPU time in whole milliseconds); includes storing the rows in a temp table'),
             ('cpu_ms_min', 'lowest CPU time of the timed runs'),
             ('cpu_ms_median', 'median CPU time of the timed runs'),
@@ -582,6 +586,339 @@ CREATE TABLE
 );
 
 /*
+A list in @result_columns is only needed when the original can't be described.
+When it can, its own types are the right ones: the original's rows are converted
+to the listed types without a message, so a narrower one hides differences.
+The list is still checked first, by building a table from it. A list that can't
+build one, or has a NOT NULL column, is left alone and reported further down.
+*/
+DECLARE
+    @list_passed bit =
+        CASE
+            WHEN @result_columns IS NULL
+            THEN 0
+            ELSE 1
+        END,
+    @list_usable bit = 0,
+    @list_note nvarchar(4000) = NULL,
+    @list_differences nvarchar(max) = NULL,
+    @described_columns nvarchar(max) = NULL;
+
+CREATE TABLE
+    #cqv_listed_shape
+(
+    harness_placeholder bit NULL
+);
+
+CREATE TABLE
+    #cqv_described_shape
+(
+    harness_placeholder bit NULL
+);
+
+CREATE TABLE
+    #cqv_listed_types
+(
+    column_ordinal integer NOT NULL,
+    column_name sysname NULL,
+    system_type_name nvarchar(256) NULL,
+    collation_name sysname NULL,
+    is_json_or_vector bit NOT NULL
+);
+
+CREATE TABLE
+    #cqv_described_types
+(
+    column_ordinal integer NOT NULL,
+    system_type_name nvarchar(256) NULL,
+    collation_name sysname NULL,
+    error_message nvarchar(4000) NULL
+);
+
+IF @list_passed = 1
+BEGIN
+    BEGIN TRY
+        SET @sql = N'
+ALTER TABLE #cqv_listed_shape ADD ' + @result_columns + N';
+ALTER TABLE #cqv_listed_shape DROP COLUMN harness_placeholder;';
+
+        EXECUTE sys.sp_executesql
+            @sql;
+
+        /*
+        A rowversion column (189) is NOT NULL unless the list says otherwise
+        */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM tempdb.sys.columns AS c
+            WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_listed_shape')
+            AND   c.is_nullable = 0
+            AND   c.system_type_id <> 189
+        )
+        BEGIN
+            SET @list_usable = 1;
+        END;
+    END TRY
+    BEGIN CATCH
+        SET @list_usable = 0;
+    END CATCH;
+END;
+
+IF @list_usable = 1
+BEGIN
+    EXECUTE sys.sp_executesql
+        @describe_sql,
+        N'@variant_sql nvarchar(max)',
+        @original_sql;
+
+    INSERT INTO
+        #cqv_described_types
+    WITH
+        (TABLOCK)
+    (
+        column_ordinal,
+        system_type_name,
+        collation_name,
+        error_message
+    )
+    SELECT
+        d.column_ordinal,
+        system_type_name =
+            CASE
+                WHEN d.system_type_name = N'text'
+                THEN N'varchar(max)'
+                WHEN d.system_type_name = N'ntext'
+                THEN N'nvarchar(max)'
+                WHEN d.system_type_name = N'image'
+                THEN N'varbinary(max)'
+                WHEN d.system_type_name = N'timestamp'
+                THEN N'binary(8)'
+                WHEN d.system_type_name LIKE N'numeric(%'
+                THEN STUFF(d.system_type_name, 1, 7, N'decimal')
+                ELSE d.system_type_name
+            END,
+        d.collation_name,
+        d.error_message
+    FROM #cqv_described AS d
+    WHERE d.is_hidden = 0
+    OR    d.error_message IS NOT NULL;
+
+    IF NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #cqv_described_types AS dt
+    )
+    OR EXISTS
+    (
+        SELECT
+            1/0
+        FROM #cqv_described_types AS dt
+        WHERE dt.error_message IS NOT NULL
+        OR    dt.system_type_name IS NULL
+    )
+    BEGIN
+        SET @list_note = N'the original could not be described, so its types are the ones in @result_columns, and they were not checked';
+    END;
+    ELSE
+    BEGIN
+        INSERT INTO
+            #cqv_listed_types
+        WITH
+            (TABLOCK)
+        (
+            column_ordinal,
+            column_name,
+            system_type_name,
+            collation_name,
+            is_json_or_vector
+        )
+        SELECT
+            d.column_ordinal,
+            d.name,
+            system_type_name =
+                CASE
+                    WHEN d.system_type_name LIKE N'numeric(%'
+                    THEN STUFF(d.system_type_name, 1, 7, N'decimal')
+                    ELSE d.system_type_name
+                END,
+            d.collation_name,
+            is_json_or_vector = 0
+        FROM sys.dm_exec_describe_first_result_set(N'SELECT * FROM #cqv_listed_shape', NULL, 0) AS d
+        WHERE d.is_hidden = 0;
+
+        /*
+        json (244) and vector (user_type_id 255) can be described as nvarchar(max)
+        or varchar(max), so their names come from the table itself. The vector
+        columns of sys.columns exist from SQL Server 2025, like the type.
+        */
+        UPDATE
+            lt
+        SET
+            lt.is_json_or_vector = 1,
+            lt.system_type_name =
+                CASE
+                    WHEN c.system_type_id = 244
+                    THEN N'json'
+                    ELSE lt.system_type_name
+                END
+        FROM #cqv_listed_types AS lt
+        JOIN tempdb.sys.columns AS c
+          ON c.name = lt.column_name COLLATE Latin1_General_100_BIN2
+        WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_listed_shape')
+        AND
+        (
+             c.system_type_id = 244
+          OR c.user_type_id = 255
+        );
+
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM tempdb.sys.columns AS c
+            WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_listed_shape')
+            AND   c.user_type_id = 255
+        )
+        BEGIN
+            EXECUTE sys.sp_executesql
+                N'
+UPDATE
+    lt
+SET
+    lt.system_type_name =
+        N''vector('' +
+        CONVERT(nvarchar(10), c.vector_dimensions) +
+        CASE
+            WHEN c.vector_base_type_desc = N''float32''
+            THEN N''''
+            ELSE N'', '' + c.vector_base_type_desc
+        END +
+        N'')''
+FROM #cqv_listed_types AS lt
+JOIN tempdb.sys.columns AS c
+  ON c.name = lt.column_name COLLATE Latin1_General_100_BIN2
+WHERE c.object_id = OBJECT_ID(N''tempdb..#cqv_listed_shape'')
+AND   c.user_type_id = 255;';
+        END;
+
+        /*
+        A json or vector column in the list stays when the original's column is
+        described as the string type that such a column can be described as.
+        */
+        UPDATE
+            dt
+        SET
+            dt.system_type_name = lt.system_type_name,
+            dt.collation_name = NULL
+        FROM #cqv_described_types AS dt
+        JOIN #cqv_listed_types AS lt
+          ON lt.column_ordinal = dt.column_ordinal
+        WHERE lt.is_json_or_vector = 1
+        AND   dt.system_type_name IN (N'nvarchar(max)', N'varchar(max)');
+
+        SELECT
+            @list_differences =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N'; ' +
+                            ISNULL(lt.column_name, N'c' + CONVERT(nvarchar(10), dt.column_ordinal)) +
+                            N': ' +
+                            CASE
+                                WHEN lt.column_ordinal IS NULL
+                                THEN N'not in the list, ' + dt.system_type_name + N' in the original'
+                                WHEN dt.column_ordinal IS NULL
+                                THEN lt.system_type_name + N' in the list, not in the original'
+                                WHEN lt.system_type_name = dt.system_type_name
+                                THEN lt.system_type_name + N' in both, but code page ' +
+                                     CONVERT(nvarchar(10), COLLATIONPROPERTY(lt.collation_name, N'CodePage')) +
+                                     N' in the list, ' +
+                                     CONVERT(nvarchar(10), COLLATIONPROPERTY(dt.collation_name, N'CodePage')) +
+                                     N' in the original'
+                                ELSE lt.system_type_name + N' in the list, ' + dt.system_type_name + N' in the original'
+                            END
+                        FROM #cqv_listed_types AS lt
+                        FULL JOIN #cqv_described_types AS dt
+                          ON dt.column_ordinal = lt.column_ordinal
+                        WHERE lt.column_ordinal IS NULL
+                        OR    dt.column_ordinal IS NULL
+                        OR    lt.system_type_name <> dt.system_type_name
+                        OR
+                        (
+                            (
+                                lt.system_type_name LIKE N'char(%'
+                                OR  lt.system_type_name LIKE N'varchar(%'
+                            )
+                            AND COLLATIONPROPERTY(lt.collation_name, N'CodePage') <> COLLATIONPROPERTY(dt.collation_name, N'CodePage')
+                        )
+                        ORDER BY
+                            ISNULL(lt.column_ordinal, dt.column_ordinal)
+                        FOR
+                            XML
+                            PATH(N''),
+                            TYPE
+                    ).value('(./text())[1]', 'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                );
+    END;
+END;
+
+IF @list_differences IS NOT NULL
+BEGIN
+    SELECT
+        @described_columns =
+            STUFF
+            (
+                (
+                    SELECT
+                        N', ' +
+                        QUOTENAME(N'c' + CONVERT(nvarchar(10), dt.column_ordinal)) +
+                        N' ' +
+                        dt.system_type_name +
+                        ISNULL(N' COLLATE ' + dt.collation_name, N'') +
+                        N' NULL'
+                    FROM #cqv_described_types AS dt
+                    ORDER BY
+                        dt.column_ordinal
+                    FOR
+                        XML
+                        PATH(N''),
+                        TYPE
+                ).value('(./text())[1]', 'nvarchar(max)'),
+                1,
+                2,
+                N''
+            );
+
+    /*
+    The original's types may not fit in a table (wide char columns), where
+    the listed ones do. Then the list stays, and the results say so.
+    */
+    BEGIN TRY
+        SET @sql = N'
+ALTER TABLE #cqv_described_shape ADD ' + @described_columns + N';';
+
+        EXECUTE sys.sp_executesql
+            @sql;
+
+        SELECT
+            @result_columns = @described_columns,
+            @list_differences = LEFT(@list_differences, 1500);
+
+        RAISERROR(N'@result_columns does not list the types that the original returns, so the original''s own types are used instead. %s', 0, 1, @list_differences) WITH NOWAIT;
+    END TRY
+    BEGIN CATCH
+        SET @list_note = N'the original''s own types do not fit in a table, so the ones in @result_columns are used, and they differ from what the original returns';
+    END CATCH;
+END;
+
+/*
 Work out the shape of the results from the original.
 Columns get positional names (c1, c2, ...) because
 the comparison is positional anyway, and because
@@ -746,8 +1083,20 @@ BEGIN
         @sql;
 END;
 
-EXECUTE sys.sp_executesql
-    @sql;
+/*
+A row that is too wide (Msg 1701) ends the batch unless it is caught, and
+then the message below is never printed.
+*/
+BEGIN TRY
+    EXECUTE sys.sp_executesql
+        @sql;
+END TRY
+BEGIN CATCH
+    DECLARE
+        @build_error nvarchar(2000) = ERROR_MESSAGE();
+
+    RAISERROR(N'%s', 0, 1, @build_error) WITH NOWAIT;
+END CATCH;
 
 /*
 If the ALTER failed (a typo in a type, an empty list), the tables still hold
@@ -757,7 +1106,52 @@ into that bit column, and every non-zero number would compare as 1.
 IF COL_LENGTH(N'tempdb..#cqv_original_results', N'harness_placeholder') IS NOT NULL
 OR COL_LENGTH(N'tempdb..#cqv_variant_results', N'harness_placeholder') IS NOT NULL
 BEGIN
-    RAISERROR(N'Couldn''t build the capture tables from the result columns. Check @result_columns: it has to be a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL''.', 11, 1) WITH NOWAIT;
+    IF @list_passed = 1
+    BEGIN
+        RAISERROR(N'Couldn''t build the capture tables from the result columns. Check @result_columns: it has to be a column list for a table definition, e.g. N''user_id integer NULL, display_name nvarchar(40) NULL''.', 11, 1) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'Couldn''t build the capture tables: the original''s rows are too wide, or have too many columns, for a table. A table holds up to 1,023 of the original''s columns, and about 8,060 bytes in a row. Return fewer or narrower columns.', 11, 1) WITH NOWAIT;
+    END;
+
+    RETURN;
+END;
+
+/*
+The comparison can't use text, ntext or image, and nothing can be inserted
+into a rowversion column. A described original has these mapped already.
+*/
+DECLARE
+    @unusable_column sysname = NULL,
+    @unusable_type sysname = NULL,
+    @usable_type sysname = NULL;
+
+SELECT TOP (1)
+    @unusable_column = c.name,
+    @unusable_type =
+        CASE c.system_type_id
+            WHEN 35 THEN N'text'
+            WHEN 99 THEN N'ntext'
+            WHEN 34 THEN N'image'
+            ELSE N'rowversion'
+        END,
+    @usable_type =
+        CASE c.system_type_id
+            WHEN 35 THEN N'varchar(max)'
+            WHEN 99 THEN N'nvarchar(max)'
+            WHEN 34 THEN N'varbinary(max)'
+            ELSE N'binary(8)'
+        END
+FROM tempdb.sys.columns AS c
+WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+AND   c.system_type_id IN (34, 35, 99, 189)
+ORDER BY
+    c.column_id;
+
+IF @unusable_column IS NOT NULL
+BEGIN
+    RAISERROR(N'Column %s in @result_columns is %s, which can''t be captured and compared. Use %s for it instead.', 11, 1, @unusable_column, @unusable_type, @usable_type) WITH NOWAIT;
     RETURN;
 END;
 
@@ -899,7 +1293,7 @@ compared as well. 240 the CLR types
 (hierarchyid, geometry, geography), which get compared as bytes. EXCEPT ignores trailing
 zero bytes in binary and varbinary, so those get their length too
 (165 varbinary, 173 binary), and it compares datetimeoffset as a
-moment in UTC, so 43 gets its offset (#970).
+moment in UTC, so 43 gets its offset (#970), and so does one in a sql_variant.
 */
 SELECT
     @compare_select =
@@ -933,7 +1327,7 @@ SELECT
                         THEN QUOTENAME(c.name) + N', ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_text = CASE WHEN SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'') IN (''varchar'', ''char'', ''nvarchar'', ''nchar'') THEN CONVERT(nvarchar(max), ' + QUOTENAME(c.name) + N') COLLATE Latin1_General_100_BIN2 END, ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N'), ' +
-                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_props = REPLACE(CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'')), N''numeric'', N''decimal'') + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Precision'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Scale'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''MaxLength''))'
+                             N'h' + CONVERT(nvarchar(10), c.column_id) + N'_props = REPLACE(CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'')), N''numeric'', N''decimal'') + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Precision'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''Scale'')) + N''|'' + CONVERT(nvarchar(200), SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''MaxLength'')) + CASE WHEN SQL_VARIANT_PROPERTY(' + QUOTENAME(c.name) + N', ''BaseType'') = ''datetimeoffset'' THEN N''|'' + CONVERT(nvarchar(10), DATEPART(TZOFFSET, CONVERT(datetimeoffset(7), ' + QUOTENAME(c.name) + N'))) ELSE N'''' END'
                         WHEN c.system_type_id = 240
                         THEN N'CONVERT(varbinary(max), ' + QUOTENAME(c.name) + N'), ' +
                              N'h' + CONVERT(nvarchar(10), c.column_id) + N'_bytes = DATALENGTH(' + QUOTENAME(c.name) + N')'
@@ -1389,6 +1783,14 @@ BEGIN
     END CATCH;
 END;
 
+DECLARE
+    @original_repeats varchar(11) = 'not checked',
+    @repeat_rows bigint = NULL,
+    @repeat_missing_rows bigint = NULL,
+    @repeat_extra_rows bigint = NULL,
+    @repeat_counts_differ bigint = NULL,
+    @repeat_error nvarchar(2000) = NULL;
+
 SET @variant_cursor =
     CURSOR
     LOCAL
@@ -1833,6 +2235,11 @@ ORDER BY
                 BEGIN
                     SET @type_differences = N'the original has a json or vector column, and this client is not told about those types: the server describes them as nvarchar(max) or varchar(max), so they can''t be told apart from that';
                 END;
+
+                IF @types_match = 'yes'
+                BEGIN
+                    SET @type_differences = @list_note;
+                END;
             END;
 
             INSERT INTO
@@ -2078,6 +2485,65 @@ ORDER BY
 
             SET @run += 1;
         END;
+
+        /*
+        The original's last timed run is still in #cqv_variant_results. If it is
+        not the same as the untimed one, a rewrite that is right can't match
+        either. It goes through the comparison that the variants get.
+        */
+        IF @variant_id = @original_id
+        BEGIN
+            BEGIN TRY
+                SELECT
+                    @repeat_rows = COUNT_BIG(*)
+                FROM #cqv_variant_results AS vr;
+
+                EXECUTE sys.sp_executesql
+                    @counts_sql,
+                    N'@counts_differ bigint OUTPUT',
+                    @repeat_counts_differ OUTPUT;
+
+                IF  @repeat_rows = @original_rows
+                AND @repeat_counts_differ = 0
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @compare_sql,
+                        N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
+                        @repeat_missing_rows OUTPUT,
+                        @repeat_extra_rows OUTPUT,
+                        @repeat_counts_differ OUTPUT;
+                END;
+
+                SET @original_repeats =
+                    CASE
+                        WHEN @control_caught = 'NO'
+                        THEN 'not checked'
+                        WHEN @repeat_rows = @original_rows
+                        AND  @repeat_missing_rows = 0
+                        AND  @repeat_extra_rows = 0
+                        AND  @repeat_counts_differ = 0
+                        THEN 'yes'
+                        ELSE 'NO'
+                    END;
+
+                IF @original_repeats = 'not checked'
+                BEGIN
+                    RAISERROR(N'Didn''t check if the original returns the same rows when it runs again, because the check on the comparison failed.', 0, 1) WITH NOWAIT;
+                END;
+            END TRY
+            BEGIN CATCH
+                SELECT
+                    @original_repeats = 'not checked',
+                    @repeat_error = ERROR_MESSAGE();
+
+                RAISERROR(N'Couldn''t check if the original returns the same rows when it runs again: %s', 0, 1, @repeat_error) WITH NOWAIT;
+            END CATCH;
+
+            IF @original_repeats = 'NO'
+            BEGIN
+                RAISERROR(N'The original did not return the same rows when it ran again, so a NO for a rewrite may not be the rewrite''s fault. The usual causes are GETDATE(), NEWID(), TOP without a unique order, a parallel SUM of a float, or a statement that changes data.', 0, 1) WITH NOWAIT;
+            END;
+        END;
     END TRY
     BEGIN CATCH
         IF @@TRANCOUNT > 0
@@ -2086,7 +2552,9 @@ ORDER BY
         END;
 
         /*
-        A variant that errors gets reported, and the rest still run.
+        A variant that errors gets reported, and the rest still run. Type
+        differences found before the error stay: rows that do not fit the
+        original's columns fail here too, and the differences say why.
         An original that errors means there's nothing to compare to.
         */
         IF @variant_id = @original_id
@@ -2141,8 +2609,16 @@ ORDER BY
             @variant_id,
             @variant_name,
             'error',
-            'not checked',
-            N'the variant failed, see error_message',
+            CASE
+                WHEN @types_match = 'NO'
+                THEN 'NO'
+                ELSE 'not checked'
+            END,
+            CASE
+                WHEN @types_match = 'NO'
+                THEN @type_differences
+                ELSE N'the variant failed, see error_message'
+            END,
             'not checked',
             ERROR_MESSAGE()
         );
@@ -2229,6 +2705,7 @@ SELECT
     r.types_match,
     r.type_differences,
     control_caught = @control_caught,
+    original_repeats = @original_repeats,
     r.result_rows,
     r.missing_rows,
     r.extra_rows,

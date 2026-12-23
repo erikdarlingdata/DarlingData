@@ -23,6 +23,16 @@ A comparison that checks nothing reports every rewrite as a match. So after the 
 * `NO`: the comparison missed one of them, or failed while checking. `results_match` says `untrusted` for every rewrite, and a message is printed.
 * `could not run`: the original returned no rows, so there was nothing to remove, or every value in it is NULL, so there was no value to change, or (with `@check_order = 1`) every row in it is the same, so there was no order to change. A rewrite that returns rows is still reported as different, but the comparison was not checked.
 
+## Does the original return the same rows twice?
+
+A query that does not return the same rows every time gets `NO` for every rewrite, a copy of itself included. So the procedure also compares the rows of the original's last timed run to those of its untimed run, with the same comparison. The `original_repeats` column has the answer, the same in every row:
+
+* `yes`: the rows were the same both times.
+* `NO`: they were not, and a message is printed. A `NO` in `results_match` may not be the rewrite's fault. The usual causes are `GETDATE()`, `NEWID()`, `TOP` without a unique order, a parallel `SUM` or `AVG` of a `float` (the last digits depend on the order of the additions), or a statement that changes data.
+* `not checked`: the comparison failed, and a message says why.
+
+`results_match` means the same whatever `original_repeats` says. The order of the rows is not part of this check.
+
 ## The check on the order
 
 By default the order of the rows does not count: a rewrite that returns the right rows in a different order is reported as a match. That is wrong for a query that feeds a paged grid, a "top N" screen or a report. With `@check_order = 1` the procedure numbers each row as it arrives, for the original and for every rewrite. After a rewrite's rows match the original's as a set, it compares row 1 to row 1, row 2 to row 2, and so on, on the same compared values as above.
@@ -36,9 +46,11 @@ By default the order of the rows does not count: a rewrite that returns the righ
 
 ## The check on the types
 
-The rows of each variant are captured into a table that has the original's column types, and that conversion can hide a difference: an original that returns the integer `1` and a rewrite that returns the decimal `1.5` are both stored as `1`. So for each rewrite the procedure also describes its result columns with `sys.dm_exec_describe_first_result_set`, maps `text`, `ntext`, `image` and `timestamp` the way the original's columns are mapped (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `binary(8)`), and compares them to the original's by position, using the full type name, so `decimal(10,2)` and `decimal(10,4)` differ (`numeric` and `decimal` are one type, shown as `decimal`), and so do `int` and `bigint`, `float` and `real`, or `datetime2(3)` and `datetime2(7)`. The original's types are read from the capture table, whether they were described or came from `@result_columns`.
+The rows of each variant are captured into a table that has the original's column types, and that conversion can hide a difference: an original that returns the integer `1` and a rewrite that returns the decimal `1.5` are both stored as `1`. So for each rewrite the procedure also describes its result columns with `sys.dm_exec_describe_first_result_set`, maps `text`, `ntext`, `image` and `timestamp` the way the original's columns are mapped (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `binary(8)`), and compares them to the original's by position, using the full type name, so `decimal(10,2)` and `decimal(10,4)` differ (`numeric` and `decimal` are one type, shown as `decimal`), and so do `int` and `bigint`, `float` and `real`, or `datetime2(3)` and `datetime2(7)`. The original's types are read from the capture table. They are the types that the original returns, or, when it can't be described, the ones in `@result_columns`.
 
 * `types_match` is `yes` or `NO`, or `not checked` when the variant can't be described, for example because it creates and reads its own temp table. `type_differences` lists the columns that differ (`c2: int in the original, decimal(10,2) here`), or says why the types were not checked.
+* If the original can't be described, its types are the ones in `@result_columns`, and nothing checks that it returns them. `types_match` can still be `yes`, and `type_differences` then says that the original's types were not checked.
+* A rewrite whose rows do not fit the original's columns (a longer string, a larger number, another number of columns) is an `error` in `results_match`, because the rows can't be captured. `types_match` is `NO`, and `type_differences` names the columns. `ISNULL` to `COALESCE` is a common cause.
 * If the values match after conversion but the types differ, `results_match` says `types differ`, never `yes`. A variant whose values differ stays `NO`.
 * If a variant is `not checked`, `results_match` comes from the values alone, so a match could still hide a type difference. Look at the types yourself.
 
@@ -48,12 +60,13 @@ The rows of each variant are captured into a table that has the original's colum
 * `json` columns (SQL Server 2025) are compared as their text in a binary collation, along with the length of that text.
 * `vector` columns (SQL Server 2025) are compared as their text and as the text of the vector converted to `json`. The plain text keeps 8 significant digits, so two different values can read the same; the `json` form keeps 10 decimal places. Two values below about 0.001 that differ only past the 8th significant digit can still match.
 * `numeric` and `decimal` with the same precision and scale are the same type, also inside `sql_variant`.
-* `sql_variant` values are compared with their base type, precision, scale and maximum length, so `int` `1` and `smallmoney` `1` are different.
+* `sql_variant` values are compared with their base type, precision, scale and maximum length, so `int` `1` and `smallmoney` `1` are different. A `datetimeoffset` in one is also compared with its offset. A string in one is also compared with its collation, so the same text in another collation is different, which is not so in a string column.
+* A login that sees masked data (dynamic data masking, without `UNMASK`) compares the masks, not the values. Two different values with the same mask match, so run the procedure as a login that sees the data.
 * `binary` and `varbinary` values are compared with their length, because `EXCEPT` ignores trailing zero bytes.
 * `datetimeoffset` values are compared with their offset, because `EXCEPT` compares them as a moment in UTC, so `10:00 +00:00` and `11:00 +01:00` are different.
 * String columns are captured in the collation they have in the original, so characters outside `tempdb`'s code page are not lost.
 * `rowversion` columns are captured as `binary(8)`.
-* A `char` or `varchar` column listed in `@result_columns` without a `COLLATE` clause takes `tempdb`'s collation, so a rewrite in another code page is reported as a type difference. Put `COLLATE` in `@result_columns` to choose.
+* When the original can't be described, a `char` or `varchar` column listed in `@result_columns` without a `COLLATE` clause takes `tempdb`'s collation, so a rewrite in another code page is reported as a type difference. Put `COLLATE` in `@result_columns` to choose.
 * `char` and `varchar` columns are also compared by code page. A rewrite whose column uses a different code page than the original's (`Polish_CI_AS` against `Latin1_General_CI_AS`) has types that differ, because characters the original's code page lacks are lost when the rewrite's rows are captured. Two collations in the same code page are not reported.
 
 ## json and vector with a client that does not know them
@@ -70,7 +83,7 @@ The server tells a client that does not know the `json` or `vector` type that su
 | parameter_name  | data_type     | description                                                                  | valid_inputs                                                                            | defaults                                        |
 |-----------------|---------------|------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------|-------------------------------------------------|
 | @runs           | integer       | timed runs per variant, after the untimed one                                | an integer between 1 and 20                                                             | 3                                               |
-| @result_columns | nvarchar(max) | only when the original can't be described, e.g. it uses temp tables          | a column list for a table definition, e.g. N'user_id integer NULL, display_name nvarchar(40) NULL' (every column has to allow NULL) | NULL; worked out from the original query if NULL |
+| @result_columns | nvarchar(max) | only when the original can't be described, e.g. it uses temp tables; list the types that it returns | a column list for a table definition, e.g. N'user_id integer NULL, display_name nvarchar(40) NULL' (every column has to allow NULL; `decimal` without a length is `decimal(18, 0)`) | NULL; worked out from the original query if NULL |
 | @check_order    | bit           | also check that the rows come back in the same order as the original's; needs a unique ORDER BY in the original | 0 or 1; NULL is treated as 0 | 0 |
 | @check_waits    | bit           | return a second result set with the waits of each timed run, for each variant; 0 turns it off | 0 or 1; NULL is treated as 1 | 1 |
 | @help           | bit           | return available parameter details, etc.                                     | 0 or 1                                                                                  | 0                                               |
@@ -151,6 +164,10 @@ EXECUTE dbo.sp_CompareQueryVariants
     @result_columns = N'Id integer NULL, DisplayName nvarchar(40) NULL';
 ```
 
+List the types that the query returns. The original's rows are converted to the listed types without a message, so a narrower type hides differences: with `integer` for a column that returns 1.5, a rewrite that returns 1 matches. `decimal` without a length is `decimal(18, 0)`, which drops the decimals.
+
+If the original can be described and the list has other types, the procedure uses the original's own types and prints a message that names the columns. A `json` or `vector` column in the list stays when the original's column is described as `nvarchar(max)` or `varchar(max)` (see "json and vector with a client that does not know them"). The list also stays when the original's own types do not fit in a table, and `type_differences` says so. `text`, `ntext`, `image` and `rowversion` can't be used in a list that stays: use `varchar(max)`, `nvarchar(max)`, `varbinary(max)` and `binary(8)`.
+
 ## Output
 
 The first result set has one row per variant, in `variant_id` order (the waits come in a second result set: see "The waits"):
@@ -159,14 +176,15 @@ The first result set has one row per variant, in `variant_id` order (the waits c
 |----------------------|---------------------------------------------------------------------------------------------------------------------------------|
 | variant_id           | the variant_id from `#variants`                                                                                                 |
 | variant_name         | the variant_name from `#variants`                                                                                               |
-| results_match        | `original` for the original; `yes` if the results and their types are identical to the original's; `types differ` if the values match but the types do not; `order differs` if the rows match but not in order (only with `@check_order = 1`); `NO` if the values differ; `error` if the variant failed; `untrusted` if the check on the comparison failed |
+| results_match        | `original` for the original; `yes` if the results and their types are identical to the original's; `types differ` if the values match but the types do not; `order differs` if the rows match but not in order (only with `@check_order = 1`); `NO` if the values differ; `error` if the variant failed, or its rows do not fit the original's columns (see `type_differences` for the second); `untrusted` if the check on the comparison failed |
 | types_match          | `original` for the original; `yes`, `NO` or `not checked`: see "The check on the types"                                           |
-| type_differences     | the columns whose types differ, or why the types were not checked                                                               |
+| type_differences     | the columns whose types differ, or why the types were not checked, or that the original's own types were not                    |
 | control_caught       | `yes`, `NO` or `could not run`: see above                                                                                       |
+| original_repeats     | `yes`, `NO` or `not checked`: see "Does the original return the same rows twice?"                                                |
 | result_rows          | rows the untimed run returned                                                                                                   |
 | missing_rows         | distinct rows in the original that are not in the variant                                                                       |
 | extra_rows           | distinct rows in the variant that are not in the original                                                                       |
-| counts_differ        | distinct rows that appear a different number of times in the variant, which finds duplicates                                    |
+| counts_differ        | distinct rows of the original that appear a different number of times in the variant, or not at all, which finds duplicates; a row that only the variant has is in `extra_rows` |
 | order_matches        | `original` for the original; `yes`, `NO` or `not checked`: see "The check on the order"                                         |
 | cpu_ms_avg, cpu_ms_min, cpu_ms_median, cpu_ms_max | CPU time of the timed runs, in milliseconds, with the work of storing the rows                   |
 | duration_ms_avg, duration_ms_min, duration_ms_median, duration_ms_max | elapsed time of the timed runs, in milliseconds, with the work of storing the rows   |
@@ -211,6 +229,7 @@ Notes on the waits:
 * A variant's columns are converted to the types of the original's columns when its rows are captured, so a narrower type could hide a difference (1.5 stored as 1). The procedure checks the types itself: see "The check on the types" above. A variant it can't describe is reported as `not checked`, and its answer comes from the values alone.
 * A variant that fails is reported with its error, and the others still run. If the original fails, the procedure stops with that error.
 * Each variant has to be a single statement that returns one result set. The procedure reads the results with `INSERT ... EXECUTE`, so a variant that does `INSERT ... EXECUTE` itself fails.
+* A variant that calls procedures has fewer nesting levels left than when you run it yourself: SQL Server allows 32, and the procedure uses a few of them.
 * Don't compare statements that change data, such as `DELETE ... OUTPUT`: nothing is undone between the runs, so every run after the first works on changed data, and both the answer and the times are wrong.
 * A stored procedure that sets the `SNAPSHOT` isolation level inside itself fails as a variant (error 3951), because `INSERT ... EXECUTE` has already opened a transaction.
 * Don't call it inside a transaction. A variant that errors rolls the transaction back, and the procedure's work tables with it, so the procedure refuses to run when `@@TRANCOUNT` is above zero.
@@ -219,6 +238,7 @@ Notes on the waits:
 * Duration is measured in fractions of a millisecond, but the server's clock may tick in coarser steps, and CPU time is in whole milliseconds, so a very fast query can still show 0, and `duration_vs_original` is NULL when the original's average is 0.
 * A variant that returns two result sets of the same shape gets them merged by `INSERT ... EXECUTE`. Return one result set.
 * The procedure stops with an error when `@result_columns` cannot build the capture tables (a typo in a type, an empty list) or has a `NOT NULL` column.
+* The rows have to fit in a table: up to 1,023 columns, and about 8,060 bytes in a row. Wide `char`, `nchar` and `binary` columns count in full, so a join of two tables with such columns can be too wide. The comparison has the same row limit and adds a length to each string, so a query with some 280 string columns or more can be captured and then fail to compare: `control_caught` is `NO`. Return fewer or narrower columns.
 * A query that ends in `FOR JSON` or `FOR XML` cannot be captured, because it does not return a normal result set. For `FOR JSON`, wrap it so the JSON comes back as a column: `SELECT j = (SELECT ... FOR JSON PATH);`.
 * The procedure needs a database at compatibility level 110 or higher. At level 100 it fails when you install it.
 * The procedure turns `IMPLICIT_TRANSACTIONS` off for its own run, and your session's setting comes back when it finishes.

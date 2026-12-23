@@ -58,6 +58,13 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | short string columns (`varchar`, `char`, `nvarchar`, `nchar`, `sysname`) | case, accent, trailing space, and NULL against the empty string are each `NO` |
 | full-length and over-4000 string columns | a change to only the last character is `NO` |
 | UTF-8 `varchar` full of 4-byte characters (SQL Server 2019 and later, skipped elsewhere) | equal is `yes`, another last character `NO` |
+| an original that returns other rows when it runs again (`NEWID()`, more copies of a row, new rows) | `original_repeats` is `NO` and a message says so; `yes` for one that repeats, `not checked` when the comparison fails |
+| `@result_columns` with other types than the original's (narrower, `decimal` without a length, longer, another number of columns, another code page) | the original's own types are used and a message names the columns; a rewrite with other values is never `yes`, a copy is `yes`; a list that differs only in names stays; `json` and `vector` stay (SQL Server 2025) |
+| `@result_columns` when the original can't be described, or its types do not fit in a table | the list is used, and `type_differences` says that the types were not checked |
+| a rewrite whose rows do not fit the original's columns | `error`, with `types_match` `NO` and the columns in `type_differences` |
+| `text`, `ntext`, `image`, `rowversion` in `@result_columns` | the procedure stops and names the type to use, or replaces it when the original can be described |
+| `datetimeoffset` in a `sql_variant` with another offset | `NO` |
+| an original too wide, or with too many columns, for a table | the message does not name `@result_columns` |
 | session: `ROWCOUNT`, `TEXTSIZE`, `ANSI_WARNINGS`, `CONCAT_NULL_YIELDS_NULL`, `NUMERIC_ROUNDABORT` and `STATISTICS PROFILE` in the caller's session | the comparison is right whatever they are, and the session has its own values back after the run |
 | session: a `variant_id` that is not an integer (1.5, 3000000000, text, an empty string) | the procedure refuses with a message; '1' and '01' are the same id |
 | session: a `bigint`, `smallint`, `decimal` or string `variant_id` column with integers in it | runs, and 2 comes before 10 |
