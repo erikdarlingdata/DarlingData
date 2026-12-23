@@ -59,7 +59,7 @@ ALTER PROCEDURE
     @runs integer = 3, /*timed runs per variant, after the untimed one*/
     @result_columns nvarchar(max) = NULL, /*only when the original can't be described, e.g. it uses temp tables: N'user_id integer NULL, display_name nvarchar(40) NULL'*/
     @check_order bit = 0, /*1 also checks that a variant's rows come back in the same order as the original's*/
-    @check_waits bit = 1, /*1 returns a second result set with the waits of each timed run; 0 turns it off*/
+    @check_waits bit = 1, /*1 reads the waits of each timed run, for top_waits; 0 turns it off*/
     @help bit = 0, /*return available parameter details, etc.*/
     @debug bit = 0, /*prints the generated table definition and comparison statement*/
     @version varchar(30) = NULL OUTPUT, /*OUTPUT; for support*/
@@ -130,7 +130,9 @@ BEGIN
     SELECT 'run me on a test copy of the database, never on production:' UNION ALL
     SELECT 'i execute the text in #variants as you, with your permissions, and every variant runs @runs + 1 times' UNION ALL
     SELECT 'i never clear the buffer pool or the plan cache, so the first untimed run warms the cache for the timed runs' UNION ALL
-    SELECT 'the CPU and elapsed times include storing the rows in a temp table, which is the same work for every variant,' UNION ALL
+    SELECT 'the timed runs go in rounds: each round runs every variant once, and starts with another one' UNION ALL
+    SELECT 'CPU and duration come from the plan cache, in microseconds, when every timed run of every variant is in it; otherwise all of them come from the clock and the session, and a message says why' UNION ALL
+    SELECT 'the times include handing over the rows, and from the clock also storing them in a temp table, which is the same work for every variant,' UNION ALL
     SELECT 'so with a large result duration_vs_original is closer to 1 than it would be for the queries alone' UNION ALL
     SELECT 'do not call me inside a transaction: a variant that errors rolls back the open transaction, and my work tables with it, so i refuse to run' UNION ALL
     SELECT '' UNION ALL
@@ -182,15 +184,14 @@ BEGIN
     SELECT 'i also compare the rows of the original''s last timed run to those of its untimed run, and original_repeats says if they are the same; the order of the rows is not part of that check' UNION ALL
     SELECT 'if they are not, a NO for a rewrite may not be the rewrite''s fault: GETDATE(), NEWID(), TOP without a unique order, a parallel SUM of a float, or a statement that changes data' UNION ALL
     SELECT '' UNION ALL
-    SELECT 'how i report waits, unless you set @check_waits = 0:' UNION ALL
-    SELECT 'right before and after every timed run, i read sys.dm_exec_session_wait_stats for my own session, and keep the difference for each wait type' UNION ALL
-    SELECT 'after the results table, i return a second result set: one row per variant and wait type, in milliseconds, never as a percentage of the duration' UNION ALL
+    SELECT 'the second result set has one row per variant and timed run: CPU, duration, memory, DOP, threads and waits' UNION ALL
+    SELECT 'the waits are the difference in sys.dm_exec_session_wait_stats for my own session, right before and after the run; @check_waits = 0 turns that off' UNION ALL
     SELECT 'parallel queries can wait on every thread at once, so the waits of a run can add up to more than its elapsed time' UNION ALL
-    SELECT 'signal_ms_avg is the part of the wait spent runnable and waiting for a CPU: SOS_SCHEDULER_YIELD and a high signal time point at CPU pressure that is not the query''s' UNION ALL
-    SELECT 'to spot interference, look at wait_ms_min and wait_ms_max and at wait_ms_by_run: a lock wait (LCK_M_*) that shows in one run only came from outside the variant' UNION ALL
+    SELECT 'a lock wait (LCK_M_*) is always listed: it means another session was in the way, so do not trust the time of that run' UNION ALL
     SELECT 'waits that are idle or background types (XE_*, BROKER_*, SLEEP_SYSTEMTASK and the like) are left out; SLEEP_TASK is not, because a sort that spills can wait on it' UNION ALL
     SELECT 'my own TRUNCATE, temp table insert and DMV reads add a few small waits to every variant alike, so compare variants to each other' UNION ALL
-    SELECT 'i only read my own session''s waits, which a login can see without VIEW SERVER STATE; if the read fails anyway, the second result set is empty, a message says why, and the run is not affected' UNION ALL
+    SELECT 'memory, DOP, threads and plans come from the plan cache, which needs VIEW SERVER STATE; without it they are NULL, a message says why, and the rest still works' UNION ALL
+    SELECT 'to get actual plans, on SQL Server 2019 and later, turn on LAST_QUERY_PLAN_STATS in the database yourself; i never change a setting' UNION ALL
     SELECT '' UNION ALL
     SELECT 'from your loving sql server consultant, erik darling: https://erikdarling.com';
 
@@ -204,7 +205,7 @@ BEGIN
                 WHEN N'@runs' THEN 'timed runs per variant, after the untimed one'
                 WHEN N'@result_columns' THEN 'only when the original can''t be described, e.g. it uses temp tables; list the types that it returns, because a narrower one hides differences'
                 WHEN N'@check_order' THEN 'also check that the rows come back in the same order as the original''s; needs a unique ORDER BY in the original'
-                WHEN N'@check_waits' THEN 'return a second result set with the waits of each timed run, for each variant; 0 turns it off'
+                WHEN N'@check_waits' THEN 'read the waits of each timed run, for top_waits in both result sets; 0 turns it off, and top_waits is NULL'
                 WHEN N'@help' THEN 'how you got here'
                 WHEN N'@debug' THEN 'prints the generated table definition and comparison statement'
                 WHEN N'@version' THEN 'OUTPUT; for support'
@@ -267,23 +268,26 @@ BEGIN
             ('missing_rows', 'distinct rows in the original that are not in the variant'),
             ('extra_rows', 'distinct rows in the variant that are not in the original'),
             ('counts_differ', 'distinct rows of the original that appear a different number of times in the variant, or not at all, which finds duplicates that EXCEPT cannot; a row that only the variant has is in extra_rows'),
-            ('cpu_ms_avg', 'average CPU time of the timed runs, in milliseconds (SQL Server reports CPU time in whole milliseconds); includes storing the rows in a temp table'),
+            ('cpu_ms_avg', 'average CPU time of the timed runs, in whole milliseconds per run; from the plan cache or the session (see the introduction)'),
             ('cpu_ms_min', 'lowest CPU time of the timed runs'),
             ('cpu_ms_median', 'median CPU time of the timed runs'),
             ('cpu_ms_max', 'highest CPU time of the timed runs'),
-            ('duration_ms_avg', 'average elapsed time of the timed runs, in milliseconds, with fractions; includes storing the rows in a temp table'),
+            ('duration_ms_avg', 'average elapsed time of the timed runs, in milliseconds, with fractions; from the plan cache or the clock (see the introduction)'),
             ('duration_ms_min', 'lowest elapsed time of the timed runs'),
             ('duration_ms_median', 'median elapsed time of the timed runs'),
             ('duration_ms_max', 'highest elapsed time of the timed runs'),
-            ('duration_vs_original', 'average elapsed time divided by the original''s; under 1 is faster; with a large result it is closer to 1 than for the queries alone, because both times include storing the rows'),
+            ('duration_vs_original', 'average elapsed time divided by the original''s; under 1 is faster; with a large result it is closer to 1 than for the queries alone, because both times include work on the rows'),
+            ('memory_granted_mb, memory_used_mb', 'highest memory grant of the timed runs, and the highest part of one that was used; NULL when the variant is not in the plan cache'),
+            ('dop, threads', 'highest degree of parallelism and number of parallel threads used of the timed runs; threads is 0 for a serial plan'),
+            ('top_waits', 'the three largest waits, as an average for each timed run; NULL when there were none, or with @check_waits = 0'),
+            ('query_plan', 'the plan of the last timed run'),
+            ('plan_type', 'actual, estimated, or why there is no plan'),
             ('error_message', 'the error, when results_match is error'),
-            ('waits: variant_id, variant_name', 'second result set, unless @check_waits = 0: the variant the waits belong to'),
-            ('waits: wait_type', 'the wait type; every variant that ran has a row for every wait type that any variant waited on, with 0 where it did not wait'),
-            ('waits: runs_with_wait', 'how many of the timed runs waited on it'),
-            ('waits: wait_ms_avg, wait_ms_min, wait_ms_max', 'milliseconds waited per timed run, runs without the wait counted as 0; summed over every thread, so a parallel query can wait longer than it ran'),
-            ('waits: signal_ms_avg', 'average milliseconds of the wait spent runnable, waiting for a CPU'),
-            ('waits: waiting_tasks_avg', 'average number of waits per timed run'),
-            ('waits: wait_ms_by_run', 'the milliseconds waited in each timed run, as run=ms, e.g. 1=0, 2=1500, 3=0')
+            ('runs: variant_id, variant_name, run', 'second result set: one row for each timed run of each variant that did not fail'),
+            ('runs: run_order', 'when it ran: 1 is the first timed run of the whole test'),
+            ('runs: cpu_ms, duration_ms', 'CPU and elapsed time of the run'),
+            ('runs: memory_granted_mb, memory_used_mb, dop, threads', 'the same as above, for the run'),
+            ('runs: top_waits', 'the three largest waits of the run of a millisecond or more, and every lock wait (LCK_*)')
     ) AS rc (result_column, description);
 
     /*Example calls*/
@@ -302,7 +306,7 @@ BEGIN
     SELECT REPLICATE(N'-', 100) UNION ALL
     SELECT N'EXECUTE dbo.sp_CompareQueryVariants @check_order = 1;' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
-    SELECT N'to leave out the second result set with the waits of each timed run' UNION ALL
+    SELECT N'to leave out the waits (top_waits is NULL)' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
     SELECT N'EXECUTE dbo.sp_CompareQueryVariants @check_waits = 0;' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
@@ -1654,7 +1658,15 @@ CREATE TABLE
     variant_id integer NOT NULL,
     run integer NOT NULL,
     cpu_ms bigint NOT NULL,
-    duration_ms decimal(19, 3) NOT NULL
+    duration_ms decimal(19, 3) NOT NULL,
+    run_order integer NOT NULL,
+    cache_cpu_ms decimal(19, 3) NULL,
+    cache_duration_ms decimal(19, 3) NULL,
+    is_partial bit NOT NULL,
+    memory_granted_mb decimal(19, 2) NULL,
+    memory_used_mb decimal(19, 2) NULL,
+    dop bigint NULL,
+    threads bigint NULL
 );
 
 /*
@@ -1753,7 +1765,7 @@ BEGIN
     /*
     Read the DMV once before any variant runs. A login without VIEW SERVER STATE
     still sees its own session, but if the read fails for any reason, that must not
-    stop the comparison: the waits result comes back empty, and a message says why.
+    stop the comparison: top_waits stays NULL, and a message says why.
     */
     BEGIN TRY
         INSERT INTO
@@ -1779,9 +1791,111 @@ BEGIN
     BEGIN CATCH
         SET @wait_error = ERROR_MESSAGE();
 
-        RAISERROR(N'Couldn''t read sys.dm_exec_session_wait_stats, so the waits result will be empty: %s The comparison and the timings are not affected. Set @check_waits = 0 to skip the waits.', 0, 1, @wait_error) WITH NOWAIT;
+        RAISERROR(N'Couldn''t read sys.dm_exec_session_wait_stats, so top_waits is NULL: %s The comparison and the timings are not affected. Set @check_waits = 0 to skip the waits.', 0, 1, @wait_error) WITH NOWAIT;
     END CATCH;
 END;
+
+/*
+The plan cache has each statement's own time in microseconds, its memory
+grant, DOP and threads. A variant is found there by a tag at the end of its
+text, after its last statement, so the text of the statements stays the same.
+*/
+DECLARE
+    @tag nvarchar(60) = N'',
+    @tagged_sql nvarchar(max) = N'',
+    @tag_sql nvarchar(max) = @use_sql + N'
+SELECT
+    @syntax_error = COUNT_BIG(*)
+FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d
+WHERE d.error_severity = 15;
+
+SELECT
+    @plan_guides = COUNT_BIG(*)
+FROM sys.plan_guides AS pg
+WHERE pg.scope_type = 2
+AND   pg.is_disabled = 0
+AND   REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(pg.scope_batch, pg.query_text), N'' '', N''''), NCHAR(9), N''''), NCHAR(13), N''''), NCHAR(10), N''''), N'';'', N'''') =
+      REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(@variant_sql, N'' '', N''''), NCHAR(9), N''''), NCHAR(13), N''''), NCHAR(10), N''''), N'';'', N'''');',
+    @plan_guides bigint = 0,
+    @syntax_error bigint = 0,
+    @runnable integer = 0,
+    @position integer = 0,
+    @run_order integer = 0,
+    @searched_since datetime2(7) = NULL,
+    @plan_handle varbinary(64) = NULL,
+    @cache_readable bit = 1,
+    @cache_error nvarchar(4000) = NULL,
+    @batch_text nvarchar(max) = NULL,
+    @statement_start integer = NULL,
+    @statement_end integer = NULL,
+    @comment_start bigint = 0,
+    @comment_end bigint = 0,
+    @query_plan xml = NULL,
+    @plan_type varchar(40) = NULL,
+    @clock_id integer = NULL,
+    @clock_reason nvarchar(200) = NULL;
+
+CREATE TABLE
+    #cqv_tagged
+(
+    variant_id integer NOT NULL,
+    variant_name nvarchar(100) NOT NULL,
+    variant_sql nvarchar(max) NULL,
+    tag nvarchar(60) NOT NULL,
+    started datetime2(7) NOT NULL,
+    run_position integer NULL,
+    plan_handle varbinary(64) NULL,
+    is_recompile bit NOT NULL,
+    has_plan_guide bit NOT NULL,
+    query_plan xml NULL,
+    plan_type varchar(40) NULL
+);
+
+CREATE TABLE
+    #cqv_handles
+(
+    plan_handle varbinary(64) NOT NULL,
+    sql_handle varbinary(64) NOT NULL
+);
+
+/*
+The statements of a variant as they were after its last run, and as they are
+now. The difference is what the run in between did, also for a statement in
+a loop, where the last_ columns only have the last pass.
+*/
+CREATE TABLE
+    #cqv_statements_before
+(
+    variant_id integer NOT NULL,
+    plan_handle varbinary(64) NOT NULL,
+    sql_handle varbinary(64) NOT NULL,
+    statement_start_offset integer NOT NULL,
+    statement_end_offset integer NOT NULL,
+    plan_generation_num bigint NOT NULL,
+    creation_time datetime NOT NULL,
+    execution_count bigint NOT NULL,
+    total_worker_time bigint NOT NULL,
+    total_elapsed_time bigint NOT NULL
+);
+
+CREATE TABLE
+    #cqv_statements_after
+(
+    plan_handle varbinary(64) NOT NULL,
+    sql_handle varbinary(64) NOT NULL,
+    statement_start_offset integer NOT NULL,
+    statement_end_offset integer NOT NULL,
+    plan_generation_num bigint NOT NULL,
+    creation_time datetime NOT NULL,
+    execution_count bigint NOT NULL,
+    total_worker_time bigint NOT NULL,
+    total_elapsed_time bigint NOT NULL,
+    last_grant_kb bigint NULL,
+    last_used_grant_kb bigint NULL,
+    last_dop bigint NULL,
+    last_used_threads bigint NULL,
+    is_new bit NOT NULL
+);
 
 DECLARE
     @original_repeats varchar(11) = 'not checked',
@@ -1817,6 +1931,60 @@ WHILE @@FETCH_STATUS = 0
 BEGIN
     RAISERROR(N'Running variant %i: %s', 0, 1, @variant_id, @variant_name) WITH NOWAIT;
 
+    /*
+    Text with a syntax error gets no tag, because its error message can quote
+    the end of the text. It fails anyway. A plan guide for the text needs the
+    exact text of the batch, so that gets no tag either.
+    */
+    SELECT
+        @syntax_error = 0,
+        @plan_guides = 0;
+
+    EXECUTE sys.sp_executesql
+        @tag_sql,
+        N'@variant_sql nvarchar(max), @syntax_error bigint OUTPUT, @plan_guides bigint OUTPUT',
+        @variant_sql,
+        @syntax_error OUTPUT,
+        @plan_guides OUTPUT;
+
+    SET @tag = N'/*cqv ' + CONVERT(nvarchar(36), NEWID()) + N'*/';
+
+    SET @tagged_sql =
+        CASE
+            WHEN @syntax_error > 0
+            OR   @plan_guides > 0
+            THEN @variant_sql
+            ELSE @variant_sql + NCHAR(13) + NCHAR(10) + @tag
+        END;
+
+    INSERT INTO
+        #cqv_tagged
+    WITH
+        (TABLOCK)
+    (
+        variant_id,
+        variant_name,
+        variant_sql,
+        tag,
+        started,
+        is_recompile,
+        has_plan_guide
+    )
+    VALUES
+    (
+        @variant_id,
+        @variant_name,
+        @tagged_sql,
+        @tag,
+        SYSDATETIME(),
+        0,
+        CASE
+            WHEN @plan_guides > 0
+            THEN 1
+            ELSE 0
+        END
+    );
+
     SELECT
         @result_rows = NULL,
         @missing_rows = NULL,
@@ -1842,7 +2010,7 @@ BEGIN
             EXECUTE sys.sp_executesql
                 @run_sql,
                 N'@variant_sql nvarchar(max)',
-                @variant_sql;
+                @tagged_sql;
 
             SELECT
                 @original_rows = COUNT_BIG(*)
@@ -2249,7 +2417,7 @@ ORDER BY
             EXECUTE sys.sp_executesql
                 @run_sql,
                 N'@variant_sql nvarchar(max)',
-                @variant_sql;
+                @tagged_sql;
 
             SELECT
                 @result_rows = COUNT_BIG(*)
@@ -2345,205 +2513,6 @@ ORDER BY
                 ELSE @order_matches
             END
         );
-
-        /*
-        The timed runs. Everything lands in #cqv_variant_results,
-        the original included, so every variant pays the same
-        cost for the insert. CPU comes from this session's own
-        request, and the clock is read in the same batch.
-        */
-        SET @run = 1;
-
-        WHILE @run <= @runs
-        BEGIN
-            TRUNCATE TABLE #cqv_variant_results;
-
-            /*
-            The waits before the run. Outside the clock, next to the CPU read.
-            */
-            IF @waits_readable = 1
-            BEGIN
-                TRUNCATE TABLE #cqv_waits_before;
-
-                INSERT INTO
-                    #cqv_waits_before
-                WITH
-                    (TABLOCK)
-                (
-                    wait_type,
-                    waiting_tasks_count,
-                    wait_time_ms,
-                    signal_wait_time_ms
-                )
-                SELECT
-                    dews.wait_type,
-                    dews.waiting_tasks_count,
-                    dews.wait_time_ms,
-                    dews.signal_wait_time_ms
-                FROM sys.dm_exec_session_wait_stats AS dews
-                WHERE dews.session_id = @@SPID;
-            END;
-
-            SELECT
-                @cpu_before = der.cpu_time
-            FROM sys.dm_exec_requests AS der
-            WHERE der.session_id = @@SPID;
-
-            SET @start_time = SYSDATETIME();
-
-            INSERT INTO
-                #cqv_variant_results
-            WITH
-                (TABLOCK)
-            EXECUTE sys.sp_executesql
-                @run_sql,
-                N'@variant_sql nvarchar(max)',
-                @variant_sql;
-
-            SET @end_time = SYSDATETIME();
-
-            SELECT
-                @cpu_after = der.cpu_time
-            FROM sys.dm_exec_requests AS der
-            WHERE der.session_id = @@SPID;
-
-            /*
-            The waits after the run, and the difference per wait type,
-            kept with the variant and the run. Idle types are left out.
-            */
-            IF @waits_readable = 1
-            BEGIN
-                TRUNCATE TABLE #cqv_waits_after;
-
-                INSERT INTO
-                    #cqv_waits_after
-                WITH
-                    (TABLOCK)
-                (
-                    wait_type,
-                    waiting_tasks_count,
-                    wait_time_ms,
-                    signal_wait_time_ms
-                )
-                SELECT
-                    dews.wait_type,
-                    dews.waiting_tasks_count,
-                    dews.wait_time_ms,
-                    dews.signal_wait_time_ms
-                FROM sys.dm_exec_session_wait_stats AS dews
-                WHERE dews.session_id = @@SPID;
-
-                INSERT INTO
-                    #cqv_waits
-                WITH
-                    (TABLOCK)
-                (
-                    variant_id,
-                    run,
-                    wait_type,
-                    waiting_tasks_count,
-                    wait_time_ms,
-                    signal_wait_time_ms
-                )
-                SELECT
-                    @variant_id,
-                    @run,
-                    wa.wait_type,
-                    waiting_tasks_count = wa.waiting_tasks_count - ISNULL(wb.waiting_tasks_count, 0),
-                    wait_time_ms = wa.wait_time_ms - ISNULL(wb.wait_time_ms, 0),
-                    signal_wait_time_ms = wa.signal_wait_time_ms - ISNULL(wb.signal_wait_time_ms, 0)
-                FROM #cqv_waits_after AS wa
-                LEFT JOIN #cqv_waits_before AS wb
-                  ON wb.wait_type = wa.wait_type
-                WHERE wa.wait_time_ms > ISNULL(wb.wait_time_ms, 0)
-                AND NOT EXISTS
-                (
-                    SELECT
-                        1/0
-                    FROM #cqv_ignored_waits AS iw
-                    WHERE wa.wait_type LIKE iw.wait_pattern
-                );
-            END;
-
-            INSERT INTO
-                #cqv_timings
-            WITH
-                (TABLOCK)
-            (
-                variant_id,
-                run,
-                cpu_ms,
-                duration_ms
-            )
-            VALUES
-            (
-                @variant_id,
-                @run,
-                @cpu_after - @cpu_before,
-                DATEDIFF_BIG(MICROSECOND, @start_time, @end_time) / 1000.0
-            );
-
-            SET @run += 1;
-        END;
-
-        /*
-        The original's last timed run is still in #cqv_variant_results. If it is
-        not the same as the untimed one, a rewrite that is right can't match
-        either. It goes through the comparison that the variants get.
-        */
-        IF @variant_id = @original_id
-        BEGIN
-            BEGIN TRY
-                SELECT
-                    @repeat_rows = COUNT_BIG(*)
-                FROM #cqv_variant_results AS vr;
-
-                EXECUTE sys.sp_executesql
-                    @counts_sql,
-                    N'@counts_differ bigint OUTPUT',
-                    @repeat_counts_differ OUTPUT;
-
-                IF  @repeat_rows = @original_rows
-                AND @repeat_counts_differ = 0
-                BEGIN
-                    EXECUTE sys.sp_executesql
-                        @compare_sql,
-                        N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
-                        @repeat_missing_rows OUTPUT,
-                        @repeat_extra_rows OUTPUT,
-                        @repeat_counts_differ OUTPUT;
-                END;
-
-                SET @original_repeats =
-                    CASE
-                        WHEN @control_caught = 'NO'
-                        THEN 'not checked'
-                        WHEN @repeat_rows = @original_rows
-                        AND  @repeat_missing_rows = 0
-                        AND  @repeat_extra_rows = 0
-                        AND  @repeat_counts_differ = 0
-                        THEN 'yes'
-                        ELSE 'NO'
-                    END;
-
-                IF @original_repeats = 'not checked'
-                BEGIN
-                    RAISERROR(N'Didn''t check if the original returns the same rows when it runs again, because the check on the comparison failed.', 0, 1) WITH NOWAIT;
-                END;
-            END TRY
-            BEGIN CATCH
-                SELECT
-                    @original_repeats = 'not checked',
-                    @repeat_error = ERROR_MESSAGE();
-
-                RAISERROR(N'Couldn''t check if the original returns the same rows when it runs again: %s', 0, 1, @repeat_error) WITH NOWAIT;
-            END CATCH;
-
-            IF @original_repeats = 'NO'
-            BEGIN
-                RAISERROR(N'The original did not return the same rows when it ran again, so a NO for a rewrite may not be the rewrite''s fault. The usual causes are GETDATE(), NEWID(), TOP without a unique order, a parallel SUM of a float, or a statement that changes data.', 0, 1) WITH NOWAIT;
-            END;
-        END;
     END TRY
     BEGIN CATCH
         IF @@TRANCOUNT > 0
@@ -2630,6 +2599,826 @@ ORDER BY
         @variant_id,
         @variant_name,
         @variant_sql;
+END;
+
+/*
+The timed runs, in rounds: each round runs every variant that did not fail
+once, and starts with another one, so a busy moment on the server does not
+hit one variant only. Round 0 runs nothing. It reads what the plan cache has
+for the untimed runs, so that the first timed run can be told apart from them.
+*/
+UPDATE
+    ct
+SET
+    ct.run_position = x.run_position
+FROM #cqv_tagged AS ct
+JOIN
+(
+    SELECT
+        r.variant_id,
+        run_position =
+            ROW_NUMBER() OVER
+            (
+                ORDER BY
+                    r.variant_id
+            )
+    FROM #cqv_results AS r
+    WHERE r.results_match <> 'error'
+) AS x
+  ON x.variant_id = ct.variant_id;
+
+SELECT
+    @runnable = COUNT_BIG(*)
+FROM #cqv_tagged AS ct
+WHERE ct.run_position IS NOT NULL;
+
+SET @run = 0;
+
+WHILE @run <= @runs
+BEGIN
+    IF @run > 0
+    BEGIN
+        RAISERROR(N'Timed round %i of %i', 0, 1, @run, @runs) WITH NOWAIT;
+    END;
+
+    SET @position = 0;
+
+    WHILE @position < @runnable
+    BEGIN
+        SET @variant_id = NULL;
+
+        SELECT
+            @variant_id = ct.variant_id,
+            @variant_name = ct.variant_name,
+            @tagged_sql = ct.variant_sql,
+            @tag = ct.tag,
+            @plan_handle = ct.plan_handle,
+            @searched_since = ct.started
+        FROM #cqv_tagged AS ct
+        WHERE ct.run_position = (@run + @runnable - 1 + @position) % @runnable + 1
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #cqv_results AS r
+            WHERE r.variant_id = ct.variant_id
+            AND   r.results_match = 'error'
+        );
+
+        SET @position += 1;
+
+        /*
+        It failed in an earlier round
+        */
+        IF @variant_id IS NULL
+        BEGIN
+            CONTINUE;
+        END;
+
+        BEGIN TRY
+            /*
+            Everything lands in #cqv_variant_results, the original included,
+            so every variant pays the same cost for the insert. CPU comes from
+            this session's own request, and the clock is read in the same batch.
+            */
+            IF @run > 0
+            BEGIN
+                TRUNCATE TABLE #cqv_variant_results;
+
+                /*
+                The waits before the run. Outside the clock, next to the CPU read.
+                */
+                IF @waits_readable = 1
+                BEGIN
+                    TRUNCATE TABLE #cqv_waits_before;
+
+                    INSERT INTO
+                        #cqv_waits_before
+                    WITH
+                        (TABLOCK)
+                    (
+                        wait_type,
+                        waiting_tasks_count,
+                        wait_time_ms,
+                        signal_wait_time_ms
+                    )
+                    SELECT
+                        dews.wait_type,
+                        dews.waiting_tasks_count,
+                        dews.wait_time_ms,
+                        dews.signal_wait_time_ms
+                    FROM sys.dm_exec_session_wait_stats AS dews
+                    WHERE dews.session_id = @@SPID;
+                END;
+
+                SELECT
+                    @cpu_before = der.cpu_time
+                FROM sys.dm_exec_requests AS der
+                WHERE der.session_id = @@SPID;
+
+                SET @run_order += 1;
+                SET @start_time = SYSDATETIME();
+
+                INSERT INTO
+                    #cqv_variant_results
+                WITH
+                    (TABLOCK)
+                EXECUTE sys.sp_executesql
+                    @run_sql,
+                    N'@variant_sql nvarchar(max)',
+                    @tagged_sql;
+
+                SET @end_time = SYSDATETIME();
+
+                SELECT
+                    @cpu_after = der.cpu_time
+                FROM sys.dm_exec_requests AS der
+                WHERE der.session_id = @@SPID;
+
+                /*
+                The waits after the run, and the difference per wait type,
+                kept with the variant and the run. Idle types are left out.
+                */
+                IF @waits_readable = 1
+                BEGIN
+                    TRUNCATE TABLE #cqv_waits_after;
+
+                    INSERT INTO
+                        #cqv_waits_after
+                    WITH
+                        (TABLOCK)
+                    (
+                        wait_type,
+                        waiting_tasks_count,
+                        wait_time_ms,
+                        signal_wait_time_ms
+                    )
+                    SELECT
+                        dews.wait_type,
+                        dews.waiting_tasks_count,
+                        dews.wait_time_ms,
+                        dews.signal_wait_time_ms
+                    FROM sys.dm_exec_session_wait_stats AS dews
+                    WHERE dews.session_id = @@SPID;
+
+                    INSERT INTO
+                        #cqv_waits
+                    WITH
+                        (TABLOCK)
+                    (
+                        variant_id,
+                        run,
+                        wait_type,
+                        waiting_tasks_count,
+                        wait_time_ms,
+                        signal_wait_time_ms
+                    )
+                    SELECT
+                        @variant_id,
+                        @run,
+                        wa.wait_type,
+                        waiting_tasks_count = wa.waiting_tasks_count - ISNULL(wb.waiting_tasks_count, 0),
+                        wait_time_ms = wa.wait_time_ms - ISNULL(wb.wait_time_ms, 0),
+                        signal_wait_time_ms = wa.signal_wait_time_ms - ISNULL(wb.signal_wait_time_ms, 0)
+                    FROM #cqv_waits_after AS wa
+                    LEFT JOIN #cqv_waits_before AS wb
+                      ON wb.wait_type = wa.wait_type
+                    WHERE wa.wait_time_ms > ISNULL(wb.wait_time_ms, 0)
+                    AND NOT EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM #cqv_ignored_waits AS iw
+                        WHERE wa.wait_type LIKE iw.wait_pattern
+                    );
+                END;
+
+                INSERT INTO
+                    #cqv_timings
+                WITH
+                    (TABLOCK)
+                (
+                    variant_id,
+                    run,
+                    cpu_ms,
+                    duration_ms,
+                    run_order,
+                    is_partial
+                )
+                VALUES
+                (
+                    @variant_id,
+                    @run,
+                    @cpu_after - @cpu_before,
+                    DATEDIFF_BIG(MICROSECOND, @start_time, @end_time) / 1000.0,
+                    @run_order,
+                    0
+                );
+            END;
+
+            /*
+            What the plan cache says about the run, outside the clock
+            */
+            IF @cache_readable = 1
+            BEGIN
+                BEGIN TRY
+                    TRUNCATE TABLE #cqv_statements_after;
+
+                    /*
+                    The first pass reads the plan that the last run used. If that
+                    one did not run this time, the second pass looks for the tag
+                    in the text of the plans that ran since this run started.
+                    */
+                    IF @run > 0
+                    BEGIN
+                        SET @searched_since = @start_time;
+                    END;
+
+                    WHILE 1 = 1
+                    BEGIN
+                        IF @plan_handle IS NULL
+                        BEGIN
+                            TRUNCATE TABLE #cqv_handles;
+                            TRUNCATE TABLE #cqv_statements_after;
+
+                            INSERT INTO
+                                #cqv_handles
+                            WITH
+                                (TABLOCK)
+                            (
+                                plan_handle,
+                                sql_handle
+                            )
+                            SELECT DISTINCT
+                                deqs.plan_handle,
+                                deqs.sql_handle
+                            FROM sys.dm_exec_query_stats AS deqs
+                            WHERE deqs.last_execution_time >= DATEADD(SECOND, -1, @searched_since);
+
+                            SELECT TOP (1)
+                                @plan_handle = h.plan_handle
+                            FROM #cqv_handles AS h
+                            CROSS APPLY sys.dm_exec_sql_text(h.sql_handle) AS dest
+                            WHERE RIGHT(dest.text, LEN(@tag)) = @tag COLLATE Latin1_General_100_BIN2;
+
+                            IF @plan_handle IS NULL
+                            BEGIN
+                                BREAK;
+                            END;
+
+                            SET @searched_since = NULL;
+                        END;
+
+                        INSERT INTO
+                            #cqv_statements_after
+                        WITH
+                            (TABLOCK)
+                        (
+                            plan_handle,
+                            sql_handle,
+                            statement_start_offset,
+                            statement_end_offset,
+                            plan_generation_num,
+                            creation_time,
+                            execution_count,
+                            total_worker_time,
+                            total_elapsed_time,
+                            last_grant_kb,
+                            last_used_grant_kb,
+                            last_dop,
+                            last_used_threads,
+                            is_new
+                        )
+                        SELECT
+                            deqs.plan_handle,
+                            deqs.sql_handle,
+                            deqs.statement_start_offset,
+                            deqs.statement_end_offset,
+                            deqs.plan_generation_num,
+                            deqs.creation_time,
+                            deqs.execution_count,
+                            deqs.total_worker_time,
+                            deqs.total_elapsed_time,
+                            deqs.last_grant_kb,
+                            deqs.last_used_grant_kb,
+                            deqs.last_dop,
+                            deqs.last_used_threads,
+                            is_new = 1
+                        FROM sys.dm_exec_query_stats AS deqs
+                        WHERE deqs.plan_handle = @plan_handle;
+
+                        /*
+                        Take off what the statement had before this run. One that
+                        did not run this time goes.
+                        */
+                        UPDATE
+                            sa
+                        SET
+                            sa.is_new =
+                                CASE
+                                    WHEN sa.execution_count > sb.execution_count
+                                    THEN 1
+                                    ELSE 0
+                                END,
+                            sa.total_worker_time = sa.total_worker_time - sb.total_worker_time,
+                            sa.total_elapsed_time = sa.total_elapsed_time - sb.total_elapsed_time
+                        FROM #cqv_statements_after AS sa
+                        JOIN #cqv_statements_before AS sb
+                          ON  sb.variant_id = @variant_id
+                          AND sb.plan_handle = sa.plan_handle
+                          AND sb.sql_handle = sa.sql_handle
+                          AND sb.statement_start_offset = sa.statement_start_offset
+                          AND sb.statement_end_offset = sa.statement_end_offset
+                          AND sb.plan_generation_num = sa.plan_generation_num
+                          AND sb.creation_time = sa.creation_time;
+
+                        IF EXISTS
+                        (
+                            SELECT
+                                1/0
+                            FROM #cqv_statements_after AS sa
+                            WHERE sa.is_new = 1
+                        )
+                        OR @searched_since IS NULL
+                        BEGIN
+                            BREAK;
+                        END;
+
+                        SET @plan_handle = NULL;
+                    END;
+
+                    UPDATE
+                        ct
+                    SET
+                        ct.plan_handle = @plan_handle
+                    FROM #cqv_tagged AS ct
+                    WHERE ct.variant_id = @variant_id;
+
+                    IF @run > 0
+                    BEGIN
+                        UPDATE
+                            t
+                        SET
+                            t.cache_cpu_ms = x.cpu_ms,
+                            t.cache_duration_ms = x.duration_ms,
+                            t.memory_granted_mb = x.memory_granted_mb,
+                            t.memory_used_mb = x.memory_used_mb,
+                            t.dop = x.dop,
+                            t.threads = x.threads
+                        FROM #cqv_timings AS t
+                        CROSS JOIN
+                        (
+                            SELECT
+                                cpu_ms = SUM(sa.total_worker_time) / 1000.0,
+                                duration_ms = SUM(sa.total_elapsed_time) / 1000.0,
+                                memory_granted_mb = MAX(sa.last_grant_kb) / 1024.0,
+                                memory_used_mb = MAX(sa.last_used_grant_kb) / 1024.0,
+                                dop = MAX(sa.last_dop),
+                                threads = MAX(sa.last_used_threads)
+                            FROM #cqv_statements_after AS sa
+                            WHERE sa.is_new = 1
+                        ) AS x
+                        WHERE t.variant_id = @variant_id
+                        AND   t.run = @run;
+
+                        /*
+                        A statement with no row, such as WAITFOR, EXECUTE or one with
+                        a RECOMPILE hint, would be missing from the sum. So take the
+                        statements that have a row out of the text, then the comments,
+                        and see if what is left does any work.
+                        */
+                        SET @batch_text = NULL;
+
+                        SELECT TOP (1)
+                            @batch_text = dest.text
+                        FROM #cqv_statements_after AS sa
+                        CROSS APPLY sys.dm_exec_sql_text(sa.sql_handle) AS dest
+                        WHERE sa.is_new = 1;
+
+                        SET @statement_start = 2147483647;
+
+                        WHILE @batch_text IS NOT NULL
+                        BEGIN
+                            SET @statement_end = NULL;
+
+                            SELECT TOP (1)
+                                @statement_end = sa.statement_end_offset,
+                                @statement_start = sa.statement_start_offset
+                            FROM #cqv_statements_after AS sa
+                            WHERE sa.is_new = 1
+                            AND   sa.statement_start_offset < @statement_start
+                            ORDER BY
+                                sa.statement_start_offset DESC;
+
+                            IF @statement_end IS NULL
+                            BEGIN
+                                BREAK;
+                            END;
+
+                            SET @batch_text =
+                                STUFF
+                                (
+                                    @batch_text,
+                                    @statement_start / 2 + 1,
+                                    CASE
+                                        WHEN @statement_end = -1
+                                        THEN DATALENGTH(@batch_text) / 2
+                                        ELSE (@statement_end - @statement_start) / 2 + 1
+                                    END,
+                                    N' '
+                                );
+                        END;
+
+                        WHILE @batch_text LIKE N'%/*%*/%'
+                        OR    @batch_text LIKE N'%--%'
+                        BEGIN
+                            SET @comment_start = PATINDEX(N'%/*%*/%', @batch_text);
+                            SET @comment_end = CHARINDEX(N'--', @batch_text);
+
+                            IF @comment_start = 0
+                            OR @comment_end BETWEEN 1 AND @comment_start
+                            BEGIN
+                                SET @comment_start = @comment_end;
+                                SET @comment_end = CHARINDEX(NCHAR(10), @batch_text + NCHAR(10), @comment_start);
+                            END;
+                            ELSE
+                            BEGIN
+                                SET @comment_end = CHARINDEX(N'*/', @batch_text, @comment_start + 2) + 1;
+                            END;
+
+                            SET @batch_text = STUFF(@batch_text, @comment_start, @comment_end - @comment_start + 1, N' ');
+                        END;
+
+                        SET @batch_text = UPPER(@batch_text);
+
+                        UPDATE
+                            t
+                        SET
+                            t.is_partial = 1
+                        FROM #cqv_timings AS t
+                        WHERE t.variant_id = @variant_id
+                        AND   t.run = @run
+                        AND
+                        (
+                              @batch_text LIKE N'%SELECT%'
+                           OR @batch_text LIKE N'%INSERT%'
+                           OR @batch_text LIKE N'%UPDATE%'
+                           OR @batch_text LIKE N'%DELETE%'
+                           OR @batch_text LIKE N'%MERGE%'
+                           OR @batch_text LIKE N'%EXEC%'
+                           OR @batch_text LIKE N'%WAITFOR%'
+                           OR @batch_text LIKE N'%INDEX%'
+                        );
+                    END;
+
+                    DELETE
+                        sb
+                    FROM #cqv_statements_before AS sb
+                    WHERE sb.variant_id = @variant_id;
+
+                    IF @plan_handle IS NOT NULL
+                    BEGIN
+                        INSERT INTO
+                            #cqv_statements_before
+                        WITH
+                            (TABLOCK)
+                        (
+                            variant_id,
+                            plan_handle,
+                            sql_handle,
+                            statement_start_offset,
+                            statement_end_offset,
+                            plan_generation_num,
+                            creation_time,
+                            execution_count,
+                            total_worker_time,
+                            total_elapsed_time
+                        )
+                        SELECT
+                            @variant_id,
+                            deqs.plan_handle,
+                            deqs.sql_handle,
+                            deqs.statement_start_offset,
+                            deqs.statement_end_offset,
+                            deqs.plan_generation_num,
+                            deqs.creation_time,
+                            deqs.execution_count,
+                            deqs.total_worker_time,
+                            deqs.total_elapsed_time
+                        FROM sys.dm_exec_query_stats AS deqs
+                        WHERE deqs.plan_handle = @plan_handle;
+                    END;
+                END TRY
+                BEGIN CATCH
+                    SELECT
+                        @cache_readable = 0,
+                        @cache_error = ERROR_MESSAGE();
+
+                    RAISERROR(N'Couldn''t read the plan cache, so CPU and duration come from the clock and the session, and there are no plans, memory grants, DOP or threads: %s', 0, 1, @cache_error) WITH NOWAIT;
+                END CATCH;
+            END;
+
+            /*
+            The plan, after the last run
+            */
+            IF  @run = @runs
+            AND @cache_readable = 1
+            AND @plan_handle IS NOT NULL
+            BEGIN
+                SELECT
+                    @query_plan = NULL,
+                    @plan_type = NULL;
+
+                /*
+                The actual plan, SQL Server 2019 and later, when the database keeps it
+                */
+                IF OBJECT_ID(N'sys.dm_exec_query_plan_stats') IS NOT NULL
+                BEGIN
+                    BEGIN TRY
+                        EXECUTE sys.sp_executesql
+                            N'
+SELECT
+    @query_plan = deqps.query_plan
+FROM sys.dm_exec_query_plan_stats(@plan_handle) AS deqps;',
+                            N'@plan_handle varbinary(64), @query_plan xml OUTPUT',
+                            @plan_handle,
+                            @query_plan OUTPUT;
+                    END TRY
+                    BEGIN CATCH
+                        SET @query_plan = NULL;
+                    END CATCH;
+
+                    IF @query_plan.exist('//*:RunTimeInformation') = 1
+                    BEGIN
+                        SET @plan_type = 'actual';
+                    END;
+                END;
+
+                IF @plan_type IS NULL
+                BEGIN
+                    BEGIN TRY
+                        SET @query_plan = NULL;
+
+                        SELECT
+                            @query_plan = deqp.query_plan
+                        FROM sys.dm_exec_query_plan(@plan_handle) AS deqp;
+
+                        /*
+                        A plan that is too deep for xml is NULL there, but has text
+                        */
+                        SELECT
+                            @plan_type =
+                                CASE
+                                    WHEN @query_plan IS NOT NULL
+                                    THEN 'estimated'
+                                    WHEN EXISTS
+                                    (
+                                        SELECT
+                                            1/0
+                                        FROM sys.dm_exec_text_query_plan(@plan_handle, 0, -1) AS detqp
+                                        WHERE detqp.query_plan IS NOT NULL
+                                    )
+                                    THEN 'none: too deep for xml'
+                                END;
+                    END TRY
+                    BEGIN CATCH
+                        SELECT
+                            @query_plan = NULL,
+                            @plan_type = 'none: can''t read the plan';
+                    END CATCH;
+                END;
+
+                UPDATE
+                    ct
+                SET
+                    ct.query_plan = @query_plan,
+                    ct.plan_type = @plan_type
+                FROM #cqv_tagged AS ct
+                WHERE ct.variant_id = @variant_id;
+            END;
+
+            /*
+            The original's last timed run is still in #cqv_variant_results. If it is
+            not the same as the untimed one, a rewrite that is right can't match
+            either. It goes through the comparison that the variants get.
+            */
+            IF  @variant_id = @original_id
+            AND @run = @runs
+            BEGIN
+                BEGIN TRY
+                    SELECT
+                        @repeat_rows = COUNT_BIG(*)
+                    FROM #cqv_variant_results AS vr;
+
+                    EXECUTE sys.sp_executesql
+                        @counts_sql,
+                        N'@counts_differ bigint OUTPUT',
+                        @repeat_counts_differ OUTPUT;
+
+                    IF  @repeat_rows = @original_rows
+                    AND @repeat_counts_differ = 0
+                    BEGIN
+                        EXECUTE sys.sp_executesql
+                            @compare_sql,
+                            N'@missing_rows bigint OUTPUT, @extra_rows bigint OUTPUT, @counts_differ bigint OUTPUT',
+                            @repeat_missing_rows OUTPUT,
+                            @repeat_extra_rows OUTPUT,
+                            @repeat_counts_differ OUTPUT;
+                    END;
+
+                    SET @original_repeats =
+                        CASE
+                            WHEN @control_caught = 'NO'
+                            THEN 'not checked'
+                            WHEN @repeat_rows = @original_rows
+                            AND  @repeat_missing_rows = 0
+                            AND  @repeat_extra_rows = 0
+                            AND  @repeat_counts_differ = 0
+                            THEN 'yes'
+                            ELSE 'NO'
+                        END;
+
+                    IF @original_repeats = 'not checked'
+                    BEGIN
+                        RAISERROR(N'Didn''t check if the original returns the same rows when it runs again, because the check on the comparison failed.', 0, 1) WITH NOWAIT;
+                    END;
+                END TRY
+                BEGIN CATCH
+                    SELECT
+                        @original_repeats = 'not checked',
+                        @repeat_error = ERROR_MESSAGE();
+
+                    RAISERROR(N'Couldn''t check if the original returns the same rows when it runs again: %s', 0, 1, @repeat_error) WITH NOWAIT;
+                END CATCH;
+
+                IF @original_repeats = 'NO'
+                BEGIN
+                    RAISERROR(N'The original did not return the same rows when it ran again, so a NO for a rewrite may not be the rewrite''s fault. The usual causes are GETDATE(), NEWID(), TOP without a unique order, a parallel SUM of a float, or a statement that changes data.', 0, 1) WITH NOWAIT;
+                END;
+            END;
+        END TRY
+        BEGIN CATCH
+            IF @@TRANCOUNT > 0
+            BEGIN
+                ROLLBACK;
+            END;
+
+            /*
+            The same report as for a variant that fails in its untimed run
+            */
+            IF @variant_id = @original_id
+            BEGIN
+                THROW;
+            END;
+
+            SELECT
+                @types_match = r.types_match,
+                @type_differences = r.type_differences
+            FROM #cqv_results AS r
+            WHERE r.variant_id = @variant_id;
+
+            DELETE
+                r
+            FROM #cqv_results AS r
+            WHERE r.variant_id = @variant_id;
+
+            DELETE
+                t
+            FROM #cqv_timings AS t
+            WHERE t.variant_id = @variant_id;
+
+            DELETE
+                w
+            FROM #cqv_waits AS w
+            WHERE w.variant_id = @variant_id;
+
+            INSERT INTO
+                #cqv_results
+            WITH
+                (TABLOCK)
+            (
+                variant_id,
+                variant_name,
+                results_match,
+                types_match,
+                type_differences,
+                order_matches,
+                error_message
+            )
+            VALUES
+            (
+                @variant_id,
+                @variant_name,
+                'error',
+                CASE
+                    WHEN @types_match = 'NO'
+                    THEN 'NO'
+                    ELSE 'not checked'
+                END,
+                CASE
+                    WHEN @types_match = 'NO'
+                    THEN @type_differences
+                    ELSE N'the variant failed, see error_message'
+                END,
+                'not checked',
+                ERROR_MESSAGE()
+            );
+        END CATCH;
+    END;
+
+    SET @run += 1;
+END;
+
+/*
+A RECOMPILE hint is only given as the reason when the text ends in it, and
+it is not in a comment
+*/
+UPDATE
+    ct
+SET
+    ct.is_recompile = 1
+FROM #cqv_tagged AS ct
+CROSS APPLY
+(
+    SELECT
+        body = UPPER(REPLACE(ct.variant_sql, NCHAR(13) + NCHAR(10) + ct.tag, N''))
+) AS b
+CROSS APPLY
+(
+    SELECT
+        hint_length = CHARINDEX(N'NOITPO', REVERSE(b.body)) + 5
+) AS h
+CROSS APPLY
+(
+    SELECT
+        before_hint = REVERSE(SUBSTRING(REVERSE(b.body), h.hint_length + 1, DATALENGTH(b.body) / 2)),
+        hint =
+            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                RIGHT(b.body, h.hint_length),
+                N' ', N''), NCHAR(9), N''), NCHAR(13), N''), NCHAR(10), N''), N';', N'')
+) AS s
+WHERE h.hint_length > 5
+AND   s.hint LIKE N'OPTION(%RECOMPILE%)'
+AND   s.hint NOT LIKE N'%--%'
+AND   s.hint NOT LIKE N'%/*%'
+AND   LEFT(REVERSE(s.before_hint), CHARINDEX(NCHAR(10), REVERSE(s.before_hint) + NCHAR(10))) NOT LIKE N'%--%';
+
+UPDATE
+    ct
+SET
+    ct.plan_type =
+        CASE
+            WHEN @cache_readable = 0
+            THEN 'none: can''t read the plan cache'
+            WHEN ct.has_plan_guide = 1
+            THEN 'none: has a plan guide'
+            WHEN ct.is_recompile = 1
+            THEN 'none: OPTION(RECOMPILE)'
+            ELSE 'none: not in the plan cache'
+        END
+FROM #cqv_tagged AS ct
+WHERE ct.plan_type IS NULL;
+
+/*
+Times from two sources can't be compared, so either every timed run has its
+time from the plan cache, or none has
+*/
+IF @cache_readable = 1
+BEGIN
+    SELECT TOP (1)
+        @clock_id = t.variant_id,
+        @clock_reason =
+            CASE
+                WHEN t.is_partial = 1
+                THEN N'has a statement that the plan cache has no time for, such as a delay or a procedure call'
+                WHEN ct.has_plan_guide = 1
+                THEN N'has a plan guide, so I can''t mark its text to find it in the plan cache'
+                WHEN ct.is_recompile = 1
+                THEN N'is not in the plan cache, because of OPTION(RECOMPILE)'
+                ELSE N'is not in the plan cache'
+            END
+    FROM #cqv_timings AS t
+    JOIN #cqv_tagged AS ct
+      ON ct.variant_id = t.variant_id
+    WHERE t.cache_duration_ms IS NULL
+    OR    t.is_partial = 1
+    ORDER BY
+        t.variant_id,
+        t.run;
+
+    IF @clock_id IS NULL
+    BEGIN
+        UPDATE
+            t
+        SET
+            t.cpu_ms = ROUND(t.cache_cpu_ms, 0),
+            t.duration_ms = t.cache_duration_ms
+        FROM #cqv_timings AS t;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'CPU and duration come from the clock and the session for every variant, not from the plan cache: variant %i %s.', 0, 1, @clock_id, @clock_reason) WITH NOWAIT;
+    END;
 END;
 
 /*
@@ -2726,6 +3515,48 @@ SELECT
             ts.duration_ms_avg * 1.0 /
             NULLIF(o.duration_ms_avg, 0)
         ),
+    rs.memory_granted_mb,
+    rs.memory_used_mb,
+    rs.dop,
+    rs.threads,
+    top_waits =
+        STUFF
+        (
+            (
+                SELECT TOP (3)
+                    N', ' +
+                    w.wait_type +
+                    N' ' +
+                    CONVERT(nvarchar(20), CONVERT(bigint, ROUND(SUM(w.wait_time_ms) * 1.0 / @runs, 0))) +
+                    N' ms'
+                FROM #cqv_waits AS w
+                WHERE w.variant_id = r.variant_id
+                GROUP BY
+                    w.wait_type
+                HAVING
+                    ROUND(SUM(w.wait_time_ms) * 1.0 / @runs, 0) >= 1
+                ORDER BY
+                    SUM(w.wait_time_ms) DESC,
+                    w.wait_type
+                FOR
+                    XML
+                    PATH(N''),
+                    TYPE
+            ).value('(./text())[1]', 'nvarchar(max)'),
+            1,
+            2,
+            N''
+        ),
+    query_plan =
+        CASE
+            WHEN r.results_match <> 'error'
+            THEN ct.query_plan
+        END,
+    plan_type =
+        CASE
+            WHEN r.results_match <> 'error'
+            THEN ct.plan_type
+        END,
     r.error_message
 FROM #cqv_results AS r
 LEFT JOIN timing_summary AS ts
@@ -2734,110 +3565,84 @@ LEFT JOIN timing_median AS tm
   ON tm.variant_id = r.variant_id
 LEFT JOIN timing_summary AS o
   ON o.variant_id = @original_id
+LEFT JOIN #cqv_tagged AS ct
+  ON ct.variant_id = r.variant_id
+OUTER APPLY
+(
+    SELECT
+        memory_granted_mb = MAX(t.memory_granted_mb),
+        memory_used_mb = MAX(t.memory_used_mb),
+        dop = MAX(t.dop),
+        threads = MAX(t.threads)
+    FROM #cqv_timings AS t
+    WHERE t.variant_id = r.variant_id
+) AS rs
 ORDER BY
     r.variant_id
 OPTION(RECOMPILE);
 
 /*
-The waits, a second result set, after the one above so that nothing
-that reads the first one changes. Every variant that ran gets a row for
-every wait type that any variant waited on, with zeros where it did not,
-so that a wait that one variant has and another does not is easy to see.
-Each timed run counts, runs with no wait as zero, so the minimum and the
-average mean something. wait_ms_by_run says which run had which wait.
-When the DMV could not be read there are no rows, and the message
-printed up top says why.
+The second result set: one row for each timed run of each variant. A lock
+wait is always there, also when it is not one of the largest three, because
+it means that another session was in the way.
 */
-IF @check_waits = 1
-BEGIN
-    WITH
-        wait_types
-    (
-        wait_type
-    ) AS
-    (
-        SELECT DISTINCT
-            w.wait_type
-        FROM #cqv_waits AS w
-    ),
-        wait_runs
-    (
-        variant_id,
-        run,
-        wait_type,
-        waiting_tasks_count,
-        wait_time_ms,
-        signal_wait_time_ms
-    ) AS
-    (
-        SELECT
-            t.variant_id,
-            t.run,
-            wt.wait_type,
-            waiting_tasks_count = ISNULL(w.waiting_tasks_count, 0),
-            wait_time_ms = ISNULL(w.wait_time_ms, 0),
-            signal_wait_time_ms = ISNULL(w.signal_wait_time_ms, 0)
-        FROM #cqv_timings AS t
-        CROSS JOIN wait_types AS wt
-        LEFT JOIN #cqv_waits AS w
-          ON  w.variant_id = t.variant_id
-          AND w.run = t.run
-          AND w.wait_type = wt.wait_type
-    )
-    SELECT
-        r.variant_id,
-        r.variant_name,
-        wr.wait_type,
-        runs_with_wait =
-            SUM
+SELECT
+    r.variant_id,
+    r.variant_name,
+    t.run,
+    t.run_order,
+    t.cpu_ms,
+    t.duration_ms,
+    t.memory_granted_mb,
+    t.memory_used_mb,
+    t.dop,
+    t.threads,
+    top_waits =
+        STUFF
+        (
             (
-                CASE
-                    WHEN wr.wait_time_ms > 0
-                    THEN 1
-                    ELSE 0
-                END
-            ),
-        wait_ms_avg = CONVERT(decimal(19, 2), AVG(wr.wait_time_ms * 1.0)),
-        wait_ms_min = MIN(wr.wait_time_ms),
-        wait_ms_max = MAX(wr.wait_time_ms),
-        signal_ms_avg = CONVERT(decimal(19, 2), AVG(wr.signal_wait_time_ms * 1.0)),
-        waiting_tasks_avg = CONVERT(decimal(19, 2), AVG(wr.waiting_tasks_count * 1.0)),
-        wait_ms_by_run =
-            STUFF
-            (
+                SELECT
+                    N', ' +
+                    w.wait_type +
+                    N' ' +
+                    CONVERT(nvarchar(20), w.wait_time_ms) +
+                    N' ms'
+                FROM
                 (
                     SELECT
-                        N', ' +
-                        CONVERT(nvarchar(11), br.run) +
-                        N'=' +
-                        CONVERT(nvarchar(20), br.wait_time_ms)
-                    FROM wait_runs AS br
-                    WHERE br.variant_id = wr.variant_id
-                    AND   br.wait_type = wr.wait_type
-                    ORDER BY
-                        br.run
-                    FOR
-                        XML
-                        PATH(N''),
-                        TYPE
-                ).value('(./text())[1]', 'nvarchar(max)'),
-                1,
-                2,
-                N''
-            )
-    FROM wait_runs AS wr
-    JOIN #cqv_results AS r
-      ON r.variant_id = wr.variant_id
-    GROUP BY
-        r.variant_id,
-        r.variant_name,
-        wr.variant_id,
-        wr.wait_type
-    ORDER BY
-        wr.wait_type,
-        r.variant_id
-    OPTION(RECOMPILE);
-END;
+                        wr.wait_type,
+                        wr.wait_time_ms,
+                        n =
+                            ROW_NUMBER() OVER
+                            (
+                                ORDER BY
+                                    wr.wait_time_ms DESC,
+                                    wr.wait_type
+                            )
+                    FROM #cqv_waits AS wr
+                    WHERE wr.variant_id = t.variant_id
+                    AND   wr.run = t.run
+                ) AS w
+                WHERE w.n <= 3
+                OR    w.wait_type LIKE N'LCK[_]%'
+                ORDER BY
+                    w.n
+                FOR
+                    XML
+                    PATH(N''),
+                    TYPE
+            ).value('(./text())[1]', 'nvarchar(max)'),
+            1,
+            2,
+            N''
+        )
+FROM #cqv_timings AS t
+JOIN #cqv_results AS r
+  ON r.variant_id = t.variant_id
+ORDER BY
+    r.variant_id,
+    t.run
+OPTION(RECOMPILE);
 
 END; /*Final end*/
 GO

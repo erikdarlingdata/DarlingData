@@ -35,7 +35,7 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | original with zero rows | `control_caught` is `could not run`, an empty variant matches, a variant with a row does not |
 | medians | present for CPU and elapsed time, and between the minimum and maximum |
 | CPU time | non-zero for a CPU-heavy variant |
-| waits result | a second result set (`wait_ms_by_run` in the output) comes after the main one, and the main one still matches; `@check_waits = 0` returns no such result set |
+| waits | `top_waits` has the `WAITFOR` of a variant; with `@check_waits = 0` it is NULL |
 | database context | a variant that reads a table that exists only in the calling database runs, and `DB_NAME()` in a variant is the calling database |
 | level: a calling database at 120, with the procedure in `master` | variants and the original run and are described at 120: `STRING_SPLIT` is refused, and `datetime` against `datetime2` follows the old rule; a database at the server's level gets the server's |
 | level: other callers | `master`, `tempdb`, a database name with a space, a quote and `]`, the procedure in the database itself, a user without login, an application role (which gets a message, because it can't run `USE`) |
@@ -71,6 +71,8 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | session: `SLEEP_TASK` | not in the list of idle waits, and not in the output of a plain query |
 | session: `@debug = 1` with 150 columns | every statement is printed whole, and a long line is cut after a comma |
 | session: `@help = 1` from another database, and with the procedure in two schemas (in `cqv_test_session`) | each parameter is listed once |
+| runs: text that is not closed, or ends in a comment | the error message does not have the tag, and the comment does not hide it |
+| runs: the rest (in `cqv_test_runs`, with a table of its own) | a parallel and a serial variant have times from the plan cache, a grant, DOP, threads and a plan (an actual one on SQL Server 2019 and later); every pass of a loop counts; `OPTION(RECOMPILE)` and `WAITFOR` send all times to the clock with a message; a lock of another session is in the run that had it; a variant that fails in its second timed run is an error and the others go on; 3 variants in 4 rounds run in the right order; a plan too deep for xml; a plan guide still applies; `@check_waits = 0`; a login without `VIEW SERVER STATE` |
 | `@help = 1` and the version outputs | help works and describes the result columns, `@version` comes back |
 | no cache clearing | the procedure source has no `DBCC DROPCLEANBUFFERS`, `FREEPROCCACHE` and the like |
 

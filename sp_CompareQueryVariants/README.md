@@ -7,13 +7,23 @@ This procedure runs a query and its rewrites, tells you whether each rewrite ret
 You put the original query and one or more rewrites in a temp table called `#variants`, and run the procedure from the database the queries belong to. For each variant it:
 * runs the query once, untimed, and captures the results;
 * checks the results against the original's: `EXCEPT` in both directions, plus a count of each distinct row, so duplicate rows count. Strings are compared in a binary collation along with their length in bytes, so case, accents and trailing spaces count;
-* runs it `@runs` more times, timed, reading the session's own CPU time and the clock in the same batch;
-* returns one row per variant: whether the results match, the CPU and elapsed time (average, minimum, median and maximum), and the error if it failed.
-* reads the session's own waits right before and after every timed run, and returns them in a second result set (see "The waits").
+* runs it `@runs` more times, timed, in rounds: each round runs every variant once, and starts with another one, so a busy moment on the server does not hit one variant only;
+* returns one row per variant: whether the results match, the CPU and elapsed time (average, minimum, median and maximum), memory, DOP, the largest waits, the query plan, and the error if it failed;
+* returns one row for each timed run in a second result set (see "The timed runs").
 
 **Run it on a test copy of the database, never on production.** It executes the text in `#variants` as you, with your permissions, and runs every variant `@runs + 1` times. A rewrite that modifies data modifies it that many times. The procedure never clears the buffer pool or the plan cache, so the first untimed run warms the cache for the timed runs.
 
-**The times include storing the rows.** The CPU time and the elapsed time of a run include storing its rows in a temp table. That work is the same for every variant, so with a large result `duration_vs_original` is closer to 1 than it would be for the queries alone.
+**Where the times come from.** When every timed run of every variant that did not fail has its row in the plan cache (`sys.dm_exec_query_stats`), CPU and duration come from there, in microseconds. If one does not, all of them come from the clock and the session's CPU time, because times from two sources can't be compared, and a message says which variant and why. The clock moves in steps of about 15.6 ms on some servers. These go to the clock:
+
+* a query with `OPTION(RECOMPILE)`, which leaves no row;
+* a query without a table, and one simple enough for SQL Server to replace its values with parameters by itself, such as `SELECT t.a FROM dbo.t AS t WHERE t.id = 1`: its row has other text;
+* a variant with a statement that has no row of its own, such as `WAITFOR` or `EXECUTE`;
+* a query with a plan guide of type `SQL` for its text: see "The tag";
+* everything, for a login that can't read the plan cache (`VIEW SERVER STATE`, or `VIEW SERVER PERFORMANCE STATE` on SQL Server 2022 and later).
+
+**The times include work on the rows.** From the plan cache, the time has the work of reading the rows and handing them over, but not all of the work of storing them in a temp table. From the clock it has all of it, and compile time too. That work is the same for every variant, so with a large result `duration_vs_original` is closer to 1 than it would be for the queries alone.
+
+**The tag.** To find a variant in the plan cache, the procedure adds a line with a comment such as `/*cqv <guid>*/` at the end of its text, after the last statement. The text of the statement in the plan stays the same. Text with a syntax error, or with a `SQL` plan guide, gets no tag, so its error message and the guide stay as they are.
 
 ## The check on the comparison
 
@@ -85,7 +95,7 @@ The server tells a client that does not know the `json` or `vector` type that su
 | @runs           | integer       | timed runs per variant, after the untimed one                                | an integer between 1 and 20                                                             | 3                                               |
 | @result_columns | nvarchar(max) | only when the original can't be described, e.g. it uses temp tables; list the types that it returns | a column list for a table definition, e.g. N'user_id integer NULL, display_name nvarchar(40) NULL' (every column has to allow NULL; `decimal` without a length is `decimal(18, 0)`) | NULL; worked out from the original query if NULL |
 | @check_order    | bit           | also check that the rows come back in the same order as the original's; needs a unique ORDER BY in the original | 0 or 1; NULL is treated as 0 | 0 |
-| @check_waits    | bit           | return a second result set with the waits of each timed run, for each variant; 0 turns it off | 0 or 1; NULL is treated as 1 | 1 |
+| @check_waits    | bit           | read the waits of each timed run, for `top_waits` in both result sets; 0 turns it off, and `top_waits` is NULL | 0 or 1; NULL is treated as 1 | 1 |
 | @help           | bit           | return available parameter details, etc.                                     | 0 or 1                                                                                  | 0                                               |
 | @debug          | bit           | prints the generated table definition and comparison statement               | 0 or 1                                                                                  | 0                                               |
 | @version        | varchar(30)   | OUTPUT; for support                                                          | none; OUTPUT                                                                            | none; OUTPUT                                    |
@@ -170,7 +180,7 @@ If the original can be described and the list has other types, the procedure use
 
 ## Output
 
-The first result set has one row per variant, in `variant_id` order (the waits come in a second result set: see "The waits"):
+The first result set has one row per variant, in `variant_id` order (the timed runs come in a second result set: see "The timed runs"):
 
 | column               | description                                                                                                                     |
 |----------------------|---------------------------------------------------------------------------------------------------------------------------------|
@@ -186,40 +196,44 @@ The first result set has one row per variant, in `variant_id` order (the waits c
 | extra_rows           | distinct rows in the variant that are not in the original                                                                       |
 | counts_differ        | distinct rows of the original that appear a different number of times in the variant, or not at all, which finds duplicates; a row that only the variant has is in `extra_rows` |
 | order_matches        | `original` for the original; `yes`, `NO` or `not checked`: see "The check on the order"                                         |
-| cpu_ms_avg, cpu_ms_min, cpu_ms_median, cpu_ms_max | CPU time of the timed runs, in milliseconds, with the work of storing the rows                   |
-| duration_ms_avg, duration_ms_min, duration_ms_median, duration_ms_max | elapsed time of the timed runs, in milliseconds, with the work of storing the rows   |
+| cpu_ms_avg, cpu_ms_min, cpu_ms_median, cpu_ms_max | CPU time of the timed runs, in whole milliseconds per run: see "Where the times come from"        |
+| duration_ms_avg, duration_ms_min, duration_ms_median, duration_ms_max | elapsed time of the timed runs, in milliseconds: see "Where the times come from" |
 | duration_vs_original | average elapsed time divided by the original's; under 1 is faster; closer to 1 than for the queries alone when the result is large |
+| memory_granted_mb, memory_used_mb | highest memory grant of the timed runs, and the highest part of one that was used; NULL when the variant is not in the plan cache |
+| dop, threads         | highest degree of parallelism, and number of parallel threads used, of the timed runs; `threads` is 0 for a serial plan |
+| top_waits            | the three largest waits, as an average for each timed run, for example `CXPACKET 1204 ms, IO_COMPLETION 310 ms`; NULL when there were none |
+| query_plan           | the plan after the last timed run |
+| plan_type            | `actual`, `estimated`, or why there is no plan, for example `none: OPTION(RECOMPILE)`, `none: too deep for xml` or `none: not in the plan cache` |
 | error_message        | the error, when `results_match` is `error`                                                                                      |
 
-## The waits
+The actual plan needs SQL Server 2019 or later, with `LAST_QUERY_PLAN_STATS` on in the database. The procedure does not turn it on: `ALTER DATABASE SCOPED CONFIGURATION SET LAST_QUERY_PLAN_STATS = ON;`
 
-Unless you set `@check_waits = 0`, the procedure reads `sys.dm_exec_session_wait_stats` for its own session right before and after every timed run, next to the CPU reads, and keeps the difference for each wait type, tied to the variant and the run. The second result set comes after the one above, so nothing that reads the first one changes. The untimed run is not measured.
+## The timed runs
 
-Two things to use it for:
+The second result set has one row for each timed run of each variant that did not fail, ordered by variant and run. The untimed run is not in it.
 
-* **How the waits differ across variants and runs.** Every variant that ran gets a row for every wait type that any variant waited on, with zeros where it did not, and the rows for one wait type sit together. Compare `wait_ms_avg` across the variants.
-* **Spotting interference.** A wait the variant has no reason to have, such as `LCK_M_S` or `LCK_M_X`, in one run and not in the others, came from outside it: someone else's transaction. `wait_ms_min` and `wait_ms_max` show the spread, and `wait_ms_by_run` shows which run it was. A timing from a run like that is not worth comparing, so run it again. High `signal_ms_avg` and `SOS_SCHEDULER_YIELD` mean the run was waiting for a CPU that something else was using.
+| column            | description                                                                                       |
+|-------------------|---------------------------------------------------------------------------------------------------|
+| variant_id        | the variant_id from `#variants`                                                                   |
+| variant_name      | the variant_name from `#variants`                                                                 |
+| run               | the number of the round                                                                           |
+| run_order         | when it ran: 1 is the first timed run of the whole test                                           |
+| cpu_ms            | CPU time of the run                                                                               |
+| duration_ms       | elapsed time of the run                                                                           |
+| memory_granted_mb, memory_used_mb, dop, threads | the same as in the first result set, for the run                    |
+| top_waits         | the three largest waits of the run of a millisecond or more, and every lock wait (`LCK_*`); NULL when there were none |
 
-| column            | description                                                                                                                      |
-|-------------------|----------------------------------------------------------------------------------------------------------------------------------|
-| variant_id        | the variant_id from `#variants`                                                                                                  |
-| variant_name      | the variant_name from `#variants`                                                                                                |
-| wait_type         | the wait type                                                                                                                    |
-| runs_with_wait    | how many of the timed runs waited on it (at least a millisecond)                                                                 |
-| wait_ms_avg       | average milliseconds waited per timed run, runs without the wait counted as 0                                                    |
-| wait_ms_min       | lowest milliseconds waited in a timed run                                                                                        |
-| wait_ms_max       | highest milliseconds waited in a timed run                                                                                       |
-| signal_ms_avg     | average milliseconds of the wait spent runnable, waiting for a CPU                                                               |
-| waiting_tasks_avg | average number of waits per timed run                                                                                            |
-| wait_ms_by_run    | the milliseconds waited in each timed run, as `run=ms`, for example `1=0, 2=1500, 3=0`                                           |
+A variant with more than one statement gets the sum of their times, and the highest grant, DOP and threads.
+
+The waits are the difference in `sys.dm_exec_session_wait_stats` for the procedure's own session, right before and after the run. A lock wait in one run and not in the others came from outside: another session was in the way. The time of a run like that is not worth comparing, so run the test again.
 
 Notes on the waits:
 
 * The waits are in milliseconds, never a percentage of the duration. A parallel query waits on every thread at once, so `CXPACKET` and `CXCONSUMER` can add up to more than the elapsed time.
 * A wait that did not add up to a whole millisecond in a run is not shown. Idle and background types (`XE_*`, `BROKER_*`, `SQLTRACE_*`, `QDS_*`, `WAIT_XTP_*`, `SLEEP_SYSTEMTASK` and a few like them) are left out. `SLEEP_TASK` is not left out, because a query can wait on it, for example in a batch mode sort that spills. `ASYNC_NETWORK_IO` is not left out, but the rows go to a temp table, so it should not appear, and `WAITFOR` is not left out either, because a variant can use it.
 * The procedure's own work between the two reads (the `TRUNCATE` of the capture table, the `INSERT` into the temp table, and the DMV reads themselves) adds a few small waits, such as `MEMORY_ALLOCATION_EXT` or `SOS_SCHEDULER_YIELD`. They are the same for every variant, so compare the variants to each other, and look at the large waits.
-* Microsoft documents `VIEW SERVER STATE` (`VIEW SERVER PERFORMANCE STATE` on SQL Server 2022 and later) for `sys.dm_exec_session_wait_stats`. The read is wrapped in `TRY ... CATCH`: if it fails, the waits result is empty, a message says why, and the comparison and the timings are not affected. (On SQL Server 2016 and 2022 a login with that permission denied could still read its own session's waits, which is all the procedure reads, so in practice the message is a safety net.)
-* `@check_waits = 0` skips the reads and returns no second result set.
+* Microsoft documents `VIEW SERVER STATE` (`VIEW SERVER PERFORMANCE STATE` on SQL Server 2022 and later) for `sys.dm_exec_session_wait_stats`. The read is wrapped in `TRY ... CATCH`: if it fails, `top_waits` is NULL, a message says why, and the comparison and the timings are not affected. (On SQL Server 2016 and 2022 a login with that permission denied could still read its own session's waits, which is all the procedure reads, so in practice the message is a safety net.)
+* `@check_waits = 0` skips the reads, and `top_waits` is NULL.
 
 ## Notes
 
@@ -235,7 +249,7 @@ Notes on the waits:
 * Don't call it inside a transaction. A variant that errors rolls the transaction back, and the procedure's work tables with it, so the procedure refuses to run when `@@TRANCOUNT` is above zero.
 * Every `variant_id` in `#variants` has to be filled in, an integer, and different from the others. The lowest one is the original. A column of another type works when every value in it is an integer.
 * A NULL `variant_name` is reported as an empty name.
-* Duration is measured in fractions of a millisecond, but the server's clock may tick in coarser steps, and CPU time is in whole milliseconds, so a very fast query can still show 0, and `duration_vs_original` is NULL when the original's average is 0.
+* CPU time is in whole milliseconds, and the clock may tick in steps of 15.6 ms when the times come from it, so a very fast query can still show 0, and `duration_vs_original` is NULL when the original's average is 0.
 * A variant that returns two result sets of the same shape gets them merged by `INSERT ... EXECUTE`. Return one result set.
 * The procedure stops with an error when `@result_columns` cannot build the capture tables (a typo in a type, an empty list) or has a `NOT NULL` column.
 * The rows have to fit in a table: up to 1,023 columns, and about 8,060 bytes in a row. Wide `char`, `nchar` and `binary` columns count in full, so a join of two tables with such columns can be too wide. The comparison has the same row limit and adds a length to each string, so a query with some 280 string columns or more can be captured and then fail to compare: `control_caught` is `NO`. Return fewer or narrower columns.

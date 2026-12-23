@@ -46,7 +46,15 @@ COLUMNS = [
     "order_matches",
     "cpu_ms_avg", "cpu_ms_min", "cpu_ms_median", "cpu_ms_max",
     "duration_ms_avg", "duration_ms_min", "duration_ms_median",
-    "duration_ms_max", "duration_vs_original", "error_message",
+    "duration_ms_max", "duration_vs_original",
+    "memory_granted_mb", "memory_used_mb", "dop", "threads", "top_waits",
+    "query_plan", "plan_type", "error_message",
+]
+
+# The second result set, one row for each timed run.
+RUN_COLUMNS = [
+    "variant_id", "variant_name", "run", "run_order", "cpu_ms", "duration_ms",
+    "memory_granted_mb", "memory_used_mb", "dop", "threads", "top_waits",
 ]
 
 # Three rows with a duplicate, one string column with a case and a trailing
@@ -105,13 +113,17 @@ def q(text):
 
 
 def parse_rows(out):
-    """The procedure's final result set: lines with 22 | separated fields."""
+    """The procedure's final result set: lines with 29 | separated fields."""
+    return parse_result(out, COLUMNS)
+
+
+def parse_result(out, columns):
     rows = []
     for line in out.splitlines():
         parts = line.split("|")
-        if len(parts) != len(COLUMNS):
+        if len(parts) != len(columns):
             continue
-        rows.append(dict(zip(COLUMNS, [p.strip() for p in parts])))
+        rows.append(dict(zip(columns, [p.strip() for p in parts])))
     return rows
 
 
@@ -734,6 +746,29 @@ def level_cases():
             checks=[matches(2)])]
 
 
+def runs_cases():
+    """The timed runs that fit a Case (#1187). The rest is in runs_tests."""
+    cases = []
+
+    for name, sql in (("a string that is not closed", "SELECT a = 'x"),
+                      ("a name that is not closed", "SELECT a = 1 AS [x"),
+                      ("a comment that is not closed", "SELECT a = 1 /* x")):
+        cases.append(Case(
+            "runs: the tag is not in the error of " + name,
+            [(1, "original", "SELECT a = 1"), (2, "broken", sql)],
+            params="@runs = 1",
+            absent="cqv ",
+            checks=[says(2, results_match="error")]))
+
+    cases.append(Case(
+        "runs: a variant that ends in a comment",
+        [(1, "original", "SELECT a = 1"), (2, "comment", "SELECT a = 1 -- one")],
+        params="@runs = 1",
+        checks=[matches(2)]))
+
+    return cases
+
+
 def make_cases():
     cases = []
 
@@ -887,23 +922,24 @@ def make_cases():
                  lambda rows: (by_id(rows)[1]["results_match"] == "original",
                                str(by_id(rows).get(1))))]))
 
-    # ---- waits: a second result set after the one above. It has 10 columns,
-    # so parse_rows (22 columns) never mistakes it for the main one. sqlcmd
-    # runs with -h -1 (no headers), so look for a row: WAITFOR is a wait the
-    # variant causes itself and the procedure does not filter.
+    # ---- waits: in both result sets. The second one has 11 columns,
+    # so parse_rows (29 columns) never mistakes it for the main one. WAITFOR
+    # is a wait the variant causes itself and the procedure does not filter.
     cases.append(Case(
-        "waits result comes after the main result, which is unchanged",
+        "waits are in the results",
         [(1, "original", WAITED), (2, "same", WAITED)],
         params="@runs = 2",
-        checks=[matches(2), control_is("yes")],
-        message="WAITFOR"))
+        checks=[matches(2), control_is("yes"),
+                ("top_waits has the WAITFOR",
+                 lambda rows: (all("WAITFOR " in r["top_waits"] for r in rows), str(rows)))]))
 
     cases.append(Case(
-        "@check_waits = 0 returns no waits result",
+        "@check_waits = 0 returns no waits",
         [(1, "original", WAITED), (2, "same", WAITED)],
         params="@runs = 2, @check_waits = 0",
-        checks=[matches(2), control_is("yes")],
-        absent="WAITFOR"))
+        checks=[matches(2), control_is("yes"),
+                ("top_waits is NULL",
+                 lambda rows: (all(r["top_waits"] == "NULL" for r in rows), str(rows)))]))
 
     # ---- the type check (#970): the capture table converts a variant's
     # columns to the original's types, which hid these differences.
@@ -1174,6 +1210,7 @@ def make_cases():
     cases += verdict_cases()
     cases += level_cases()
     cases += session_cases()
+    cases += runs_cases()
 
     return cases
 
@@ -1217,7 +1254,7 @@ def run_help_and_source(server, password, res):
     res.check("help says to use a test copy", "test copy" in out, out[-400:])
     res.check("help lists @check_order", "@check_order" in out, out[-400:])
     res.check("help lists @check_waits", "@check_waits" in out, out[-400:])
-    res.check("help describes wait_ms_by_run", "wait_ms_by_run" in out,
+    res.check("help describes top_waits", "top_waits" in out,
               out[-400:])
     res.check("help describes order_matches", "order_matches" in out,
               out[-400:])
@@ -1459,6 +1496,195 @@ GRANT EXECUTE ON dbo.sp_CompareQueryVariants TO cqv_user, cqv_app;
         run_sql(server, password, drop(old) + drop(own), "level_drop.sql")
 
 
+def runs_tests(server, password, res):
+    """What the timed runs report, from a database with a table of its own (#1187)."""
+    db, login = "cqv_test_runs", "cqv_test_runs_login"
+    cache = "CPU and duration come from the clock"
+    small = "SELECT n = COUNT_BIG(*) FROM dbo.big AS b WHERE b.g < {} OPTION (MAXDOP 1)"
+    drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET "
+            "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}]; END;\n"
+            "IF SUSER_ID(N'{1}') IS NOT NULL DROP LOGIN [{1}];\n".format(db, login))
+
+    def script(variants, params="", before="", after=""):
+        values = ", ".join("({}, {}, {})".format(i, q(n), q(s))
+                           for (i, n, s) in variants)
+        return """SET NOCOUNT ON;
+{}
+CREATE TABLE #variants
+(
+    variant_id integer NOT NULL,
+    variant_name nvarchar(100) NULL,
+    variant_sql nvarchar(max) NOT NULL
+);
+INSERT #variants (variant_id, variant_name, variant_sql) VALUES {};
+EXECUTE dbo.sp_CompareQueryVariants {};
+{}
+""".format(before, values, params, after)
+
+    def call(*args, **kwargs):
+        out = run_sql(server, password, script(*args, **kwargs), "runs.sql", db)
+        return out, by_id(parse_rows(out)), parse_result(out, RUN_COLUMNS)
+
+    try:
+        run_sql(server, password, drop + "CREATE DATABASE [{}];".format(db), "runs_create.sql")
+        run_sql(server, password, """CREATE TABLE dbo.big (id integer NOT NULL, g integer NOT NULL, v char(100) NOT NULL);
+INSERT dbo.big WITH (TABLOCK) SELECT TOP (200000) x.n, x.n % 1000, CONVERT(char(36), NEWID())
+FROM (SELECT n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b) AS x;
+CREATE TABLE dbo.locked (a integer NOT NULL);
+INSERT dbo.locked VALUES (1);
+CREATE SEQUENCE dbo.calls AS integer START WITH 1;
+""", "runs_setup.sql", db)
+        run_file(server, password, PROC_FILE, db)
+        cpus = run_sql(server, password, "SELECT 'CPUS=' + CONVERT(varchar(10), COUNT_BIG(*)) "
+                       "FROM sys.dm_os_schedulers AS s WHERE s.status = 'VISIBLE ONLINE';")
+        many = "CPUS=1 " not in cpus.replace("\r", " ").replace("\n", " ")
+
+        print("case: runs: a parallel variant and a serial one")
+        big = ("SELECT TOP (5) b.id FROM dbo.big AS b JOIN dbo.big AS c ON c.id = b.id "
+               "ORDER BY b.v, c.g, b.id OPTION ({})")
+        out, rows, runs = call([(1, "serial", big.format("MAXDOP 1")),
+                                (2, "parallel", big.format("QUERYTRACEON 8649"))])
+        res.check("the times come from the plan cache", len(rows) == 2 and cache not in out, out[-900:])
+        res.check("both have a memory grant",
+                  all((number(r["memory_granted_mb"]) or 0) > 0
+                      and (number(r["memory_used_mb"]) or 0) > 0 for r in rows.values()), str(rows))
+        res.check("the serial one has dop 1", rows.get(1, {}).get("dop") == "1", str(rows.get(1)))
+        dop = number(rows.get(2, {}).get("dop")) or 0
+        res.check("the parallel one has a higher dop, and threads",
+                  dop == 1 if not many else dop > 1 and number(rows[2]["threads"]) > 1,
+                  str(rows.get(2)))
+        res.check("both have a plan", all(r["query_plan"].startswith("<ShowPlanXML")
+                  and r["plan_type"] in ("actual", "estimated") for r in rows.values()), str(rows))
+        res.check("the second result has 3 runs of each",
+                  [(r["variant_id"], r["run"]) for r in runs]
+                  == [(v, n) for v in "12" for n in "123"], str(runs))
+        for i in rows:
+            mine = [number(r["duration_ms"]) for r in runs if r["variant_id"] == str(i)]
+            res.check("variant {}: the highest run is duration_ms_max".format(i),
+                      mine and max(mine) == number(rows[i]["duration_ms_max"]), str(mine))
+
+        major = run_sql(server, password, "SELECT 'MAJOR=' + CONVERT(varchar(10), "
+                        "SERVERPROPERTY('ProductMajorVersion'));")
+        if int(re.search(r"MAJOR=(\d+)", major).group(1)) >= 15:
+            print("case: runs: the actual plan")
+            run_sql(server, password, "ALTER DATABASE SCOPED CONFIGURATION SET "
+                    "LAST_QUERY_PLAN_STATS = ON;", "runs_plans.sql", db)
+            out, rows, runs = call([(1, "one", small.format(10)), (2, "two", small.format(20))])
+            res.check("plan_type is actual", len(rows) == 2 and all(
+                r["plan_type"] == "actual" for r in rows.values()), out[-900:])
+
+        print("case: runs: fast queries, a loop and a temp table")
+        loop = ("DECLARE @i integer = 0, @c bigint; /* EXECUTE nothing */\n"
+                "WHILE @i < 20 BEGIN SELECT @c = COUNT_BIG(*) FROM dbo.big AS b WHERE b.g < 10 "
+                "OPTION (MAXDOP 1); SET @i += 1; END;\n" + small.format(10))
+        out, rows, runs = call([(1, "one", "/* first */ " + small.format(10) + "; -- done"),
+                                (2, "loop", loop)])
+        res.check("comments do not send it to the clock", len(rows) == 2 and cache not in out, out[-900:])
+        res.check("every pass of the loop counts",
+                  len(rows) == 2 and number(rows[2]["duration_ms_avg"])
+                  > 5 * number(rows[1]["duration_ms_avg"]), str(rows))
+
+        print("case: runs: a RECOMPILE hint next to a normal query")
+        out, rows, runs = call([(1, "normal", small.format(10)),
+                                (2, "recompile", small.format(10).replace("MAXDOP 1", "MAXDOP 1, RECOMPILE")),
+                                (3, "in a comment", "SELECT n = COUNT_BIG(*) FROM dbo.big AS b "
+                                 "WHERE b.g < 10 -- OPTION (RECOMPILE)")])
+        res.check("all times come from the clock, and a message says why",
+                  cache in out and "variant 2 is not in the plan cache, because of OPTION(RECOMPILE)" in out, out[-900:])
+        res.check("the plan_type says why there is no plan",
+                  rows.get(2, {}).get("plan_type") == "none: OPTION(RECOMPILE)"
+                  and rows[1]["plan_type"] in ("actual", "estimated")
+                  and rows[3]["plan_type"] != "none: OPTION(RECOMPILE)", str(rows))
+
+        print("case: runs: a plan too deep for xml")
+        deep = ("SELECT n = COUNT_BIG(*) FROM dbo.big AS b JOIN dbo.big AS c ON c.id = b.id WHERE b.g < "
+                + "ABS(c.g + " * 100 + "1" + ")" * 100)
+        out, rows, runs = call([(1, "original", deep), (2, "same", deep)], "@runs = 1")
+        res.check("the plan_type says so", rows.get(2, {}).get("plan_type") == "none: too deep for xml"
+                  and rows[2]["query_plan"] == "NULL", out[-900:])
+
+        print("case: runs: a plan guide still applies")
+        guided = "SELECT n = COUNT_BIG(*) FROM dbo.big AS b JOIN dbo.big AS c ON c.id = b.id"
+        run_sql(server, password, "EXECUTE sys.sp_create_plan_guide @name = N'cqv_guide', @stmt = {}, "
+                "@type = N'SQL', @module_or_batch = NULL, @params = NULL, "
+                "@hints = N'OPTION (MERGE JOIN, MAXDOP 1)';".format(q(guided)), "runs_guide.sql", db)
+        out, rows, runs = call([(1, "guided", guided)], "@runs = 1", after=(
+            "SELECT 'GUIDED=' + CONVERT(varchar(10), COUNT_BIG(*)) FROM sys.dm_exec_cached_plans AS cp "
+            "CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) AS st "
+            "CROSS APPLY sys.dm_exec_query_plan(cp.plan_handle) AS qp WHERE st.dbid = DB_ID() "
+            "AND st.text = {} AND CONVERT(nvarchar(max), qp.query_plan) LIKE N'%cqv_guide%';".format(q(guided))))
+        res.check("the text is unchanged, the guide is used, and a message says so",
+                  re.search(r"GUIDED=[1-9]", out) is not None and "has a plan guide" in out, out[-900:])
+
+        print("case: runs: WAITFOR has no time in the plan cache")
+        out, rows, runs = call([(1, "normal", small.format(10)),
+                                (2, "waits", "WAITFOR DELAY '00:00:00.200'; " + small.format(10))])
+        res.check("the clock is used, and has the wait",
+                  cache in out and (number(rows.get(2, {}).get("duration_ms_min")) or 0) > 150, out[-900:])
+
+        print("case: runs: another session holds a lock")
+        path = os.path.join(WORKDIR, "runs_lock.sql")
+        with open(path, "w", encoding="utf-8-sig") as f:
+            f.write("SET NOCOUNT ON; WAITFOR DELAY '00:00:02'; BEGIN TRANSACTION; "
+                    "UPDATE l SET l.a = 1 FROM dbo.locked AS l WITH (TABLOCKX); "
+                    "WAITFOR DELAY '00:00:02'; ROLLBACK;")
+        locker = subprocess.Popen(
+            [*sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password, "-d", db, "-i", path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            # Every run waits a while itself, so that the lock falls into the timed runs.
+            slow = "WAITFOR DELAY '00:00:00.300'; SELECT l.a FROM dbo.locked AS l WITH (READCOMMITTEDLOCK)"
+            out, rows, runs = call([(1, "original", slow), (2, "same", slow)], "@runs = 10")
+        finally:
+            locker.wait(timeout=60)
+        hit = [r for r in runs if "LCK_M_" in r["top_waits"]]
+        res.check("the lock wait is in the run that had it, and only there",
+                  len(runs) == 20 and 1 <= len(hit) <= 2, str(runs))
+
+        print("case: runs: a variant that fails in its second timed run")
+        fails = ("SELECT a = 1 / (NEXT VALUE FOR dbo.calls - 3)")
+        out, rows, runs = call([(1, "original", "SELECT a = 1"), (2, "fails", fails),
+                                (3, "same", "SELECT a = 1")])
+        res.check("it is an error with no times",
+                  rows.get(2, {}).get("results_match") == "error"
+                  and "zero" in rows[2]["error_message"]
+                  and rows[2]["duration_ms_avg"] == "NULL"
+                  and rows[2]["plan_type"] == "NULL", out[-900:])
+        res.check("the others go on", rows.get(3, {}).get("results_match") == "yes"
+                  and [(r["variant_id"], r["run"]) for r in runs]
+                  == [(v, n) for v in "13" for n in "123"], str(runs))
+
+        print("case: runs: the order of 3 variants in 4 rounds")
+        out, rows, runs = call([(i, "v", small.format(10)) for i in (10, 20, 30)], "@runs = 4")
+        order = [int(r["variant_id"]) for r in sorted(runs, key=lambda r: int(r["run_order"]))]
+        res.check("each round starts with the next one",
+                  order == [10, 20, 30, 20, 30, 10, 30, 10, 20, 10, 20, 30], str(order))
+
+        print("case: runs: @check_waits = 0")
+        out, rows, runs = call([(1, "original", WAITED), (2, "same", WAITED)],
+                               "@runs = 2, @check_waits = 0")
+        res.check("the second result is there, and top_waits is NULL",
+                  len(runs) == 4 and len(rows) == 2
+                  and all(r["top_waits"] == "NULL" for r in runs + list(rows.values())), out[-900:])
+
+        print("case: runs: a login without VIEW SERVER STATE")
+        secret = "Cqv!" + os.urandom(12).hex()
+        run_sql(server, password, "CREATE LOGIN [{0}] WITH PASSWORD = '{1}', CHECK_POLICY = OFF;\n"
+                "CREATE USER [{0}] FOR LOGIN [{0}];\nGRANT SELECT TO [{0}];\n"
+                "GRANT EXECUTE ON dbo.sp_CompareQueryVariants TO [{0}];".format(login, secret),
+                "runs_login.sql", db)
+        out, rows, runs = call([(1, "original", small.format(10)), (2, "same", small.format(10))],
+                               before="EXECUTE AS LOGIN = N'{}';".format(login), after="REVERT;")
+        res.check("it gets the comparison, the times and the second result",
+                  rows.get(2, {}).get("results_match") == "yes" and len(runs) == 6
+                  and number(rows[2]["duration_ms_avg"]) is not None, out[-900:])
+        res.check("one message says that the plan cache can't be read",
+                  out.count("Couldn't read the plan cache") == 1 and out.count(cache) == 1
+                  and rows.get(2, {}).get("plan_type") == "none: can't read the plan cache", out[-900:])
+    finally:
+        run_sql(server, password, drop, "runs_drop.sql")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -1503,6 +1729,8 @@ def main():
             run_case(case, server, password, res)
         if not args.only or args.only.lower() in "help version source":
             run_help_and_source(server, password, res)
+        if not args.only or args.only.lower() in "runs":
+            runs_tests(server, password, res)
         if not args.only or args.only.lower() in "session":
             session_tests(server, password, res)
         if not args.only or args.only.lower() in "level":
