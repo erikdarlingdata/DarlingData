@@ -862,6 +862,204 @@ def linux_path_tests(server, password, R):
             str(got) + err[:200])
 
 
+def databases_tests(server, password, R):
+    """The per-database checks: read-only databases, snapshots, system databases,
+    a database made again under its old name, growth that is off, and settings
+    that have more than one problem."""
+    grp = "Databases"
+    prefix = "perfcheck_test_databases_"
+    a, b, ro, ro_off, snap, held = (prefix + x for x in ("a", "b", "ro", "ro_off", "snap", "held"))
+
+    def sql(text, headers=False):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + text, headers=headers)
+        return out, find_sql_errors(out + "\n" + err)
+
+    def setup(name, text):
+        errors = sql(text)[1]
+        R.check(grp, "setup: " + name, not errors, str(errors))
+
+    def scalar(text):
+        return sql(text)[0].strip()
+
+    def drop(db):
+        sql("DECLARE @k nvarchar(max) = N''; SELECT @k += N'KILL ' + CONVERT(nvarchar(11), s.session_id) + N';' "
+            "FROM sys.dm_exec_sessions AS s WHERE s.database_id = DB_ID('%s') AND s.session_id <> @@SPID; "
+            "EXECUTE (@k); "
+            "IF DB_ID('%s') IS NOT NULL DROP DATABASE [%s];" % (db, db, db))
+        if DB_marker(server, password, db):
+            time.sleep(1)
+            sql("ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%s];" % (db, db))
+
+    def run(db=None):
+        out, err = run_perfcheck(server, password, "@database_name = N'%s'" % db if db else "")
+        errors = find_sql_errors(out + "\n" + err)
+        rows = parse_result_rows(out)
+        errors += [x[7] for x in rows if x[0] == "9993" and x[5].startswith(prefix)]
+        R.check(grp, "run on %s: no SQL error" % (db or "all databases"), not errors, str(errors))
+        return rows
+
+    def found(rows, check_id, db):
+        return [x for x in rows if x[0] == str(check_id) and x[5] == db]
+
+    def settings(db, size, dop):
+        return (
+            "ALTER DATABASE [%s] SET QUERY_STORE = ON; "
+            "ALTER DATABASE [%s] SET QUERY_STORE (OPERATION_MODE = READ_WRITE, MAX_STORAGE_SIZE_MB = %d); "
+            "EXECUTE [%s].sys.sp_executesql N'ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = %d;';"
+            % (db, db, size, db, dop))
+
+    major = int(scalar("SELECT CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));"))
+    holder = None
+    everything = (snap, a, b, ro, ro_off, held)
+    for db in everything:
+        drop(db)
+    try:
+        # ---- A database made again under its old name, whose id another one took
+        setup("database A", "CREATE DATABASE [%s];" % a)
+        setup("settings of A", settings(a, 101, 3))
+        old_id = scalar("SELECT DB_ID('%s');" % a)
+        run(a)
+        drop(a)
+        setup("database B", "CREATE DATABASE [%s];" % b)
+        setup("settings of B", settings(b, 102, 5))
+        setup("database A again", "CREATE DATABASE [%s];" % a)
+        setup("new settings of A", settings(a, 103, 7))
+        if scalar("SELECT DB_ID('%s');" % b) != old_id:
+            print("  skipped: B did not take the old id of A")
+        else:
+            rows = run(a)
+            store, dop = found(rows, 7012, a), [x for x in found(rows, 7020, a) if x[6] == "MAXDOP"]
+            R.check(grp, "7012 reads the new database, not the one with the old id",
+                    len(store) == 1 and "(103 MB)" in store[0][7], str(store))
+            R.check(grp, "7020 reads the new database, not the one with the old id",
+                    len(dop) == 1 and "MAXDOP: 7" in dop[0][7], str(dop))
+
+        # ---- Two Query Store problems, a secondary value, growth of 0 percent
+        setup("two Query Store problems",
+              "ALTER DATABASE [%s] SET QUERY_STORE (SIZE_BASED_CLEANUP_MODE = OFF);" % a)
+        setup("MAXDOP for the secondary only",
+              "EXECUTE [%s].sys.sp_executesql N'ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 0; "
+              "ALTER DATABASE SCOPED CONFIGURATION FOR SECONDARY SET MAXDOP = 4; "
+              "ALTER DATABASE SCOPED CONFIGURATION FOR SECONDARY SET LEGACY_CARDINALITY_ESTIMATION = OFF;';" % a)
+        growth = "ALTER DATABASE [%s] MODIFY FILE (NAME = N'%s', FILEGROWTH = %s);"
+        setup("growth of 10 percent",
+              growth % (a, a, "10%") + growth % (a, a + "_log", "10%") + "ALTER DATABASE [%s] SET ALLOW_SNAPSHOT_ISOLATION ON;" % a)
+        rows = run(a)
+        store = found(rows, 7012, a)
+        R.check(grp, "7012 is one row that names both problems",
+                len(store) == 1 and store[0][7].startswith("Query Store max size")
+                and "Size-based cleanup is disabled" in store[0][7], str(store))
+        scoped = found(rows, 7020, a)
+        R.check(grp, "7020 reports a value set only for the secondary",
+                len([x for x in scoped if x[6] == "MAXDOP" and "MAXDOP: 0 (Secondary: 4)" in x[7]]) == 1, str(scoped))
+        R.check(grp, "7020 leaves out a secondary value that is the default",
+                not [x for x in scoped if x[6] == "LEGACY_CARDINALITY_ESTIMATION"], str(scoped))
+        R.check(grp, "7101 and 7102 report growth of 10 percent",
+                len(found(rows, 7101, a)) == 1 and len(found(rows, 7102, a)) == 1, str(rows)[:300])
+        if major >= 15:
+            R.check(grp, "7009 is reported for a user database with snapshot isolation",
+                    len(found(rows, 7009, a)) == 1, "no 7009 row")
+        else:
+            print("  skipped: check 7009 needs SQL Server 2019")
+        setup("growth of 0 percent", growth % (a, a, "0%") + growth % (a, a + "_log", "0%"))
+        rows = run(a)
+        R.check(grp, "7101 and 7102 do not report growth that is off",
+                found(rows, 7012, a) and not found(rows, 7101, a) and not found(rows, 7102, a),
+                str(found(rows, 7101, a) + found(rows, 7102, a)))
+        if major >= 16:
+            off = found(rows, 7103, a)
+            R.check(grp, "7103 reports a log file with growth of 0 percent",
+                    len(off) == 1 and "auto-growth turned off" in off[0][7], str(off))
+        else:
+            print("  skipped: check 7103 needs SQL Server 2022")
+
+        # ---- Read-only databases, with Query Store on and off
+        for db, state in ((ro, "ON"), (ro_off, "OFF")):
+            setup("read-only database, Query Store " + state,
+                  "CREATE DATABASE [%s]; ALTER DATABASE [%s] SET AUTO_SHRINK ON; "
+                  "ALTER DATABASE [%s] SET QUERY_STORE = %s; "
+                  "ALTER DATABASE [%s] SET READ_ONLY WITH ROLLBACK IMMEDIATE;" % (db, db, db, state, db))
+            rows = run(db)
+            R.check(grp, "read-only, Query Store %s: 7001 is there, and 7006, 7009 and 7011 are not" % state,
+                    found(rows, 7001, db) and not any(found(rows, c, db) for c in (7006, 7009, 7011)),
+                    str([x[:8] for x in rows if x[5] == db]))
+
+        # ---- System databases
+        for db in ("master", "msdb"):
+            rows = run(db)
+            R.check(grp, "7009 is not reported for " + db, not found(rows, 7009, db), str(found(rows, 7009, db)))
+
+        # ---- A snapshot, and a SINGLE_USER database that another session holds
+        setup("snapshot",
+              "ALTER DATABASE [%s] SET AUTO_SHRINK ON; DECLARE @s nvarchar(max) = "
+              "(SELECT N'CREATE DATABASE [%s] ON (NAME = N''' + mf.name + N''', FILENAME = N''' + mf.physical_name "
+              "+ N'.ss'') AS SNAPSHOT OF [%s];' FROM sys.master_files AS mf "
+              "WHERE mf.database_id = DB_ID('%s') AND mf.type = 0); EXECUTE (@s);" % (b, snap, b, b))
+        setup("database to hold", "CREATE DATABASE [%s]; ALTER DATABASE [%s] SET AUTO_SHRINK ON;" % (held, held))
+        holder = subprocess.Popen(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", held, "-Q",
+                                "ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+                                "WAITFOR DELAY '00:02:00';" % held],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        waiting = ("SELECT COUNT(*) FROM sys.dm_exec_requests AS r "
+                   "WHERE r.database_id = DB_ID('%s') AND r.wait_type = N'WAITFOR';" % held)
+        for _ in range(40):
+            if scalar(waiting) == "1":
+                break
+            time.sleep(0.5)
+        R.check(grp, "setup: another session holds the database", scalar(waiting) == "1", "not held")
+        rows = run()
+        R.check(grp, "a default run reports the source and not its snapshot",
+                found(rows, 7001, b) and not [x for x in rows if x[5] == snap and x[0].startswith("7")],
+                str([x[:6] for x in rows if x[5] in (b, snap)]))
+        R.check(grp, "a held SINGLE_USER database gets 7001 and 7003 beside its 9994 row, and no other check",
+                sorted(x[0] for x in rows if x[5] == held and x[0][0] in "79") == ["7001", "7003", "9994"],
+                str([x[:8] for x in rows if x[5] == held]))
+        rows = run(snap)
+        R.check(grp, "a snapshot that is named is checked", len(found(rows, 7001, snap)) == 1, "no 7001 row")
+    finally:
+        for db in everything:
+            drop(db)
+        if holder is not None:
+            holder.kill()
+            holder.wait()
+        left = [db for db in everything if DB_marker(server, password, db)]
+        R.check(grp, "cleanup: databases dropped", not left, str(left))
+
+    # ---- readonly_reason is a set of bits: the statement of 7011 on made-up rows
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    statement = re.search(r"SELECT\s+check_id = 7011,.*?;(?=';)", text, re.S)
+    R.check(grp, "setup: the statement of 7011 is in the source", statement is not None, "not found")
+    if statement is None:
+        return
+    made_up = ", ".join(
+        "(2, N'READ_WRITE', %d, N'STATE', %d, 100, 100)" % (state, reason)
+        for state, reason in ((1, 0), (1, 1), (3, 1), (1, 3), (1, 8), (1, 65544), (1, 65537), (1, 1048576)))
+    statement = statement.group(0).replace("''", "'").replace("@current_database_name,", "qso.readonly_reason,")
+    statement = statement.replace(
+        "' + QUOTENAME(@current_database_name) + N'.sys.database_query_store_options AS qso",
+        "(VALUES %s) AS qso (desired_state, desired_state_desc, actual_state, actual_state_desc, "
+        "readonly_reason, current_storage_size_mb, max_storage_size_mb)" % made_up)
+    out, errors = sql(statement)
+    got = {}
+    for line in out.splitlines():
+        x = line.split("\t")
+        if x[0] == "7011":
+            got.setdefault(int(x[4]), []).append(x[5].split("(STATE).", 1)[-1].strip())
+    read_only, single = "Database is in read-only mode.", "Database is in single user mode."
+    want = {
+        0: ["No specific reason identified."],
+        1: [read_only],
+        3: [read_only + " " + single],
+        65537: [read_only + " Query Store has reached maximum size: 100 of 100 MB."],
+        1048576: ["Unknown reason code: 1048576."],
+    }
+    R.check(grp, "7011 names each reason, and leaves out secondaries and read-only databases",
+            not errors and got == want, "%s %s" % (got, errors))
+
+
 def rights_tests(server, password, R):
     """Skipped checks leave a row, a run inside a transaction survives a
     database that does not open, and the caller's SET options change nothing."""
@@ -1755,6 +1953,7 @@ def main():
     scratch_wait_tests(args.server, args.password, R)
     long_name_and_query_store_tests(args.server, args.password, R)
     linux_path_tests(args.server, args.password, R)
+    databases_tests(args.server, args.password, R)
     rights_tests(args.server, args.password, R)
     waits_tests(args.server, args.password, R)
     storage_tests(args.server, args.password, R)

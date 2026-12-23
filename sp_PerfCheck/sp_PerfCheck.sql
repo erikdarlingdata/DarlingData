@@ -5095,6 +5095,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 can_access = 1 /* Default to accessible, will check individually later */
             FROM sys.databases AS d
             WHERE d.database_id > 4 /* Skip system databases */
+            AND   d.source_database_id IS NULL /* Skip database snapshots */
             AND   d.state = 0; /* Only online databases */
         END;
         ELSE
@@ -5317,13 +5318,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             )
             BEGIN
                 SET @skip_reason =
-                    N'An ALTER DATABASE or DROP DATABASE is waiting for exclusive use of the database, so none of its checks ran. ' +
+                    N'An ALTER DATABASE or DROP DATABASE is waiting for exclusive use of the database, so only its auto-shrink, auto-close, access mode, and statistics settings were checked. ' +
                     N'Run this again when that command is done.';
             END;
             ELSE IF ISNULL(HAS_DBACCESS(@current_database_name), 0) <> 1
             BEGIN
                 SET @skip_reason =
-                    N'The database could not be opened, so none of its checks ran: this login has no access to it, ' +
+                    N'The database could not be opened, so only its auto-shrink, auto-close, access mode, and statistics settings were checked: this login has no access to it, ' +
                     N'or it is not available right now (in single user mode, for example).';
             END;
 
@@ -5465,7 +5466,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     #database_list.can_access = 0
                 WHERE #database_list.database_id = @current_database_id;
 
-                /* Say so in the results: a database that cannot be opened gets none of the checks */
+                /* Say so in the results: a database that cannot be opened gets only the checks that read #databases */
                 INSERT INTO
                     #results
                 (
@@ -5483,7 +5484,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N'Errors',
                     N'Database Not Checked',
                     @current_database_name,
-                    N'The database could not be opened, so none of its checks ran: ' +
+                    N'The database could not be opened, so only its auto-shrink, auto-close, access mode, and statistics settings were checked: ' +
                     ERROR_MESSAGE()
                 );
 
@@ -5590,8 +5591,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     SELECT
         dl.database_name,
         dl.database_id
-    FROM #database_list AS dl
-    WHERE dl.can_access = 1;
+    FROM #database_list AS dl;
 
     OPEN @database_cursor;
 
@@ -5741,6 +5741,25 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
           OR d.is_auto_update_stats_on = 0
         );
 
+        /* The checks below have to open the database, so stop here if that failed */
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM #database_list AS dl
+            WHERE dl.database_id = @current_database_id
+            AND   dl.can_access = 0
+        )
+        BEGIN
+            FETCH NEXT
+            FROM @database_cursor
+            INTO
+                @current_database_name,
+                @current_database_id;
+
+            CONTINUE;
+        END;
+
         /* Check Query Store Status */
         INSERT INTO
             #results
@@ -5766,16 +5785,33 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM #databases AS d
         WHERE d.database_id = @current_database_id
         AND   d.is_query_store_on = 0
+        /* Query Store cannot be enabled in a read-only database */
+        AND   d.is_read_only = 0
         /* Query Store cannot be enabled in master or tempdb */
         AND   d.database_id NOT IN (1, 2)
         /* Skip this check for Azure SQL DB since Query Store is typically always enabled
            and Azure might be reporting is_query_store_on incorrectly */
         AND   @azure_sql_db = 0;
 
+        /*
+        A cached plan holds the id of the database it was compiled for. The id
+        at the start of the statements below gives a database that was made
+        again under its old name a new plan.
+        */
+
         /* For Azure SQL DB, explicitly check Query Store status since is_query_store_on might be incorrect */
-        IF @azure_sql_db = 1
+        IF  @azure_sql_db = 1
+        AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #databases AS d
+            WHERE d.database_id = @current_database_id
+            AND   d.is_read_only = 1
+        )
         BEGIN
             SET @sql = N'
+            /* database_id: ' + CONVERT(nvarchar(11), @current_database_id) + N' */
             SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
             SELECT
@@ -5815,7 +5851,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         /* Check for Query Store in problematic state */
         BEGIN TRY
-            SET @sql = N'
+            /* The nvarchar(max) start keeps text of over 4,000 characters whole */
+            SET @sql = CONVERT(nvarchar(max), N'') + N'
+            /* database_id: ' + CONVERT(nvarchar(11), @current_database_id) + N' */
             SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
             SELECT
@@ -5828,34 +5866,75 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     ''Query Store desired state ('' +
                     qso.desired_state_desc +
                     '') does not match actual state ('' +
-                    qso.actual_state_desc + ''). '' +
-                    CASE qso.readonly_reason
-                        WHEN 0 THEN N''No specific reason identified.''
-                        WHEN 2 THEN N''Database is in single user mode.''
-                        WHEN 4 THEN N''Database is in emergency mode.''
-                        WHEN 1 THEN N''Database is in read-only mode.''
-                        WHEN 8 THEN N''Database is an Availability Group secondary.''
-                        WHEN 65536 THEN N''Query Store has reached maximum size: '' +
-                                        CONVERT(nvarchar(20), qso.current_storage_size_mb) +
-                                        '' of '' +
-                                        CONVERT(nvarchar(20), qso.max_storage_size_mb) +
-                                        '' MB.''
-                        WHEN 131072 THEN N''The number of different statements in Query Store has reached the internal memory limit.''
-                        WHEN 262144 THEN N''Size of in-memory items waiting to be persisted on disk has reached the internal memory limit.''
-                        WHEN 524288 THEN N''Database has reached disk size limit.''
-                        ELSE N''Unknown reason code: '' + CONVERT(nvarchar(20), qso.readonly_reason)
+                    qso.actual_state_desc + '').'' +
+                    /* readonly_reason is a set of bits, so more than one of these can apply */
+                    CASE
+                        WHEN qso.readonly_reason = 0
+                        THEN N'' No specific reason identified.''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN qso.readonly_reason & 1 <> 0
+                        THEN N'' Database is in read-only mode.''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN qso.readonly_reason & 2 <> 0
+                        THEN N'' Database is in single user mode.''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN qso.readonly_reason & 4 <> 0
+                        THEN N'' Database is in emergency mode.''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN qso.readonly_reason & 65536 <> 0
+                        THEN N'' Query Store has reached maximum size: '' +
+                             CONVERT(nvarchar(20), qso.current_storage_size_mb) +
+                             N'' of '' +
+                             CONVERT(nvarchar(20), qso.max_storage_size_mb) +
+                             N'' MB.''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN qso.readonly_reason & 131072 <> 0
+                        THEN N'' The number of different statements in Query Store has reached the internal memory limit.''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN qso.readonly_reason & 262144 <> 0
+                        THEN N'' Size of in-memory items waiting to be persisted on disk has reached the internal memory limit.''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN qso.readonly_reason & 524288 <> 0
+                        THEN N'' Database has reached disk size limit.''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN qso.readonly_reason & ~983055 <> 0
+                        THEN N'' Unknown reason code: '' +
+                             CONVERT(nvarchar(20), qso.readonly_reason & ~983055) +
+                             N''.''
+                        ELSE N''''
                     END,
                 url = N''https://erikdarling.com/sp_perfcheck/#QueryStoreHealth''
             FROM ' + QUOTENAME(@current_database_name) + N'.sys.database_query_store_options AS qso
             WHERE qso.desired_state <> 0 /* Not intentionally OFF */
-            AND   qso.readonly_reason <> 8 /* Ignore AG secondaries */
+            AND   qso.readonly_reason & 8 = 0 /* Ignore AG secondaries */
+            AND   NOT
+            (
+                qso.readonly_reason = 1
+                AND qso.actual_state = 1
+            ) /* Ignore a Query Store that is READ_ONLY only because its database is */
             AND   qso.desired_state <> qso.actual_state /* States don''t match */
             /*
             OFF(0), READ_ONLY(1), or ERROR(3) while the desired state is
             READ_WRITE. State 1 has to be in this list: a Query Store that
             auto-flips to READ_ONLY because it filled up (readonly_reason
             65536) is its most common failure mode, and omitting 1 means that
-            case is never flagged. AG secondaries (readonly_reason 8) and
+            case is never flagged. AG secondaries (readonly_reason bit 8) and
             intentional READ_ONLY (desired = actual) are already excluded by
             the predicates above.
             */
@@ -5884,6 +5963,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
             /* Check for Query Store with potentially problematic settings */
             SET @sql = N'
+            /* database_id: ' + CONVERT(nvarchar(11), @current_database_id) + N' */
             SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
             SELECT
@@ -5893,26 +5973,46 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 finding = N''Query Store Suboptimal Configuration'',
                 database_name = @current_database_name,
                 details =
-                    CASE
-                        WHEN qso.max_storage_size_mb < 1000
-                        THEN N''Query Store max size ('' +
-                             CONVERT(nvarchar(20), qso.max_storage_size_mb) +
-                             '' MB) is less than 1 GB. This may be too small for production databases.''
-                        WHEN qso.query_capture_mode_desc = N''NONE''
-                        THEN N''Query Store capture mode is set to NONE. No new queries will be captured.''
-                        WHEN qso.size_based_cleanup_mode_desc = N''OFF''
-                        THEN N''Size-based cleanup is disabled. Query Store may fill up and become read-only.''
-                        WHEN qso.stale_query_threshold_days > 0
-                        AND  qso.stale_query_threshold_days < 3
-                        THEN N''Stale query threshold is only '' +
-                             CONVERT(nvarchar(20), qso.stale_query_threshold_days) +
-                             '' days. Short retention periods may lose historical performance data.''
-                        WHEN qso.max_plans_per_query > 0
-                        AND  qso.max_plans_per_query < 10
-                        THEN N''Max plans per query is only '' +
-                             CONVERT(nvarchar(20), qso.max_plans_per_query) +
-                             ''. This may cause relevant plans to be purged prematurely.''
-                    END,
+                    /* One sentence for each problem, without the first space */
+                    STUFF
+                    (
+                        CASE
+                            WHEN qso.max_storage_size_mb < 1000
+                            THEN N'' Query Store max size ('' +
+                                 CONVERT(nvarchar(20), qso.max_storage_size_mb) +
+                                 N'' MB) is less than 1 GB. This may be too small for production databases.''
+                            ELSE N''''
+                        END +
+                        CASE
+                            WHEN qso.query_capture_mode_desc = N''NONE''
+                            THEN N'' Query Store capture mode is set to NONE. No new queries will be captured.''
+                            ELSE N''''
+                        END +
+                        CASE
+                            WHEN qso.size_based_cleanup_mode_desc = N''OFF''
+                            THEN N'' Size-based cleanup is disabled. Query Store may fill up and become read-only.''
+                            ELSE N''''
+                        END +
+                        CASE
+                            WHEN qso.stale_query_threshold_days > 0
+                            AND  qso.stale_query_threshold_days < 3
+                            THEN N'' Stale query threshold is only '' +
+                                 CONVERT(nvarchar(20), qso.stale_query_threshold_days) +
+                                 N'' days. Short retention periods may lose historical performance data.''
+                            ELSE N''''
+                        END +
+                        CASE
+                            WHEN qso.max_plans_per_query > 0
+                            AND  qso.max_plans_per_query < 10
+                            THEN N'' Max plans per query is only '' +
+                                 CONVERT(nvarchar(20), qso.max_plans_per_query) +
+                                 N''. This may cause relevant plans to be purged prematurely.''
+                            ELSE N''''
+                        END,
+                        1,
+                        1,
+                        N''''
+                    ),
                 url = N''https://erikdarling.com/sp_perfcheck/#QueryStoreHealth''
             FROM ' + QUOTENAME(@current_database_name) + N'.sys.database_query_store_options AS qso
             WHERE qso.actual_state = 2 /* Query Store is ON */
@@ -5949,6 +6049,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             /* Check for non-default database scoped configurations */
             /* First check if the sys.database_scoped_configurations view exists */
             SET @sql = N'
+            /* database_id: ' + CONVERT(nvarchar(11), @current_database_id) + N' */
             IF EXISTS
             (
                 SELECT
@@ -6024,6 +6125,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     sc.value,
                     sc.value_for_secondary,
                     CASE
+                        /* If only the value for the secondary is changed, it differs from the primary value, which is the default */
+                        WHEN CONVERT(nvarchar(128), sc.value_for_secondary) <> CONVERT(nvarchar(128), sc.value) THEN 0
                         WHEN sc.name = N''MAXDOP'' AND CONVERT(integer, sc.value) = 0 THEN 1
                         WHEN sc.name = N''LEGACY_CARDINALITY_ESTIMATION'' AND CONVERT(integer, sc.value) = 0 THEN 1
                         WHEN sc.name = N''PARAMETER_SNIFFING'' AND CONVERT(integer, sc.value) = 1 THEN 1
@@ -6054,7 +6157,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             ELSE N'0'
                         END + N' THEN 1
                         WHEN sc.name = N''FORCE_SHOWPLAN_RUNTIME_PARAMETER_COLLECTION'' AND CONVERT(integer, sc.value) = 0 THEN 1
-                        /* SQL Server 2025 options. PREVIEW_FEATURES was dropped: its real default is 1, not 0, and it is not evaluated here. These three defaults match the live 2025 catalog (0, 2, 1). */
+                        /* SQL Server 2025 options. PREVIEW_FEATURES defaults to 0 and is not evaluated here. These three defaults match the live 2025 catalog (0, 2, 1). */
                         WHEN sc.name = N''OPTIMIZED_SP_EXECUTESQL'' AND CONVERT(integer, sc.value) = 0 THEN 1
                         WHEN sc.name = N''FULLTEXT_INDEX_VERSION'' AND CONVERT(integer, sc.value) = 2 THEN 1
                         WHEN sc.name = N''OPTIONAL_PARAMETER_OPTIMIZATION'' AND CONVERT(integer, sc.value) = 1 THEN 1
@@ -6243,6 +6346,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 url = N'https://erikdarling.com/sp_perfcheck/#ADR'
             FROM #databases AS d
             WHERE d.database_id = @current_database_id
+            AND   d.database_id > 4 /* Snapshot isolation is on in master and msdb by default */
+            AND   d.is_read_only = 0 /* A read-only database always shows snapshot isolation as ON */
             AND   d.is_accelerated_database_recovery_on = 0
             AND
             (
@@ -6301,6 +6406,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 url = N''https://erikdarling.com/sp_perfcheck/#DataFileGrowth''
             FROM ' + QUOTENAME(@current_database_name) + N'.sys.database_files AS mf
             WHERE mf.is_percent_growth = 1
+            AND   mf.growth > 0 /* 0 means auto-growth is off */
             AND   mf.type_desc = N''ROWS'';';
 
             IF @debug = 1
@@ -6347,6 +6453,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 url = N''https://erikdarling.com/sp_perfcheck/#LogFileGrowth''
             FROM ' + QUOTENAME(@current_database_name) + N'.sys.database_files AS mf
             WHERE mf.is_percent_growth = 1
+            AND   mf.growth > 0 /* 0 means auto-growth is off */
             AND   mf.type_desc = N''LOG'';';
 
             IF @debug = 1
@@ -6398,12 +6505,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         END,
                     url = N''https://erikdarling.com/sp_perfcheck/#LogGrowthSize''
                 FROM ' + QUOTENAME(@current_database_name) + N'.sys.database_files AS mf
-                WHERE mf.is_percent_growth = 0
-                AND   mf.type_desc = N''LOG''
+                WHERE mf.type_desc = N''LOG''
                 AND
                 (
-                     mf.growth = 0 /* auto-growth off */
-                  OR mf.growth * 8.0 / 1024 > 64 /* too large for instant file initialization */
+                     mf.growth = 0 /* auto-growth off, also when it was set as 0 percent */
+                  OR
+                  (
+                      mf.is_percent_growth = 0
+                      AND mf.growth * 8.0 / 1024 > 64 /* too large for instant file initialization */
+                  )
                 );';
 
                 IF @debug = 1

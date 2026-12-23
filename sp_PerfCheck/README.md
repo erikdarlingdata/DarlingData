@@ -23,7 +23,7 @@
 
 | Parameter | Data Type | Default | Description |
 |-----------|-----------|---------|-------------|
-| @database_name | sysname | NULL | Specific database to check; NULL checks all accessible user databases |
+| @database_name | sysname | NULL | Specific database to check; NULL checks all accessible user databases. Database snapshots are checked only when named here |
 | @slow_read_ms | decimal(10, 2) | 20.0 | Flag data-file reads slower than this many ms (High at 5x this value) |
 | @slow_write_ms | decimal(10, 2) | 20.0 | Flag data-file writes slower than this many ms (High at 5x this value) |
 | @significant_wait_threshold_pct | decimal(38, 2) | 10.0 | Minimum percent of uptime for a wait to be reported |
@@ -224,13 +224,23 @@ Parallelism waits are usually a cost threshold or MAXDOP symptom, so they need
 | 7002 | Auto-Close Enabled | Low (40) | Causes connection delays |
 | 7003 | Restricted Access Mode | High (20) | Database is not in MULTI_USER mode, so apps cannot connect |
 | 7004 | Auto Create / Update Statistics Disabled | Medium (30) | Causes missing or stale statistics |
-| 7006 | Query Store Not Enabled | Informational (50) | Missed opportunity |
+| 7006 | Query Store Not Enabled | Informational (50) | Missed opportunity. Not reported for a read-only database |
 | 7008 | Delayed Durability | Medium (30) | Data loss risk on crash |
-| 7009 | Accelerated Database Recovery Not Enabled With Snapshot Isolation | Low (40) | Recommendation for SI/RCSI databases; SQL Server 2019+ only |
+| 7009 | Accelerated Database Recovery Not Enabled With Snapshot Isolation | Low (40) | Recommendation for SI/RCSI databases; SQL Server 2019+ only. Not reported for system or read-only databases |
 | 7010 | Ledger Feature Enabled | Informational (50) | Awareness of overhead |
-| 7011 | Query Store State Mismatch | Medium (30) | Query Store is not in the state it was asked to be in |
-| 7012 | Query Store Suboptimal Configuration | Low (40) | Tuning recommendation. A stale query threshold of 0 days (time-based cleanup off) or 0 max plans per query (no limit) is not reported |
-| 7020 | Non-Default Database Scoped Configuration | Informational (50) | Awareness |
+| 7011 | Query Store State Mismatch | Medium (30) | Query Store is not in the state it was asked to be in, with each reason. Not reported when the only reason is that the database is read-only |
+| 7012 | Query Store Suboptimal Configuration | Low (40) | Tuning recommendation, with one sentence for each problem. A stale query threshold of 0 days (time-based cleanup off) or 0 max plans per query (no limit) is not reported |
+| 7020 | Non-Default Database Scoped Configuration | Informational (50) | Awareness. Includes a setting changed only for secondaries. See below for the settings it leaves out |
+
+Check 7020 does not look at these settings: `IDENTITY_CACHE`, `ELEVATE_ONLINE`,
+`ELEVATE_RESUMABLE`, `XTP_PROCEDURE_EXECUTION_STATISTICS`,
+`XTP_QUERY_EXECUTION_STATISTICS`, `GLOBAL_TEMPORARY_TABLE_AUTO_DROP`,
+`LIGHTWEIGHT_QUERY_PROFILING`, `VERBOSE_TRUNCATION_WARNINGS`,
+`PAUSED_RESUMABLE_INDEX_ABORT_DURATION_MINUTES`,
+`ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY`, `LEDGER_DIGEST_STORAGE_ENDPOINT`,
+`READABLE_SECONDARY_TEMPORARY_STATS_AUTO_CREATE`,
+`READABLE_SECONDARY_TEMPORARY_STATS_AUTO_UPDATE`, `CE_FEEDBACK_FOR_EXPRESSIONS`,
+and `PREVIEW_FEATURES`.
 
 ### Database File Settings
 
@@ -268,7 +278,9 @@ Two of them cover databases:
   ONLINE (offline, restoring, and so on), the login is not able to open it, or an
   ALTER DATABASE or DROP DATABASE is waiting for exclusive use of it. The details give the reason.
   A row with no database name means that the login does not have VIEW ANY DATABASE,
-  so some databases may be missing from the results. A database that is restoring on purpose
+  so some databases may be missing from the results. A database that could not be
+  opened, or that was skipped for an ALTER DATABASE, still gets checks 7001 to 7004.
+  A database that is restoring on purpose
   gets no row: a log shipping secondary, a database mirroring partner, or an
   availability group database. A database stuck in RESTORING that is none of those
   still gets the row. A caller who cannot read msdb's log shipping table still sees
