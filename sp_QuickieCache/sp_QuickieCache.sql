@@ -405,6 +405,162 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%';
 
     /*
+    The texts that a list shows, and the code that makes them safe for
+    FOR XML. Each list fills the table with what it shows, then runs it.
+    */
+    CREATE TABLE
+        #list_texts
+    (
+        list_key integer NULL,
+        plan_handle varbinary(64) NULL,
+        query_text nvarchar(max) COLLATE Latin1_General_BIN2 NULL
+    );
+
+    DECLARE
+        @clean_texts nvarchar(max) = N'
+    DECLARE
+        @rounds integer = 0,
+        @rows bigint = 1;
+
+    /* One bad character of each text becomes ? in each round */
+    WHILE @rows > 0
+    AND   @rounds < 50
+    BEGIN
+        UPDATE
+            lt
+        SET
+            lt.query_text = STUFF(lt.query_text, b.position, 1, N''?'')
+        FROM #list_texts AS lt
+        CROSS APPLY
+        (
+            SELECT
+                has_surrogate = PATINDEX(@surrogate_any, lt.query_text)
+        ) AS h
+        CROSS APPLY
+        (
+            SELECT
+                position = MIN(v.position)
+            FROM
+            (
+                VALUES
+                    (NULLIF(PATINDEX(@nonchar_any, lt.query_text), 0)),
+                    (CASE WHEN h.has_surrogate > 0 THEN NULLIF(PATINDEX(@surrogate_high_unpaired, lt.query_text), 0) END),
+                    (CASE WHEN h.has_surrogate > 0 THEN NULLIF(PATINDEX(@surrogate_low_unpaired, lt.query_text), 0) + 1 END),
+                    (CASE WHEN h.has_surrogate > 0 THEN NULLIF(PATINDEX(@surrogate_high_at_end, lt.query_text), 0) END),
+                    (CASE WHEN h.has_surrogate > 0 THEN NULLIF(PATINDEX(@surrogate_low_at_start, lt.query_text), 0) END)
+            ) AS v (position)
+            WHERE v.position IS NOT NULL
+        ) AS b
+        WHERE b.position IS NOT NULL
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        SELECT
+            @rows = ROWCOUNT_BIG(),
+            @rounds += 1;
+    END;
+
+    /* A text that still has bad characters is rebuilt from the hex of its characters */
+    IF @rows > 0
+    BEGIN
+        UPDATE
+            lt
+        SET
+            lt.query_text =
+                CONVERT
+                (
+                    nvarchar(max),
+                    CONVERT
+                    (
+                        varbinary(max),
+                        (
+                            SELECT
+                                CASE
+                                    WHEN u.this_unit = 0
+                                    THEN ''''
+                                    /* control characters, U+FFFE and U+FFFF */
+                                    WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
+                                        22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
+                                    THEN ''3F00''
+                                    /* a high half with no low half after it */
+                                    WHEN u.this_unit BETWEEN 55296 AND 56319
+                                    AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                    THEN ''3F00''
+                                    /* a low half with no high half before it */
+                                    WHEN u.this_unit BETWEEN 56320 AND 57343
+                                    AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                    THEN ''3F00''
+                                    ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(lt.query_text, n.n, 1)), 2)
+                                END
+                            FROM
+                            (
+                                SELECT TOP (DATALENGTH(lt.query_text) / 2)
+                                    n =
+                                        ROW_NUMBER() OVER
+                                            (
+                                                ORDER BY
+                                                    1/0
+                                            )
+                                /* up to 16 million characters, with no catalog views in the plan */
+                                FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                            ) AS n
+                            CROSS APPLY
+                            (
+                                SELECT
+                                    previous_unit = UNICODE(SUBSTRING(lt.query_text, n.n - 1, 1)),
+                                    this_unit = UNICODE(SUBSTRING(lt.query_text, n.n, 1)),
+                                    next_unit = UNICODE(SUBSTRING(lt.query_text, n.n + 1, 1))
+                            ) AS u
+                            ORDER BY
+                                n.n
+                            FOR
+                                XML
+                                PATH('''')
+                        ),
+                        2
+                    )
+                )
+        FROM #list_texts AS lt
+        WHERE PATINDEX(@nonchar_any, lt.query_text) > 0
+        OR    PATINDEX(@surrogate_high_unpaired, lt.query_text) > 0
+        OR    PATINDEX(@surrogate_low_unpaired, lt.query_text) > 0
+        OR    PATINDEX(@surrogate_high_at_end, lt.query_text) > 0
+        OR    PATINDEX(@surrogate_low_at_start, lt.query_text) > 0
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /* Control characters, and the mark that ends the XML instruction */
+    UPDATE
+        lt
+    SET
+        lt.query_text =
+            REPLACE
+            (
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    lt.query_text,
+                NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
+                NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
+                NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
+                N''?>'',
+                N''??''
+            )
+    FROM #list_texts AS lt
+    OPTION(RECOMPILE, MAXDOP 1);',
+        @clean_texts_parameters nvarchar(400) = N'
+        @nonchar_any nvarchar(10),
+        @surrogate_any nvarchar(10),
+        @surrogate_high_unpaired nvarchar(20),
+        @surrogate_low_unpaired nvarchar(20),
+        @surrogate_high_at_end nvarchar(10),
+        @surrogate_low_at_start nvarchar(10)';
+
+    /*
     ╔══════════════════════════════════════════════════╗
     ║  Single-use plans mode                           ║
     ╚══════════════════════════════════════════════════╝
@@ -534,6 +690,38 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WHERE x.n = 1
         OPTION(RECOMPILE, MAXDOP 1);
 
+        /* The texts of the plans that the list shows */
+        INSERT
+            #list_texts
+        WITH
+            (TABLOCK)
+        (
+            plan_handle,
+            query_text
+        )
+        SELECT TOP (@top)
+            sup.plan_handle,
+            st.text
+        FROM #single_use_plans AS sup
+        LEFT JOIN #single_use_statements AS sus
+          ON sus.plan_handle = sup.plan_handle
+        OUTER APPLY sys.dm_exec_sql_text(sup.plan_handle) AS st
+        WHERE (@start_date IS NULL OR sus.creation_time >= @start_date)
+        AND   (@end_date   IS NULL OR sus.creation_time <  @end_date)
+        ORDER BY
+            sup.size_in_bytes DESC
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        EXECUTE sys.sp_executesql
+            @clean_texts,
+            @clean_texts_parameters,
+            @nonchar_any,
+            @surrogate_any,
+            @surrogate_high_unpaired,
+            @surrogate_low_unpaired,
+            @surrogate_high_at_end,
+            @surrogate_low_at_start;
+
         SELECT TOP (@top)
             database_name =
                 DB_NAME(sup.database_id),
@@ -569,100 +757,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     SELECT
                         [processing-instruction(query)] =
-                            /* A query text with the mark that ends the instruction would break the XML */
-                            REPLACE
-                            (
-                                CASE
-                                    /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
-                                    WHEN CASE
-                                            WHEN PATINDEX(@nonchar_any, v.t) > 0
-                                            THEN 1
-                                            WHEN PATINDEX(@surrogate_any, v.t) = 0
-                                            THEN 0
-                                            WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
-                                            OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
-                                            OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
-                                            OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
-                                            THEN 1
-                                            ELSE 0
-                                        END = 1
-                                    THEN CONVERT
-                                        (
-                                            nvarchar(max),
-                                            CONVERT
-                                            (
-                                                varbinary(max),
-                                                (
-                                                    SELECT
-                                                        CASE
-                                                            WHEN u.this_unit = 0
-                                                            THEN ''
-                                                            /* control characters, U+FFFE and U+FFFF */
-                                                            WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
-                                                                22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
-                                                            THEN '3F00'
-                                                            /* a high half with no low half after it */
-                                                            WHEN u.this_unit BETWEEN 55296 AND 56319
-                                                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
-                                                            THEN '3F00'
-                                                            /* a low half with no high half before it */
-                                                            WHEN u.this_unit BETWEEN 56320 AND 57343
-                                                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
-                                                            THEN '3F00'
-                                                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
-                                                        END
-                                                    FROM
-                                                    (
-                                                        SELECT TOP (DATALENGTH(v.t) / 2)
-                                                            n =
-                                                                ROW_NUMBER() OVER
-                                                                    (
-                                                                        ORDER BY
-                                                                            1/0
-                                                                    )
-                                                        /* up to 16 million characters, with no catalog views in the plan */
-                                                        FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
-                                                    ) AS n
-                                                    CROSS APPLY
-                                                    (
-                                                        SELECT
-                                                            previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
-                                                            this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)),
-                                                            next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n + 1, 1))
-                                                    ) AS u
-                                                    ORDER BY
-                                                        n.n
-                                                    FOR
-                                                        XML
-                                                        PATH('')
-                                                ),
-                                                2
-                                            )
-                                        )
-                                    ELSE
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                            v.t,
-                                        NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                                        NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                                        NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
-                                END,
-                                N'?>',
-                                N'??'
-                            )
-                    FROM
-                    (
-                        VALUES
-                        (
-                            st.text COLLATE Latin1_General_BIN2
-                        )
-                    ) AS v (t)
+                            lt.query_text
                     FOR
                         XML
                         PATH(N''),
@@ -701,7 +796,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         */
         LEFT JOIN #single_use_statements AS sus
           ON sus.plan_handle = sup.plan_handle
-        OUTER APPLY sys.dm_exec_sql_text(sup.plan_handle) AS st
+        JOIN #list_texts AS lt
+          ON lt.plan_handle = sup.plan_handle
         /*
         One elapsed-minutes figure per age, taken from a seconds
         DATEDIFF, then split into days, hours and minutes. DATEDIFF
@@ -762,124 +858,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     IF @find_duplicate_plans = 1
     BEGIN
         SELECT
-            d.database_name,
-            d.query_hash,
-            d.plan_count,
-            d.total_executions,
-            d.total_cpu_ms,
-            d.total_duration_ms,
-            d.total_logical_reads,
-            d.total_logical_writes,
-            d.total_physical_reads,
-            d.total_rows,
-            d.min_rows,
-            d.max_rows,
-            d.total_cached_size_mb,
-            d.oldest_plan,
-            d.newest_plan,
-            sample_query_text =
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            /* A query text with the mark that ends the instruction would break the XML */
-                            REPLACE
-                            (
-                                CASE
-                                    /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
-                                    WHEN CASE
-                                            WHEN PATINDEX(@nonchar_any, v.t) > 0
-                                            THEN 1
-                                            WHEN PATINDEX(@surrogate_any, v.t) = 0
-                                            THEN 0
-                                            WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
-                                            OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
-                                            OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
-                                            OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
-                                            THEN 1
-                                            ELSE 0
-                                        END = 1
-                                    THEN CONVERT
-                                        (
-                                            nvarchar(max),
-                                            CONVERT
-                                            (
-                                                varbinary(max),
-                                                (
-                                                    SELECT
-                                                        CASE
-                                                            WHEN u.this_unit = 0
-                                                            THEN ''
-                                                            /* control characters, U+FFFE and U+FFFF */
-                                                            WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
-                                                                22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
-                                                            THEN '3F00'
-                                                            /* a high half with no low half after it */
-                                                            WHEN u.this_unit BETWEEN 55296 AND 56319
-                                                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
-                                                            THEN '3F00'
-                                                            /* a low half with no high half before it */
-                                                            WHEN u.this_unit BETWEEN 56320 AND 57343
-                                                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
-                                                            THEN '3F00'
-                                                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
-                                                        END
-                                                    FROM
-                                                    (
-                                                        SELECT TOP (DATALENGTH(v.t) / 2)
-                                                            n =
-                                                                ROW_NUMBER() OVER
-                                                                    (
-                                                                        ORDER BY
-                                                                            1/0
-                                                                    )
-                                                        /* up to 16 million characters, with no catalog views in the plan */
-                                                        FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
-                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
-                                                    ) AS n
-                                                    CROSS APPLY
-                                                    (
-                                                        SELECT
-                                                            previous_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
-                                                            this_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)),
-                                                            next_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n + 1, 1))
-                                                    ) AS u
-                                                    ORDER BY
-                                                        n.n
-                                                    FOR
-                                                        XML
-                                                        PATH('')
-                                                ),
-                                                2
-                                            )
-                                        )
-                                    ELSE
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                            v.t,
-                                        NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                                        NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                                        NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
-                                END,
-                                N'?>',
-                                N'??'
-                            )
-                    FROM
-                    (
-                        VALUES
-                        (
-                            d.sample_query_text COLLATE Latin1_General_BIN2
-                        )
-                    ) AS v (t)
-                    FOR
-                        XML
-                        PATH(N''),
-                        TYPE
-                )
+            d.*,
+            list_key =
+                IDENTITY(integer, 1, 1)
+        INTO #duplicate_rows
         FROM
         (
             SELECT TOP (@top)
@@ -1024,6 +1006,64 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 COUNT_BIG(DISTINCT qs.plan_handle) DESC,
                 SUM(qs.total_worker_time) DESC
         ) AS d
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /* The single-use list may have filled it */
+        TRUNCATE TABLE #list_texts;
+
+        INSERT
+            #list_texts
+        WITH
+            (TABLOCK)
+        (
+            list_key,
+            query_text
+        )
+        SELECT
+            d.list_key,
+            d.sample_query_text
+        FROM #duplicate_rows AS d
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        EXECUTE sys.sp_executesql
+            @clean_texts,
+            @clean_texts_parameters,
+            @nonchar_any,
+            @surrogate_any,
+            @surrogate_high_unpaired,
+            @surrogate_low_unpaired,
+            @surrogate_high_at_end,
+            @surrogate_low_at_start;
+
+        SELECT
+            d.database_name,
+            d.query_hash,
+            d.plan_count,
+            d.total_executions,
+            d.total_cpu_ms,
+            d.total_duration_ms,
+            d.total_logical_reads,
+            d.total_logical_writes,
+            d.total_physical_reads,
+            d.total_rows,
+            d.min_rows,
+            d.max_rows,
+            d.total_cached_size_mb,
+            d.oldest_plan,
+            d.newest_plan,
+            sample_query_text =
+                (
+                    SELECT
+                        [processing-instruction(query)] =
+                            lt.query_text
+                    FOR
+                        XML
+                        PATH(N''),
+                        TYPE
+                )
+        FROM #duplicate_rows AS d
+        JOIN #list_texts AS lt
+          ON lt.list_key = d.list_key
         ORDER BY
             d.sort_plan_count DESC,
             d.sort_cpu DESC
@@ -3512,9 +3552,24 @@ OPTION(RECOMPILE, MAXDOP 1);';
             c.is_data_change =
                 CASE
                     WHEN i.insert_position > 0
-                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]UPDATE[^A-Z0-9_@#$]%'
-                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]DELETE[^A-Z0-9_@#$]%'
-                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]MERGE[^A-Z0-9_@#$]%'
+                    OR   CASE
+                             WHEN CHARINDEX(N'UPDATE', c.statement_text) = 0
+                             THEN 0
+                             WHEN c.statement_text LIKE N'%[^A-Z0-9_@#$]UPDATE[^A-Z0-9_@#$]%'
+                             THEN 1
+                         END = 1
+                    OR   CASE
+                             WHEN CHARINDEX(N'DELETE', c.statement_text) = 0
+                             THEN 0
+                             WHEN c.statement_text LIKE N'%[^A-Z0-9_@#$]DELETE[^A-Z0-9_@#$]%'
+                             THEN 1
+                         END = 1
+                    OR   CASE
+                             WHEN CHARINDEX(N'MERGE', c.statement_text) = 0
+                             THEN 0
+                             WHEN c.statement_text LIKE N'%[^A-Z0-9_@#$]MERGE[^A-Z0-9_@#$]%'
+                             THEN 1
+                         END = 1
                     THEN 1
                     ELSE 0
                 END
@@ -3522,7 +3577,12 @@ OPTION(RECOMPILE, MAXDOP 1);';
         CROSS APPLY
         (
             SELECT
-                insert_position = PATINDEX(N'%[^A-Z0-9_@#$]INSERT[^A-Z0-9_@#$]%', c.statement_text)
+                insert_position =
+                    CASE
+                        WHEN CHARINDEX(N'INSERT', c.statement_text) > 0
+                        THEN PATINDEX(N'%[^A-Z0-9_@#$]INSERT[^A-Z0-9_@#$]%', c.statement_text)
+                        ELSE 0
+                    END
         ) AS i
         OPTION(RECOMPILE);
 
@@ -4527,23 +4587,34 @@ OPTION(RECOMPILE, MAXDOP 1);';
     CROSS APPLY sys.dm_exec_sql_text(ss.sql_handle) AS st
     CROSS APPLY
     (
-        /* The statement with no white space or semicolons */
         SELECT
             text =
-                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                    SUBSTRING
+                SUBSTRING
+                (
+                    st.text,
+                    ss.statement_start_offset / 2 + 1,
                     (
-                        st.text,
-                        ss.statement_start_offset / 2 + 1,
-                        (
-                            CASE ss.statement_end_offset
-                                WHEN -1
-                                THEN DATALENGTH(st.text)
-                                ELSE ss.statement_end_offset
-                            END - ss.statement_start_offset
-                        ) / 2 + 1
-                    ) COLLATE Latin1_General_BIN2,
-                N' ', N''), NCHAR(9), N''), NCHAR(10), N''), NCHAR(13), N''), N';', N'')
+                        CASE ss.statement_end_offset
+                            WHEN -1
+                            THEN DATALENGTH(st.text)
+                            ELSE ss.statement_end_offset
+                        END - ss.statement_start_offset
+                    ) / 2 + 1
+                ) COLLATE Latin1_General_BIN2
+    ) AS o
+    CROSS APPLY
+    (
+        /*
+        The statement with no white space or semicolons. That is slow for
+        a long one, and the hint cannot be there without its second name.
+        */
+        SELECT
+            text =
+                CASE
+                    WHEN CHARINDEX(N'QueryVariantID', o.text) > 0
+                    THEN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(o.text,
+                         N' ', N''), NCHAR(9), N''), NCHAR(10), N''), NCHAR(13), N''), N';', N'')
+                END
     ) AS q
     CROSS APPLY
     (
@@ -5173,6 +5244,50 @@ OPTION(RECOMPILE, MAXDOP 1);';
     ║  Result set 2: High-impact queries               ║
     ╚══════════════════════════════════════════════════╝
     */
+    /* The texts of the queries that are shown: one statement, or the object */
+    TRUNCATE TABLE #list_texts;
+
+    INSERT
+        #list_texts
+    WITH
+        (TABLOCK)
+    (
+        list_key,
+        query_text
+    )
+    SELECT
+        s.id,
+        CASE
+            WHEN s.query_type = 'Statement'
+            THEN SUBSTRING
+                 (
+                     st.text,
+                     (s.sample_statement_start / 2) + 1,
+                     (
+                         CASE s.sample_statement_end
+                             WHEN -1
+                             THEN DATALENGTH(st.text)
+                             ELSE s.sample_statement_end
+                         END - s.sample_statement_start
+                     ) / 2 + 1
+                 )
+            ELSE st.text
+        END
+    FROM #scored AS s
+    OUTER APPLY sys.dm_exec_sql_text(s.sample_sql_handle) AS st
+    WHERE s.surfaced = 1
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    EXECUTE sys.sp_executesql
+        @clean_texts,
+        @clean_texts_parameters,
+        @nonchar_any,
+        @surrogate_any,
+        @surrogate_high_unpaired,
+        @surrogate_low_unpaired,
+        @surrogate_high_at_end,
+        @surrogate_low_at_start;
+
     SELECT
         s.database_name,
         s.query_type,
@@ -5181,126 +5296,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             (
                 SELECT
                     [processing-instruction(query)] =
-                        /* A query text with the mark that ends the instruction would break the XML */
-                        REPLACE
-                        (
-                            CASE
-                                /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
-                                WHEN CASE
-                                        WHEN PATINDEX(@nonchar_any, v.t) > 0
-                                        THEN 1
-                                        WHEN PATINDEX(@surrogate_any, v.t) = 0
-                                        THEN 0
-                                        WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
-                                        OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
-                                        OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
-                                        OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
-                                        THEN 1
-                                        ELSE 0
-                                    END = 1
-                                THEN CONVERT
-                                    (
-                                        nvarchar(max),
-                                        CONVERT
-                                        (
-                                            varbinary(max),
-                                            (
-                                                SELECT
-                                                    CASE
-                                                        WHEN u.this_unit = 0
-                                                        THEN ''
-                                                        /* control characters, U+FFFE and U+FFFF */
-                                                        WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
-                                                            22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
-                                                        THEN '3F00'
-                                                        /* a high half with no low half after it */
-                                                        WHEN u.this_unit BETWEEN 55296 AND 56319
-                                                        AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
-                                                        THEN '3F00'
-                                                        /* a low half with no high half before it */
-                                                        WHEN u.this_unit BETWEEN 56320 AND 57343
-                                                        AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
-                                                        THEN '3F00'
-                                                        ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)), 2)
-                                                    END
-                                                FROM
-                                                (
-                                                    SELECT TOP (DATALENGTH(v.t) / 2)
-                                                        n =
-                                                            ROW_NUMBER() OVER
-                                                                (
-                                                                    ORDER BY
-                                                                        1/0
-                                                                )
-                                                    /* up to 16 million characters, with no catalog views in the plan */
-                                                    FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
-                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
-                                                ) AS n
-                                                /* the statement is read in place: a copy for each character is too slow */
-                                                CROSS APPLY
-                                                (
-                                                    SELECT
-                                                        skipped =
-                                                            CASE
-                                                                WHEN s.query_type = 'Statement'
-                                                                THEN s.sample_statement_start / 2
-                                                                ELSE 0
-                                                            END
-                                                ) AS b
-                                                CROSS APPLY
-                                                (
-                                                    SELECT
-                                                        previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n - 1, 1)),
-                                                        this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)),
-                                                        next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n + 1, 1))
-                                                ) AS u
-                                                ORDER BY
-                                                    n.n
-                                                FOR
-                                                    XML
-                                                    PATH('')
-                                            ),
-                                            2
-                                        )
-                                    )
-                                ELSE
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                        v.t,
-                                    NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                                    NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                                    NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
-                            END,
-                            N'?>',
-                            N'??'
-                        )
-                FROM
-                (
-                    VALUES
-                    (
-                        CASE
-                            WHEN s.query_type = 'Statement'
-                            THEN SUBSTRING
-                                 (
-                                     st.text,
-                                     (s.sample_statement_start / 2) + 1,
-                                     (
-                                         CASE s.sample_statement_end
-                                             WHEN -1
-                                             THEN DATALENGTH(st.text)
-                                             ELSE s.sample_statement_end
-                                         END - s.sample_statement_start
-                                     ) / 2 + 1
-                                 )
-                            ELSE st.text
-                        END COLLATE Latin1_General_BIN2
-                    )
-                ) AS v (t)
+                        lt.query_text
                 FOR
                     XML
                     PATH(N''),
@@ -5346,7 +5342,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         s.sample_sql_handle,
         s.sample_plan_handle
     FROM #scored AS s
-    OUTER APPLY sys.dm_exec_sql_text(s.sample_sql_handle) AS st
+    JOIN #list_texts AS lt
+      ON lt.list_key = s.id
     OUTER APPLY sys.dm_exec_text_query_plan
     (
         s.sample_plan_handle,
