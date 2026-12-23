@@ -77,8 +77,16 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | session: `SLEEP_TASK` | not in the list of idle waits, and not in the output of a plain query |
 | session: `@debug = 1` with 150 columns | every statement is printed whole, and a long line is cut after a comma |
 | session: `@help = 1` from another database, and with the procedure in two schemas (in `cqv_test_session`) | each parameter is listed once |
+| params: sets of values (in `cqv_test_params`) | one row for each variant and set; a rewrite that is wrong for one set is `NO` there only; a set without rows; values of 13 types and NULL arrive as they are; a common and a rare value of a skewed column each get their own plan and `estimated_rows` |
+| params: failures | a variant that fails for one set runs in the others; an original that fails, in an untimed or a timed run, only takes its own set; a plan guide is not used, with a message |
+| params: input errors, and no `#parameters` | each error has its message and nothing runs; the column names are the old ones without `#parameters` |
 | runs: text that is not closed, or ends in a comment | the error message does not have the tag, and the comment does not hide it |
 | runs: the rest (in `cqv_test_runs`, with a table of its own) | a parallel and a serial variant have times from the plan cache, a grant, DOP, threads and a plan (an actual one on SQL Server 2019 and later); every pass of a loop counts; `OPTION(RECOMPILE)` and `WAITFOR` send all times to the clock with a message; a lock of another session is in the run that had it; a variant that fails in its second timed run is an error and the others go on; 3 variants in 4 rounds run in the right order; a one-row lookup and a query under `PARAMETERIZATION FORCED` get their times from the parameterized plan, but not when another session runs it at the same moment; a plan too deep for xml; a plan guide still applies; `@check_waits = 0`; a login without `VIEW SERVER STATE` |
+| find: the picked values (in `cqv_test_find`), for `integer`, `bigint`, `decimal`, `date`, `datetime2`, `varchar`, `nvarchar` and `uniqueidentifier` columns | the value above the last step and the one below the first, with their estimated and real rows; a made-up value when there are no rows above; the most common one, a rare one, and NULL only when the column allows it |
+| find: the sets | the second parameter comes from the row that has the first value, or is its most common value; equal sets are one set; the caller's sets come first |
+| find: no statistics, only filtered ones, an empty table, another database, a name with a space, a dot, a quote and a bracket | values from the table and a message, or a message and no run |
+| find: a wrong name or type, a login that may not read the table, the column, the database or the plan cache | the procedure stops with a message; without the plan cache only `estimated_rows` is NULL |
+| find: statistics that SQL Server updates during the test | a message says so |
 | `@help = 1` and the version outputs | help works and describes the result columns, `@version` comes back |
 | no cache clearing | the procedure source has no `DBCC DROPCLEANBUFFERS`, `FREEPROCCACHE` and the like |
 

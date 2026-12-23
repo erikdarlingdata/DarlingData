@@ -18,14 +18,15 @@ You put the original query and one or more rewrites in a temp table called `#var
 * a query with `OPTION(RECOMPILE)`, which leaves no row;
 * a query without a table;
 * a batch of several statements, or with `IF`, where SQL Server replaced values with parameters;
-* a query that shares its parameterized plan with another session that runs it at the same moment, because the numbers are then mixed;
+* a query that shares its parameterized plan, or its parameter sensitive plan, with another session that runs it at the same moment, because the numbers are then mixed;
+* a batch of more than one statement where one has a parameter sensitive plan;
 * a variant with a statement that has no row of its own, such as `WAITFOR` or `EXECUTE`;
 * a query with a plan guide of type `SQL` for its text: see "The tag";
 * everything, for a login that can't read the plan cache (`VIEW SERVER STATE`, or `VIEW SERVER PERFORMANCE STATE` on SQL Server 2022 and later).
 
 **The times include work on the rows.** From the plan cache, the time has the work of reading the rows and handing them over, but not all of the work of storing them in a temp table. From the clock it has all of it, and compile time too. That work is the same for every variant, so with a large result `duration_vs_original` is closer to 1 than it would be for the queries alone.
 
-**The tag.** To find a variant in the plan cache, the procedure adds a line with a comment such as `/*cqv <guid>*/` at the end of its text, after the last statement. The text of the statement in the plan stays the same. SQL Server can replace the values of a query with parameters (a simple lookup such as `WHERE t.id = 1`, or most queries in a database with `PARAMETERIZATION FORCED`). The procedure then follows the tagged text to the parameterized plan, and shows that plan. Text with a syntax error, or with a `SQL` plan guide, gets no tag, so its error message and the guide stay as they are. A login that can read the plan cache but can't see plan guides (they need `VIEW DEFINITION` in the database) gets a tag, and then the guide is not used.
+**The tag.** To find a variant in the plan cache, the procedure adds a line with a comment such as `/*cqv <guid>*/` at the end of its text, after the last statement. The text of the statement in the plan stays the same. SQL Server can replace the values of a query with parameters (a simple lookup such as `WHERE t.id = 1`, or most queries in a database with `PARAMETERIZATION FORCED`). The procedure then follows the tagged text to the parameterized plan, and shows that plan. It does the same for a parameter sensitive plan (SQL Server 2022 and later, compatibility level 160 and higher), where the tagged text only has a plan that picks one of a few others. Text with a syntax error, or with a `SQL` plan guide, gets no tag, so its error message and the guide stay as they are. A login that can read the plan cache but can't see plan guides (they need `VIEW DEFINITION` in the database) gets a tag, and then the guide is not used. A login that can't read the plan cache gets a tag only with `#parameters`, because the tag also gives every set its own plan.
 
 **Memory can change from run to run.** With memory grant feedback, SQL Server changes the grant of a plan after its first run, so one variant can have 50 MB in one run and 350 MB in the next. When its plan leaves the cache, it starts again. Look at the second result before you blame a variant for its grant.
 
@@ -112,6 +113,123 @@ The server tells a client that does not know the `json` or `vector` type that su
 | variant_id   | integer       | the lowest variant_id is the original; the rest are compared to it |
 | variant_name | nvarchar(100) | a label for the result                                            |
 | variant_sql  | nvarchar(max) | the query to run, as a single statement that returns one result set |
+
+## Queries with parameters
+
+To test variants that use parameters, create two more temp tables before the call. Without `#parameters` nothing in this section applies.
+
+* `#parameters (parameter_name sysname, data_type nvarchar(256), find_values_in nvarchar(1000))`: one row for each parameter that the variants use. `find_values_in` can be NULL or left out: see "Finding values to test".
+* `#parameter_sets (set_id integer, parameter_name sysname, parameter_value nvarchar(max))`: the values to test with. You can leave this table out when every parameter has a `find_values_in`. Every set needs a row for every parameter. The value can be NULL.
+
+```sql
+CREATE TABLE
+    #parameters
+(
+    parameter_name sysname NOT NULL,
+    data_type nvarchar(256) NOT NULL
+);
+
+INSERT INTO
+    #parameters
+(
+    parameter_name,
+    data_type
+)
+VALUES
+    (N'@owner', N'integer'),
+    (N'@since', N'date');
+
+CREATE TABLE
+    #parameter_sets
+(
+    set_id integer NOT NULL,
+    parameter_name sysname NOT NULL,
+    parameter_value nvarchar(max) NULL
+);
+
+INSERT INTO
+    #parameter_sets
+(
+    set_id,
+    parameter_name,
+    parameter_value
+)
+VALUES
+    (1, N'@owner', N'22656'),
+    (1, N'@since', N'2013-01-01'),
+    (2, N'@owner', N'0'),
+    (2, N'@since', NULL);
+```
+
+* The variants get real parameters, through `sys.sp_executesql`, so the optimizer sees the values.
+* Every set is a complete test of its own: the untimed runs, the comparison, the check on the comparison, and the timed runs. Every variant gets a new plan for every set, so a plan that was compiled for one value is not used for another. There are two exceptions. A stored procedure that a variant calls uses the plan that it has in the cache. And with a parameter sensitive plan (SQL Server 2022 and later, compatibility level 160 and higher), SQL Server keeps one plan for each range of row counts, and values in the same range share it, as they do in production. A plan that was in the cache before the test is used too.
+* Values are text that converts to the data type. Write dates and times as `2026-12-31 23:59:59.123`, and binary as `0x01AB`. Text and binary that do not fit in the type are refused. A number with too many decimals is rounded, as SQL Server does.
+* An alias type of the calling database works. Table types, `OUTPUT` and cursor parameters are not supported.
+* A variant that fails for one set still runs for the others. If the original fails for a set, every variant has `error` for that set, and the other sets still run.
+* A plan guide for the text of a variant is not used, because every set needs a text of its own, and a message says so.
+* At the end there is a message for each rewrite: `Variant 2 returned the same rows for all 7 sets.` or `Variant 2 did not return the same rows for 2 of 7 sets: 3, 5.` The numbers are the ones in the `set_id` column. Sets that could not be compared are not counted, and are listed.
+
+The first result set then has one row for each variant and set, ordered by `variant_id` and `set_id`, and three more columns. The second one has `set_id` after `variant_name`.
+
+| Column | What it is |
+| --- | --- |
+| set_id | the number of the set: 1, 2, 3, in the order of the `set_id` in `#parameter_sets`, and then the found ones |
+| parameter_set | the name and the values of the set, each value cut to 100 characters: `supplied 1: @owner = 22656, @since = NULL` |
+| estimated_rows | after `result_rows`: how many rows the optimizer expected the statement to return, from the plan of the last timed run; NULL when there is no plan, or the variant has more than one statement |
+
+### Finding values to test
+
+A rewrite can be right and fast for one value of a parameter, and slow for another. The procedure can look for the values that are worth a test. Name a column that the parameter is compared to in `find_values_in`:
+
+```sql
+CREATE TABLE
+    #parameters
+(
+    parameter_name sysname NOT NULL,
+    data_type nvarchar(256) NOT NULL,
+    find_values_in nvarchar(1000) NULL
+);
+
+INSERT INTO
+    #parameters
+(
+    parameter_name,
+    data_type,
+    find_values_in
+)
+VALUES
+    (N'@owner', N'integer', N'StackOverflow2013.dbo.Posts.OwnerUserId');
+```
+
+The name is `table.column`, with a schema and a database in front if you want. Put brackets around a part that has a dot or a space in it. The procedure reads the statistics that start with that column (the ones without a filter, with the highest sample) and picks these values, each one once:
+
+| picked | value |
+|--------|-------|
+| above the last histogram step | the value over the highest one in the histogram that has the most rows. New rows in a table with an ascending key are here, and the optimizer often expects far fewer rows than there are |
+| above the last histogram step, not in the table | when the table has no such rows: a made-up value just above it. Not for `uniqueidentifier`, `time` and `binary` columns, or when the type has no higher value |
+| below the first histogram step | the same at the other end, only when the table has such rows |
+| most common | the histogram step with the most equal rows |
+| rare | the step with the fewest, whose value is still in the table |
+| NULL | when the column allows NULL |
+
+Each value makes a set with a value for every parameter. The other parameters get theirs from a real row that has the picked value, when their columns are in the same table. Otherwise they get their most common value. A parameter without a `find_values_in` gets its value from your first set in `#parameter_sets`. Sets with the same values are one set. Your own sets come first.
+
+The last result set shows what was found, and is only there when a parameter has a `find_values_in`:
+
+| column | description |
+|--------|-------------|
+| set_id | the set that the value is in; two values can share one |
+| parameter_name, parameter_value, picked | the value, as text, and why it was picked |
+| column_name | the `find_values_in` of the parameter |
+| statistics_name, statistics_updated, rows_modified_since | the statistics that were read, when they were updated, and the changes to the column since then |
+| first_histogram_step, last_histogram_step | the lowest and the highest value in the histogram |
+| estimated_rows | the rows that the optimizer expects for `column = value`, from a plan that was compiled for this value; NULL when the login can't read the plan cache |
+| actual_rows | the rows there are |
+
+* A column with no statistics, or only filtered ones, gets its most common and a rare value from the table itself, and a message says so. For a table of over a million rows they come from a sample. The same goes for SQL Server 2016 before SP1 CU2, which has no `sys.dm_db_stats_histogram`.
+* The procedure never updates or creates statistics itself, but SQL Server can: the first query that filters on a column with stale statistics updates them, when auto update is on. The histogram is read before that. The estimates and your variants can then use the new statistics, and a message says that they changed. To keep them, create the statistics with `NORECOMPUTE` on your test copy.
+* Without an index on the column, each parameter takes several scans of its table.
+* You need `SELECT` permission on the columns.
 
 ## Example
 
