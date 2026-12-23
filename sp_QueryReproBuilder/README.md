@@ -129,6 +129,11 @@ The primary result set contains:
 Warnings are displayed in the executable_query script header and indicate potential issues with reproduction:
 * **temp table**: Query uses temporary tables that may need to be created
 * **table variable**: Query uses table variables that may need to be created
+* **IF or WHILE condition**: Query Store keeps only the condition, so the repro adds `SELECT 1;` after it and writes `IF` in place of `WHILE`
+* **RETURN statement**: The repro uses `SELECT` in place of `RETURN`
+* **cursor declaration**: The repro only declares the cursor. Run its `SELECT` by itself, or add `OPEN` and `FETCH`
+* **cursor variable and WHERE CURRENT OF**: The repro does not declare or open the cursor that the statement needs
+* **trigger tables**: The query reads `inserted` or `deleted`, which exist only inside a trigger
 * **parameter embedding optimization**: Query uses OPTION(RECOMPILE) with embedded constants
 * **multiple statements in plan**: A plan passed in `@query_plan_xml` holds more than one statement with a query plan. The repro is the first one
 * **object header in statement text**: A plan passed in `@query_plan_xml` has a statement text that starts with `CREATE PROCEDURE`, `CREATE FUNCTION`, or `CREATE TRIGGER`. Running the repro would create the object, so remove the header up to the `AS`
@@ -140,7 +145,10 @@ Warnings are displayed in the executable_query script header and indicate potent
 * **spatial parameter SRID**: A geography or geometry parameter value is in the plan as text with no SRID. The repro uses the type default (4326 for geography, 0 for geometry). If the original was different, set the SRID by hand
 * **sql_variant parameter**: A sql_variant parameter value is in the plan as text with no base type. The repro binds it as nvarchar. If the original was another type, such as int or datetime, change it by hand
 * **dispatcher plan**: The plan is a dispatcher plan for parameter sensitive plan optimization. No executable query can be made for it, so the warning lists the variant query ids to use
-* **PSP variant**: The query is a parameter sensitive plan variant. The PLAN PER VALUE hint in the Query Store text was removed from the repro
+* **no usable plan**: No statement in a plan passed in `@query_plan_xml` has a query plan that the script can use, so it holds the first statement. Pass the plan of the statement you want
+* **dispatcher statement**: A statement of a plan passed in `@query_plan_xml` is a parameter sensitive plan dispatcher with no query plan, so the script is not of it. Pass the plan of one of its variants
+* **local variables**: A plan passed in `@query_plan_xml` has no parameter list, and its statement text uses variables. Declare them by hand
+* **PSP variant**: The query is a parameter sensitive plan variant. The PLAN PER VALUE hint in the query text was removed from the repro
 * **control characters**: The query text has control characters that XML cannot show. They were replaced with ? in the repro
 * **internal query**: The query is an internal statistics update (StatMan) or a full-text index population query. The repro fails, because only SQL Server can run it
 * **declarations from plan**: The query text has no parameter declarations, so the repro declares the parameters from the plan. Local variables must be declared by hand
@@ -167,7 +175,10 @@ Warnings are displayed in the executable_query script header and indicate potent
 - The script is built for the first statement with its own query plan that is not an IF or WHILE condition or a cursor, with that statement's parameters.
 - A parameter with no compiled value gets its runtime value when the plan has one (actual plans), with a warning. With neither, it is ?.
 - A plan holds only the first 3,999 characters of a statement. A warning says so when the text is that long.
-- A BEGIN that opens a block, BEGIN TRY, or BEGIN CATCH before the statement is left out of the script.
+- A BEGIN that opens a block, BEGIN TRY, BEGIN CATCH, END, END TRY, END CATCH, or ELSE before the statement is left out of the script.
+- Without `@database_name`, the script uses the database that the objects in the plan are in, when that is one database that can be used here, and the statement names one of its tables or the current database is a system database. Otherwise it uses the current database. A warning names both databases when they differ, and says that the database is a guess when the plan does not give one. On Azure SQL Database there is no `USE`, only the warning.
+- `embedded_constants` holds the constants of the statement that the script is for, not of the other statements.
+- The numbers in the row come from an actual plan (elapsed and CPU time, degree of parallelism, memory, rows, one execution) and are NULL when the plan does not hold them, as are the execution times.
 
 ## Resources
 * [Blog post](https://www.erikdarling.com/sp_queryreprobuilder/)
