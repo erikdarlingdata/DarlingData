@@ -7777,6 +7777,28 @@ WHERE CHARINDEX(N'sp_QuickieStore own ' + N'statement', t.query_sql_text) > 0;
 """
 
 
+# Texts only the procedure runs, by the names it uses in them
+WN_UNMARKED_SQL = """
+SET NOCOUNT ON;
+SELECT marker = 'WNBARE|' + LEFT(REPLACE(REPLACE(t.query_sql_text, CHAR(13), ' '), CHAR(10), ' '), 150)
+FROM sys.query_store_query_text AS t
+JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+WHERE q.object_id = 0
+AND   t.query_sql_text NOT LIKE N'%WNBARE%'
+AND   CHARINDEX(N'sp_QuickieStore own ' + N'statement', t.query_sql_text) = 0
+AND
+(
+     t.query_sql_text LIKE N'%#include[_]%'
+  OR t.query_sql_text LIKE N'%#ignore[_]%'
+  OR t.query_sql_text LIKE N'%#maintenance[_]plans%'
+  OR t.query_sql_text LIKE N'%@split[_]sql%'
+  OR t.query_sql_text LIKE N'%@ids%'
+  OR t.query_sql_text LIKE N'%@server[_]time[_]zone%'
+);
+SELECT marker = 'WNDONE';
+"""
+
+
 def window_tests(server, password, R):
     """A runtime stats row counts when it overlaps the dates, a row never
     counts in both regression periods, and the procedure leaves out its own
@@ -7891,6 +7913,47 @@ def window_tests(server, password, R):
         listed = {r.get("query_id") for r in source_rows(out, "runtime_stats")}
         R.check(G, "@include_maintenance = 1 lists own statements",
                 bool(listed & own), "listed=%d own=%d" % (len(listed), len(own)))
+
+        # The two takeover modes leave their own statements out too
+        for mode, extra in (("find_high_impact", ""),
+                            ("find_parameter_sensitive", ", @execution_count = 1")):
+            sql = "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @%s = 1, @top = 1000%s;" % (mode, extra)
+            for _ in range(3):
+                _sqlcmd(server, password, sql, database=WN_DB)
+            _sqlcmd(server, password, "EXECUTE sys.sp_query_store_flush_db;",
+                    database=WN_DB)
+            out, err = _sqlcmd(server, password, sql, database=WN_DB, width=8000)
+            truth_out, _ = _sqlcmd(server, password, WN_OWN_SQL, database=WN_DB)
+            own = set(re.findall(r"WNOWN\|(\d+)", truth_out))
+            # Query text spans lines, so a row is read from the line that
+            # holds its query_hash, by the distance to query_id_list
+            listed, gap = set(), None
+            for line in out.splitlines():
+                fields = line.split("\t")
+                if "query_id_list" in fields and "query_hash" in fields:
+                    gap = fields.index("query_id_list") - fields.index("query_hash")
+                    continue
+                at = [k for k, v in enumerate(fields)
+                      if re.fullmatch(r"0x[0-9A-F]{16}", v)]
+                if gap and at and at[0] + gap < len(fields):
+                    listed |= set(re.findall(r"\d+", fields[at[0] + gap]))
+            R.check(G, "@%s lists none of its own statements" % mode,
+                    not find_sql_errors(out + "\n" + err) and own and listed
+                    and not (listed & own),
+                    "own=%d listed=%d both=%d" % (len(own), len(listed), len(listed & own)))
+            R.check(G, "@%s still lists the workload" % mode,
+                    bool(listed - own), "listed=%d output=%s" % (len(listed), out[:300]))
+
+        # Every dynamic text of the procedure carries the mark
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @include_query_ids = '1', "
+                "@include_plan_ids = '1';", database=WN_DB)
+        _sqlcmd(server, password, "EXECUTE sys.sp_query_store_flush_db;",
+                database=WN_DB)
+        out, _ = _sqlcmd(server, password, WN_UNMARKED_SQL, database=WN_DB)
+        unmarked = re.findall(r"WNBARE\|(.*)", out)
+        R.check(G, "no dynamic text of the procedure is without the mark",
+                "WNDONE" in out and not unmarked, "unmarked=%s" % unmarked[:5])
     finally:
         _sqlcmd(server, password, SF_DROP_SQL.format(db=WN_DB))
 

@@ -3065,7 +3065,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
             WHERE s.name = @schema_name
         )
@@ -3091,7 +3091,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3245,7 +3245,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3283,7 +3283,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3322,7 +3322,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3390,7 +3390,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3444,7 +3444,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3494,7 +3494,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3523,7 +3523,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3571,7 +3571,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3600,7 +3600,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3640,7 +3640,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3678,7 +3678,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3712,7 +3712,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3764,7 +3764,7 @@ BEGIN
         IF EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3808,31 +3808,31 @@ BEGIN
 
         SET @create_sql = N'
     DELETE FROM ' + @log_table_runtime_stats + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_compilation_stats + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_resource_stats + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_wait_stats_by_query + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_wait_stats_total + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_plan_feedback + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_query_hints + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_query_variants + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_query_store_options + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
         ';
 
         IF @debug = 1
@@ -4456,7 +4456,7 @@ BEGIN
         N'
         SELECT
             @server_time_zone =
-                CURRENT_TIMEZONE_ID();
+                CURRENT_TIMEZONE_ID() /*sp_QuickieStore own statement*/;
         ',
         N'@server_time_zone sysname OUTPUT',
         @server_time_zone OUTPUT;
@@ -6020,7 +6020,7 @@ SELECT
             WHEN @procedure_schema COLLATE ' + @collation + N' = @name_schema
             THEN 0
             ELSE 1
-        END;',
+        END /*sp_QuickieStore own statement*/;',
                 @procedure_schema_named = PARSENAME(@procedure_name_original, 2);
 
             EXECUTE sys.sp_executesql
@@ -6849,6 +6849,79 @@ WHERE CASE
       END = 1
 OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
 
+/*
+The two takeover modes never reach the maintenance filter below, so
+list the procedure's own statements for them here, by the same rule.
+*/
+IF  @include_maintenance = 0
+AND
+(
+     @find_high_impact = 1
+  OR @find_parameter_sensitive = 1
+)
+BEGIN
+    SELECT
+        @sql = @isolation_level;
+
+    SELECT
+        @sql += N'
+SELECT
+    qsp.plan_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+  ON qsq.query_id = qsp.query_id
+WHERE EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+          WHERE qsqt.query_text_id = qsq.query_text_id
+          AND   CHARINDEX(N''/*sp_QuickieStore own statement*/'', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
+      )
+OR    EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.objects AS o
+          WHERE o.object_id = qsq.object_id
+          AND   o.name = N''sp_QuickieStore''
+      )
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #maintenance_plans
+    WITH
+        (TABLOCK)
+    (
+        plan_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    /*From inside the database, the first run cannot list its own plan*/
+    IF DB_ID() = @database_id
+    BEGIN
+        TRUNCATE TABLE
+            #maintenance_plans;
+
+        INSERT
+            #maintenance_plans
+        WITH
+            (TABLOCK)
+        (
+            plan_id
+        )
+        EXECUTE sys.sp_executesql
+            @sql;
+    END;
+END;
+
 IF @find_high_impact = 1
 BEGIN
     /*Create temp tables for high impact analysis*/
@@ -7251,6 +7324,13 @@ WHERE EXISTS
         1/0
     FROM #hi_intervals AS hi
     WHERE hi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+)
+AND NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #maintenance_plans AS mp
+    WHERE mp.plan_id = qsrs.plan_id
 )
 GROUP BY
     qsrs.plan_id
@@ -10207,6 +10287,13 @@ FROM
         FROM #ps_intervals AS pi
         WHERE pi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
     )
+    AND NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #maintenance_plans AS mp
+        WHERE mp.plan_id = qsrs.plan_id
+    )
     GROUP BY
         qsq.query_hash,
         qsp.query_plan_hash
@@ -12334,7 +12421,7 @@ BEGIN
 
         /* Execute the dynamic SQL to populate the temporary table */
         SET @dynamic_sql = N'
-        INSERT INTO
+        INSERT INTO /*sp_QuickieStore own statement*/
             ' + @temp_table + N'
         WITH
             (TABLOCK)
@@ -23613,7 +23700,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                                  )
                             THEN 1
                             ELSE 0
-                        END;
+                        END /*sp_QuickieStore own statement*/;
                 ',
                 N'@rg_maxdop_1 bit OUTPUT',
                 @rg_maxdop_1 = @pp_rg_maxdop_1 OUTPUT;
@@ -23631,7 +23718,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
             (
                 (
                     SELECT
-                        N' UNION ALL SELECT database_id = ' + CONVERT(nvarchar(20), cd.database_id) +
+                        N' UNION ALL SELECT /*sp_QuickieStore own statement*/ database_id = ' + CONVERT(nvarchar(20), cd.database_id) +
                         N', maxdop = CONVERT(integer, dsc.value) FROM ' + QUOTENAME(DB_NAME(cd.database_id)) +
                         N'.sys.database_scoped_configurations AS dsc WHERE dsc.name = N''MAXDOP'''
                     FROM
