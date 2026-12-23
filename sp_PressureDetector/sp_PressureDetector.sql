@@ -3092,231 +3092,524 @@ OPTION(MAXDOP 1, RECOMPILE);',
             RAISERROR('Checking tempdb config and usage', 0, 1) WITH NOWAIT;
         END;
 
+        /*
+        Each part of tempdb_info has a statement of its own, which puts it in
+        an xml variable. One statement for all of it asks for more than 5 MB,
+        and then waits for memory with the queries that are being looked for.
+        */
+        DECLARE
+            @tempdb_configuration xml,
+            @tempdb_space_used xml,
+            @tempdb_activity_sql nvarchar(max) = N'',
+            @tempdb_query_activity xml,
+            @version_store_blockers xml,
+            /* Half of a surrogate pair, found under a binary collation */
+            @surrogate_any nvarchar(10) =
+                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+            @surrogate_high_unpaired nvarchar(20) =
+                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+                N'[^' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+            @surrogate_low_unpaired nvarchar(20) =
+                N'%[^' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+                N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+            @surrogate_high_at_end nvarchar(10) =
+                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']',
+            @surrogate_low_at_start nvarchar(10) =
+                N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%';
+
+        /*
+        The snapshot transactions are read on their own first, so that the
+        joins are compiled for their real number and ask for little memory
+        */
+        DECLARE
+            @snapshot_transactions table
+        (
+            session_id integer NULL,
+            transaction_id bigint NULL,
+            transaction_sequence_num bigint NULL,
+            is_snapshot bit NULL,
+            elapsed_time_seconds bigint NOT NULL,
+            max_version_chain_traversed integer NULL
+        );
+
+        /* The key gives the order of the blockers, so the wide query text is never sorted */
+        DECLARE
+            @version_store_blocker_rows table
+        (
+            elapsed_seconds bigint NOT NULL,
+            row_id integer IDENTITY NOT NULL,
+            session_id integer NULL,
+            database_context sysname NULL,
+            login_name nvarchar(128) NULL,
+            host_name nvarchar(128) NULL,
+            program_name nvarchar(128) NULL,
+            session_status nvarchar(30) NULL,
+            open_transaction_count integer NULL,
+            isolation_level nvarchar(20) NULL,
+            is_snapshot_transaction bit NULL,
+            transaction_age nvarchar(50) NULL,
+            seconds_since_last_request integer NULL,
+            transaction_begin_time datetime NULL,
+            max_version_chain_traversed integer NULL,
+            transaction_sequence_num bigint NULL,
+            transaction_name nvarchar(32) NULL,
+            sql_handle varbinary(64) NULL,
+            query_text nvarchar(max) NULL,
+            has_half_pair bit NULL,
+            PRIMARY KEY CLUSTERED (elapsed_seconds DESC, row_id)
+        );
+
+        SELECT
+            @tempdb_configuration =
+                (
+                    SELECT
+                        total_data_files =
+                            COUNT_BIG(*),
+                        min_size_gb =
+                            CONVERT(decimal(19, 2), MIN(mf.size * 8.0) / 1024.0 / 1024.0),
+                        max_size_gb =
+                            CONVERT(decimal(19, 2), MAX(mf.size * 8.0) / 1024.0 / 1024.0),
+                        /* Exclude percent-growth files: their mf.growth is a percentage,
+                           not page count, so * 8 math produces meaningless GB numbers.
+                           Percent-growth files are legacy/misconfigured in tempdb anyway. */
+                        min_growth_increment_gb =
+                            CONVERT(decimal(19, 2), MIN(CASE WHEN mf.is_percent_growth = 0 THEN mf.growth * 8.0 END) / 1024.0 / 1024.0),
+                        max_growth_increment_gb =
+                            CONVERT(decimal(19, 2), MAX(CASE WHEN mf.is_percent_growth = 0 THEN mf.growth * 8.0 END) / 1024.0 / 1024.0),
+                        scheduler_total_count =
+                            (
+                                SELECT
+                                    osi.cpu_count
+                                FROM sys.dm_os_sys_info AS osi
+                            )
+                    /*
+                    Current sizes. sys.master_files holds the sizes
+                    tempdb is created with at startup, not what the
+                    files have grown to since.
+                    */
+                    FROM tempdb.sys.database_files AS mf
+                    WHERE mf.type = 0
+                    FOR XML
+                        PATH('tempdb_configuration'),
+                        TYPE
+                )
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        SELECT
+            @tempdb_space_used =
+                (
+                    SELECT
+                        free_space_gb =
+                            CONVERT
+                            (
+                                decimal(38, 2),
+                                SUM(d.unallocated_extent_page_count * 8.) / 1024. / 1024.
+                            ),
+                        user_objects_gb =
+                            CONVERT
+                            (
+                                decimal(38, 2),
+                                SUM(d.user_object_reserved_page_count * 8.) / 1024. / 1024.
+                            ),
+                        version_store_gb =
+                            CONVERT
+                            (
+                                decimal(38, 2),
+                                SUM(d.version_store_reserved_page_count * 8.) / 1024. / 1024.
+                            ),
+                        internal_objects_gb =
+                            CONVERT
+                            (
+                                decimal(38, 2),
+                                SUM(d.internal_object_reserved_page_count * 8.) / 1024. / 1024.
+                            )
+                    FROM tempdb.sys.dm_db_file_space_usage AS d
+                    WHERE d.database_id = 2
+                    FOR XML
+                        PATH('tempdb_space_used'),
+                        TYPE
+                )
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        SET @tempdb_activity_sql += N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+        SELECT
+            @tempdb_query_activity =
+                (
+                    SELECT
+                        t.session_id,
+                        tempdb_allocations_gb =
+                            CONVERT
+                            (
+                                decimal(38, 2),
+                                SUM(t.tempdb_allocations * 8.) / 1024. / 1024.
+                            ),
+                        tempdb_current_gb =
+                            CONVERT
+                            (
+                                decimal(38, 2),
+                                CASE
+                                    WHEN SUM(t.tempdb_current) > 0
+                                    THEN SUM(t.tempdb_current * 8.) / 1024. / 1024.
+                                    ELSE 0
+                                END
+                            )
+                    FROM
+                    (
+                        /* The task view has no column for deferred deallocations */
+                        SELECT
+                            t.session_id,
+                            tempdb_allocations =
+                                t.user_objects_alloc_page_count +
+                                t.internal_objects_alloc_page_count,
+                            tempdb_current =
+                                t.user_objects_alloc_page_count +
+                                t.internal_objects_alloc_page_count -
+                                t.user_objects_dealloc_page_count -
+                                t.internal_objects_dealloc_page_count
+                        FROM sys.dm_db_task_space_usage AS t
+
+                        UNION ALL
+
+                        SELECT
+                            s.session_id,
+                            tempdb_allocations =
+                                s.user_objects_alloc_page_count +
+                                s.internal_objects_alloc_page_count,
+                            tempdb_current =
+                                s.user_objects_alloc_page_count +
+                                s.internal_objects_alloc_page_count -
+                                s.user_objects_dealloc_page_count -
+                                s.internal_objects_dealloc_page_count';
+
+        /*
+        The pages of a large dropped temp table are not in the dealloc
+        columns, they are counted as deferred. Old builds of 2012 and 2014
+        do not have the column.
+        */
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM sys.all_columns AS ac
+            WHERE ac.object_id = OBJECT_ID(N'sys.dm_db_session_space_usage')
+            AND   ac.name = N'user_objects_deferred_dealloc_page_count'
+        )
+        BEGIN
+            SET @tempdb_activity_sql += N' -
+                                s.user_objects_deferred_dealloc_page_count';
+        END;
+
+        SET @tempdb_activity_sql += N'
+                        FROM sys.dm_db_session_space_usage AS s
+                    ) AS t
+                    WHERE t.session_id > 50
+                    GROUP BY
+                        t.session_id
+                    HAVING
+                        (SUM(t.tempdb_allocations) * 8.) / 1024. > 0.
+                    ORDER BY
+                        SUM(t.tempdb_allocations) DESC
+                    FOR XML
+                        PATH(''tempdb_query_activity''),
+                        TYPE
+                )
+        OPTION(RECOMPILE, MAXDOP 1);';
+
+        IF @debug = 1
+        BEGIN
+            PRINT @tempdb_activity_sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @tempdb_activity_sql,
+          N'@tempdb_query_activity xml OUTPUT',
+            @tempdb_query_activity OUTPUT;
+
+        /*
+        Version store cleanup is gated instance-wide by the
+        oldest active transaction touching row-versioned data
+        (RCSI or snapshot isolation), in ANY database. A single
+        such transaction freezes version store cleanup for the
+        whole instance, which is what inflates version_store_gb
+        above. These are the transaction(s) holding it open,
+        oldest first.
+        */
+        INSERT
+            @snapshot_transactions
+        (
+            session_id,
+            transaction_id,
+            transaction_sequence_num,
+            is_snapshot,
+            elapsed_time_seconds,
+            max_version_chain_traversed
+        )
+        SELECT
+            asdt.session_id,
+            asdt.transaction_id,
+            asdt.transaction_sequence_num,
+            asdt.is_snapshot,
+            asdt.elapsed_time_seconds,
+            asdt.max_version_chain_traversed
+        FROM sys.dm_tran_active_snapshot_database_transactions AS asdt
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        INSERT
+            @version_store_blocker_rows
+        (
+            elapsed_seconds,
+            session_id,
+            database_context,
+            login_name,
+            host_name,
+            program_name,
+            session_status,
+            open_transaction_count,
+            isolation_level,
+            is_snapshot_transaction,
+            transaction_age,
+            seconds_since_last_request,
+            transaction_begin_time,
+            max_version_chain_traversed,
+            transaction_sequence_num,
+            transaction_name,
+            sql_handle
+        )
+        SELECT
+            elapsed_seconds =
+                asdt.elapsed_time_seconds,
+            asdt.session_id,
+            database_context =
+                DB_NAME(ses.database_id),
+            ses.login_name,
+            ses.host_name,
+            ses.program_name,
+            session_status =
+                ses.status,
+            open_transaction_count =
+                ses.open_transaction_count,
+            isolation_level =
+                CASE
+                    WHEN ses.transaction_isolation_level = 0
+                    THEN N'Unspecified'
+                    WHEN ses.transaction_isolation_level = 1
+                    THEN N'Read Uncommitted'
+                    WHEN ses.transaction_isolation_level = 2
+                    THEN N'Read Committed'
+                    WHEN ses.transaction_isolation_level = 3
+                    THEN N'Repeatable Read'
+                    WHEN ses.transaction_isolation_level = 4
+                    THEN N'Serializable'
+                    WHEN ses.transaction_isolation_level = 5
+                    THEN N'Snapshot'
+                    ELSE N'Unknown'
+                END,
+            is_snapshot_transaction =
+                asdt.is_snapshot,
+            transaction_age =
+                CONCAT
+                (
+                    asdt.elapsed_time_seconds / 86400, N'd ',
+                    (asdt.elapsed_time_seconds % 86400) / 3600, N'h ',
+                    (asdt.elapsed_time_seconds % 3600) / 60, N'm ',
+                    asdt.elapsed_time_seconds % 60, N's'
+                ),
+            seconds_since_last_request =
+                DATEDIFF
+                (
+                    SECOND,
+                    ses.last_request_end_time,
+                    SYSDATETIME()
+                ),
+            transaction_begin_time =
+                dtat.transaction_begin_time,
+            max_version_chain_traversed =
+                asdt.max_version_chain_traversed,
+            transaction_sequence_num =
+                asdt.transaction_sequence_num,
+            transaction_name =
+                dtat.name,
+            sql_handle =
+                dconn.most_recent_sql_handle
+        FROM @snapshot_transactions AS asdt
+        JOIN sys.dm_exec_sessions AS ses
+          ON ses.session_id = asdt.session_id
+        LEFT JOIN sys.dm_tran_active_transactions AS dtat
+          ON dtat.transaction_id = asdt.transaction_id
+        OUTER APPLY
+        (
+            /* A MARS session has more than one connection row: take the one read last */
+            SELECT TOP (1)
+                ec.most_recent_sql_handle
+            FROM sys.dm_exec_connections AS ec
+            WHERE ec.session_id = asdt.session_id
+            ORDER BY
+                ec.last_read DESC
+        ) AS dconn
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        UPDATE
+            vsbr
+        SET
+            vsbr.query_text = dest.text,
+            vsbr.has_half_pair =
+                CASE
+                    WHEN PATINDEX(@surrogate_any, t.text) = 0
+                    THEN 0
+                    WHEN PATINDEX(@surrogate_high_unpaired, t.text) > 0
+                    OR   PATINDEX(@surrogate_low_unpaired, t.text) > 0
+                    OR   PATINDEX(@surrogate_high_at_end, t.text) > 0
+                    OR   PATINDEX(@surrogate_low_at_start, t.text) > 0
+                    THEN 1
+                    ELSE 0
+                END
+        FROM @version_store_blocker_rows AS vsbr
+        CROSS APPLY sys.dm_exec_sql_text(vsbr.sql_handle) AS dest
+        CROSS APPLY
+        (
+            SELECT
+                text =
+                    dest.text COLLATE Latin1_General_BIN2
+        ) AS t
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /*
+        FOR XML fails with error 6841 on half of a surrogate pair (half an
+        emoji). Put ? in the place of each one, rebuilding the text once from
+        the bytes of its characters in hex.
+        */
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM @version_store_blocker_rows AS vsbr
+            WHERE vsbr.has_half_pair = 1
+        )
+        BEGIN
+            UPDATE
+                vsbr
+            SET
+                vsbr.query_text =
+                    CONVERT(nvarchar(max), CONVERT(varbinary(max), x.hex, 2))
+            FROM @version_store_blocker_rows AS vsbr
+            CROSS APPLY
+            (
+                SELECT
+                    text =
+                        vsbr.query_text COLLATE Latin1_General_BIN2
+            ) AS t
+            CROSS APPLY
+            (
+                SELECT
+                    hex =
+                    (
+                        SELECT
+                            CASE
+                                /* a high half with no low half after it */
+                                WHEN u.this_unit BETWEEN 55296 AND 56319
+                                AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                THEN '3F00'
+                                /* a low half with no high half before it */
+                                WHEN u.this_unit BETWEEN 56320 AND 57343
+                                AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                THEN '3F00'
+                                ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(t.text, n.n, 1)), 2)
+                            END
+                        FROM
+                        (
+                            SELECT TOP (DATALENGTH(t.text) / 2)
+                                n =
+                                    ROW_NUMBER() OVER
+                                    (
+                                        ORDER BY
+                                            1/0
+                                    )
+                            FROM sys.all_columns AS ac1
+                            CROSS JOIN sys.all_columns AS ac2
+                        ) AS n
+                        CROSS APPLY
+                        (
+                            SELECT
+                                previous_unit = UNICODE(SUBSTRING(t.text, n.n - 1, 1)),
+                                this_unit = UNICODE(SUBSTRING(t.text, n.n, 1)),
+                                next_unit = UNICODE(SUBSTRING(t.text, n.n + 1, 1))
+                        ) AS u
+                        ORDER BY
+                            n.n
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('.', 'varchar(max)')
+            ) AS x
+            WHERE vsbr.has_half_pair = 1
+            OPTION(RECOMPILE, MAXDOP 1);
+        END;
+
+        SELECT
+            @version_store_blockers =
+                (
+                    SELECT
+                        vsbr.session_id,
+                        vsbr.database_context,
+                        vsbr.login_name,
+                        vsbr.host_name,
+                        vsbr.program_name,
+                        vsbr.session_status,
+                        vsbr.open_transaction_count,
+                        vsbr.isolation_level,
+                        vsbr.is_snapshot_transaction,
+                        vsbr.transaction_age,
+                        vsbr.elapsed_seconds,
+                        vsbr.seconds_since_last_request,
+                        vsbr.transaction_begin_time,
+                        vsbr.max_version_chain_traversed,
+                        vsbr.transaction_sequence_num,
+                        vsbr.transaction_name,
+                        last_query =
+                            (
+                                SELECT
+                                    [processing-instruction(query)] =
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(
+                                            vsbr.query_text COLLATE Latin1_General_BIN2,
+                                        NCHAR(65535), N'?'), NCHAR(65534), N'?'),
+                                        NCHAR(31), N'?'), NCHAR(30), N'?'), NCHAR(29), N'?'), NCHAR(28), N'?'), NCHAR(27), N'?'), NCHAR(26), N'?'), NCHAR(25), N'?'), NCHAR(24), N'?'), NCHAR(23), N'?'), NCHAR(22), N'?'),
+                                        NCHAR(21), N'?'), NCHAR(20), N'?'), NCHAR(19), N'?'), NCHAR(18), N'?'), NCHAR(17), N'?'), NCHAR(16), N'?'), NCHAR(15), N'?'), NCHAR(14), N'?'), NCHAR(12), N'?'),
+                                        NCHAR(11), N'?'), NCHAR(8), N'?'), NCHAR(7), N'?'), NCHAR(6), N'?'), NCHAR(5), N'?'), NCHAR(4), N'?'), NCHAR(3), N'?'), NCHAR(2), N'?'), NCHAR(1), N'?'), NCHAR(0), N'?'),
+                                        N'<?', N'??'), N'?>', N'??')
+                                FOR XML
+                                    PATH(''),
+                                    TYPE
+                            )
+                    FROM @version_store_blocker_rows AS vsbr
+                    ORDER BY
+                        vsbr.elapsed_seconds DESC
+                    FOR XML
+                        PATH('version_store_blockers'),
+                        TYPE
+                )
+        OPTION(RECOMPILE, MAXDOP 1);
+
         SELECT
             tempdb_info =
                 (
                     SELECT
                         tempdb_configuration =
-                            (
-                                SELECT
-                                    total_data_files =
-                                        COUNT_BIG(*),
-                                    min_size_gb =
-                                        CONVERT(decimal(19, 2), MIN(mf.size * 8.0) / 1024.0 / 1024.0),
-                                    max_size_gb =
-                                        CONVERT(decimal(19, 2), MAX(mf.size * 8.0) / 1024.0 / 1024.0),
-                                    /* Exclude percent-growth files: their mf.growth is a percentage,
-                                       not page count, so * 8 math produces meaningless GB numbers.
-                                       Percent-growth files are legacy/misconfigured in tempdb anyway. */
-                                    min_growth_increment_gb =
-                                        CONVERT(decimal(19, 2), MIN(CASE WHEN mf.is_percent_growth = 0 THEN mf.growth * 8.0 END) / 1024.0 / 1024.0),
-                                    max_growth_increment_gb =
-                                        CONVERT(decimal(19, 2), MAX(CASE WHEN mf.is_percent_growth = 0 THEN mf.growth * 8.0 END) / 1024.0 / 1024.0),
-                                    scheduler_total_count =
-                                        (
-                                            SELECT
-                                                osi.cpu_count
-                                            FROM sys.dm_os_sys_info AS osi
-                                        )
-                                /*
-                                Current sizes. sys.master_files holds the sizes
-                                tempdb is created with at startup, not what the
-                                files have grown to since.
-                                */
-                                FROM tempdb.sys.database_files AS mf
-                                WHERE mf.type = 0
-                                FOR XML
-                                    PATH('tempdb_configuration'),
-                                    TYPE
-                            ),
+                            @tempdb_configuration,
                         tempdb_space_used =
-                            (
-                                SELECT
-                                    free_space_gb =
-                                        CONVERT
-                                        (
-                                            decimal(38, 2),
-                                            SUM(d.unallocated_extent_page_count * 8.) / 1024. / 1024.
-                                        ),
-                                    user_objects_gb =
-                                        CONVERT
-                                        (
-                                            decimal(38, 2),
-                                            SUM(d.user_object_reserved_page_count * 8.) / 1024. / 1024.
-                                        ),
-                                    version_store_gb =
-                                        CONVERT
-                                        (
-                                            decimal(38, 2),
-                                            SUM(d.version_store_reserved_page_count * 8.) / 1024. / 1024.
-                                        ),
-                                    internal_objects_gb =
-                                        CONVERT
-                                        (
-                                            decimal(38, 2),
-                                            SUM(d.internal_object_reserved_page_count * 8.) / 1024. / 1024.
-                                        )
-                                FROM tempdb.sys.dm_db_file_space_usage AS d
-                                WHERE d.database_id = 2
-                                FOR XML
-                                    PATH('tempdb_space_used'),
-                                    TYPE
-                            ),
+                            @tempdb_space_used,
                         tempdb_query_activity =
-                            (
-                                SELECT
-                                    t.session_id,
-                                    tempdb_allocations_gb =
-                                        CONVERT
-                                        (
-                                            decimal(38, 2),
-                                            SUM(t.tempdb_allocations * 8.) / 1024. / 1024.
-                                        ),
-                                    tempdb_current_gb =
-                                        CONVERT
-                                        (
-                                            decimal(38, 2),
-                                            SUM(t.tempdb_current * 8.) / 1024. / 1024.
-                                        )
-                                FROM
-                                (
-                                    SELECT
-                                        t.session_id,
-                                        tempdb_allocations =
-                                            t.user_objects_alloc_page_count +
-                                            t.internal_objects_alloc_page_count,
-                                        tempdb_current =
-                                            t.user_objects_alloc_page_count +
-                                            t.internal_objects_alloc_page_count -
-                                            t.user_objects_dealloc_page_count -
-                                            t.internal_objects_dealloc_page_count
-                                    FROM sys.dm_db_task_space_usage AS t
-
-                                    UNION ALL
-
-                                    SELECT
-                                        s.session_id,
-                                        tempdb_allocations =
-                                            s.user_objects_alloc_page_count +
-                                            s.internal_objects_alloc_page_count,
-                                        tempdb_current =
-                                            s.user_objects_alloc_page_count +
-                                            s.internal_objects_alloc_page_count -
-                                            s.user_objects_dealloc_page_count -
-                                            s.internal_objects_dealloc_page_count
-                                    FROM sys.dm_db_session_space_usage AS s
-                                ) AS t
-                                WHERE t.session_id > 50
-                                GROUP BY
-                                    t.session_id
-                                HAVING
-                                    (SUM(t.tempdb_allocations) * 8.) / 1024. > 0.
-                                ORDER BY
-                                    SUM(t.tempdb_allocations) DESC
-                                FOR XML
-                                    PATH('tempdb_query_activity'),
-                                    TYPE
-
-                            ),
-                        /*
-                        Version store cleanup is gated instance-wide by the
-                        oldest active transaction touching row-versioned data
-                        (RCSI or snapshot isolation), in ANY database. A single
-                        such transaction freezes version store cleanup for the
-                        whole instance, which is what inflates version_store_gb
-                        above. These are the transaction(s) holding it open,
-                        oldest first.
-                        */
+                            @tempdb_query_activity,
                         version_store_blockers =
-                            (
-                                SELECT
-                                    asdt.session_id,
-                                    database_context =
-                                        DB_NAME(ses.database_id),
-                                    ses.login_name,
-                                    ses.host_name,
-                                    ses.program_name,
-                                    session_status =
-                                        ses.status,
-                                    open_transaction_count =
-                                        ses.open_transaction_count,
-                                    isolation_level =
-                                        CASE
-                                            WHEN ses.transaction_isolation_level = 0
-                                            THEN N'Unspecified'
-                                            WHEN ses.transaction_isolation_level = 1
-                                            THEN N'Read Uncommitted'
-                                            WHEN ses.transaction_isolation_level = 2
-                                            THEN N'Read Committed'
-                                            WHEN ses.transaction_isolation_level = 3
-                                            THEN N'Repeatable Read'
-                                            WHEN ses.transaction_isolation_level = 4
-                                            THEN N'Serializable'
-                                            WHEN ses.transaction_isolation_level = 5
-                                            THEN N'Snapshot'
-                                            ELSE N'Unknown'
-                                        END,
-                                    is_snapshot_transaction =
-                                        asdt.is_snapshot,
-                                    transaction_age =
-                                        CONCAT
-                                        (
-                                            asdt.elapsed_time_seconds / 86400, N'd ',
-                                            (asdt.elapsed_time_seconds % 86400) / 3600, N'h ',
-                                            (asdt.elapsed_time_seconds % 3600) / 60, N'm ',
-                                            asdt.elapsed_time_seconds % 60, N's'
-                                        ),
-                                    elapsed_seconds =
-                                        asdt.elapsed_time_seconds,
-                                    seconds_since_last_request =
-                                        DATEDIFF
-                                        (
-                                            SECOND,
-                                            ses.last_request_end_time,
-                                            SYSDATETIME()
-                                        ),
-                                    transaction_begin_time =
-                                        dtat.transaction_begin_time,
-                                    max_version_chain_traversed =
-                                        asdt.max_version_chain_traversed,
-                                    transaction_sequence_num =
-                                        asdt.transaction_sequence_num,
-                                    transaction_name =
-                                        dtat.name,
-                                    last_query =
-                                        (
-                                            SELECT
-                                                [processing-instruction(query)] =
-                                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                                    REPLACE(
-                                                        dest.text COLLATE Latin1_General_BIN2,
-                                                    NCHAR(31), N'?'), NCHAR(30), N'?'), NCHAR(29), N'?'), NCHAR(28), N'?'), NCHAR(27), N'?'), NCHAR(26), N'?'), NCHAR(25), N'?'), NCHAR(24), N'?'), NCHAR(23), N'?'), NCHAR(22), N'?'),
-                                                    NCHAR(21), N'?'), NCHAR(20), N'?'), NCHAR(19), N'?'), NCHAR(18), N'?'), NCHAR(17), N'?'), NCHAR(16), N'?'), NCHAR(15), N'?'), NCHAR(14), N'?'), NCHAR(12), N'?'),
-                                                    NCHAR(11), N'?'), NCHAR(8), N'?'), NCHAR(7), N'?'), NCHAR(6), N'?'), NCHAR(5), N'?'), NCHAR(4), N'?'), NCHAR(3), N'?'), NCHAR(2), N'?'), NCHAR(1), N'?'), NCHAR(0), N''),
-                                                    N'<?', N'??'), N'?>', N'??')
-                                            FOR XML
-                                                PATH(''),
-                                                TYPE
-                                        )
-                                FROM sys.dm_tran_active_snapshot_database_transactions AS asdt
-                                JOIN sys.dm_exec_sessions AS ses
-                                  ON ses.session_id = asdt.session_id
-                                LEFT JOIN sys.dm_tran_active_transactions AS dtat
-                                  ON dtat.transaction_id = asdt.transaction_id
-                                LEFT JOIN sys.dm_exec_connections AS dconn
-                                  ON dconn.session_id = asdt.session_id
-                                OUTER APPLY sys.dm_exec_sql_text(dconn.most_recent_sql_handle) AS dest
-                                ORDER BY
-                                    asdt.elapsed_time_seconds DESC
-                                FOR XML
-                                    PATH('version_store_blockers'),
-                                    TYPE
-                            )
-                        FOR XML
-                            PATH('tempdb'),
-                            TYPE
+                            @version_store_blockers
+                    FOR XML
+                        PATH('tempdb'),
+                        TYPE
                 )
         OPTION(RECOMPILE, MAXDOP 1);
     END; /*End tempdb check*/
@@ -3337,6 +3630,74 @@ OPTION(MAXDOP 1, RECOMPILE);',
         See buffer pool size, along with stolen memory
         and top non-buffer pool consumers
         */
+        /*
+        The clerk rows and the stolen memory counter are copied first, with no
+        sort or aggregate, so those reads need no memory grant. Read straight
+        from the views, the totals have an estimated cost in the thousands on
+        2016 to 2019, and the statement then waits for memory with the queries
+        that are being looked for.
+        */
+        CREATE TABLE
+            #pressure_detector_memory_clerks
+        (
+            type nvarchar(60) NULL,
+            memory_node_id smallint NULL,
+            pages_kb bigint NULL
+        );
+
+        CREATE TABLE
+            #pressure_detector_stolen_memory
+        (
+            counter_name nvarchar(128) NULL,
+            cntr_value bigint NULL
+        );
+
+        INSERT
+            #pressure_detector_stolen_memory
+        (
+            counter_name,
+            cntr_value
+        )
+        SELECT
+            dopc.counter_name,
+            dopc.cntr_value
+        FROM sys.dm_os_performance_counters AS dopc
+        WHERE dopc.counter_name LIKE N'Stolen Server%'
+        OPTION(MAXDOP 1, RECOMPILE);
+
+        DECLARE
+            @clerk_sql nvarchar(max) = N'';
+
+        SET @clerk_sql += N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+        INSERT
+            #pressure_detector_memory_clerks
+        (
+            type,
+            memory_node_id,
+            pages_kb
+        )
+        SELECT
+            domc.type,
+            domc.memory_node_id,
+            ' +
+            CASE @pages_kb
+                 WHEN 1
+                 THEN N'domc.pages_kb'
+                 ELSE N'domc.single_pages_kb + domc.multi_pages_kb'
+            END + N'
+        FROM sys.dm_os_memory_clerks AS domc
+        OPTION(MAXDOP 1, RECOMPILE);';
+
+        IF @debug = 1
+        BEGIN
+            PRINT @clerk_sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @clerk_sql;
+
         SET @pool_sql += N'
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
@@ -3344,30 +3705,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
             memory_source =
                 N''Buffer Pool Memory'',
             memory_consumer =
-                domc.type,
+                domc.type COLLATE DATABASE_DEFAULT,
             memory_consumed_gb =
                 CONVERT
                 (
                     decimal(38, 2),
-                    SUM
-                    (
-                        ' +
-            CONVERT
-               (
-                   nvarchar(max),
-                          CASE @pages_kb
-                               WHEN 1
-                               THEN
-                        N'domc.pages_kb '
-                               ELSE
-                        N'domc.single_pages_kb +
-                        domc.multi_pages_kb '
-                          END
-               )
-                        + N'
-                    ) / 1024. / 1024.
+                    SUM(domc.pages_kb) / 1024. / 1024.
                 )
-        FROM sys.dm_os_memory_clerks AS domc
+        FROM #pressure_detector_memory_clerks AS domc
         WHERE domc.type = N''MEMORYCLERK_SQLBUFFERPOOL''
         AND   domc.memory_node_id < 64
         GROUP BY
@@ -3391,8 +3736,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     decimal(38, 2),
                     dopc.cntr_value / 1024. / 1024.
                 )
-        FROM sys.dm_os_performance_counters AS dopc
-        WHERE dopc.counter_name LIKE N''Stolen Server%''
+        FROM #pressure_detector_stolen_memory AS dopc
 
         UNION ALL
 
@@ -3411,38 +3755,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     CONVERT
                     (
                         decimal(38, 2),
-                        SUM
-                        (
-                        ' + CONVERT
-                            (
-                                nvarchar(max),
-                            CASE @pages_kb
-                                 WHEN 1
-                                 THEN
-                        N'    domc.pages_kb '
-                                 ELSE
-                        N'    domc.single_pages_kb +
-                            domc.multi_pages_kb '
-                            END + N'
-                        ) / 1024. / 1024.
+                        SUM(domc.pages_kb) / 1024. / 1024.
                     )
-            FROM sys.dm_os_memory_clerks AS domc
+            FROM #pressure_detector_memory_clerks AS domc
             WHERE domc.type <> N''MEMORYCLERK_SQLBUFFERPOOL''
             GROUP BY
                 domc.type
             HAVING
-               SUM
-               (
-                   ' +
-                      CASE @pages_kb
-                           WHEN 1
-                           THEN
-                    N'domc.pages_kb '
-                           ELSE
-                    N'domc.single_pages_kb +
-                    domc.multi_pages_kb '
-                      END ) + N'
-               ) / 1024. / 1024. > 0.
+                SUM(domc.pages_kb) / 1024. / 1024. > 0.
             ORDER BY
                 memory_used_gb DESC
         ) AS x
@@ -3569,56 +3889,106 @@ OPTION(MAXDOP 1, RECOMPILE);',
             OPTION(MAXDOP 1, RECOMPILE);
         END;
 
-        /*Checking for low memory indicators*/
+        /*
+        Checking for low memory indicators.
+        The records are read with no sort and their values put into plain
+        columns, then the XML is made from those. One statement that sorts
+        the XML itself has a high cost, and its memory grant waits with the
+        grants of the queries that are being looked for. The record column is
+        xml so that no plan can sort by it, which would take a grant too.
+        */
+        DECLARE
+            @monitor_records table
+        (
+            record_ms_ticks bigint NOT NULL,
+            record xml NULL
+        );
+
+        DECLARE
+            @low_memory_samples table
+        (
+            sample_time datetime NULL,
+            notification_type varchar(50) NULL,
+            indicators_process integer NULL,
+            indicators_system integer NULL,
+            physical_memory_available_gb decimal(19, 2) NULL,
+            virtual_memory_available_gb decimal(19, 2) NULL
+        );
+
+        INSERT
+            @monitor_records
+        (
+            record_ms_ticks,
+            record
+        )
+        SELECT
+            dorb.timestamp,
+            dorb.record
+        FROM sys.dm_os_ring_buffers AS dorb
+        WHERE dorb.ring_buffer_type = N'RING_BUFFER_RESOURCE_MONITOR'
+        OPTION(MAXDOP 1, RECOMPILE);
+
+        INSERT
+            @low_memory_samples
+        (
+            sample_time,
+            notification_type,
+            indicators_process,
+            indicators_system,
+            physical_memory_available_gb,
+            virtual_memory_available_gb
+        )
+        SELECT
+            sample_time =
+                CONVERT
+                (
+                    datetime,
+                    DATEADD
+                    (
+                        SECOND,
+                        (t.record_ms_ticks - osi.ms_ticks) / 1000,
+                        SYSDATETIME()
+                    )
+                ),
+            notification_type =
+                t.record.value('(/Record/ResourceMonitor/Notification)[1]', 'varchar(50)'),
+            indicators_process =
+                t.record.value('(/Record/ResourceMonitor/IndicatorsProcess)[1]', 'integer'),
+            indicators_system =
+                t.record.value('(/Record/ResourceMonitor/IndicatorsSystem)[1]', 'integer'),
+            physical_memory_available_gb =
+                CONVERT(decimal(19, 2), t.record.value('(/Record/MemoryRecord/AvailablePhysicalMemory)[1]', 'bigint') / 1024.0 / 1024.0),
+            virtual_memory_available_gb =
+                CONVERT(decimal(19, 2), t.record.value('(/Record/MemoryRecord/AvailableVirtualAddressSpace)[1]', 'bigint') / 1024.0 / 1024.0)
+        FROM sys.dm_os_sys_info AS osi
+        CROSS JOIN @monitor_records AS t
+        OPTION(MAXDOP 1, RECOMPILE);
+
         SELECT
             @low_memory =
                 x.low_memory
         FROM
         (
             SELECT
-                sample_time =
-                    CONVERT
-                    (
-                        datetime,
-                        DATEADD
-                        (
-                            SECOND,
-                            (t.timestamp - osi.ms_ticks) / 1000,
-                            SYSDATETIME()
-                        )
-                    ),
-                notification_type =
-                    t.record.value('(/Record/ResourceMonitor/Notification)[1]', 'varchar(50)'),
-                indicators_process =
-                    t.record.value('(/Record/ResourceMonitor/IndicatorsProcess)[1]', 'integer'),
-                indicators_system =
-                    t.record.value('(/Record/ResourceMonitor/IndicatorsSystem)[1]', 'integer'),
-                physical_memory_available_gb =
-                    CONVERT(decimal(19, 2), t.record.value('(/Record/MemoryRecord/AvailablePhysicalMemory)[1]', 'bigint') / 1024.0 / 1024.0),
-                virtual_memory_available_gb =
-                    CONVERT(decimal(19, 2), t.record.value('(/Record/MemoryRecord/AvailableVirtualAddressSpace)[1]', 'bigint') / 1024.0 / 1024.0)
-            FROM sys.dm_os_sys_info AS osi
-            CROSS JOIN
-            (
-                SELECT
-                    dorb.timestamp,
-                    record =
-                        CONVERT(xml, dorb.record)
-                FROM sys.dm_os_ring_buffers AS dorb
-                WHERE dorb.ring_buffer_type = N'RING_BUFFER_RESOURCE_MONITOR'
-            ) AS t
-            WHERE
-              (
-                  t.record.exist('(Record/ResourceMonitor/Notification[. = "RESOURCE_MEMPHYSICAL_LOW"])') = 1
-               OR t.record.exist('(Record/ResourceMonitor/Notification[. = "RESOURCE_MEMVIRTUAL_LOW"])') = 1
-              )
+                lms.sample_time,
+                lms.notification_type,
+                lms.indicators_process,
+                lms.indicators_system,
+                lms.physical_memory_available_gb,
+                lms.virtual_memory_available_gb
+            FROM @low_memory_samples AS lms
+            WHERE lms.notification_type IN
+                  (
+                      'RESOURCE_MEMPHYSICAL_LOW',
+                      'RESOURCE_MEMVIRTUAL_LOW'
+                  )
             AND
               (
-                  t.record.exist('(Record/ResourceMonitor/IndicatorsProcess[. > 1])') = 1
-               OR t.record.exist('(Record/ResourceMonitor/IndicatorsSystem[. > 1])') = 1
+                  lms.indicators_process > 1
+               OR lms.indicators_system > 1
               )
             ORDER BY
-                sample_time DESC
+                lms.sample_time DESC
             FOR XML
                 PATH('memory'),
                 TYPE
@@ -4244,6 +4614,125 @@ OPTION(MAXDOP 1, RECOMPILE);',
     END; /*End memory checks*/
 
     /*
+    The query_text column of both lists of running queries.
+    The statement is cut out first, so a huge batch costs nothing.
+    Half of a surrogate pair makes FOR XML fail with error 6841, so a text
+    that has one is rebuilt from the hex of its characters, with ? for the half.
+    */
+    DECLARE
+        @query_text_sql nvarchar(max) =
+            CONVERT
+            (
+                nvarchar(max),
+                N'
+            query_text =
+                (
+                    SELECT
+                        [processing-instruction(query)] =
+                            CASE
+                                WHEN t.query_text NOT LIKE N''%['' + NCHAR(55296) + N''-'' + NCHAR(57343) + N'']%''
+                                THEN t.query_text
+                                WHEN t.query_text LIKE N''%['' + NCHAR(55296) + N''-'' + NCHAR(56319) + N''][^'' + NCHAR(56320) + N''-'' + NCHAR(57343) + N'']%''
+                                OR   t.query_text LIKE N''%[^'' + NCHAR(55296) + N''-'' + NCHAR(56319) + N'']['' + NCHAR(56320) + N''-'' + NCHAR(57343) + N'']%''
+                                OR   t.query_text LIKE N''%['' + NCHAR(55296) + N''-'' + NCHAR(56319) + N'']''
+                                OR   t.query_text LIKE N''['' + NCHAR(56320) + N''-'' + NCHAR(57343) + N'']%''
+                                THEN
+                                    CONVERT
+                                    (
+                                        nvarchar(max),
+                                        CONVERT
+                                        (
+                                            varbinary(max),
+                                            (
+                                                SELECT
+                                                    CASE
+                                                        WHEN u.this_unit BETWEEN 55296 AND 56319
+                                                        AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                                        THEN ''3F00''
+                                                        WHEN u.this_unit BETWEEN 56320 AND 57343
+                                                        AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                                        THEN ''3F00''
+                                                        ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(t.query_text, n.n, 1)), 2)
+                                                    END
+                                                FROM
+                                                (
+                                                    SELECT TOP (DATALENGTH(t.query_text) / 2)
+                                                        n =
+                                                            ROW_NUMBER() OVER
+                                                            (
+                                                                ORDER BY
+                                                                    1/0
+                                                            )
+                                                    /* 16 to the 6th power rows, more than any statement has characters here */
+                                                    FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                                                ) AS n
+                                                CROSS APPLY
+                                                (
+                                                    SELECT
+                                                        previous_unit = UNICODE(SUBSTRING(t.query_text, n.n - 1, 1)),
+                                                        this_unit = UNICODE(SUBSTRING(t.query_text, n.n, 1)),
+                                                        next_unit = UNICODE(SUBSTRING(t.query_text, n.n + 1, 1))
+                                                ) AS u
+                                                ORDER BY
+                                                    n.n
+                                                FOR
+                                                    XML
+                                                    PATH('''')
+                                            ),
+                                            2
+                                        )
+                                    )
+                                ELSE t.query_text
+                            END
+                    FROM
+                    (
+                        /* the aggregate makes the text be computed once, not at every use */
+                        SELECT
+                            query_text =
+                                MAX(z.q)
+                        FROM
+                        (
+                            SELECT
+                                q =
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(
+                                        SUBSTRING
+                                        (
+                                            dest.text COLLATE Latin1_General_BIN2,
+                                            (der.statement_start_offset / 2) + 1,
+                                            (
+                                                (
+                                                    CASE
+                                                        der.statement_end_offset
+                                                        WHEN -1
+                                                        THEN DATALENGTH(dest.text)
+                                                        ELSE der.statement_end_offset
+                                                    END
+                                                    - der.statement_start_offset
+                                                ) / 2
+                                            ) + 1
+                                        ),
+                                    NCHAR(65535),N''?''),NCHAR(65534),N''?''),
+                                    NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
+                                    NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),NCHAR(11),N''?''),
+                                    NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''?''),
+                                    N''<?'', N''??''), N''?>'', N''??'')
+                        ) AS z
+                    ) AS t
+                    FOR XML
+                        PATH(''''),
+                        TYPE
+                ),'
+            );
+
+    /*
     Track down queries currently asking for memory grants
     */
     IF
@@ -4268,11 +4757,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 DB_NAME(ISNULL(der.database_id, deqp.dbid)),
             [dd hh:mm:ss.mss] =
                 CASE
-                    WHEN e.elapsed_time_ms < 0
-                    THEN CASE WHEN (-1 * e.elapsed_time_ms) / 86400 < 10 THEN ''0'' ELSE '''' END +
-                         CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400) +
+                    WHEN e.is_seconds = 1
+                    THEN CASE WHEN e.elapsed_time_ms / 86400 < 10 THEN ''0'' ELSE '''' END +
+                         CONVERT(varchar(10), e.elapsed_time_ms / 86400) +
                          '' '' +
-                         RIGHT(CONVERT(varchar(30), DATEADD(second, (-1 * e.elapsed_time_ms), 0), 120), 9) +
+                         RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms, 0), 120), 9) +
                          ''.000''
                     ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END +
                          CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
@@ -4281,38 +4770,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
                          ''.'' +
                          RIGHT(''000'' + CONVERT(varchar(3), e.elapsed_time_ms % 1000), 3)
                 END,
-            query_text =
-                (
-                    SELECT
-                        [processing-instruction(query)] =
-                            SUBSTRING
-                            (
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(
-                                    dest.text COLLATE Latin1_General_BIN2,
-                                NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
-                                NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
-                                NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
-                                N''<?'', N''??''), N''?>'', N''??''),
-                                (der.statement_start_offset / 2) + 1,
-                                (
-                                    (
-                                        CASE
-                                            der.statement_end_offset
-                                            WHEN -1
-                                            THEN DATALENGTH(dest.text)
-                                            ELSE der.statement_end_offset
-                                        END
-                                        - der.statement_start_offset
-                                    ) / 2
-                                ) + 1
-                            )
-                            FOR XML
-                                PATH(''''),
-                                TYPE
-                ),'
+'
+            + @query_text_sql
             /*
             The pieces below add up to more than 4000 characters, so the
             concatenation starts from nvarchar(max)
@@ -4399,8 +4858,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 elapsed_time_ms =
                     CASE
                         WHEN DATEDIFF(HOUR, der.start_time, SYSDATETIME()) > 576
-                        THEN DATEDIFF(SECOND, SYSDATETIME(), der.start_time)
+                        THEN DATEDIFF(SECOND, der.start_time, SYSDATETIME())
+                        /* a request that started after SYSDATETIME() was read */
+                        WHEN der.start_time > SYSDATETIME()
+                        THEN 0
                         ELSE DATEDIFF(MILLISECOND, der.start_time, SYSDATETIME())
+                    END,
+                is_seconds =
+                    CASE
+                        WHEN DATEDIFF(HOUR, der.start_time, SYSDATETIME()) > 576
+                        THEN 1
+                        ELSE 0
                     END
         ) AS e
         OUTER APPLY
@@ -4666,19 +5134,113 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
         /*
         Checking for high CPU utilization periods.
-        Both CPU documents below must stamp identical sample_times for
-        the UNION in the logging insert to collapse samples that appear
-        in each, so the two moving inputs are frozen once here instead
-        of each query reading SYSDATETIME() and ms_ticks at its own
-        moment and stamping the same ring buffer record differently
+        The ring buffer records are read once, with no sort, and their values
+        put into plain columns. Both CPU documents are made from those, so
+        their sample_times are identical. A statement that sorts the XML
+        itself has a cost over 100, and its memory grant waits with the
+        grants of the queries that are being looked for.
         */
         DECLARE
             @utilization_now datetime2(7) = SYSDATETIME(),
-            @utilization_ms_ticks bigint;
+            @utilization_ms_ticks bigint,
+            @idle_not_reported bit = 'false';
+
+        DECLARE
+            @scheduler_records table
+        (
+            record_ms_ticks bigint NOT NULL,
+            record xml NULL
+        );
+
+        DECLARE
+            @scheduler_samples table
+        (
+            sample_time datetime NULL,
+            sqlserver_cpu_utilization integer NULL,
+            other_process_cpu_utilization integer NULL,
+            total_cpu_utilization integer NULL
+        );
 
         SELECT
             @utilization_ms_ticks = osi.ms_ticks
         FROM sys.dm_os_sys_info AS osi;
+
+        INSERT
+            @scheduler_records
+        (
+            record_ms_ticks,
+            record
+        )
+        SELECT
+            dorb.timestamp,
+            dorb.record
+        FROM sys.dm_os_ring_buffers AS dorb
+        WHERE dorb.ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR'
+        OPTION(MAXDOP 1, RECOMPILE);
+
+        INSERT
+            @scheduler_samples
+        (
+            sample_time,
+            sqlserver_cpu_utilization,
+            other_process_cpu_utilization,
+            total_cpu_utilization
+        )
+        SELECT
+            sample_time =
+                CONVERT
+                (
+                    datetime,
+                    DATEADD
+                    (
+                        SECOND,
+                        (sr.record_ms_ticks - @utilization_ms_ticks) / 1000,
+                        @utilization_now
+                    )
+                ),
+            sqlserver_cpu_utilization =
+                v.process_utilization,
+            other_process_cpu_utilization =
+                100 - v.process_utilization - v.system_idle,
+            total_cpu_utilization =
+                100 - v.system_idle
+        FROM @scheduler_records AS sr
+        CROSS APPLY
+        (
+            SELECT
+                process_utilization =
+                    sr.record.value('(Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]', 'integer'),
+                system_idle =
+                    sr.record.value('(Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]', 'integer')
+        ) AS v
+        OPTION(MAXDOP 1, RECOMPILE);
+
+        /*
+        SQL Server on Linux always writes SystemIdle = 0, so other process
+        and total CPU cannot be worked out there. They are left empty.
+        */
+        IF
+        (
+            @@VERSION LIKE N'%Linux%'
+        AND NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM @scheduler_samples AS ss
+                WHERE ss.total_cpu_utilization < 100
+            )
+        )
+        BEGIN
+            SET @idle_not_reported = 'true';
+
+            UPDATE
+                ss
+            SET
+                ss.other_process_cpu_utilization = NULL,
+                ss.total_cpu_utilization = NULL
+            FROM @scheduler_samples AS ss
+            OPTION(MAXDOP 1, RECOMPILE);
+        END;
 
         SELECT
             @cpu_utilization =
@@ -4686,36 +5248,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
         FROM
         (
             SELECT
-                sample_time =
-                    CONVERT
-                    (
-                        datetime,
-                        DATEADD
-                        (
-                            SECOND,
-                            (t.timestamp - @utilization_ms_ticks) / 1000,
-                            @utilization_now
-                        )
-                    ),
-                sqlserver_cpu_utilization =
-                    t.record.value('(Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]','integer'),
-                other_process_cpu_utilization =
-                    (100 - t.record.value('(Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]','integer')
-                     - t.record.value('(Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]','integer')),
-                total_cpu_utilization =
-                    (100 - t.record.value('(Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]', 'integer'))
-            FROM
-            (
-                SELECT
-                    dorb.timestamp,
-                    record =
-                        CONVERT(xml, dorb.record)
-                FROM sys.dm_os_ring_buffers AS dorb
-                WHERE dorb.ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR'
-            ) AS t
-            WHERE t.record.exist('(Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization[.>= sql:variable("@cpu_utilization_threshold")])') = 1
+                ss.sample_time,
+                ss.sqlserver_cpu_utilization,
+                ss.other_process_cpu_utilization,
+                ss.total_cpu_utilization
+            FROM @scheduler_samples AS ss
+            WHERE ss.sqlserver_cpu_utilization >= @cpu_utilization_threshold
             ORDER BY
-                sample_time DESC
+                ss.sample_time DESC
             FOR XML
                 PATH('cpu_utilization'),
                 TYPE
@@ -4747,37 +5287,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
         FROM
         (
             SELECT
-                sample_time =
-                    CONVERT
-                    (
-                        datetime,
-                        DATEADD
-                        (
-                            SECOND,
-                            (t.timestamp - @utilization_ms_ticks) / 1000,
-                            @utilization_now
-                        )
-                    ),
-                sqlserver_cpu_utilization =
-                    t.record.value('(Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]','integer'),
-                other_process_cpu_utilization =
-                    (100 - t.record.value('(Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]','integer')
-                     - t.record.value('(Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]','integer')),
-                total_cpu_utilization =
-                    (100 - t.record.value('(Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]', 'integer'))
-            FROM
-            (
-                SELECT
-                    dorb.timestamp,
-                    record =
-                        CONVERT(xml, dorb.record)
-                FROM sys.dm_os_ring_buffers AS dorb
-                WHERE dorb.ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR'
-            ) AS t
-            /* Each value forced to a singleton with [1] before the arithmetic; XQuery treats a bare child step as a sequence and rejects '-' on it */
-            WHERE t.record.exist('(Record/SchedulerMonitorEvent/SystemHealth)[(100 - (ProcessUtilization)[1] - (SystemIdle)[1]) >= sql:variable("@cpu_utilization_threshold")]') = 1
+                ss.sample_time,
+                ss.sqlserver_cpu_utilization,
+                ss.other_process_cpu_utilization,
+                ss.total_cpu_utilization
+            FROM @scheduler_samples AS ss
+            WHERE ss.other_process_cpu_utilization >= @cpu_utilization_threshold
             ORDER BY
-                sample_time DESC
+                ss.sample_time DESC
             FOR XML
                 PATH('cpu_utilization'),
                 TYPE
@@ -4790,7 +5307,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 @cpu_utilization_external =
                 (
                     SELECT
-                        N'No significant non-SQL Server CPU usage data available.'
+                        CASE
+                            WHEN @idle_not_reported = 'true'
+                            THEN N'Not available: SQL Server on Linux does not report system idle time.'
+                            ELSE N'No significant non-SQL Server CPU usage data available.'
+                        END
                     FOR XML
                         PATH(N'cpu_utilization'),
                         TYPE
@@ -4853,17 +5374,44 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 @max_sample_time OUTPUT;
 
             /*
-            UNION both CPU signals into the same insert. The event table
-            already carries other_process_cpu_utilization and
-            total_cpu_utilization, but the SQL-CPU XML only holds samples
-            that tripped SQL's own threshold, so a sample where an
-            external process pegs the box while SQL sits idle appears
-            only in the external XML. Both documents stamp identical
-            sample_times from the inputs frozen above, which is what
-            lets UNION (not UNION ALL) collapse samples that tripped
-            both. The no-data placeholder XML has no sample_time node,
-            so its exist() filter is false and it contributes nothing.
+            Log a sample when SQL Server or the other processes reached the
+            threshold, so a sample where an external process pegs the box
+            while SQL Server sits idle is kept too. The rows come from the
+            samples and not from the two XML documents: reading those back
+            has a high cost and a memory grant, which waits with the grants
+            of the queries that are being looked for.
             */
+            CREATE TABLE
+                #pressure_detector_cpu_samples
+            (
+                sample_time datetime NULL,
+                sqlserver_cpu_utilization integer NULL,
+                other_process_cpu_utilization integer NULL,
+                total_cpu_utilization integer NULL
+            );
+
+            INSERT
+                #pressure_detector_cpu_samples
+            (
+                sample_time,
+                sqlserver_cpu_utilization,
+                other_process_cpu_utilization,
+                total_cpu_utilization
+            )
+            SELECT
+                ss.sample_time,
+                ss.sqlserver_cpu_utilization,
+                ss.other_process_cpu_utilization,
+                ss.total_cpu_utilization
+            FROM @scheduler_samples AS ss
+            WHERE ss.sample_time > @max_sample_time
+            AND
+            (
+                 ss.sqlserver_cpu_utilization >= @cpu_utilization_threshold
+              OR ss.other_process_cpu_utilization >= @cpu_utilization_threshold
+            )
+            OPTION(MAXDOP 1, RECOMPILE);
+
             SET @insert_sql = N'
                 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
                 INSERT INTO ' + @log_table_cpu_events + N'
@@ -4874,22 +5422,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     total_cpu_utilization
                 )
                 SELECT
-                    sample_time = event.value(''(./sample_time)[1]'', ''datetime''),
-                    sqlserver_cpu_utilization = event.value(''(./sqlserver_cpu_utilization)[1]'', ''integer''),
-                    other_process_cpu_utilization = event.value(''(./other_process_cpu_utilization)[1]'', ''integer''),
-                    total_cpu_utilization = event.value(''(./total_cpu_utilization)[1]'', ''integer'')
-                FROM @cpu_utilization.nodes(''/cpu_utilization'') AS cpu(event)
-                WHERE event.exist(''(./sample_time)[. > sql:variable("@max_sample_time")]'') = 1
-
-                UNION
-
-                SELECT
-                    sample_time = event.value(''(./sample_time)[1]'', ''datetime''),
-                    sqlserver_cpu_utilization = event.value(''(./sqlserver_cpu_utilization)[1]'', ''integer''),
-                    other_process_cpu_utilization = event.value(''(./other_process_cpu_utilization)[1]'', ''integer''),
-                    total_cpu_utilization = event.value(''(./total_cpu_utilization)[1]'', ''integer'')
-                FROM @cpu_utilization_external.nodes(''/cpu_utilization'') AS cpu(event)
-                WHERE event.exist(''(./sample_time)[. > sql:variable("@max_sample_time")]'') = 1;';
+                    cs.sample_time,
+                    cs.sqlserver_cpu_utilization,
+                    cs.other_process_cpu_utilization,
+                    cs.total_cpu_utilization
+                FROM #pressure_detector_cpu_samples AS cs
+                OPTION(MAXDOP 1, RECOMPILE);';
 
             IF @debug = 1
             BEGIN
@@ -4903,26 +5441,24 @@ OPTION(MAXDOP 1, RECOMPILE);',
             END;
 
             EXECUTE sys.sp_executesql
-                @insert_sql,
-              N'@cpu_utilization xml,
-                @cpu_utilization_external xml,
-                @max_sample_time datetime',
-                @cpu_utilization,
-                @cpu_utilization_external,
-                @max_sample_time;
+                @insert_sql;
         END;
 
         /*Thread usage*/
         SELECT
-            @cpu_threads += N'
+            @cpu_threads += CONVERT(nvarchar(max), N'') + N'
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
         SELECT
             total_threads =
                 MAX(osi.max_workers_count),
             used_threads =
-                SUM(dos.active_workers_count),
+                MAX(ut.used_threads),
             available_threads =
-                MAX(osi.max_workers_count) - SUM(dos.active_workers_count),
+                CASE
+                    WHEN MAX(osi.max_workers_count) > MAX(ut.used_threads)
+                    THEN MAX(osi.max_workers_count) - MAX(ut.used_threads)
+                    ELSE 0
+                END,
             reserved_worker_count = ' +
                 CASE @helpful_new_columns
                      WHEN 1
@@ -4953,6 +5489,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 MAX(ISNULL(r.high_runnable_percent, 0))
         FROM sys.dm_os_schedulers AS dos
         CROSS JOIN sys.dm_os_sys_info AS osi
+        CROSS JOIN
+        (
+            /*
+            Tasks of user sessions that hold a worker.
+            System workers come on top of max worker threads.
+            */
+            SELECT
+                used_threads =
+                    COUNT(*)
+            FROM sys.dm_os_tasks AS dot
+            JOIN sys.dm_exec_sessions AS ses
+              ON ses.session_id = dot.session_id
+            WHERE dot.worker_address IS NOT NULL
+            AND   ses.is_user_process = 1
+        ) AS ut
         CROSS JOIN
         (
             SELECT
@@ -5019,7 +5570,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
         BEGIN
             IF @debug = 1
             BEGIN
-                PRINT @cpu_threads;
+                SET @print_position = 1;
+
+                WHILE @print_position <= DATALENGTH(@cpu_threads) / 2
+                BEGIN
+                    PRINT SUBSTRING(@cpu_threads, @print_position, 4000);
+                    SET @print_position += 4000;
+                END;
             END;
 
             EXECUTE sys.sp_executesql
@@ -5137,11 +5694,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     DB_NAME(der.database_id),
                 [dd hh:mm:ss.mss] =
                     CASE
-                        WHEN e.elapsed_time_ms < 0
-                        THEN CASE WHEN (-1 * e.elapsed_time_ms) / 86400 < 10 THEN ''0'' ELSE '''' END +
-                             CONVERT(varchar(10), (-1 * e.elapsed_time_ms) / 86400) +
+                        WHEN e.is_seconds = 1
+                        THEN CASE WHEN e.elapsed_time_ms / 86400 < 10 THEN ''0'' ELSE '''' END +
+                             CONVERT(varchar(10), e.elapsed_time_ms / 86400) +
                              '' '' +
-                             RIGHT(CONVERT(varchar(30), DATEADD(second, (-1 * e.elapsed_time_ms), 0), 120), 9) +
+                             RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms, 0), 120), 9) +
                              ''.000''
                         ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END +
                              CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
@@ -5150,37 +5707,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
                              ''.'' +
                              RIGHT(''000'' + CONVERT(varchar(3), e.elapsed_time_ms % 1000), 3)
                     END,
-                query_text =
-                    (
-                        SELECT
-                            [processing-instruction(query)] =
-                                SUBSTRING
-                                (
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    REPLACE(
-                                        dest.text COLLATE Latin1_General_BIN2,
-                                    NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
-                                    NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
-                                    NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
-                                    N''<?'', N''??''), N''?>'', N''??''),
-                                    (der.statement_start_offset / 2) + 1,
-                                    (
-                                        (
-                                            CASE
-                                                der.statement_end_offset
-                                                WHEN -1
-                                                THEN DATALENGTH(dest.text)
-                                                ELSE der.statement_end_offset
-                                            END
-                                            - der.statement_start_offset
-                                        ) / 2
-                                    ) + 1
-                                )
-                                FOR XML PATH(''''),
-                                TYPE
-                    ),'
+'
+                + @query_text_sql
                 +
                 CONVERT
                 (
@@ -5225,16 +5753,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 statement_start_offset =
                     (der.statement_start_offset / 2) + 1,
                 statement_end_offset =
-                    (
-                        (
-                            CASE der.statement_end_offset
-                                 WHEN -1
-                                 THEN DATALENGTH(dest.text)
-                                 ELSE der.statement_end_offset
-                            END
-                            - der.statement_start_offset
-                        ) / 2
-                    ) + 1,
+                    CASE der.statement_end_offset
+                         WHEN -1
+                         THEN DATALENGTH(dest.text) / 2
+                         ELSE (der.statement_end_offset / 2) + 1
+                    END,
                 der.plan_handle,
                 der.status,
                 der.blocking_session_id,
@@ -5259,20 +5782,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
                              (
                                  SELECT
                                      1/0
-                                 FROM sys.dm_tran_active_snapshot_database_transactions AS trn
-                                 WHERE der.session_id = trn.session_id
-                                 AND   trn.is_snapshot = 0
+                                 FROM sys.databases AS d
+                                 WHERE d.database_id = der.database_id
+                                 AND   d.is_read_committed_snapshot_on = 1
                              )
                         THEN ''Read Committed Snapshot Isolation''
                         WHEN der.transaction_isolation_level = 2
-                        AND  NOT EXISTS
-                             (
-                                 SELECT
-                                     1/0
-                                 FROM sys.dm_tran_active_snapshot_database_transactions AS trn
-                                 WHERE der.session_id = trn.session_id
-                                 AND   trn.is_snapshot = 0
-                             )
                         THEN ''Read Committed''
                         WHEN der.transaction_isolation_level = 3
                         THEN ''Repeatable Read''
@@ -5305,8 +5820,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     elapsed_time_ms =
                         CASE
                             WHEN DATEDIFF(HOUR, der.start_time, SYSDATETIME()) > 576
-                            THEN DATEDIFF(SECOND, SYSDATETIME(), der.start_time)
+                            THEN DATEDIFF(SECOND, der.start_time, SYSDATETIME())
+                            /* a request that started after SYSDATETIME() was read */
+                            WHEN der.start_time > SYSDATETIME()
+                            THEN 0
                             ELSE DATEDIFF(MILLISECOND, der.start_time, SYSDATETIME())
+                        END,
+                    is_seconds =
+                        CASE
+                            WHEN DATEDIFF(HOUR, der.start_time, SYSDATETIME()) > 576
+                            THEN 1
+                            ELSE 0
                         END
             ) AS e
             OUTER APPLY sys.dm_exec_sql_text(COALESCE(der.sql_handle, der.plan_handle)) AS dest

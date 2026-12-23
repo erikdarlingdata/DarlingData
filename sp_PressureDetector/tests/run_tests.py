@@ -319,6 +319,177 @@ def group_basic(server, password, R):
     ran(check, "@help = 1", T.run_proc("@help = 1"), 3)
 
 
+def group_grants(server, password, R):
+    T, check = begin(server, password, R, "grants")
+
+    def column(out, name):
+        """The text of the one result column with this name."""
+        sets = out.with_columns(name)
+        return sets[0][0].get(name) or "" if sets and sets[0] else ""
+
+    # No statement may queue on the large memory grant semaphore.
+    proc = T.install("pd_plans", {"SET STATISTICS XML OFF;": ""})
+    over = []
+    log = "@log_to_table = 1, @log_database_name = N'%s', @log_table_name_prefix = N'pd_grants'" % DATABASE
+    # The second logging run has rows to compare with.
+    for parameters in ("", "@what_to_check = 'memory'", "@what_to_check = 'cpu'", log, log):
+        out = T.sql("SET STATISTICS XML ON;\nGO\nEXECUTE %s %s;" % (proc, parameters), check=False)
+        plans = [row[s.columns[0]] for s in out.sets if "Showplan" in s.columns[0] for row in s]
+        for plan in plans:
+            for statement in re.split(r"(?=<StmtSimple )", plan):
+                grant = re.search(r'<MemoryGrantInfo [^>]*?GrantedMemory="(\d+)"', statement)
+                if not grant or int(grant.group(1)) == 0:
+                    continue
+                cost = float(re.search(r'StatementSubTreeCost="([^"]+)"', statement).group(1))
+                text = re.search(r'StatementText="([^"]*)"', statement).group(1)
+                if int(grant.group(1)) > 5120 or cost > 3:
+                    over.append((parameters, int(grant.group(1)), cost, " ".join(text.split())[:80]))
+        check("actual plans of '%s'" % parameters, len(plans) > 5 and not out.errors, (len(plans), out.errors[:3]))
+    check("no statement has a grant over 5 MB or a cost over 3", not over, over[:4])
+
+    # The temp tables of the procedure do not mix with those of the caller.
+    out = T.sql("CREATE TABLE #stolen_memory (z integer);\nCREATE TABLE #dm_os_memory_clerks (z integer);\n"
+                "EXECUTE %s @what_to_check = 'memory';" % proc, check=False)
+    check("a caller with temp tables of its own", not out.errors and out.sets, out.errors[:3])
+
+    # CPU and low memory, from made-up ring buffer records.
+    T.sql("DROP TABLE IF EXISTS dbo.made_ring;\n"
+          "CREATE TABLE dbo.made_ring ([timestamp] bigint, ring_buffer_type nvarchar(60), record nvarchar(3072));")
+
+    def ring(samples, monitor=()):
+        """Replace the records: (process, idle) per minute, (notification, process, system) per second."""
+        rows = ["(%d, N'RING_BUFFER_SCHEDULER_MONITOR', N'<Record><SchedulerMonitorEvent><SystemHealth>"
+                "<ProcessUtilization>%d</ProcessUtilization><SystemIdle>%d</SystemIdle>"
+                "</SystemHealth></SchedulerMonitorEvent></Record>')" % (60000 * (i + 1), p, idle)
+                for i, (p, idle) in enumerate(samples)]
+        rows += ["(%d, N'RING_BUFFER_RESOURCE_MONITOR', N'<Record><ResourceMonitor><Notification>%s</Notification>"
+                 "<IndicatorsProcess>%d</IndicatorsProcess><IndicatorsSystem>%d</IndicatorsSystem></ResourceMonitor>"
+                 "<MemoryRecord><AvailablePhysicalMemory>1048576</AvailablePhysicalMemory><AvailableVirtualAddressSpace>"
+                 "2097152</AvailableVirtualAddressSpace></MemoryRecord></Record>')" % (1000 * (i + 1), n, p, system)
+                 for i, (n, p, system) in enumerate(monitor)]
+        T.sql("TRUNCATE TABLE dbo.made_ring;\nINSERT dbo.made_ring SELECT osi.ms_ticks - v.age, v.t, v.r "
+              "FROM sys.dm_os_sys_info AS osi CROSS JOIN (VALUES %s) AS v (age, t, r);" % ", ".join(rows))
+
+    def values(text, name):
+        return re.findall("<%s>([^<]*)</%s>" % (name, name), text)
+
+    def panels(out):
+        return column(out, "cpu_utilization_over_threshold"), column(out, "external_cpu_utilization_over_threshold")
+
+    windows = T.install("pd_windows", {"sys.dm_os_ring_buffers": "dbo.made_ring", "@@VERSION": "N'on Windows'"})
+    linux = T.install("pd_linux", {"sys.dm_os_ring_buffers": "dbo.made_ring", "@@VERSION": "N'on Linux'"})
+
+    ring([(60, 30), (5, 10)], [("RESOURCE_MEMPHYSICAL_LOW", 2, 0), ("RESOURCE_MEMPHYSICAL_LOW", 1, 1),
+                               ("RESOURCE_MEMPHYSICAL_HIGH", 2, 2), ("RESOURCE_MEMVIRTUAL_LOW", 0, 3)])
+    out = T.run_proc(procedure=windows)
+    sql, external = panels(out)
+    check("Windows: SQL Server CPU sample", [values(sql, n) for n in (
+        "sqlserver_cpu_utilization", "other_process_cpu_utilization", "total_cpu_utilization")]
+        == [["60"], ["10"], ["70"]], (out.errors[:3], sql[:300]))
+    check("Windows: other process CPU sample", [values(external, n) for n in (
+        "sqlserver_cpu_utilization", "other_process_cpu_utilization", "total_cpu_utilization")]
+        == [["5"], ["85"], ["90"]], external[:300])
+    low = column(out, "low_memory")
+    check("low memory: the 2 rows with a low notification and an indicator, newest first",
+          (values(low, "notification_type"), values(low, "physical_memory_available_gb"))
+          == (["RESOURCE_MEMPHYSICAL_LOW", "RESOURCE_MEMVIRTUAL_LOW"], ["1.00", "1.00"]), low[:600])
+
+    ring([(60, 0), (5, 0)])
+    sql, external = panels(T.run_proc(procedure=windows))
+    check("Windows with no idle time is busy", (values(external, "other_process_cpu_utilization"),
+          values(external, "total_cpu_utilization")) == (["95"], ["100"]), external[:300])
+    out = T.run_proc(procedure=linux)
+    sql, external = panels(out)
+    check("Linux: no other process or total CPU", values(sql, "sqlserver_cpu_utilization") == ["60"]
+          and "total_cpu" not in sql and "other_process" not in sql, sql[:300])
+    check("Linux: the other process panel says why", external == "<cpu_utilization>Not available: SQL Server on "
+          "Linux does not report system idle time.</cpu_utilization>", external[:300])
+    T.sql("DROP TABLE IF EXISTS dbo.pd_lnx_CPUEvents;")
+    out = T.run_proc("@log_to_table = 1, @log_database_name = N'%s', @log_table_name_prefix = N'pd_lnx'"
+                     % DATABASE, procedure=linux)
+    logged = T.rows("SELECT e.sqlserver_cpu_utilization AS s, e.other_process_cpu_utilization AS o, "
+                    "e.total_cpu_utilization AS t FROM dbo.pd_lnx_CPUEvents AS e ORDER BY s;")
+    check("Linux: logged with NULL", not out.errors and [(r.get("s"), r.get("o"), r.get("t")) for r in logged]
+          == [(5, None, None), (60, None, None)], (out.errors[:3], logged))
+
+    # A sample is logged once, and one that only the other processes made busy is logged too.
+    T.sql("DROP TABLE IF EXISTS dbo.pd_win_CPUEvents;")
+    ring([(60, 30), (5, 10), (0, 0)])
+    both = []
+    for _ in range(2):
+        both.append(T.run_proc("@log_to_table = 1, @log_database_name = N'%s', @log_table_name_prefix = N'pd_win'"
+                               % DATABASE, procedure=windows))
+    logged = T.rows("SELECT e.sqlserver_cpu_utilization AS s, e.other_process_cpu_utilization AS o, "
+                    "e.total_cpu_utilization AS t FROM dbo.pd_win_CPUEvents AS e ORDER BY s;")
+    check("Windows: two runs log each CPU sample once", not both[0].errors + both[1].errors
+          and [(r.get("s"), r.get("o"), r.get("t")) for r in logged] == [(0, 100, 100), (5, 85, 90), (60, 10, 70)],
+          (both[0].errors[:2], both[1].errors[:2], logged))
+
+    # tempdb: deferred deallocations, MARS connections and half a surrogate pair.
+    T.sql("IF (SELECT d.snapshot_isolation_state FROM sys.databases AS d WHERE d.database_id = DB_ID()) = 0\n"
+          "    ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON;\n"
+          "DROP TABLE IF EXISTS dbo.snap, dbo.made_space, dbo.made_connections;\n"
+          "CREATE TABLE dbo.snap (x integer);\n"
+          "CREATE TABLE dbo.made_space (session_id integer, user_objects_alloc_page_count bigint,\n"
+          "    internal_objects_alloc_page_count bigint, user_objects_dealloc_page_count bigint,\n"
+          "    internal_objects_dealloc_page_count bigint, user_objects_deferred_dealloc_page_count bigint);\n"
+          "INSERT dbo.made_space VALUES (32001, 131072, 0, 0, 0, 65536), (32002, 1000, 0, 0, 0, 200000);\n"
+          "CREATE TABLE dbo.made_connections (session_id integer, most_recent_sql_handle varbinary(64), "
+          "last_read datetime);")
+    made = T.install("pd_tempdb", {"sys.dm_db_session_space_usage": "dbo.made_space",
+                                   "sys.dm_exec_connections": "dbo.made_connections"})
+
+    def current(info, session_id):
+        return re.findall("<session_id>%d</session_id><tempdb_allocations_gb>([^<]*)</tempdb_allocations_gb>"
+                          "<tempdb_current_gb>([^<]*)<" % session_id, info)
+
+    info = column(T.run_proc(procedure=made), "tempdb_info")
+    check("deferred deallocations are not in use", current(info, 32001) == [("1.00", "0.50")],
+          current(info, 32001) or info[:300])
+    check("tempdb in use is never under 0", current(info, 32002) == [("0.01", "0.00")], current(info, 32002))
+
+    spid = ("SELECT s.session_id FROM sys.dm_exec_sessions AS s WHERE s.program_name = N'{app}' "
+            "AND s.status = N'sleeping'")
+    dropped = ("SELECT TOP (5000) pad = CONVERT(char(8000), 'x') INTO #t FROM sys.all_columns AS a "
+               "CROSS JOIN sys.all_columns AS b; DROP TABLE #t;")
+    used = (spid + " AND EXISTS (SELECT 1/0 FROM sys.dm_db_session_space_usage AS u "
+            "WHERE u.session_id = s.session_id AND u.user_objects_alloc_page_count > 4000)")
+    with T.background("dropped", dropped, used) as app:
+        session_id = T.rows(spid.replace("{app}", app))[0]["session_id"]
+        info = column(T.run_proc(), "tempdb_info")
+        check("a dropped temp table uses no tempdb", [c for _, c in current(info, session_id)] == ["0.00"],
+              current(info, session_id) or info[:300])
+    snapshot = ("SET TRANSACTION ISOLATION LEVEL SNAPSHOT; BEGIN TRANSACTION; "
+                "SELECT /* pd_mars */ s.x FROM dbo.snap AS s;")
+
+    def blocker(session_id, procedure):
+        out = T.run_proc(procedure=procedure)
+        info = column(out, "tempdb_info")
+        rows = [b for b in re.findall("<version_store_blockers><session_id>.*?</version_store_blockers>", info)
+                if "<session_id>%d</session_id>" % session_id in b]
+        return out, info, rows
+
+    with T.background("mars", snapshot, spid + " AND s.open_transaction_count > 0") as app:
+        session_id = T.rows(spid.replace("{app}", app))[0]["session_id"]
+        T.sql("INSERT dbo.made_connections SELECT c.session_id, v.h, DATEADD(SECOND, -v.age, GETDATE()) "
+              "FROM sys.dm_exec_connections AS c CROSS APPLY (VALUES (c.most_recent_sql_handle, 0), "
+              "(NULL, 60), (NULL, 120)) AS v (h, age) WHERE c.session_id = %d;" % session_id)
+        out, info, rows = blocker(session_id, made)
+        check("3 connections give 1 blocker row, with the query read last",
+              len(rows) == 1 and "pd_mars" in rows[0], (out.errors[:2], ascii(rows[:2] or info[:200])))
+        # A lone high surrogate, a NUL, a whole pair and U+FFFE. From a table, so that no cached plan has them.
+        T.sql("DROP TABLE IF EXISTS dbo.made_text;\nCREATE TABLE dbo.made_text (text nvarchar(max));\n"
+              "INSERT dbo.made_text SELECT N'pd_half ' + NCHAR(55357) + N'| ' + NCHAR(0) + N'| ' + "
+              "NCHAR(55357) + NCHAR(56832) + N'|' + NCHAR(65534) + N'|';")
+        half = T.install("pd_half", {"sys.dm_exec_sql_text(vsbr.sql_handle)": "(SELECT mt.text FROM dbo.made_text AS mt)"})
+        out, info, rows = blocker(session_id, half)
+        check("half a surrogate pair, NUL and U+FFFE in last_query become ?",
+              not out.errors and len(rows) == 1 and "pd_half ?| ?| \U0001F600|?|" in rows[0],
+              (out.errors[:2], ascii(rows[:1] or info[:200])))
+        T.sql("DROP PROCEDURE IF EXISTS %s;" % half)
+    T.sql("".join("DROP PROCEDURE IF EXISTS %s;\n" % p for p in (proc, windows, linux, made)))
+
+
 def group_sample(server, password, R):
     T, check = begin(server, password, R, "sample")
     out = T.run_proc("@sample_seconds = 2")
@@ -1060,14 +1231,246 @@ INSERT dbo.mem_files VALUES (DB_ID(N'{0}'), 131072), (DB_ID(N'{1}'), 131072);
         T.sql(drop_snapshot, "master")
 
 
+def group_queries(server, password, R):
+    """The two lists of running queries and the thread counts.
+
+    A copy of the procedure reads made-up tables in place of the request, memory
+    grant and task views, so the rows are known on a busy server too.
+    """
+    T, check = begin(server, password, R, "queries")
+    rcsi = DATABASE + "_rcsi"
+    drop_rcsi = ("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH "
+                 "ROLLBACK IMMEDIATE; DROP DATABASE %s; END;" % ((rcsi,) * 3))
+    T.sql(drop_rcsi, "master")
+    T.sql("CREATE DATABASE %s;\nGO\nALTER DATABASE %s SET READ_COMMITTED_SNAPSHOT ON;\nGO\n"
+          "ALTER DATABASE %s SET ALLOW_SNAPSHOT_ISOLATION ON;" % (rcsi, rcsi, DATABASE), "master")
+    T.sql("DROP TABLE IF EXISTS dbo.pd_q_write, dbo.pd_requests, dbo.pd_grants, dbo.pd_tasks, "
+          "dbo.pd_q_CPUQueries, dbo.pd_q_MemoryQueries;\n"
+          "CREATE TABLE dbo.pd_q_write (x integer NOT NULL);\n"
+          "INSERT dbo.pd_q_write (x) VALUES (0);\n"
+          "SELECT TOP (0) r.* INTO dbo.pd_requests FROM sys.dm_exec_requests AS r;\n"
+          "SELECT TOP (0) g.* INTO dbo.pd_grants FROM sys.dm_exec_query_memory_grants AS g;\n"
+          "CREATE TABLE dbo.pd_tasks (task_address varbinary(8) NULL, request_id integer NULL, "
+          "session_id smallint NULL, worker_address varbinary(8) NULL);")
+    copy = T.install("pd_queries_copy", {
+        "sys.dm_exec_requests": "dbo.pd_requests",
+        "sys.dm_exec_query_memory_grants": "dbo.pd_grants",
+        "sys.dm_os_tasks": "dbo.pd_tasks",
+    })
+    # NULs, a half of each kind, and a whole pair, in the batch of a real request.
+    batch = ("N'/*z' + NCHAR(0) + N'y' + NCHAR(0) + NCHAR(0) + N' h:' + NCHAR(55357) + N' l:' "
+             "+ NCHAR(56832) + N' e:' + NCHAR(55357) + NCHAR(56832) + N' x*/ "
+             "WAITFOR DELAY ''00:02:00'';'")
+    spid = ("SELECT r.session_id FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s "
+            "ON s.session_id = r.session_id WHERE s.program_name = N'{app}' "
+            "AND r.wait_type = N'WAITFOR'")
+
+    def rows_of(out, column):
+        return {r["session_id"]: r for s in out.with_columns("query_text", column) for r in s}
+
+    def text_of(row):
+        found = re.match(r"<\?query (.*)\?>$", row.get("query_text") or "", re.S)
+        return found.group(1) if found else row.get("query_text")
+
+    # A plain write in a database that allows snapshot isolation, for the isolation level.
+    # It is a session of its own: the text above must not reach the list of snapshot
+    # transactions, which reads the text of each session that has one.
+    idle = ("SELECT s.session_id FROM sys.dm_exec_sessions AS s WHERE s.program_name = N'{app}' "
+            "AND s.status = N'sleeping' AND s.open_transaction_count > 0")
+    with T.background("writer", "BEGIN TRANSACTION; UPDATE dbo.pd_q_write SET x = 1;",
+                      idle) as holder, \
+         T.background("text", "DECLARE @q nvarchar(max) = %s; EXECUTE sys.sp_executesql @q;"
+                      % batch, spid) as app:
+        real = T.rows(idle.replace("{app}", holder))[0]["session_id"]
+        running = T.rows(spid.replace("{app}", app))[0]["session_id"]
+        # One made-up request for each case, all with the text of the real one.
+        T.sql("""
+SELECT r.* INTO #r FROM sys.dm_exec_requests AS r WHERE r.session_id = %d;
+
+DECLARE
+    @text nvarchar(max), @w integer, @semi integer, @e integer;
+
+SELECT
+    @text = t.text COLLATE Latin1_General_BIN2
+FROM #r AS r
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t;
+
+SELECT
+    @w = CHARINDEX(N'WAITFOR', @text),
+    @semi = DATALENGTH(@text) / 2,
+    @e = CHARINDEX(N' e:', @text) + 3;
+
+DECLARE
+    @cases table
+    (
+        id integer, s integer, f integer, level integer,
+        db integer, age_seconds integer
+    );
+
+INSERT @cases VALUES
+    (30001, 0, -1, 2, DB_ID(), 10),
+    (30002, (@w - 1) * 2, (@semi - 1) * 2, 2, DB_ID(N'%s'), -3600),
+    (30003, @e * 2, -1, 4, DB_ID(), 2520000),
+    (30004, 0, (@e - 1) * 2, 4, DB_ID(), 10),
+    (%d, (@w - 1) * 2, -1, 2, DB_ID(), 10);
+
+DECLARE @id integer, @s integer, @f integer, @level integer, @db integer, @age integer;
+DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT * FROM @cases;
+OPEN c;
+FETCH NEXT FROM c INTO @id, @s, @f, @level, @db, @age;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    UPDATE #r SET session_id = @id, statement_start_offset = @s, statement_end_offset = @f,
+        transaction_isolation_level = @level, database_id = @db,
+        start_time = DATEADD(SECOND, -@age, SYSDATETIME());
+    INSERT dbo.pd_requests SELECT * FROM #r;
+    INSERT dbo.pd_grants (session_id, request_id, sql_handle, plan_handle, requested_memory_kb)
+    SELECT r.session_id, r.request_id, r.sql_handle, r.plan_handle, 1024 FROM #r AS r;
+    FETCH NEXT FROM c INTO @id, @s, @f, @level, @db, @age;
+END;
+""" % (running, rcsi, real))
+        positions = T.rows("SELECT w = CHARINDEX(N'WAITFOR', t.text COLLATE Latin1_General_BIN2), "
+                           "n = DATALENGTH(t.text) / 2 FROM dbo.pd_requests AS r "
+                           "CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t "
+                           "WHERE r.session_id = 30001;")[0]
+        out = T.run_proc("@what_to_check = 'all'", procedure=copy)
+        logged = T.run_proc("@log_to_table = 1, @log_database_name = N'%s', "
+                            "@log_table_name_prefix = N'pd_q'" % DATABASE, procedure=copy)
+
+        cpu = rows_of(out, "statement_start_offset")
+        memory = rows_of(out, "requested_memory_gb")
+        ids = {30001, 30002, 30003, 30004, real}
+        check("both lists have the made-up requests",
+              not out.errors and set(cpu) == ids and set(memory) == ids,
+              (out.errors[:3], sorted(cpu), sorted(memory), [m["text"] for m in out.messages][:3]))
+
+        whole = "/*z?y?? h:? l:? e:\U0001F600 x*/ WAITFOR DELAY '00:02:00';"
+        statement = "WAITFOR DELAY '00:02:00';"
+        for name, rows in (("cpu", cpu), ("memory", memory)):
+            text = {i: text_of(r) for i, r in rows.items()}
+            check(name + ": NUL and half of a pair show as ?, a whole pair stays",
+                  text.get(30001) == whole, repr(text.get(30001)))
+            check(name + ": the statement is cut right after NULs",
+                  text.get(30002) == statement and text.get(real) == statement,
+                  (text.get(30002), text.get(real)))
+            check(name + ": a statement that starts or ends with half of a pair",
+                  text.get(30003) == "? x*/ " + statement
+                  and text.get(30004) == whole[:whole.index(" e:")] + " e:?",
+                  (repr(text.get(30003)), repr(text.get(30004))))
+            elapsed = {i: r["dd hh:mm:ss.mss"] for i, r in rows.items()}
+            check(name + ": a request that started after the statement shows 0",
+                  re.match(r"00 +00:00:00\.000$", elapsed.get(30002, "")), elapsed.get(30002))
+            check(name + ": elapsed time, short and older than 576 hours",
+                  re.match(r"00 +00:00:\d\d\.\d{3}$", elapsed.get(30001, ""))
+                  and re.match(r"29 +04:0\d:\d\d\.000$", elapsed.get(30003, "")),
+                  (elapsed.get(30001), elapsed.get(30003)))
+
+        level = {i: r["transaction_isolation_level"] for i, r in cpu.items()}
+        check("RCSI only when the database of the request has it on",
+              (level.get(30002), level.get(real), level.get(30001))
+              == ("Read Committed Snapshot Isolation", "Read Committed", "Read Committed"), level)
+        ends = {i: (r["statement_start_offset"], r["statement_end_offset"]) for i, r in cpu.items()}
+        want = {30001: (1, positions["n"]), 30002: (positions["w"], positions["n"])}
+        check("statement_end_offset is the end position in characters",
+              all(ends.get(i) == v for i, v in want.items()), (ends, want))
+        log = T.sql("SELECT q.session_id, q.statement_end_offset, "
+                    "sql_text = CONVERT(nvarchar(max), q.sql_text) "
+                    "FROM dbo.pd_q_CPUQueries AS q WHERE q.session_id = 30001;", check=False)
+        row = log.sets[0][0] if log.sets and log.sets[0] else {}
+        check("the log table has the same end position and text",
+              not logged.errors and row.get("statement_end_offset") == positions["n"]
+              and "? l:?" in (row.get("sql_text") or ""), (logged.errors[:3], log.errors[:3], row))
+
+    # Threads: 2 tasks of a user session with a worker, 1 without, 5 of a system session.
+    threads = lambda: T.run_proc("@what_to_check = 'cpu', @skip_queries = 1", procedure=copy)
+    add = ("INSERT dbo.pd_tasks (session_id, worker_address) "
+           "SELECT TOP (%s) %s, %s FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;")
+    with T.background("user", "WAITFOR DELAY '00:02:00';", spid) as app:
+        user = T.rows(spid.replace("{app}", app))[0]["session_id"]
+        T.sql("\n".join((add % (2, user, "0x01"), add % (1, user, "NULL"), add % (5, 1, "0x02"))))
+        few = threads()
+        T.sql(add % (40000, user, "0x01"))
+        many = threads()
+    for name, out, used in (("2", few, 2), ("40002", many, 40002)):
+        row = (out.with_columns("used_threads") or [[{}]])[0][0]
+        check("%s user tasks with a worker are the used threads" % name,
+              not out.errors and row.get("used_threads") == used
+              and row.get("available_threads") == max(row.get("total_threads", 0) - used, 0),
+              (out.errors[:3], row))
+
+    # A statement at the end of a batch of 5 million characters.
+    T.sql("DELETE dbo.pd_requests; DELETE dbo.pd_grants;")
+
+    def seconds(size):
+        """The time of the list of CPU queries for 6 requests of a batch of this size."""
+        big = ("DECLARE @q nvarchar(max) = N'/*' + REPLICATE(CONVERT(nvarchar(max), N'a'), %d) "
+               "+ N'*/ WAITFOR DELAY ''00:02:00'';'; EXECUTE sys.sp_executesql @q;" % size)
+        with T.background("big%d" % size, big, spid) as app:
+            T.sql("DELETE dbo.pd_requests;\n"
+                  "SELECT r.* INTO #r FROM sys.dm_exec_requests AS r WHERE r.session_id = %d;\n"
+                  "UPDATE #r SET session_id = 30001, statement_start_offset = %d;\n"
+                  "INSERT dbo.pd_requests SELECT r.* FROM #r AS r CROSS JOIN "
+                  "(VALUES (1), (2), (3), (4), (5), (6)) AS v (x);"
+                  % (T.rows(spid.replace("{app}", app))[0]["session_id"], (size + 5) * 2))
+            times = []
+            for _ in range(3):
+                started = time.monotonic()
+                out = T.run_proc("@what_to_check = 'cpu'", procedure=copy)
+                times.append(time.monotonic() - started)
+            return min(times), out
+
+    small, _ = seconds(10)
+    large, out = seconds(5000000)
+    texts = [text_of(r) for s in out.with_columns("query_text", "statement_start_offset") for r in s]
+    check("a batch of 5 million characters costs nothing",
+          texts == ["WAITFOR DELAY '00:02:00';"] * 6 and large - small < 4,
+          (round(small, 2), round(large, 2), texts[:1]))
+
+    def listed(case, comment):
+        """Each list's text and time for a whole batch that has this in a comment."""
+        sql = ("DECLARE @q nvarchar(max) = N'/*' + %s + N'*/ WAITFOR DELAY ''00:02:00'';'; "
+               "EXECUTE sys.sp_executesql @q;" % comment)
+        found = {}
+        with T.background(case, sql, spid) as app:
+            T.sql("DELETE dbo.pd_requests; DELETE dbo.pd_grants;\n"
+                  "SELECT r.* INTO #r FROM sys.dm_exec_requests AS r WHERE r.session_id = %d;\n"
+                  "UPDATE #r SET session_id = 30001, statement_start_offset = 0, "
+                  "statement_end_offset = -1;\n"
+                  "INSERT dbo.pd_requests SELECT * FROM #r;\n"
+                  "INSERT dbo.pd_grants (session_id, request_id, sql_handle, plan_handle, requested_memory_kb) "
+                  "SELECT r.session_id, r.request_id, r.sql_handle, r.plan_handle, 1024 FROM #r AS r;"
+                  % T.rows(spid.replace("{app}", app))[0]["session_id"])
+            for what in ("cpu", "memory"):
+                started = time.monotonic()
+                out = T.run_proc("@what_to_check = '%s', @skip_plan_xml = 1" % what, procedure=copy)
+                seconds = time.monotonic() - started
+                texts = [text_of(r) for s in out.sets if "query_text" in s.columns for r in s]
+                found[what] = (texts, seconds, out.errors[:1])
+        return found
+
+    tail = "*/ WAITFOR DELAY '00:02:00';"
+    long = "/*" + "a" * 16000
+    for what, (texts, seconds, errors) in listed(
+            "half", "REPLICATE(CONVERT(nvarchar(max), N'a'), 16000) + NCHAR(55357)").items():
+        check(what + ": half of a pair in a long statement is listed within 20 seconds",
+              not errors and texts == [long + "?" + tail] and seconds < 20,
+              (errors, round(seconds, 1), [t[-40:] for t in texts]))
+    for what, (texts, seconds, errors) in listed("fffe", "NCHAR(65534) + N'b' + NCHAR(65535)").items():
+        check(what + ": U+FFFE and U+FFFF show as ?",
+              not errors and texts == ["/*?b?" + tail], (errors, texts))
+    T.sql(drop_rcsi, "master")
+
+
 GROUPS = [
     group_basic,
+    group_grants,
     group_sample,
     group_waits_disk_perfmon,
     group_blocking,
     group_blocking_chains,
     group_logging,
     group_memory,
+    group_queries,
 ]
 
 
