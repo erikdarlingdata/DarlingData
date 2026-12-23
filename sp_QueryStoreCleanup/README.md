@@ -6,7 +6,7 @@ Query Store is great, but it collects a lot of noise. System DMV queries, index 
 
 This procedure identifies and removes duplicate and noisy queries from Query Store in any database on your server. It uses text pattern matching and hash-based deduplication to find the junk, and removes it using `sp_query_store_remove_query`.
 
-By default, it targets system queries (`FROM sys.%`), maintenance operations (index rebuilds, statistics updates, DBCC commands, etc.), and removes all copies of duplicated query and plan hashes. You can customize what to target, how to deduplicate, and whether to just report or actually remove.
+By default, it targets system queries (`FROM sys.` and `FROM [sys].`), maintenance operations (index rebuilds, statistics updates, DBCC commands, etc.), and removes all copies of duplicated query and plan hashes. You can customize what to target, how to deduplicate, and whether to just report or actually remove.
 
 Queries with forced plans, including a plan forced for a secondary replica group, are always protected from removal. On SQL Server 2022 or later, the same protection applies to a query with a Query Store hint, and when a parameter sensitive parent or any of its variants is protected, the whole family is. A protected query never counts as a copy, so a query whose only twin is protected is not a duplicate. During a long removal, SQL Server refuses a query whose plan was forced or whose hint was set after the list was built, and the procedure counts it as skipped. It also checks each variant for a hint on its parent and a forced dispatcher plan.
 
@@ -35,9 +35,9 @@ The `@cleanup_targets` parameter controls which queries are identified by text p
 
 | Value | What It Matches |
 |---|---|
-| `system` | Queries containing `FROM sys.%` |
-| `maintenance` (or `maint`) | Index operations (`ALTER INDEX`, `CREATE INDEX`, `ALTER TABLE`), statistics operations (`UPDATE STATISTICS`, `CREATE STATISTICS`, `SELECT StatMan`), DBCC commands, and parameterized maintenance queries (`@_msparam`). Apart from `SELECT StatMan`, these look at the first 200 characters of the text, and extra spaces, tabs or line breaks between the words still match |
-| `custom` | Uses your `@custom_query_filter` as a `LIKE` on the query text |
+| `system` | Queries containing `FROM sys.` or `FROM [sys].`, with any mix of spaces, tabs and line breaks after `FROM`. A system view that only comes after a `JOIN` or a comma does not match |
+| `maintenance` (or `maint`) | Index operations (`ALTER INDEX`, `CREATE INDEX`, `ALTER TABLE`), statistics operations (`UPDATE STATISTICS`, `CREATE STATISTICS`, `SELECT StatMan`), DBCC commands, and parameterized maintenance queries (`@_msparam`). Apart from `SELECT StatMan`, these look at the first 200 characters of the text, and extra spaces, tabs or line breaks between the words still match. A statement with a comment between those words (`ALTER /* x */ TABLE`) is not matched. A comment in front of the statement does not matter, because Query Store does not store it. An `ALTER TABLE` that adds a persisted computed column is matched too: SQL Server stores it as `(Dummy int)ALTER TABLE ...` |
+| `custom` | Uses your `@custom_query_filter` as a `LIKE` on the query text. It is slower than the built-in targets: about 1.1 to 1.2 seconds for 24,000 query texts on SQL Server 2022, against 0.1 |
 | `all` | system + maintenance combined; also applies `@custom_query_filter` if provided |
 | `none` | No text filtering; deduplication is purely hash-based across all queries |
 

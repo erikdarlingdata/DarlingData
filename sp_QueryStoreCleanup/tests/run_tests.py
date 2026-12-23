@@ -2361,6 +2361,129 @@ WHERE NOT EXISTS
             "%s %s" % (m.group(0) if m else "no Finished line", find_sql_errors(all_text)[:1]))
 
 
+# ---------------------------------------------------------------------------
+# What the built-in targets match (#1200), in a database of its own
+# ---------------------------------------------------------------------------
+
+TEXT_DB = "qsc_text"
+ALL_DBS += [TEXT_DB]
+
+TEXT_SETUP = [
+    "SET NOCOUNT ON; CREATE TABLE dbo.qsc_t (id integer NOT NULL PRIMARY KEY, val integer NOT NULL); "
+    "INSERT dbo.qsc_t (id, val) VALUES (1, 1), (2, 2); "
+    "CREATE TABLE dbo.sysqsc (id integer NOT NULL); "
+    "CREATE TYPE dbo.[qsc)DBCC x] FROM integer;",
+    "CREATE PARTITION FUNCTION qsc_pf (integer) AS RANGE RIGHT FOR VALUES (10); "
+    "CREATE PARTITION SCHEME qsc_ps AS PARTITION qsc_pf ALL TO ([PRIMARY]); "
+    "CREATE TABLE dbo.qsc_p (id integer NOT NULL CONSTRAINT qsc_pk PRIMARY KEY) ON qsc_ps (id); "
+    "INSERT dbo.qsc_p (id) VALUES (1), (11);",
+    "CREATE SCHEMA [system];",
+    "CREATE SCHEMA sysx;",
+    "CREATE SCHEMA [my sys];",
+    "CREATE SCHEMA [x sys];",
+    "CREATE TABLE [system].t (id integer NOT NULL); CREATE TABLE sysx.t (id integer NOT NULL); "
+    "CREATE TABLE [my sys].t (id integer NOT NULL); CREATE TABLE [x sys].t (id integer NOT NULL);",
+]
+
+# (marker, is a system query, what follows the marker)
+SYSTEM_TEXTS = [
+    ("s_plain", True, "FROM sys.objects AS o"),
+    ("s_lower", True, "from sys.objects AS o"),
+    ("s_bracket", True, "FROM [sys].[objects] AS o"),
+    ("s_spaces", True, "FROM   sys.objects AS o"),
+    ("s_tab", True, "FROM\tsys.objects AS o"),
+    ("s_lf", True, "FROM\nsys.objects AS o"),
+    ("s_crlf", True, "FROM\r\n    sys.objects AS o"),
+    ("s_mix_bracket", True, "FROM \t\r\n \t [sys].[objects] AS o"),
+    ("s_second", True, "FROM  dbo.qsc_t AS t WHERE EXISTS (SELECT 1/0 FROM\n\t[sys].objects AS o)"),
+    ("n_dbo", False, "FROM dbo.sysqsc AS o"),
+    ("n_dbo_spaces", False, "FROM   dbo.sysqsc AS o"),
+    ("n_system", False, "FROM [system].t AS o"),
+    ("n_system_spaces", False, "FROM  [system].t AS o"),
+    ("n_sysx", False, "FROM sysx.t AS o"),
+    ("n_sysx_spaces", False, "FROM \n sysx.t AS o"),
+    ("n_my_sys", False, "FROM [my sys].t AS o"),
+    ("n_my_sys_spaces", False, "FROM  [my sys].t AS o"),
+    ("n_x_sys", False, 'FROM "x sys".t AS o'),
+    ("n_x_sys_spaces", False, 'FROM  "x sys".t AS o'),
+    ("n_join", False, "FROM  dbo.qsc_t AS t JOIN sys.objects AS o ON o.object_id = t.id"),
+]
+
+# (marker, parameter list, statement). None is maintenance: the words only come
+# later in the text, or in a string, a comment or a name.
+APPLICATION_TEXTS = [
+    ("q_select", "@p int", "SELECT /* %s */ c = ABS(t.id) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_insert", "@p int",
+     "INSERT dbo.sysqsc (id) SELECT ABS(t.id)/* %s )ALTER TABLE x */ FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_nested", "@p decimal(10,2),@b nvarchar(max)",
+     "SELECT /* %s (x)UPDATE STATISTICS x */ c = COUNT_BIG(*) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_string", "@p int",
+     "SELECT /* %s */ c = N')ALTER TABLE x', t.id FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_list_string", "@p varchar(30) = ')ALTER TABLE x'",
+     "SELECT /* %s */ m = MAX(t.id) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_list_comment", "@p int /*)DBCC x*/",
+     "SELECT /* %s */ m = MIN(t.id) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_list_name", "@p dbo.[qsc)DBCC x]",
+     "SELECT /* %s */ m = SUM(t.id) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+]
+
+# (marker, is maintenance, parameter list, statement). Query Store keeps these
+# without their parameter list. It stores its own (Dummy int) in front of an
+# ALTER TABLE that adds a persisted computed column.
+MAINTENANCE_TEXTS = [
+    ("p_alter", True, "@p int", "ALTER TABLE /* %s */ dbo.qsc_t REBUILD;"),
+    ("p_nested", True, "@p decimal(10,2),@b nvarchar(max)",
+     "UPDATE STATISTICS /* %s */ dbo.qsc_t WITH FULLSCAN;"),
+    ("p_partition", True, "@p int",
+     "ALTER INDEX qsc_pk ON /* %s */ dbo.qsc_p REBUILD PARTITION = @p;"),
+    ("p_persisted", True, "@p int",
+     "ALTER TABLE dbo.qsc_t ADD c1 AS /* %s */ (val + 1) PERSISTED;"),
+    ("p_persisted_spaces", True, "@p decimal(10,2),@b nvarchar(max)",
+     "ALTER  \n TABLE dbo.qsc_t ADD c2 AS /* %s */ (val + 2) PERSISTED;"),
+    ("p_comment_front", True, "@p int",
+     "/* front */ ALTER TABLE /* %s */ dbo.qsc_t REBUILD WITH (MAXDOP = 1);"),
+    ("r_comment_between", False, "@p int", "ALTER /* %s */ TABLE dbo.qsc_t REBUILD;"),
+]
+
+
+def text_match_tests(server, password, R):
+    """The system patterns, and texts sent with parameters. Reports
+    only, so nothing is removed."""
+    statements = ["SET QUOTED_IDENTIFIER ON;"]
+    statements += [as_batch("SELECT /* qsc1085_%s */ c = COUNT_BIG(*) %s;" % (m, tail))
+                   for m, _, tail in SYSTEM_TEXTS]
+    sent = ([(m, False, params, text) for m, params, text in APPLICATION_TEXTS] +
+            MAINTENANCE_TEXTS)
+    for marker, _, params, statement in sent:
+        statements.append("EXECUTE sys.sp_executesql N'%s', N'%s', @p = 1%s;"
+                          % (_esc(statement % ("qsc1085_" + marker)), _esc(params),
+                             ", @b = N'b'" if "@b" in params else ""))
+    if not build_marked(server, password, R, TEXT_DB, TEXT_SETUP, statements,
+                        len(SYSTEM_TEXTS) + len(sent)):
+        return
+    ids = marked(server, password, TEXT_DB)
+
+    G = "Built-in targets (#1200)"
+    rows, _ = query(server, password,
+                    "SELECT n = COUNT_BIG(*) FROM [%s].sys.query_store_query_text AS t "
+                    "WHERE t.query_sql_text LIKE N'(%%@%%';" % TEXT_DB)
+    R.check(G, "only the application texts keep their parameter list",
+            rows == [[str(len(APPLICATION_TEXTS))]], str(rows))
+    rows, _ = query(server, password,
+                    "SELECT n = COUNT_BIG(*) FROM [%s].sys.query_store_query_text AS t "
+                    "WHERE t.query_sql_text LIKE N'(Dummy int)ALTER%%';" % TEXT_DB)
+    R.check(G, "fixture: two texts start with (Dummy int)ALTER", rows == [["2"]], str(rows))
+    for target, texts in (("system", [t[:2] for t in SYSTEM_TEXTS]),
+                          ("maintenance", [t[:2] for t in sent])):
+        found, errors = listed(server, password, TEXT_DB,
+                               ", @cleanup_targets = '%s', @dedupe_by = 'none'" % target)
+        for marker, wanted in texts:
+            R.check(G, "%s %s %s" % (target, "matches" if wanted else "does not match", marker),
+                    (ids[marker] in found) == wanted and not errors, str(errors[:1]))
+        R.check(G, "%s lists nothing else" % target,
+                found <= {ids[m] for m, _ in texts} and not errors, "listed %s" % found)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2025")
@@ -2414,6 +2537,7 @@ def main():
         psp_tests(server, password, R, major)
         oppo_tests(server, password, R, major)
         wrong_list_tests(server, password, R, major)
+        text_match_tests(server, password, R)
         if tools_ok:
             removal_check_tests(server, password, R, proc_text, major)
             family_tests(server, password, R, proc_text, major)

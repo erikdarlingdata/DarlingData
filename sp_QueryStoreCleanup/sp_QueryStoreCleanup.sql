@@ -99,7 +99,7 @@ BEGIN
                     WHEN N'@database_name'
                     THEN 'the database to clean query store in. the default is the current database, but with a three-part call (tools.dbo.sp_QueryStoreCleanup) that is the database that holds the procedure, so it is best to pass this'
                     WHEN N'@cleanup_targets'
-                    THEN 'what to target: all, system, maintenance (or maint), custom, none. an unknown item raises an error, and so does all or none together with other items. system matches FROM sys. and FROM [sys]., with any spaces, tabs or line breaks after FROM. maintenance looks at the start of the text, or right after a parameter list, so a statement with a comment in front of it is not matched'
+                    THEN 'what to target: all, system, maintenance (or maint), custom, none. an unknown item raises an error, and so does all or none together with other items. system matches FROM sys. and FROM [sys]., with any spaces, tabs or line breaks after FROM. maintenance looks at the start of the text, so a statement with a comment between its first words is not matched. query store drops a comment in front of a statement'
                     WHEN N'@custom_query_filter'
                     THEN 'custom LIKE pattern for query text filtering; also applied when @cleanup_targets = all. slower than the built-in targets'
                     WHEN N'@dedupe_by'
@@ -338,7 +338,6 @@ SOFTWARE.
         @squeeze_open nvarchar(200) = N'',
         @squeeze_close nvarchar(400) = N'',
         @white_space nvarchar(100) = N'',
-        @start_filter nvarchar(max) = N'',
         @pattern_open nvarchar(10) = N'',
         @pattern_close nvarchar(100) = N'';
 
@@ -962,14 +961,13 @@ SELECT
 
         The system patterns take any spaces, tabs and line breaks after FROM.
         Squeezing a whole text is slow, so only a text that has sys. or sys] in
-        it, and no match with one space, is squeezed. A LIKE that starts with a
-        set of characters is slow too, so the first test starts with a word.
+        it, and no match with one space, is squeezed, starting at the first FROM
+        with two of them after it. A LIKE that starts with a set of characters
+        is slow too, so the first test starts with a word.
 
-        A statement sent with parameters is stored behind its parameter list.
-        The list ends at the first closing parenthesis that no comma or closing
-        parenthesis follows: decimal(10,2) and nvarchar(max) are followed by
-        one. A list with a quote, a bracket, a slash or a dash in it could hide
-        a parenthesis in a string, a name or a comment, so it never matches.
+        SQL Server itself puts (Dummy int) in front of an ALTER TABLE that adds
+        a persisted computed column. An application's parameter list starts
+        with (@, so that pattern can't match one.
 
         The custom filter is a plain LIKE on query_sql_text, so that it matches
         what the same LIKE shows: a binary compare gives ranges like [a-z]
@@ -1002,9 +1000,7 @@ OR    CASE
           THEN 1
           WHEN st.search_text NOT LIKE N''%FROM[' + @white_space + N'][' + @white_space + N']%''
           THEN 0
-          WHEN ' + @squeeze_open + N'st.search_text' + @squeeze_close + N' LIKE N''%FROM SYS.%''
-          THEN 1
-          WHEN ' + @squeeze_open + N'st.search_text' + @squeeze_close + N' LIKE N''%FROM [[]SYS].%''
+          WHEN ' + @squeeze_open + N'REPLACE(SUBSTRING(st.search_text, PATINDEX(N''%FROM[' + @white_space + N'][' + @white_space + N']%'', st.search_text), 2147483647), N''[SYS].'', N''SYS.'')' + @squeeze_close + N' LIKE N''%FROM SYS.%''
           THEN 1
           ELSE 0
       END = 1';
@@ -1017,30 +1013,14 @@ OR    CASE
         IF @include_maintenance = 1
         BEGIN
             SELECT
-                @start_filter = N'
+                @text_filter += N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''ALTER INDEX%''' + @pattern_close + N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''ALTER TABLE%''' + @pattern_close + N'
+OR    mt.start_text LIKE ' + @pattern_open + N'N''(Dummy int)ALTER TABLE%''' + @pattern_close + N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''CREATE%INDEX%''' + @pattern_close + N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''CREATE STATISTICS%''' + @pattern_close + N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''UPDATE STATISTICS[-/ ["]%''' + @pattern_close + N'
-OR    mt.start_text LIKE ' + @pattern_open + N'N''DBCC%''' + @pattern_close;
-
-            SELECT
-                @text_filter +=
-                    @start_filter +
-                    N'
-OR    CASE
-          WHEN rt.raw_text NOT LIKE N''(%''
-          THEN 0
-          WHEN rt.raw_text NOT LIKE N''%)%ALTER%''
-          AND  rt.raw_text NOT LIKE N''%)%CREATE%''
-          AND  rt.raw_text NOT LIKE N''%)%STATISTICS%''
-          AND  rt.raw_text NOT LIKE N''%)%DBCC%''
-          THEN 0
-          WHEN ' + STUFF(REPLACE(@start_filter, N'mt.start_text', N'ps.statement_text'), 1, 7, N'') + N'
-          THEN 1
-          ELSE 0
-      END = 1
+OR    mt.start_text LIKE ' + @pattern_open + N'N''DBCC%''' + @pattern_close + N'
 OR    st.search_text LIKE ' + @pattern_open + N'N''%SELECT StatMan%''' + @pattern_close + N'
 OR    mt.start_text LIKE ' + @pattern_open + N'N''(@[_]msparam%''' + @pattern_close;
         END;
@@ -1087,28 +1067,8 @@ CROSS APPLY
 CROSS APPLY
 (
     SELECT
-        raw_text = UPPER(CONVERT(nvarchar(200), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2
-) AS rt
-CROSS APPLY
-(
-    SELECT
-        start_text = ' + @squeeze_open + N'rt.raw_text' + @squeeze_close + N'
-) AS mt
-CROSS APPLY
-(
-    SELECT
-        list_text = REPLACE(REPLACE(mt.start_text, N''( '', N''(''), N'') '', N'')'')
-) AS pl
-CROSS APPLY
-(
-    SELECT
-        statement_text =
-            CASE
-                WHEN pl.list_text LIKE N''(@%''
-                AND  LEFT(pl.list_text, PATINDEX(N''%)[^,)]%'', pl.list_text)) NOT LIKE N''%[''''"/[-]%''
-                THEN SUBSTRING(pl.list_text, PATINDEX(N''%)[^,)]%'', pl.list_text) + 1, 200)
-            END
-) AS ps'
+        start_text = ' + @squeeze_open + N'UPPER(CONVERT(nvarchar(200), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2' + @squeeze_close + N'
+) AS mt'
             ELSE N''
         END + N'
 ' + @text_filter + N'
