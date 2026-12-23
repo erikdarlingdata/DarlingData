@@ -148,19 +148,23 @@ unactionable.
 
 | Check | Finding | Priority | Description |
 |-------|---------|----------|-------------|
-| 5000 | Inadequate permissions | Informational (50) | `sys.traces` is not readable by the current login, so trace checks are skipped |
+| 5000 | Inadequate permissions | Informational (50) | The current login does not have `ALTER TRACE`, so trace checks are skipped |
 | 5001 | Slow Data File / Log File Auto Grow | Medium (30) / Low (40) | Log grows = Medium, data grows = Low |
 | 5002 | Data File / Log File Auto Shrink | Low (40) | Harmful config actually executing |
 | 5003 | Potentially Disruptive DBCC Commands | Medium (30) / Informational (50) | FREEPROCCACHE (whole cache or a pool), FREESYSTEMCACHE, DROPCLEANBUFFERS and WRITEPAGE = Medium. FREEPROCCACHE for a single plan handle and other commands = Informational |
-| 5004 | Default Trace Not Readable | Informational (50) | Default trace is registered but cannot be read; expected on Linux |
+| 5004 | Default Trace Not Readable | Informational (50) | Default trace is registered but its file cannot be read |
 | 5004 | Default Trace Disabled | Informational (50) | The default trace is turned off, so checks 5001 through 5003 did not run |
 | 5103 | High Number of Deadlocks | High (20) / Medium (30) | More than 50/day = High, more than 9/day = Medium |
 
 Checks 5001 through 5003 read the default trace and look back at most 7 days.
 Check 5004 tells a server that has nothing to report from a server where these
 checks did not run. It appears when the default trace cannot be read, or when the
-default trace is turned off. On Linux, `fn_trace_gettable` cannot read the default
-trace at all.
+default trace is turned off. The default trace is read on Linux too.
+
+Check 5003 names a database when all commands in the row ran in that database, and
+otherwise says how many databases they ran in. SQL Server 2016, 2017, and 2019 do not
+record the database of a DBCC command. There the row has no database name, and it
+appears with `@database_name` too, whichever database the commands ran in.
 
 ### Resource Performance
 
