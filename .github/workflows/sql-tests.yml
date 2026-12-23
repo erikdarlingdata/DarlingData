@@ -29,8 +29,8 @@ on:
   #     in every matrix job. With no harness to run, the only part is other.
   #   - Each assertion harness has its own flag (perfcheck, humanevents,
   #     indexcleanup, queryreprobuilder, loghunter, quickiestore,
-  #     querystorecleanup, comparequeryvariants, healthparser) and runs only when that proc's
-  #     folder changed, or a
+  #     querystorecleanup, comparequeryvariants, healthparser, pressuredetector)
+  #     and runs only when that proc's folder changed, or a
   #     shared input changed (this workflow, .github/sql/, Install-All/).
   #     sp_HumanEvents/ covers both sp_HumanEvents and sp_HumanEventsBlockViewer.
   #     The StackOverflow2013 fixture step follows the indexcleanup flag.
@@ -77,6 +77,7 @@ jobs:
       querystorecleanup: ${{ steps.filter.outputs.querystorecleanup }}
       comparequeryvariants: ${{ steps.filter.outputs.comparequeryvariants }}
       healthparser: ${{ steps.filter.outputs.healthparser }}
+      pressuredetector: ${{ steps.filter.outputs.pressuredetector }}
       parts: ${{ steps.parts.outputs.parts }}
     steps:
       # Full history (the diff below needs the merge base) but no file contents
@@ -110,6 +111,7 @@ jobs:
               echo "querystorecleanup=true"
               echo "comparequeryvariants=true"
               echo "healthparser=true"
+              echo "pressuredetector=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -138,6 +140,7 @@ jobs:
           querystorecleanup=$start
           comparequeryvariants=$start
           healthparser=$start
+          pressuredetector=$start
 
           sql=false
           while IFS= read -r f; do
@@ -166,6 +169,7 @@ jobs:
                 querystorecleanup=true
                 comparequeryvariants=true
                 healthparser=true
+                pressuredetector=true
                 ;;
               sp_PerfCheck/*)
                 echo "Matched (perfcheck): $f"
@@ -212,6 +216,11 @@ jobs:
                 sql=true
                 healthparser=true
                 ;;
+              sp_PressureDetector/*)
+                echo "Matched (pressuredetector): $f"
+                sql=true
+                pressuredetector=true
+                ;;
               # Any other SQL or test file runs the matrix and the always-on
               # steps, but no harness.
               *.sql | tests/* | */tests/*)
@@ -232,6 +241,7 @@ jobs:
             echo "querystorecleanup=$querystorecleanup"
             echo "comparequeryvariants=$comparequeryvariants"
             echo "healthparser=$healthparser"
+            echo "pressuredetector=$pressuredetector"
           } >> "$GITHUB_OUTPUT"
 
       # One entry for each matrix job to start on every SQL Server version. The
@@ -249,7 +259,8 @@ jobs:
             || steps.filter.outputs.loghunter == 'true'
             || steps.filter.outputs.querystorecleanup == 'true'
             || steps.filter.outputs.comparequeryvariants == 'true'
-            || steps.filter.outputs.healthparser == 'true' }}
+            || steps.filter.outputs.healthparser == 'true'
+            || steps.filter.outputs.pressuredetector == 'true' }}
         run: |
           set -euo pipefail
 
@@ -509,6 +520,16 @@ jobs:
           SQLCMD_CONN_ARGS: "-C -N disable"
         run: |
           python3 sp_HealthParser/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
+
+      # sp_PressureDetector reports on the server's live state. The harness
+      # installs it in a scratch database and checks result sets, blocking and
+      # table logging. It talks to the server through pwsh, not sqlcmd.
+      - name: sp_PressureDetector assertion harness
+        if: matrix.part == 'other' && needs.changes.outputs.pressuredetector == 'true'
+        env:
+          SA_PASSWORD: CI_Test#2026!
+        run: |
+          python3 sp_PressureDetector/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
 
       # sp_QuickieStore is ~20k lines of dynamic SQL whose shape changes with
       # almost every parameter, so this is a parameter matrix: the 38 tested sort
