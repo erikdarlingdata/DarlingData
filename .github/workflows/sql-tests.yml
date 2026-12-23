@@ -29,7 +29,8 @@ on:
   #     in every matrix job. With no harness to run, the only part is other.
   #   - Each assertion harness has its own flag (perfcheck, humanevents,
   #     indexcleanup, queryreprobuilder, loghunter, quickiestore,
-  #     querystorecleanup, comparequeryvariants, healthparser, pressuredetector)
+  #     querystorecleanup, comparequeryvariants, healthparser, pressuredetector,
+  #     quickiecache)
   #     and runs only when that proc's folder changed, or a
   #     shared input changed (this workflow, .github/sql/, Install-All/).
   #     sp_HumanEvents/ covers both sp_HumanEvents and sp_HumanEventsBlockViewer.
@@ -78,6 +79,7 @@ jobs:
       comparequeryvariants: ${{ steps.filter.outputs.comparequeryvariants }}
       healthparser: ${{ steps.filter.outputs.healthparser }}
       pressuredetector: ${{ steps.filter.outputs.pressuredetector }}
+      quickiecache: ${{ steps.filter.outputs.quickiecache }}
       parts: ${{ steps.parts.outputs.parts }}
     steps:
       # Full history (the diff below needs the merge base) but no file contents
@@ -111,6 +113,7 @@ jobs:
               echo "comparequeryvariants=true"
               echo "healthparser=true"
               echo "pressuredetector=true"
+              echo "quickiecache=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -143,6 +146,7 @@ jobs:
           comparequeryvariants=$start
           healthparser=$start
           pressuredetector=$start
+          quickiecache=$start
 
           sql=false
           while IFS= read -r f; do
@@ -172,6 +176,7 @@ jobs:
                 comparequeryvariants=true
                 healthparser=true
                 pressuredetector=true
+                quickiecache=true
                 ;;
               sp_PerfCheck/*)
                 echo "Matched (perfcheck): $f"
@@ -223,6 +228,11 @@ jobs:
                 sql=true
                 pressuredetector=true
                 ;;
+              sp_QuickieCache/*)
+                echo "Matched (quickiecache): $f"
+                sql=true
+                quickiecache=true
+                ;;
               # Any other SQL or test file runs the matrix and the always-on
               # steps, but no harness.
               *.sql | tests/* | */tests/*)
@@ -244,6 +254,7 @@ jobs:
             echo "comparequeryvariants=$comparequeryvariants"
             echo "healthparser=$healthparser"
             echo "pressuredetector=$pressuredetector"
+            echo "quickiecache=$quickiecache"
           } >> "$GITHUB_OUTPUT"
 
       # One entry for each matrix job to start on every SQL Server version. The
@@ -262,7 +273,8 @@ jobs:
             || steps.filter.outputs.querystorecleanup == 'true'
             || steps.filter.outputs.comparequeryvariants == 'true'
             || steps.filter.outputs.healthparser == 'true'
-            || steps.filter.outputs.pressuredetector == 'true' }}
+            || steps.filter.outputs.pressuredetector == 'true'
+            || steps.filter.outputs.quickiecache == 'true' }}
         run: |
           set -euo pipefail
 
@@ -532,6 +544,16 @@ jobs:
           SA_PASSWORD: CI_Test#2026!
         run: |
           python3 sp_PressureDetector/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
+
+      # sp_QuickieCache reads the plan cache. The harness installs it in a
+      # scratch database and mostly runs copies that read made-up tables, so
+      # that each share and score is known. It talks through pwsh, not sqlcmd.
+      - name: sp_QuickieCache assertion harness
+        if: matrix.part == 'other' && needs.changes.outputs.quickiecache == 'true'
+        env:
+          SA_PASSWORD: CI_Test#2026!
+        run: |
+          python3 sp_QuickieCache/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
 
       # sp_QuickieStore is ~20k lines of dynamic SQL whose shape changes with
       # almost every parameter, so this is a parameter matrix: the 38 tested sort
