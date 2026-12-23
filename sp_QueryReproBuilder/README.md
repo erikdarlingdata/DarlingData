@@ -122,7 +122,7 @@ The primary result set contains:
 * **object_name**: The name of the object that the query belongs to, if any
 * **query_sql_text_clickable**: The original query text from Query Store (clickable XML)
 * **query_plan**: The query execution plan (clickable XML)
-* All runtime statistics (duration, CPU, reads, writes, memory, etc.)
+* Runtime statistics: duration, CPU, degree of parallelism, memory, row counts, logical reads, logical writes, physical reads (MB) and the number of physical reads (SQL Server 2017 and later). The numbers are those of whole Query Store intervals: an interval that overlaps the search window counts in full
 * Wait statistics broken down by category
 
 ### Warnings
@@ -153,7 +153,7 @@ Warnings are displayed in the executable_query script header and indicate potent
 
 ## Notes
 
-* By default the procedure returns 10 plans (set @top to change that). When you name plans or queries with an @include_ list or @procedure_name, every match comes back. Index and statistics maintenance plans are left out unless you name plans or queries or set @include_maintenance = 1.
+* By default the procedure returns 10 plans (set @top to change that). When you name plans or queries with an @include_ list or @procedure_name, every match comes back. Index and statistics maintenance plans, and the procedure's own statements, are left out unless you name plans or queries or set @include_maintenance = 1.
 * The **executable_query** column is displayed as XML with a processing instruction wrapper (`<?_ ... ?>`). Click on it in SSMS to view the formatted, executable script.
 * For queries with parameters, the script generates `EXECUTE sys.sp_executesql` statements with proper parameter declarations and values.
 * For queries without parameters, the script contains just the query text with context settings.

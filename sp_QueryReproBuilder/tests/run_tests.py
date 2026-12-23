@@ -198,12 +198,11 @@ def _run_sql_file(server, password, path):
 
 
 def find_sql_errors(text):
-    """Return SQL errors of severity 16 or higher. go-sqlcmd reports errors on
-    stdout, so callers pass the combined stream. Matching severity numerically
-    catches Level 16 and higher rather than only the literal 'Level 16'."""
+    """Return SQL errors of severity 15 (syntax) or higher. go-sqlcmd reports
+    errors on stdout, so callers pass the combined stream."""
     if not text:
         return []
-    return re.findall(r"Msg \d+, Level (?:1[6-9]|2\d)[^\n]*", text)
+    return re.findall(r"Msg \d+, Level (?:1[5-9]|2\d)[^\n]*", text)
 
 
 def generate(server, password, plan_text):
@@ -1677,7 +1676,7 @@ CREATE DATABASE qrb_ww_db;
 GO
 ALTER DATABASE qrb_ww_db SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
-     QUERY_CAPTURE_MODE = ALL, WAIT_STATS_CAPTURE_MODE = ON);
+     QUERY_CAPTURE_MODE = ALL);
 GO
 USE qrb_ww_db;
 GO
@@ -1881,6 +1880,11 @@ def ww_blocked(server, password):
 def wait_window_setup(server, password):
     """Build the wait window database and run slot A. Returns
     (state for slot B or None, setup error or None)."""
+    major = re.search(r"V\|(\d+)", _run_pipe(
+        server, password, "SET NOCOUNT ON;\nSELECT 'V', SERVERPROPERTY('ProductMajorVersion');\n", "ww_version"))
+    if major and int(major.group(1)) < 14:
+        print("SKIP  waitwindow:* (needs SQL Server 2017 or later)")
+        return None, None
     out = _run_inline(server, password, WW_SETUP, "ww_setup")
     errs = find_sql_errors(out)
     m = re.search(r"WW_WARM:(\d+)", out)
@@ -1998,7 +2002,7 @@ CREATE DATABASE qrb_lv_db;
 GO
 ALTER DATABASE qrb_lv_db SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
-     QUERY_CAPTURE_MODE = ALL, WAIT_STATS_CAPTURE_MODE = ON);
+     QUERY_CAPTURE_MODE = ALL);
 GO
 USE qrb_lv_db;
 GO
@@ -2424,6 +2428,235 @@ def run_maintenance_cases(server, password, only=None, verbose=False):
     return results, None
 
 
+WIN_SETUP = """\
+IF DB_ID(N'qrb_window_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_window_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_window_db;
+END;
+CREATE DATABASE qrb_window_db;
+ALTER DATABASE qrb_window_db SET RECOVERY SIMPLE;
+ALTER DATABASE qrb_window_db SET READ_COMMITTED_SNAPSHOT OFF;
+/* A one day interval, so both runs of the workload land in the same one */
+ALTER DATABASE qrb_window_db SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL, INTERVAL_LENGTH_MINUTES = 1440);
+GO
+USE qrb_window_db;
+GO
+CREATE TABLE dbo.w_t (id integer NOT NULL PRIMARY KEY, c integer NOT NULL);
+INSERT dbo.w_t (id, c)
+SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY 1/0), 1
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+GO
+SELECT c = COUNT_BIG(*) FROM sys.objects AS o;
+SELECT c = COUNT_BIG(*) FROM sys.columns AS c;
+SELECT c = COUNT_BIG(*) FROM sys.schemas AS s;
+GO
+"""
+
+# The first run waits on the holder's lock; SPLIT is a time between the runs.
+WIN_WORKLOAD = """\
+SET NOCOUNT ON;
+USE qrb_window_db;
+GO
+DECLARE @i integer = 0;
+WHILE @i < 200 AND NOT EXISTS
+(
+    SELECT 1/0 FROM sys.dm_tran_locks AS l
+    WHERE l.resource_database_id = DB_ID() AND l.request_mode = N'X' AND l.resource_type = N'KEY'
+)
+BEGIN
+    WAITFOR DELAY '00:00:00.100';
+    SELECT @i += 1;
+END;
+GO
+SELECT COUNT_BIG(*) FROM dbo.w_t AS qrb_win_busy WHERE qrb_win_busy.c > 0;
+GO
+WAITFOR DELAY '00:00:01';
+SELECT 'SPLIT|' + CONVERT(varchar(27), SYSDATETIME(), 121);
+WAITFOR DELAY '00:00:01';
+GO
+SELECT COUNT_BIG(*) FROM dbo.w_t AS qrb_win_busy WHERE qrb_win_busy.c > 0;
+GO
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+WIN_HOLDER = ("SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo.w_t SET c = c + 1 WHERE id = 1; "
+              "WAITFOR DELAY '00:00:04'; ROLLBACK;")
+
+# Logical reads and writes (MB) and physical reads (MB) of the busy plan
+WIN_TRUTH = """\
+SET NOCOUNT ON;
+SELECT
+    'IO',
+    SUM(r.avg_logical_io_reads * r.count_executions) / SUM(r.count_executions) * 8. / 1024.,
+    MIN(r.min_logical_io_reads) * 8. / 1024.,
+    MAX(r.max_logical_io_reads) * 8. / 1024.,
+    SUM(r.avg_logical_io_reads * r.count_executions) * 8. / 1024.,
+    SUM(r.avg_logical_io_writes * r.count_executions) / SUM(r.count_executions) * 8. / 1024.,
+    MIN(r.min_logical_io_writes) * 8. / 1024.,
+    MAX(r.max_logical_io_writes) * 8. / 1024.,
+    SUM(r.avg_logical_io_writes * r.count_executions) * 8. / 1024.,
+    SUM(r.avg_physical_io_reads * r.count_executions) / SUM(r.count_executions) * 8. / 1024.,
+    MIN(r.min_physical_io_reads) * 8. / 1024.,
+    MAX(r.max_physical_io_reads) * 8. / 1024.,
+    SUM(r.avg_physical_io_reads * r.count_executions) * 8. / 1024.
+FROM qrb_window_db.sys.query_store_runtime_stats AS r
+JOIN qrb_window_db.sys.query_store_plan AS p ON p.plan_id = r.plan_id
+JOIN qrb_window_db.sys.query_store_query AS q ON q.query_id = p.query_id
+JOIN qrb_window_db.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+WHERE t.query_sql_text LIKE N'%qrb[_]win[_]busy%';
+"""
+
+WIN_STUB = """\
+USE qrb_window_db;
+GO
+CREATE PROCEDURE dbo.sp_QueryReproBuilder AS SELECT c = COUNT_BIG(*) FROM dbo.w_t AS qrb_win_stub;
+GO
+EXECUTE dbo.sp_QueryReproBuilder;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+WIN_TEARDOWN = """\
+IF DB_ID(N'qrb_window_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_window_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_window_db;
+END;
+"""
+
+
+def run_window_cases(server, password, only=None, verbose=False):
+    """Which plans a run returns, and what it shows for them.
+    Returns (results, setup error or None)."""
+    name = "which_plans:window"
+    if only and only not in name:
+        return [], None
+    results = []
+
+    def check(ok, label, detail=""):
+        results.append((name, ok, label, detail))
+
+    def run(args, tag, use="master"):
+        out = _run_pipe(server, password, "SET NOCOUNT ON;\nUSE %s;\nGO\nEXECUTE dbo.sp_QueryReproBuilder %s;\n"
+                        % (use, args), tag)
+        return out, find_sql_errors(out)
+
+    db = "@database_name = N'qrb_window_db'"
+    try:
+        errs = find_sql_errors(_run_inline(server, password, WIN_SETUP, "win_setup"))
+        holder = subprocess.Popen(
+            [*_sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password,
+             "-d", "qrb_window_db", "-Q", WIN_HOLDER],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            workload = _run_pipe(server, password, WIN_WORKLOAD, "win_workload")
+            holder.communicate(timeout=120)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+        errs += find_sql_errors(workload)
+        split = re.search(r"SPLIT\|([0-9 :.-]+)", workload)
+        truth = _run_pipe(server, password, WIN_TRUTH, "win_truth")
+        io = re.search(r"(?m)^IO\|(.+?)\s*$", truth)
+        if errs or not split or not io:
+            return [], "could not build the window fixture: errors=%s truth=%s" % (errs[:2], truth[:200])
+        split = split.group(1).strip()
+        busy = "qrb_win_busy"
+
+        # The window ends between two runs in one interval
+        out, errs = run("%s, @end_date = '%s'" % (db, split), "win_end")
+        check(not errs and busy in out,
+              "a plan that ran in the window and again later in the interval is found",
+              "errors=%s" % errs[:2])
+        major = re.search(r"V\|(\d+)", _run_pipe(
+            server, password, "SET NOCOUNT ON;\nSELECT 'V', SERVERPROPERTY('ProductMajorVersion');\n", "win_version"))
+        if major and int(major.group(1)) >= 14:
+            check("<wait_category_desc>Lock</wait_category_desc>" in out,
+                  "and its wait statistics come with it", "no Lock wait in the output")
+        else:
+            print("      (%s: no Query Store wait statistics before SQL Server 2017, wait check skipped)" % name)
+
+        out, errs = run("%s, @start_date = '2000-01-01', @end_date = '2000-01-02'" % db, "win_old")
+        check(not errs and busy not in out, "a window before the first run does not find it",
+              "errors=%s" % errs[:2])
+
+        # The values, at the end of the row, in the order of the columns
+        out, errs = run(db + ", @query_text_search = N'qrb_win_busy'", "win_io")
+        expected = [float(v) for v in io.group(1).split("|")]
+        rows = [line.split("|")[-15:] for line in out.splitlines() if line.count("|") >= 15]
+        got = None
+        if rows:
+            try:
+                v = [float(x) for x in rows[-1]]
+                # shown as avg, min, max, total, last; truth is avg, min, max, total
+                got = [v[i] for i in range(15) if i % 5 != 4]
+            except ValueError:
+                pass
+        check(not errs and got is not None and expected[0] > 0
+              and all(abs(a - b) < 0.001 for a, b in zip(got, expected)),
+              "logical reads, logical writes and physical reads are in the results",
+              "errors=%s expected=%s got=%s" % (errs[:2], expected, got))
+
+        headers = os.path.join(WORKDIR, "_win_headers.sql")
+        _write_sql(headers, "SET NOCOUNT ON;\nEXECUTE dbo.sp_QueryReproBuilder %s;\n" % db)
+        r = subprocess.run(
+            [*_sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password,
+             "-d", "master", "-i", headers, "-W", "-s", "|"],
+            capture_output=True, timeout=180)
+        head = r.stdout.decode("utf-8", errors="replace")
+        wanted = "|".join(
+            "%s_%s_mb" % (stat, what)
+            for what in ("logical_io_reads", "logical_io_writes", "physical_io_reads")
+            for stat in ("avg", "min", "max", "total", "last"))
+        check("last_num_physical_io_reads|" + wanted in head,
+              "the read and write columns have the names of the debug set", head[:300])
+
+        message = "@end_date is at or before @start_date"
+        out, errs = run("%s, @start_date = '2025-01-20', @end_date = '2025-01-10'" % db, "win_swapped")
+        check(not errs and message in out and "2025-01-27" in out,
+              "an end before the start says which window is used", out[:300])
+        out, errs = run("@query_plan_xml = N'<x/>', @start_date = '2025-01-20', @end_date = '2025-01-10'",
+                        "win_swapped_xml")
+        check(message not in out, "no date message with @query_plan_xml, which uses no date", out[:300])
+        out, errs = run("%s, @start_date = '2025-01-10', @end_date = '2025-01-20'" % db, "win_ordered")
+        check(not errs and message not in out, "a correct window says nothing", out[:300])
+
+        # The procedure's own statements, run from inside the database
+        flush = ";\nEXECUTE sys.sp_query_store_flush_db"
+        for i in (1, 2, 3):
+            out, errs = run(flush, "win_own%d" % i, use="qrb_window_db")
+            check(not errs and busy in out and "query_store_" not in out,
+                  "default run %d from the database returns the workload, not its own statements" % i,
+                  "errors=%s busy=%s own=%s" % (errs[:2], busy in out, "query_store_" in out))
+        out, errs = run("%s, @include_maintenance = 1, @top = 500" % db, "win_own_all")
+        check(not errs and "query_store_" in out, "@include_maintenance = 1 keeps them",
+              "errors=%s" % errs[:2])
+
+        errs = find_sql_errors(_run_inline(server, password, WIN_STUB, "win_stub"))
+        out, run_errs = run(db + ", @top = 500", "win_stub_default")
+        check(not errs and not run_errs and busy in out and "qrb_win_stub" not in out,
+              "a default run leaves out the procedure installed in the database",
+              "errors=%s" % (errs + run_errs)[:2])
+        out, run_errs = run(db + ", @top = 500, @include_maintenance = 1", "win_stub_all")
+        check(not run_errs and "qrb_win_stub" in out, "@include_maintenance = 1 shows it",
+              "errors=%s" % run_errs[:2])
+    finally:
+        _run_inline(server, password, WIN_TEARDOWN, "win_teardown")
+
+    failed = [r for r in results if not r[1]]
+    if failed:
+        print("FAIL  %s" % name)
+        for _n, _ok, label, detail in failed:
+            print("        - %s :: %s" % (label, detail))
+    else:
+        print("PASS  %s" % name)
+        if verbose:
+            for _n, _ok, label, _d in results:
+                print("        - %s" % label)
+    return results, None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -2532,6 +2765,13 @@ def main():
         print("ERROR: " + mx_setup_error)
         sys.exit(1)
     results.extend(mx_results)
+
+    win_results, win_setup_error = run_window_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if win_setup_error:
+        print("ERROR: " + win_setup_error)
+        sys.exit(1)
+    results.extend(win_results)
 
     passed = sum(1 for (_n, ok, _l, _d) in results if ok)
     failed = sum(1 for (_n, ok, _l, _d) in results if not ok)
