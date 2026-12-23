@@ -9021,7 +9021,7 @@ BEGIN
               WHERE qsq.object_id = sm.object_id
               AND   qp.parameter_compiled_value <> N''?''
           )
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -9089,7 +9089,7 @@ BEGIN
     SELECT
         @case_sensitive =
             CASE
-                WHEN @collation LIKE N'%[_]CI%'
+                WHEN CONVERT(sysname, DATABASEPROPERTYEX(@database_name, 'Collation')) LIKE N'%[_]CI%'
                 THEN 0
                 ELSE 1
             END;
@@ -9374,7 +9374,7 @@ BEGIN
           )
     AND   SUBSTRING(mt.definition, p.statement_at, DATALENGTH(p.statement_start) / 2) COLLATE Latin1_General_100_BIN2 =
           p.statement_start COLLATE Latin1_General_100_BIN2
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
