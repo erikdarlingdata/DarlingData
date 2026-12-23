@@ -25,6 +25,7 @@ import argparse
 import atexit
 import base64
 import contextlib
+import datetime
 import json
 import os
 import re
@@ -33,6 +34,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from xml.etree import ElementTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -330,6 +332,227 @@ def group_sample(server, password, R):
               [s[:2] for s in sets] or [s.columns[:3] for s in out.sets])
 
 
+def group_waits_disk_perfmon(server, password, R):
+    T, check = begin(server, password, R, "waits_disk_perfmon")
+    # Made-up tables, so that the numbers do not depend on the server.
+    # dbo.between_samples runs in the copy between the two samples.
+    T.sql("""
+DROP TABLE IF EXISTS dbo.wdp_waits, dbo.wdp_perf, dbo.wdp_io, dbo.wdp_files;
+DROP FUNCTION IF EXISTS dbo.wdp_file_stats;
+DROP TABLE IF EXISTS dbo.wdp_log_FileMetrics;
+SELECT * INTO dbo.wdp_waits FROM sys.dm_os_wait_stats;
+DELETE dbo.wdp_waits WHERE wait_type IN
+(N'HTBUILD_AGG', N'HTBUILD_JOIN', N'HTDELETE_AGG', N'HTDELETE_JOIN', N'LATCH_EX', N'LATCH_SH', N'LCK_M_S', N'LCK_M_X');
+INSERT dbo.wdp_waits (wait_type, waiting_tasks_count, wait_time_ms, max_wait_time_ms, signal_wait_time_ms)
+SELECT v.wait_type, 100, 7200000, 500, 100
+FROM (VALUES (N'HTBUILD_AGG'), (N'HTBUILD_JOIN'), (N'HTDELETE_AGG'), (N'HTDELETE_JOIN'),
+             (N'LATCH_EX'), (N'LATCH_SH'), (N'LCK_M_S'), (N'LCK_M_X')) AS v (wait_type);
+SELECT * INTO dbo.wdp_perf FROM sys.dm_os_performance_counters;
+CREATE TABLE dbo.wdp_io
+(
+    database_id integer, file_id integer,
+    num_of_reads bigint, num_of_bytes_read bigint, io_stall_read_ms bigint,
+    num_of_writes bigint, num_of_bytes_written bigint, io_stall_write_ms bigint,
+    size_on_disk_bytes bigint
+);
+SELECT * INTO dbo.wdp_files FROM sys.master_files;
+SELECT * INTO #f FROM sys.master_files WHERE database_id = 1 AND file_id = 1;
+UPDATE #f SET database_id = DB_ID(), file_id = 998, name = N'wdp_old';
+INSERT dbo.wdp_files SELECT * FROM #f;
+UPDATE #f SET file_id = 999, name = N'wdp_new';
+INSERT dbo.wdp_files SELECT * FROM #f;
+GO
+CREATE FUNCTION dbo.wdp_file_stats (@database_id integer, @file_id integer)
+RETURNS table AS RETURN SELECT w.* FROM dbo.wdp_io AS w;
+GO
+CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS RETURN;
+""")
+    waits = T.install("wdp_waits_copy", {
+        "sys.dm_os_wait_stats": "dbo.wdp_waits",
+        "sys.dm_os_performance_counters": "dbo.wdp_perf",
+        "sys.dm_io_virtual_file_stats": "dbo.wdp_file_stats",
+        "sys.master_files": "dbo.wdp_files",
+        "WAITFOR DELAY @waitfor": "EXECUTE dbo.wdp_between_samples; WAITFOR DELAY @waitfor"})
+    skip = "@skip_queries = 1, @skip_plan_xml = 1"
+
+    def between(body):
+        T.sql("CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS %s" % body)
+
+    def wait_rows(out):
+        return {r["wait_type"]: r for s in out.with_columns("wait_type", "description") for r in s}
+
+    # The list of waits
+    out = T.run_proc(skip, waits)
+    found = wait_rows(out)
+    batch = "Potential batch mode performance issues"
+    latch = "Non-page latches: parallel scans, file and heap growth"
+    expected = {"HTBUILD_AGG": batch, "HTBUILD_JOIN": batch, "HTDELETE_AGG": batch,
+                "HTDELETE_JOIN": batch, "LATCH_EX": latch, "LATCH_SH": latch}
+    got = {w: found.get(w, {}).get("description") for w in expected}
+    check("batch mode hash and latch waits are listed", not out.errors and got == expected,
+          (out.errors[:3], got))
+
+    # Wait statistics that are cleared during a sample
+    def cleared(out):
+        return [m for m in out.messages if "cleared during the sample" in m["text"]]
+
+    between("UPDATE dbo.wdp_waits SET waiting_tasks_count = waiting_tasks_count + 1, "
+            "wait_time_ms = wait_time_ms + 2000 WHERE wait_type = N'LCK_M_X';")
+    out = T.run_proc(skip + ", @sample_seconds = 1", waits)
+    found = wait_rows(out)
+    check("no clear gives no message",
+          not out.errors and not cleared(out) and list(found) == ["LCK_M_X"],
+          (out.errors[:3], cleared(out), list(found)))
+    between("UPDATE dbo.wdp_waits SET waiting_tasks_count = 3, wait_time_ms = 4500, "
+            "max_wait_time_ms = 4000, signal_wait_time_ms = 9 WHERE wait_type = N'LCK_M_S';")
+    out = T.run_proc(skip + ", @sample_seconds = 1", waits)
+    row = wait_rows(out).get("LCK_M_S", {})
+    check("waits since a clear are shown",
+          not out.errors and (row.get("wait_time_seconds"), row.get("waiting_tasks_count"),
+                              row.get("max_wait_time_ms"), row.get("percent_signal_waits"))
+          == (4.5, "3", "4,000", 0.2), (out.errors[:3], row))
+    check("a clear gives one message", len(cleared(out)) == 1, out.messages)
+
+    # A clear resets every wait, also one that is higher than before the clear
+    T.sql("UPDATE dbo.wdp_waits SET waiting_tasks_count = 2, wait_time_ms = 1000, "
+          "signal_wait_time_ms = 9 WHERE wait_type = N'LCK_M_S';\n"
+          "UPDATE dbo.wdp_waits SET waiting_tasks_count = 100, wait_time_ms = 7200000 "
+          "WHERE wait_type = N'LCK_M_X';")
+    between("BEGIN UPDATE dbo.wdp_waits SET waiting_tasks_count = 5, wait_time_ms = 6000, "
+            "signal_wait_time_ms = 6 WHERE wait_type = N'LCK_M_S'; "
+            "UPDATE dbo.wdp_waits SET waiting_tasks_count = 1, wait_time_ms = 10 "
+            "WHERE wait_type = N'LCK_M_X'; END;")
+    out = T.run_proc(skip + ", @sample_seconds = 1", waits)
+    row = wait_rows(out).get("LCK_M_S", {})
+    check("a wait that went up over a clear counts from zero",
+          not out.errors and (row.get("wait_time_seconds"), row.get("waiting_tasks_count"),
+                              row.get("percent_signal_waits")) == (6, "5", 0.1),
+          (out.errors[:3], row))
+
+    # The rate in a sample is over the real milliseconds
+    difference = 1000000000
+    between("BEGIN UPDATE dbo.wdp_perf SET cntr_value = cntr_value + %d "
+            "WHERE counter_name = N'Batch Requests/sec'; WAITFOR DELAY '00:00:00.500'; END;"
+            % difference)
+    out = T.run_proc(skip + ", @sample_seconds = 1, @debug = 1", waits)
+    shown = [r for s in out.with_columns("total_difference_per_second") for r in s
+             if r["counter_name"].strip() == "Batch Requests/sec"]
+    times = sorted(datetime.datetime.fromisoformat(r["sample_time"])
+                   for s in out.with_columns("table_name", "cntr_value") for r in s
+                   if r["table_name"] == "@dm_os_performance_counters"
+                   and r["counter_name"].strip() == "Batch Requests/sec")
+    ms = (times[-1] - times[0]).total_seconds() * 1000 if times else 0
+    rate = int(shown[0]["total_difference_per_second"].replace(",", "")) if shown else 0
+    # datetime is exact to about 3 ms only
+    check("the rate is over the real milliseconds",
+          not out.errors and ms > 0
+          and difference * 1000 / (ms + 5) - 1 <= rate <= difference * 1000 / (ms - 5),
+          (out.errors[:3], ms, rate))
+
+    # A file that is new in a sample
+    T.sql("INSERT dbo.wdp_io VALUES (DB_ID(), 998, 10, 81920, 100, 10, 81920, 100, 1073741824);")
+    between("BEGIN UPDATE dbo.wdp_io SET num_of_reads += 5, io_stall_read_ms += 50; "
+            "INSERT dbo.wdp_io VALUES (DB_ID(), 999, 4, 32768, 800, 2, 16384, 100, 2147483648); END;")
+    out = T.run_proc(skip + ", @sample_seconds = 1, @minimum_disk_latency_ms = -1", waits)
+    files = {r["database_file_details"].split()[0]: r
+             for s in out.with_columns("drive", "sample_seconds") for r in s}
+    old, new = files.get("wdp_old", {}), files.get("wdp_new", {})
+    check("an old file has the change in the sample",
+          not out.errors and (old.get("total_read_count"), old.get("total_write_count"),
+                              old.get("avg_read_stall_ms")) == ("5", "0", 10), (out.errors[:3], old))
+    check("a file that is new in the sample is listed from zero",
+          (new.get("total_read_count"), new.get("total_write_count"), new.get("avg_read_stall_ms"),
+           new.get("avg_write_stall_ms"), new.get("file_size_gb"))
+          == ("4", "2", 200, 50, 2) and new.get("sample_seconds", 0) >= 1, (files.keys(), new))
+
+    # A login without VIEW ANY DEFINITION sees no row in sys.master_files.
+    # Database 32000 is one that was just dropped.
+    login = "pd_test_limited_" + DATABASE
+    files_copy = T.install("wdp_files_copy", {"sys.dm_io_virtual_file_stats": "dbo.wdp_file_stats"})
+    drop_login = "IF SUSER_ID(N'%s') IS NOT NULL DROP LOGIN %s;" % (login, login)
+    try:
+        T.sql("%s CREATE LOGIN %s WITH PASSWORD = N'Aa1!%s'; GRANT VIEW SERVER STATE TO %s;"
+              % (drop_login, login, uuid.uuid4(), login), "master")
+        T.sql("CREATE USER {0} FOR LOGIN {0};\nALTER ROLE db_owner ADD MEMBER {0};".format(login))
+        T.sql("DELETE dbo.wdp_io;\n"
+              "INSERT dbo.wdp_io VALUES (DB_ID(), 1, 10, 81920, 5000, 10, 81920, 5000, 1073741824), "
+              "(DB_ID(), 2, 10, 81920, 10, 10, 81920, 10, 1073741824), "
+              "(32000, 1, 10, 81920, 5000, 10, 81920, 5000, 1073741824);")
+        as_login = "EXECUTE AS LOGIN = N'%s';" % login
+
+        def file_rows(parameters):
+            out = T.run_proc(skip + parameters + "; REVERT", files_copy, before=as_login)
+            return out, [r for s in out.with_columns("drive", "database_file_details") for r in s]
+
+        def told(out):
+            return [m for m in out.messages if "VIEW ANY DEFINITION" in m["text"]]
+
+        details = "file id %d (file names and sizes need VIEW ANY DEFINITION)"
+        for label, parameters in (("", ""), (" in a sample", ", @sample_seconds = 1")):
+            if parameters:
+                T.sql("CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS "
+                      "UPDATE dbo.wdp_io SET num_of_reads += 10, io_stall_read_ms += 5000 "
+                      "WHERE file_id = 1;")
+                files_copy = T.install("wdp_files_copy", {
+                    "sys.dm_io_virtual_file_stats": "dbo.wdp_file_stats",
+                    "WAITFOR DELAY @waitfor":
+                        "EXECUTE dbo.wdp_between_samples; WAITFOR DELAY @waitfor"})
+            out, rows = file_rows(parameters)
+            check("without the permission a slow file is listed" + label,
+                  not out.errors and [(r["drive"], r["database_name"], r["database_file_details"],
+                                       r["file_size_gb"]) for r in rows]
+                  == [("Unknown", DATABASE, details % 1, None)], (out.errors[:3], rows))
+            check("one message names the permission" + label, len(told(out)) == 1, out.messages)
+
+        out = T.run_proc("@log_to_table = 1, @log_database_name = N'%s', "
+                         "@log_table_name_prefix = N'wdp_log'; REVERT" % DATABASE, files_copy, before=as_login)
+        # The CPU sections log what runs on the server, so their errors do not count.
+        logged = T.rows("SELECT l.drive, l.database_file_details FROM dbo.wdp_log_FileMetrics AS l "
+                        "ORDER BY l.database_file_details;")
+        check("without the permission the files are logged",
+              [(r["drive"], r["database_file_details"]) for r in logged]
+              == [("Unknown", details % 1), ("Unknown", details % 2)], (out.errors[:3], logged))
+        # Two databases whose names differ only in case, as on a case-sensitive server
+        T.sql("CREATE OR ALTER FUNCTION dbo.wdp_db_name (@database_id integer) "
+              "RETURNS sysname AS BEGIN RETURN CASE @database_id WHEN 1 THEN N'wdp_case' "
+              "ELSE N'WDP_CASE' END; END;")
+        T.sql("DELETE dbo.wdp_io;\n"
+              "INSERT dbo.wdp_io VALUES (1, 1, 10, 81920, 100, 10, 81920, 100, 1073741824), "
+              "(2, 1, 4010, 81920, 100, 10, 81920, 100, 1073741824);")
+        T.sql("CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS "
+              "UPDATE dbo.wdp_io SET num_of_reads += 10;")
+        case_copy = T.install("wdp_case_copy", {
+            # The names are compared in the collation of the database of the procedure.
+            "database_name nvarchar(128)":
+                "database_name nvarchar(128) COLLATE Latin1_General_100_CI_AS",
+            "sys.dm_io_virtual_file_stats": "dbo.wdp_file_stats",
+            "DB_NAME(vfs.database_id)": "dbo.wdp_db_name(vfs.database_id)",
+            "WAITFOR DELAY @waitfor": "EXECUTE dbo.wdp_between_samples; WAITFOR DELAY @waitfor"})
+        out = T.run_proc(skip + ", @sample_seconds = 1, @minimum_disk_latency_ms = -1; REVERT",
+                         case_copy, before=as_login)
+        rows = [r for s in out.with_columns("drive", "database_file_details") for r in s]
+        check("names that differ only in case are not paired",
+              not out.errors and sorted((r["database_name"], r["total_read_count"]) for r in rows)
+              == [("WDP_CASE", "10"), ("wdp_case", "10")], (out.errors[:3], rows))
+
+        # ALTER ANY DATABASE shows sys.master_files. File 997 has no row in it.
+        T.sql("DELETE dbo.wdp_io;\n"
+              "INSERT dbo.wdp_io VALUES (DB_ID(), 1, 10, 81920, 100, 10, 81920, 100, 1073741824), "
+              "(DB_ID(), 997, 10, 81920, 100, 10, 81920, 100, 1073741824);")
+        T.sql("GRANT ALTER ANY DATABASE TO %s;" % login, "master")
+        out, rows = file_rows(", @minimum_disk_latency_ms = -1")
+        check("a login that sees sys.master_files gets no nameless file and no message",
+              not out.errors and not told(out) and len(rows) == 1 and rows[0]["drive"] != "Unknown"
+              and "file id" not in rows[0]["database_file_details"], (out.errors[:3], told(out), rows))
+
+        out = T.run_proc(skip, files_copy)
+        check("with the permission there is no message", not out.errors and not told(out),
+              (out.errors[:3], told(out)))
+    finally:
+        T.sql("DROP USER IF EXISTS %s;" % login)
+        T.sql(drop_login, "master")
+
+
 def group_blocking(server, password, R):
     T, check = begin(server, password, R, "blocking")
     T.sql("DROP TABLE IF EXISTS dbo.block_me;\n"
@@ -599,6 +822,7 @@ INSERT dbo.mem_files VALUES (DB_ID(N'{0}'), 131072), (DB_ID(N'{1}'), 131072);
 GROUPS = [
     group_basic,
     group_sample,
+    group_waits_disk_perfmon,
     group_blocking,
     group_logging,
     group_memory,
