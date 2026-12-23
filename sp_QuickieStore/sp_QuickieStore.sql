@@ -190,7 +190,7 @@ BEGIN
                 WHEN N'@only_queries_with_variants' THEN 'only return queries with query variants'
                 WHEN N'@only_queries_with_forced_plans' THEN 'only return queries with forced plans; returns all plans of those queries'
                 WHEN N'@only_queries_with_forced_plan_failures' THEN 'only return queries with forced plan failures; returns all plans of those queries'
-                WHEN N'@wait_filter' THEN 'wait category to search for; category details are below. With @execution_type_desc, only waits from executions of that type count'
+                WHEN N'@wait_filter' THEN 'wait category to search for; category details are below. With @execution_type_desc or @workdays, only waits from executions that pass them count'
                 WHEN N'@query_type' THEN 'filter for only ad hoc queries or only from queries from modules'
                 WHEN N'@expert_mode' THEN 'returns additional columns and results'
                 WHEN N'@hide_help_table' THEN 'hides the "bottom table" that shows help and support information'
@@ -13072,14 +13072,9 @@ SELECT
     qsws.plan_id
 FROM  ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
 /*
-Restricting waits to the runtime stats rows the date range
-qualifies keeps the filter from matching queries whose waits
-of this category happened entirely outside of it. Matches the
-date semantics of the main where clause and the wait sort
-order joins.
-In regression mode this table also filters the baseline time
-period, so a plan with waits of this category only in the
-baseline period has to qualify too.
+Only waits of runtime stats rows that pass the time period,
+execution type, and work hours filters count. In regression mode
+a plan with such waits in either time period qualifies.
 */
 JOIN  ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
   ON  qsws.plan_id = qsrs.plan_id
@@ -13089,29 +13084,31 @@ WHERE 1 = 1
 AND
 (
     (
-        qsrs.last_execution_time >= @start_date
-    AND qsrs.last_execution_time <  @end_date
+        1 = 1
+        ' + @window_clause + N'
     )' +
 CASE
     WHEN @regression_mode = 1
     THEN N'
  OR (
-        qsrs.last_execution_time >= @regression_baseline_start_date
-    AND qsrs.last_execution_time <  @regression_baseline_end_date
+        1 = 1
+        ' +
+        REPLACE
+        (
+            REPLACE
+            (
+                @window_clause,
+                '@start_date',
+                '@regression_baseline_start_date'
+            ),
+            '@end_date',
+            '@regression_baseline_end_date'
+        ) + N'
     )'
     ELSE N''
 END
 + N'
-)' +
-CASE
-    WHEN @execution_type_desc = N'failed'
-    THEN N'
-AND   qsrs.execution_type_desc IN (N''aborted'', N''exception'')'
-    WHEN @execution_type_desc IS NOT NULL
-    THEN N'
-AND   qsrs.execution_type_desc = @execution_type_desc'
-    ELSE N''
-END + N'
+)
 AND   qsws.wait_category = ' +
 CASE @wait_filter
      WHEN 'cpu' THEN N'1'
@@ -13157,12 +13154,16 @@ OPTION(RECOMPILE);' + @nc10;
         @end_date datetimeoffset(7),
         @regression_baseline_start_date datetimeoffset(7),
         @regression_baseline_end_date datetimeoffset(7),
-        @execution_type_desc nvarchar(60)',
+        @execution_type_desc nvarchar(60),
+        @work_start_utc time(0),
+        @work_end_utc time(0)',
         @start_date,
         @end_date,
         @regression_baseline_start_date,
         @regression_baseline_end_date,
-        @execution_type_desc;
+        @execution_type_desc,
+        @work_start_utc,
+        @work_end_utc;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -13622,15 +13623,14 @@ BEGIN
                 SELECT
                     qsp.plan_id,
                     qsq.query_hash,
+                    /* The plan level filters, which @where_clause has after the window filters */
                     passes_filters =
-                        MAX
-                        (
-                            CASE
-                                WHEN passing.plan_id IS NULL
-                                THEN 0
-                                ELSE 1
-                            END
-                        ),
+                        CASE
+                            WHEN 1 = 1
+                            ' + ISNULL(STUFF(@where_clause, 1, LEN(@window_clause), N''), N'') + N'
+                            THEN 1
+                            ELSE 0
+                        END,
                     count_executions =
                         SUM(qsrs.count_executions),
                     last_execution_time =
@@ -13649,25 +13649,14 @@ BEGIN
                   ON qsq.query_id = qsp.query_id
                 JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
                   ON qsp.plan_id = qsrs.plan_id
-                LEFT JOIN
-                (
-                    SELECT
-                        qsrs.plan_id
-                    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-                    WHERE 1 = 1
-                    ' + @where_clause
-                      + N'
-                    GROUP BY
-                        qsrs.plan_id
-                ) AS passing
-                  ON passing.plan_id = qsp.plan_id
                 WHERE 1 = 1
                 ' + @window_clause
                   + N'
                 GROUP BY
                     qsq.query_hash,
                     qsp.query_plan_hash,
-                    qsp.plan_id
+                    qsp.plan_id,
+                    qsrs.plan_id
             ) AS plan_hashes
         ) AS plans
         /* The first plan of a hash passes if any of its plans does */

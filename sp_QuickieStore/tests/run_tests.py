@@ -567,6 +567,8 @@ def plan_filter_tests(server, password, R):
             _, more = sql(statement)
             errs += more
 
+        began = (values("SELECT 'PF|' + CONVERT(varchar(40), DATEADD(MINUTE, -1, SYSDATETIMEOFFSET()), 121);")
+                 + [""])[0]
         # A lock wait that only an execution that failed had
         _, more = sql(PF_WAIT_RUN * 3)
         errs += more
@@ -632,6 +634,38 @@ def plan_filter_tests(server, password, R):
               ", @wait_filter = 'lock', @execution_type_desc = 'failed'", "pf_wait", plans_of("pf_wait"))
         check("@wait_filter leaves out waits of another execution type",
               ", @wait_filter = 'lock', @execution_type_desc = 'regular'", "pf_wait", [])
+
+        # Work hours: the only lock wait is on the failed run, a later run has none.
+        # The hours are built from the times that Query Store has for the two runs.
+        _, more = sql("WAITFOR DELAY '00:00:03'; " + PF_WAIT_RUN + "EXECUTE sys.sp_query_store_flush_db;")
+        errs = more
+        local = ("SWITCHOFFSET(MAX(rs.last_execution_time), DATENAME(TZOFFSET, SYSDATETIMEOFFSET()))")
+        times = values(
+            "SELECT 'PF|' + CONCAT("
+            "CONVERT(char(8), CONVERT(time(0), DATEADD(SECOND, -1, " + local + ")), 108), ',', "
+            "CONVERT(char(8), CONVERT(time(0), DATEADD(SECOND, 1, " + local + ")), 108), ',', "
+            "CONVERT(varchar(40), DATEADD(SECOND, -1, " + local + "), 121), ',', "
+            "DATEDIFF(DAY, 0, CONVERT(datetime2(0), " + local + ")) %% 7) "
+            "FROM sys.query_store_runtime_stats AS rs WHERE rs.plan_id = %d "
+            "GROUP BY rs.execution_type ORDER BY MAX(rs.last_execution_time);" % plans_of("pf_wait")[0])
+        R.check(G, "fixture: a failed run, then a later regular run",
+                len(times) == 2 and not errs, "%s %s" % (times, errs[:2]))
+        if len(times) == 2:
+            (wait_start, _, _, _), (run_start, run_end, between, weekday) = [t.split(",") for t in times]
+            # @workdays leaves out everything that ran on a weekend
+            found = plans_of("pf_wait") if int(weekday) <= 4 else []
+            outside = ", @wait_filter = 'lock', @workdays = 1, @work_start = '%s', @work_end = '%s'" % (run_start, run_end)
+            inside = ", @wait_filter = 'lock', @workdays = 1, @work_start = '%s', @work_end = '%s'" % (wait_start, run_end)
+            baseline = (", @start_date = '%s', @regression_baseline_start_date = '%s'"
+                        ", @regression_baseline_end_date = '%s'" % (between, began, between))
+            check("@wait_filter leaves out waits outside the work hours", outside, "pf_wait", [])
+            check("@wait_filter finds waits inside the work hours", inside, "pf_wait", found)
+            for name, extra, expected in (("leaves out baseline waits outside", outside, []),
+                                          ("finds baseline waits inside", inside, found)):
+                rows, errs = qs(extra + baseline, "pf_wait")
+                got = sorted(set(int(r["plan_id"]) for r in rows))
+                R.check(G, "@wait_filter in regression mode %s the work hours" % name,
+                        not errs and got == expected, "expected %s got %s %s" % (expected, got, errs[:2]))
 
         major = values("SELECT 'PF|' + CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
         if int((major + ["0"])[0]) < 16:
