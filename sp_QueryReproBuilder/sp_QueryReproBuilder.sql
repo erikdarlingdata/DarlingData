@@ -8896,9 +8896,13 @@ DECLARE
     @before_name nvarchar(1000),
     @before_clean nvarchar(1000),
     @reversed nvarchar(1000),
-    @line_text nvarchar(1000),
-    @comment_closed integer,
-    @comment_opened integer,
+    @window_at integer,
+    @window_length integer,
+    @token_at integer,
+    @token_end integer,
+    @token nvarchar(2),
+    @open_text bit,
+    @steps integer,
     @after_select nvarchar(1000),
     @after_exec nvarchar(1000),
     @after_into nvarchar(1000),
@@ -9085,11 +9089,11 @@ BEGIN
         found_at bigint NOT NULL
     );
 
-    /* Names are compared as the database compares them */
+    /* Variable names are compared as the server compares them */
     SELECT
         @case_sensitive =
             CASE
-                WHEN CONVERT(sysname, DATABASEPROPERTYEX(@database_name, 'Collation')) LIKE N'%[_]CI%'
+                WHEN CONVERT(sysname, SERVERPROPERTY('Collation')) LIKE N'%[_]CI%'
                 THEN 0
                 ELSE 1
             END;
@@ -9162,11 +9166,11 @@ BEGIN
             SELECT
                 @after_clean =
                     LTRIM(REPLACE(REPLACE(REPLACE(
-                        SUBSTRING(@module_upper, @name_at + @name_length, 40) COLLATE Latin1_General_100_BIN2,
+                        SUBSTRING(@module_upper COLLATE Latin1_General_100_BIN2, @name_at + @name_length, 40),
                         NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' ')),
                 @near_name =
                     RTRIM(REPLACE(REPLACE(REPLACE(
-                        SUBSTRING(@module_upper, CASE WHEN @name_at > 40 THEN @name_at - 40 ELSE 1 END, CASE WHEN @name_at > 40 THEN 40 ELSE @name_at - 1 END) COLLATE Latin1_General_100_BIN2,
+                        SUBSTRING(@module_upper COLLATE Latin1_General_100_BIN2, CASE WHEN @name_at > 40 THEN @name_at - 40 ELSE 1 END, CASE WHEN @name_at > 40 THEN 40 ELSE @name_at - 1 END),
                         NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' '));
 
             SELECT
@@ -9179,8 +9183,8 @@ BEGIN
                     END;
 
             /* A whole name, in a place that could be an assignment */
-            IF  SUBSTRING(@module_upper, @name_at + @name_length, 1) NOT LIKE N'[A-Z0-9_@#$]'
-            AND SUBSTRING(@module_upper, @name_at - 1, CASE WHEN @name_at > 1 THEN 1 ELSE 0 END) NOT LIKE N'[A-Z0-9_@#$]'
+            IF  SUBSTRING(@module_upper COLLATE Latin1_General_100_BIN2, @name_at + @name_length, 1) NOT LIKE N'[A-Z0-9_@#$]'
+            AND SUBSTRING(@module_upper COLLATE Latin1_General_100_BIN2, @name_at - 1, CASE WHEN @name_at > 1 THEN 1 ELSE 0 END) NOT LIKE N'[A-Z0-9_@#$]'
             AND
             (
                 @module_name = N'WHILE'
@@ -9192,6 +9196,13 @@ BEGIN
                      OR @near_name LIKE N'%SELECT'
                      OR @near_name LIKE N'%DISTINCT'
                      OR @near_name LIKE N'%[,)0-9]'
+                     /* After a comment, or first on its line */
+                     OR @near_name LIKE N'%*/'
+                     OR PATINDEX
+                        (
+                            N'%[^ ' + NCHAR(9) + NCHAR(13) + N']%',
+                            REVERSE(SUBSTRING(@module_upper COLLATE Latin1_General_100_BIN2, CASE WHEN @name_at > 40 THEN @name_at - 40 ELSE 1 END, CASE WHEN @name_at > 40 THEN 40 ELSE @name_at - 1 END))
+                        ) = CHARINDEX(NCHAR(10), REVERSE(SUBSTRING(@module_upper COLLATE Latin1_General_100_BIN2, CASE WHEN @name_at > 40 THEN @name_at - 40 ELSE 1 END, CASE WHEN @name_at > 40 THEN 40 ELSE @name_at - 1 END)))
                     )
                 )
              OR @after_clean LIKE N'OUT%'
@@ -9199,38 +9210,128 @@ BEGIN
              OR @near_name LIKE N'%,'
             )
             BEGIN
-                /* In a comment or a string: after -- or an odd quote on its line, or inside a block comment */
+                /*
+                The text before the name, with each comment as a space and each
+                string empty. A string or comment still open at its end holds the name
+                */
                 SELECT
                     @before_name =
                         SUBSTRING
                         (
-                            @module_upper,
+                            @module_upper COLLATE Latin1_General_100_BIN2,
                             CASE WHEN @name_at > 1000 THEN @name_at - 1000 ELSE 1 END,
                             CASE WHEN @name_at > 1000 THEN 1000 ELSE @name_at - 1 END
-                        ) COLLATE Latin1_General_100_BIN2;
+                        ),
+                    @before_clean = N'',
+                    @open_text = 0,
+                    @steps = 0;
 
                 SELECT
-                    @reversed = REVERSE(@before_name);
+                    @window_length = DATALENGTH(@before_name) / 2,
+                    @window_at = 1;
 
-                SELECT
-                    @line_text =
-                        LEFT(@reversed, ISNULL(NULLIF(CHARINDEX(NCHAR(10), @reversed), 0) - 1, 1000)),
-                    @comment_closed = CHARINDEX(N'/*', @reversed),
-                    @comment_opened = CHARINDEX(N'*/', @reversed);
+                /* A cut window starts on a new line, and after a comment it starts in */
+                IF @name_at > 1001
+                BEGIN
+                    SELECT
+                        @window_at = CHARINDEX(NCHAR(10), @before_name COLLATE Latin1_General_100_BIN2) + 1;
 
-                IF  CHARINDEX(N'--', @line_text) = 0
-                AND (DATALENGTH(@line_text) - DATALENGTH(REPLACE(@line_text, N'''', N''))) / 2 % 2 = 0
-                AND NOT
-                (
-                    @comment_opened > 0
-                AND (@comment_closed = 0 OR @comment_opened < @comment_closed)
-                )
+                    SELECT
+                        @token_end = CHARINDEX(N'*/', @before_name COLLATE Latin1_General_100_BIN2, @window_at),
+                        @token_at = CHARINDEX(N'/*', @before_name COLLATE Latin1_General_100_BIN2, @window_at);
+
+                    IF  @token_end > 0
+                    AND (@token_at = 0 OR @token_end < @token_at)
+                    BEGIN
+                        SELECT
+                            @window_at = @token_end + 2;
+                    END;
+                END;
+
+                WHILE @window_at <= @window_length
+                AND   @steps < 1000
+                BEGIN
+                    SELECT
+                        @steps += 1,
+                        @token_at =
+                            PATINDEX
+                            (
+                                N'%[-''"[/]%',
+                                SUBSTRING(@before_name COLLATE Latin1_General_100_BIN2, @window_at, 1000)
+                            );
+
+                    IF @token_at = 0
+                    BEGIN
+                        SELECT
+                            @before_clean += SUBSTRING(@before_name COLLATE Latin1_General_100_BIN2, @window_at, 1000);
+
+                        BREAK;
+                    END;
+
+                    SELECT
+                        @before_clean += SUBSTRING(@before_name COLLATE Latin1_General_100_BIN2, @window_at, @token_at - 1),
+                        @token_at += @window_at - 1;
+
+                    SELECT
+                        @token = SUBSTRING(@before_name COLLATE Latin1_General_100_BIN2, @token_at, 2);
+
+                    /* A minus or a slash that starts no comment */
+                    IF  LEFT(@token, 1) IN (N'-', N'/')
+                    AND @token NOT IN (N'--', N'/*')
+                    BEGIN
+                        SELECT
+                            @before_clean += LEFT(@token, 1),
+                            @window_at = @token_at + 1;
+
+                        CONTINUE;
+                    END;
+
+                    SELECT
+                        @token_end =
+                            CHARINDEX
+                            (
+                                CASE
+                                    WHEN @token = N'--' THEN NCHAR(10)
+                                    WHEN @token = N'/*' THEN N'*/'
+                                    WHEN LEFT(@token, 1) = N'[' THEN N']'
+                                    ELSE LEFT(@token, 1)
+                                END,
+                                @before_name COLLATE Latin1_General_100_BIN2,
+                                @token_at + CASE WHEN @token IN (N'--', N'/*') THEN 2 ELSE 1 END
+                            );
+
+                    IF @token_end = 0
+                    BEGIN
+                        SELECT
+                            @open_text = 1;
+
+                        BREAK;
+                    END;
+
+                    SELECT
+                        @before_clean +=
+                            CASE
+                                WHEN @token IN (N'--', N'/*') THEN N' '
+                                WHEN LEFT(@token, 1) = N'''' THEN N''''''
+                                ELSE N'[]'
+                            END,
+                        /* The line break after a -- comment stays */
+                        @window_at =
+                            @token_end +
+                            CASE
+                                WHEN @token = N'--' THEN 0
+                                WHEN @token = N'/*' THEN 2
+                                ELSE 1
+                            END;
+                END;
+
+                IF @open_text = 0
                 BEGIN
                     /* One space for any white space, none beside a comma */
                     SELECT
                         @before_clean =
                             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                @before_name,
+                                @before_clean,
                                 NCHAR(13), N' '),
                                 NCHAR(10), N' '),
                                 NCHAR(9), N' '),
@@ -9250,8 +9351,9 @@ BEGIN
                         @after_into = RIGHT(@before_clean, NULLIF(CHARINDEX(REVERSE(N'INTO '), @reversed), 0) - 1),
                         @after_fetch = RIGHT(@before_clean, NULLIF(CHARINDEX(REVERSE(N'FETCH '), @reversed), 0) - 1);
 
+                    /* A keyword is a whole word, not part of a name such as @executed */
                     IF  @module_name = N'WHILE'
-                    OR  (@has_operator = 1 AND @before_clean LIKE N'%SET ')
+                    OR  (@has_operator = 1 AND N' ' + @before_clean LIKE N'%[^A-Z0-9_@#$]SET ')
                     /* SELECT @p =, with DISTINCT or TOP */
                     OR  (
                             @has_operator = 1
@@ -9266,21 +9368,22 @@ BEGIN
                             @has_operator = 1
                         AND @before_clean LIKE N'%,'
                         AND (@after_select LIKE N'@%' OR @after_select LIKE N'TOP%@%' OR @after_select LIKE N'DISTINCT @%')
-                        AND N' ' + @after_select NOT LIKE N'% FROM %'
-                        AND @after_select NOT LIKE N'% WHERE %'
-                        AND @after_select NOT LIKE N'% SET %'
-                        AND @after_select NOT LIKE N'%EXEC%'
+                        AND N' ' + @after_select + N' ' NOT LIKE N'%[^A-Z0-9_@#$]FROM[^A-Z0-9_@#$]%'
+                        AND N' ' + @after_select + N' ' NOT LIKE N'%[^A-Z0-9_@#$]WHERE[^A-Z0-9_@#$]%'
+                        AND N' ' + @after_select + N' ' NOT LIKE N'%[^A-Z0-9_@#$]SET[^A-Z0-9_@#$]%'
+                        AND N' ' + @after_select + N' ' NOT LIKE N'%[^A-Z0-9_@#$]EXEC[^A-Z0-9_@#$]%'
+                        AND N' ' + @after_select + N' ' NOT LIKE N'%[^A-Z0-9_@#$]EXECUTE[^A-Z0-9_@#$]%'
                         AND @after_select NOT LIKE N'%;%'
                         )
                     /* EXECUTE ... @p OUTPUT */
                     OR  (
                             (@after_clean LIKE N'OUTPUT%' OR @after_clean LIKE N'OUT[^A-Z0-9_]%' OR @after_clean = N'OUT')
-                        AND @after_exec NOT LIKE N'%MERGE %'
-                        AND @after_exec NOT LIKE N'%SELECT %'
-                        AND @after_exec NOT LIKE N'% SET %'
-                        AND @after_exec NOT LIKE N'%UPDATE %'
-                        AND @after_exec NOT LIKE N'%INSERT %'
-                        AND @after_exec NOT LIKE N'%DELETE %'
+                        AND N' ' + @after_exec + N' ' NOT LIKE N'%[^A-Z0-9_@#$]MERGE[^A-Z0-9_@#$]%'
+                        AND N' ' + @after_exec + N' ' NOT LIKE N'%[^A-Z0-9_@#$]SELECT[^A-Z0-9_@#$]%'
+                        AND N' ' + @after_exec + N' ' NOT LIKE N'%[^A-Z0-9_@#$]SET[^A-Z0-9_@#$]%'
+                        AND N' ' + @after_exec + N' ' NOT LIKE N'%[^A-Z0-9_@#$]UPDATE[^A-Z0-9_@#$]%'
+                        AND N' ' + @after_exec + N' ' NOT LIKE N'%[^A-Z0-9_@#$]INSERT[^A-Z0-9_@#$]%'
+                        AND N' ' + @after_exec + N' ' NOT LIKE N'%[^A-Z0-9_@#$]DELETE[^A-Z0-9_@#$]%'
                         )
                     /* FETCH ... INTO @p */
                     OR  (
@@ -9346,24 +9449,11 @@ BEGIN
     )
     SELECT
         qsq.query_id,
-        p.statement_at
+        statement_at =
+            q.last_compile_batch_offset_start / 2 + 1
     FROM #query_store_query AS qsq
     JOIN ' + @database_name_quoted + N'.sys.query_store_query AS q
       ON q.query_id = qsq.query_id
-    JOIN #query_store_query_text AS qsqt
-      ON qsqt.query_text_id = qsq.query_text_id
-    LEFT JOIN #repro_text_starts AS rts
-      ON rts.query_text_id = qsq.query_text_id
-    JOIN #module_texts AS mt
-      ON mt.object_id = qsq.object_id
-    CROSS APPLY
-    (
-        SELECT
-            statement_at =
-                q.last_compile_batch_offset_start / 2 + 1,
-            statement_start =
-                SUBSTRING(qsqt.query_sql_text, ISNULL(rts.text_start, 1), 100)
-    ) AS p
     WHERE EXISTS
           (
               SELECT
@@ -9372,8 +9462,6 @@ BEGIN
               WHERE ma.object_id = qsq.object_id
               AND   ma.name <> N''WHILE''
           )
-    AND   SUBSTRING(mt.definition, p.statement_at, DATALENGTH(p.statement_start) / 2) COLLATE Latin1_General_100_BIN2 =
-          p.statement_start COLLATE Latin1_General_100_BIN2
     OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
@@ -9384,6 +9472,33 @@ BEGIN
 
     EXECUTE sys.sp_executesql
         @sql;
+
+    /* The texts are compared apart, so no sort or hash holds them */
+    DELETE
+        sp
+    FROM #statement_positions AS sp
+    WHERE NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #query_store_query AS qsq
+              JOIN #query_store_query_text AS qsqt
+                ON qsqt.query_text_id = qsq.query_text_id
+              LEFT JOIN #repro_text_starts AS rts
+                ON rts.query_text_id = qsq.query_text_id
+              JOIN #module_texts AS mt
+                ON mt.object_id = qsq.object_id
+              CROSS APPLY
+              (
+                  SELECT
+                      statement_start =
+                          SUBSTRING(qsqt.query_sql_text COLLATE Latin1_General_100_BIN2, ISNULL(rts.text_start, 1), 100)
+              ) AS p
+              WHERE qsq.query_id = sp.query_id
+              AND   SUBSTRING(mt.definition COLLATE Latin1_General_100_BIN2, sp.statement_at, DATALENGTH(p.statement_start) / 2) =
+                    p.statement_start
+          )
+    OPTION(LOOP JOIN, RECOMPILE);
 
     /*
     No warning when the statement starts before the first assignment and

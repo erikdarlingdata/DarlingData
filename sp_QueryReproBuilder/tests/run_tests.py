@@ -2714,7 +2714,81 @@ VAL_MODULES = [
     ("comment", "/* SET @a = 1 */\n-- SET @a = 2\nDECLARE @s nvarchar(20) = N'SET @a = 3';", False),
     ("casing", "DECLARE @A integer; SET @A = 1;", False),
     ("loop", "DECLARE @i integer = 0; WHILE @i < 1 BEGIN SET @i += 1; END;", False),
+    ("in_string", "EXECUTE sys.sp_executesql N'SELECT @a AS z', N'@a integer', @a = @a;", False),
+    ("out_insert", "EXECUTE dbo.Customer_Insert @x = 1, @a = @a OUTPUT;", True),
+    ("out_update", "EXEC dbo.usp_OrderUpdate @a OUTPUT;", True),
+    ("out_select", "EXECUTE sys.sp_executesql N'SELECT @a = MAX(t.a) FROM dbo.vt AS t', "
+     "N'@a integer OUTPUT', @a = @a OUTPUT;", True),
+    ("line_note", "DECLARE @x integer; SELECT @x = 1, -- note\n        @a = ISNULL(@a, 5);", True),
+    ("long_note", "DECLARE @x integer; SELECT @x = 1, -- a note that is longer than the "
+     "forty characters before the name\n        @a = ISNULL(@a, 5);", True),
+    ("block_note", "DECLARE @x integer; SELECT @x = 1, /* note */\n        @a = 5;", True),
+    ("select_note", "SELECT /* fix */ @a = 2;", True),
+    ("quote_note", "-- don't\n    /* can't */\n    SET @a = 2;", True),
+    ("words", "DECLARE @executed integer, @updated integer, @from integer, @where integer; "
+     "SELECT @executed = 0, @updated = 0, @from = 0, @where = 0, @a = 1;", True),
+    ("if_test", "DECLARE @x integer; IF @a = 1 SET @x = 1;", False),
+    ("where_test", "DECLARE @x integer, @b integer = 5; "
+     "SELECT @x = 1 FROM dbo.vt AS t WHERE t.a = 1 AND @a = @b;", False),
+    ("passed_same", "EXECUTE dbo.qrb_val_after @a = @a;", False),
+    ("other_name", "DECLARE @a2 integer; SET @a2 = 1;", False),
 ]
+# Procedures that the modules above call
+VAL_MODULE_HELPERS = """\
+CREATE PROCEDURE dbo.Customer_Insert (@x integer, @a integer OUTPUT) AS RETURN 0;
+GO
+CREATE PROCEDURE dbo.usp_OrderUpdate (@a integer OUTPUT) AS RETURN 0;
+GO
+"""
+# A case-insensitive database with supplementary characters, on the same server
+VAL_SC_SETUP = """\
+IF DB_ID(N'qrb_values_sc_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_values_sc_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_values_sc_db;
+END;
+CREATE DATABASE qrb_values_sc_db COLLATE Latin1_General_100_CI_AS_SC;
+ALTER DATABASE qrb_values_sc_db SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+GO
+USE qrb_values_sc_db;
+CREATE TABLE dbo.vt (a integer NOT NULL);
+INSERT dbo.vt (a) VALUES (1), (5), (5), (9);
+GO
+DECLARE @p nvarchar(max) =
+    N'CREATE PROCEDURE dbo.qrb_val_sc_emoji (@a integer) AS
+BEGIN
+    /* ' + REPLICATE(NCHAR(128512), 20) + N' */
+    SET @a = ISNULL(@a, 5);
+    SELECT /* qrb_val_sc_emoji_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a;
+END;';
+EXECUTE sys.sp_executesql @p;
+GO
+/* Variable names follow the server, which is case-sensitive: @A is not @a */
+IF CONVERT(sysname, SERVERPROPERTY('Collation')) NOT LIKE N'%[_]CI%'
+EXECUTE (N'CREATE PROCEDURE dbo.qrb_val_sc_casing (@a integer) AS
+BEGIN
+    DECLARE @A integer; SET @A = 1;
+    SELECT /* qrb_val_sc_casing_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a;
+END;');
+GO
+"""
+VAL_SC_WORKLOAD = """\
+DECLARE @n integer = 0;
+WHILE @n < 20
+BEGIN
+    EXECUTE sys.sp_executesql N'SELECT c = COUNT_BIG(*) FROM dbo.vt AS t;';
+    SET @n += 1;
+END;
+EXECUTE sys.sp_query_store_flush_db;
+WAITFOR DELAY '00:00:02';
+GO
+EXECUTE dbo.qrb_val_sc_emoji @a = 5;
+IF OBJECT_ID(N'dbo.qrb_val_sc_casing') IS NOT NULL
+    EXECUTE dbo.qrb_val_sc_casing @a = 5;
+EXECUTE sys.sp_query_store_flush_db;
+GO
+"""
 VAL_MODULE_SQL = "".join(
     """CREATE PROCEDURE dbo.qrb_val_m_%s (@a integer) AS
 BEGIN
@@ -2723,9 +2797,17 @@ BEGIN
 END;
 GO
 """ % (name, body, name, " AND t.a > @x" if name in ("local", "named") else "")
-    for name, body, _w in VAL_MODULES)
+    for name, body, _w in VAL_MODULES if name != "casing")
+VAL_MODULE_SQL += (
+    "IF CONVERT(sysname, SERVERPROPERTY('Collation')) NOT LIKE N'%[_]CI%'\n"
+    "EXECUTE (N'CREATE PROCEDURE dbo.qrb_val_m_casing (@a integer) AS\n"
+    "BEGIN\n"
+    "    DECLARE @A integer; SET @A = 1;\n"
+    "    SELECT /* qrb_val_m_casing_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a;\n"
+    "END;');\n"
+    "GO\n")
 VAL_MODULE_CALLS = "".join(
-    "EXECUTE dbo.qrb_val_m_%s @a = 5;\n" % name for name, _b, _w in VAL_MODULES)
+    "IF OBJECT_ID(N'dbo.qrb_val_m_%s') IS NOT NULL EXECUTE dbo.qrb_val_m_%s @a = 5;\n" % (name, name) for name, _b, _w in VAL_MODULES)
 VAL_SETUP = """\
 SET NOCOUNT ON;
 IF DB_ID(N'qrb_values_db') IS NOT NULL
@@ -2767,7 +2849,7 @@ BEGIN
     SELECT /* qrb_val_passed_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a;
 END;
 GO
-""" + VAL_MODULE_SQL
+""" + VAL_MODULE_HELPERS + VAL_MODULE_SQL
 # The first statements after Query Store starts are often lost
 VAL_WORKLOAD = ("""\
 SET NOCOUNT ON;
@@ -2857,6 +2939,11 @@ BEGIN
     ALTER DATABASE qrb_values_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
     DROP DATABASE qrb_values_db;
 END;
+IF DB_ID(N'qrb_values_sc_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_values_sc_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_values_sc_db;
+END;
 """
 
 VAL_CUT = "so it was probably cut off"
@@ -2889,6 +2976,8 @@ VAL_CASES = [
      [VAL_CHANGED] if warns else [], None, "module %s: warning %s" % (name, warns))
     for name, _body, warns in VAL_MODULES
 ] + [
+    ("qrb_val_sc_emoji_q", False, [VAL_CHANGED], True, "an emoji before SET @a still warns"),
+    ("qrb_val_sc_casing_q", False, [], True, "@A is not @a on a case-sensitive server"),
     ("qrb_val_cut_json", True, [VAL_CUT], None, "a cut json value warns"),
     ("qrb_val_vector", True, [], True, "a vector value is quoted"),
     ("qrb_val_long_vector", True, [VAL_ABSENT, "vector value was cut off"], False,
@@ -2904,14 +2993,24 @@ def run_value_cases(server, password, only=None, verbose=False):
     results = []
     try:
         errs = find_sql_errors(_run_inline(server, password, VAL_SETUP, "val_setup"))
+        errs += find_sql_errors(_run_inline(server, password, VAL_SC_SETUP, "val_sc_setup"))
+        # The collation of the current database counts, so a copy goes in there too
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                               "sp_QueryReproBuilder.sql"), encoding="utf-8-sig") as f:
+            errs += find_sql_errors(_run_inline(
+                server, password, "USE qrb_values_sc_db;\nGO\n" + f.read(), "val_sc_install"))
         ver = _run_pipe(server, password, "SELECT 'VER=' + CONVERT(varchar(10), "
                         "SERVERPROPERTY('ProductMajorVersion'));", "val_ver")
         m = re.search(r"VER=(\d+)", ver)
         new = bool(m) and int(m.group(1)) >= 17
+        sensitive = "CI=0" in _run_pipe(
+            server, password, "SELECT 'CI=' + CONVERT(varchar(10), PATINDEX(N'%[_]CI%', "
+            "CONVERT(sysname, SERVERPROPERTY('Collation'))));", "val_coll")
         work = "USE qrb_values_db;\nGO\n" + VAL_WORKLOAD
         if new:
             work += VAL_WORKLOAD_2025
-        work += "EXECUTE sys.sp_query_store_flush_db;\n"
+        work += "EXECUTE sys.sp_query_store_flush_db;\nGO\n"
+        work += "USE qrb_values_sc_db;\nGO\n" + VAL_SC_WORKLOAD
         truth = _run_pipe(server, password, work, "val_work")
         errs += find_sql_errors(truth)
         want = re.findall(r"QV=[^\r\n]*", truth)
@@ -2923,10 +3022,15 @@ def run_value_cases(server, password, only=None, verbose=False):
             if needs_2025 and not new:
                 print("SKIP  %s (SQL Server 2025 or later)" % name)
                 continue
+            if "casing" in marker and not sensitive:
+                print("SKIP  %s (case-sensitive server only)" % name)
+                continue
+            db = "qrb_values_sc_db" if marker.startswith("qrb_val_sc_") else "qrb_values_db"
             out = _run_pipe(server, password,
-                            "SET NOCOUNT ON;\nEXECUTE dbo.sp_QueryReproBuilder "
-                            "@database_name = N'qrb_values_db', "
-                            "@query_text_search = N'%s */';" % marker, "val_run")
+                            "SET NOCOUNT ON;\nUSE %s;\nEXECUTE dbo.sp_QueryReproBuilder "
+                            "@database_name = N'%s', "
+                            "@query_text_search = N'%s */';" % (db if db == "qrb_values_sc_db" else "master", db, marker),
+                            "val_run")
             repros = [r for r in re.findall(r"<\?_(.*?)\?>", out, re.DOTALL) if marker in r]
             ok = bool(repros) and not find_sql_errors(out)
             detail = "errors=%s repros=%d" % (find_sql_errors(out)[:2], len(repros))
