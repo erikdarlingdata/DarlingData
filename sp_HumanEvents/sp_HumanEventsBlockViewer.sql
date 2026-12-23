@@ -4576,12 +4576,12 @@ BEGIN
             N'Blocking Involving Selects',
         finding =
             N'There have been ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.session_key)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT CONCAT(b.session_key, N'|', b.transaction_id))) +
             N' select queries involved in blocking sessions in ' +
             ISNULL(b.database_name, N'unknown') +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.session_key) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT CONCAT(b.session_key, N'|', b.transaction_id)) DESC)
     FROM #blocks AS b
     WHERE b.lock_mode IN
           (
@@ -4589,26 +4589,26 @@ BEGIN
               N'IS'
           )
     /*
-    Only sessions that read. A write waits for a S lock in a foreign key check
-    (its transaction is named for the statement, or it has log records), and on
-    XACT resources with optimized locking. RCSI removes neither wait. A read
-    after a write in the same transaction has log records, so it is left out.
+    Only waits of reads. A write also waits for a S lock: in a foreign key
+    check, where it has log records already (a DELETE has none, so it is left
+    out by name), and on XACT resources with optimized locking, where it has a
+    trancount of 2 and a read has 1. RCSI removes none of these waits. A write
+    that is still reading its source has no log records, and RCSI helps it.
     */
     AND   ISNULL(b.log_used, 0) = 0
-    AND   ISNULL(b.transaction_name, N'') NOT IN
-          (
-              N'INSERT',
-              N'UPDATE',
-              N'DELETE',
-              N'MERGE'
-          )
-    AND   ISNULL(b.wait_resource, N'') NOT LIKE N'XACT%'
+    AND   ISNULL(b.transaction_name, N'') <> N'DELETE'
+    AND
+    (
+         ISNULL(b.wait_resource, N'') NOT LIKE N'XACT%'
+      OR b.transaction_name = N'SELECT'
+      OR b.transaction_count < 2
+    )
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
     HAVING
-        COUNT_BIG(DISTINCT b.session_key) > 1
+        COUNT_BIG(DISTINCT CONCAT(b.session_key, N'|', b.transaction_id)) > 1
     OPTION(RECOMPILE);
 
     IF @debug = 1

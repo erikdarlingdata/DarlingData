@@ -1690,7 +1690,8 @@ def group_blockviewer_logging(server, password, R, caps):
 def _bvf_event(n, loop, victim, blocker):
     """One report. victim and blocker are dicts of the process attributes that
     the findings read; {dbid} and {dbname} are filled in by _bv_load_sql."""
-    v = dict(spid=60, name="SELECT", lock="S", log=0, res="KEY: 5:1 (a)", text="select 1;")
+    v = dict(spid=60, name="SELECT", lock="S", log=0, tc=1, res="KEY: 5:1 (a)",
+             text="select 1;")
     v.update(victim)
     b = dict(spid=50, status="suspended", tc=1, o2=128056, iso="read committed (2)", text="update 1;")
     b.update(blocker)
@@ -1704,7 +1705,7 @@ def _bvf_event(n, loop, victim, blocker):
         '<data name="blocked_process"><value><blocked-process-report monitorLoop="%d">'
         '<blocked-process><process waitresource="%s" waittime="10000" transactionname="%s" '
         'lasttranstarted="2026-12-01T10:00:00.000" lockMode="%s" status="suspended" spid="%d" ecid="0" '
-        'trancount="1" logused="%d" lastbatchstarted="2026-12-01T10:00:00.000" '
+        'trancount="%d" logused="%d" lastbatchstarted="2026-12-01T10:00:00.000" '
         'isolationlevel="read committed (2)" currentdb="{dbid}" currentdbname="{dbname}" '
         'clientoption1="671088672" clientoption2="128056">'
         '<executionStack/><inputbuf>%s</inputbuf></process></blocked-process>'
@@ -1713,7 +1714,7 @@ def _bvf_event(n, loop, victim, blocker):
         'currentdbname="{dbname}" clientoption1="671088672" clientoption2="%d">'
         '<executionStack/><inputbuf>%s</inputbuf></process></blocking-process>'
         '</blocked-process-report></value></data></event>'
-    ) % (7000 + n, v.get("owner", "LOCK"), loop, v["res"], v["name"], v["lock"], v["spid"], v["log"],
+    ) % (7000 + n, v.get("owner", "LOCK"), loop, v["res"], v["name"], v["lock"], v["spid"], v["tc"], v["log"],
          v["text"], b["status"], b["spid"], b["tc"], b["iso"], b["o2"], b["text"])
 
 
@@ -1730,10 +1731,15 @@ def _bvf_fixtures():
         # the same session again, in a later transaction
         _bvf_event(3, 3, dict(spid=61), {}),
         # writes: optimized locking, then foreign key checks
-        _bvf_event(4, 4, dict(spid=63, name="UPDATE", res=xact), {}),
-        _bvf_event(5, 5, dict(spid=64, name="user_transaction", res=xact), {}),
+        _bvf_event(4, 4, dict(spid=63, name="UPDATE", res=xact, tc=2), {}),
+        _bvf_event(5, 5, dict(spid=64, name="user_transaction", res=xact, tc=2), {}),
         _bvf_event(6, 6, dict(spid=65, name="INSERT", log=216), {}),
         _bvf_event(7, 7, dict(spid=66, name="user_transaction", log=236), {}),
+        _bvf_event(8, 8, dict(spid=67, name="DELETE"), {}),
+        # reads: optimized locking, then a write that reads its source
+        _bvf_event(9, 9, dict(spid=68, name="SELECT", res=xact, tc=2), {}),
+        _bvf_event(10, 10, dict(spid=69, name="user_transaction", res=xact), {}),
+        _bvf_event(11, 11, dict(spid=70, name="INSERT"), {}),
     ]
     one_time = [
         _bvf_event(1, 1, dict(spid=60 + i, owner="EXCHANGE", name="SELECT", lock="", res=""),
@@ -1810,7 +1816,7 @@ def group_blockviewer_findings(server, password, R, caps):
         def silent(table, text, name):
             R.check(group, name, text not in found[table], "%r was found" % text)
 
-        says("reads", "been 2 select queries", "check 3: two reading sessions, no writes")
+        says("reads", "been 6 select queries", "check 3: six reads of five sessions, no writes")
         says("sleeper", "been 1 sleeping queries", "check 6: one sleeping blocker counts once")
         says("sleeper", "been 1 user transaction queries", "check 7: a sleeping blocker is found")
         silent("sleeper", "implicit transaction queries", "check 7: not an implicit transaction")
