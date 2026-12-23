@@ -1223,14 +1223,33 @@ SET NOCOUNT ON;
 CREATE TABLE dbo.as_t (id integer NOT NULL PRIMARY KEY, v integer NOT NULL);
 INSERT dbo.as_t (id, v)
 SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_columns;
-DECLARE @i integer = 0, @n bigint;
-WHILE @i < 5
+/* Query Store can miss the first executions after it starts, so go on until it has all three */
+DECLARE @i integer = 0, @n bigint, @have integer = 0, @stop datetime2 = DATEADD(SECOND, 20, SYSUTCDATETIME());
+WHILE @i < 5 OR (@have < 3 AND SYSUTCDATETIME() < @stop)
 BEGIN
     EXECUTE sys.sp_executesql N'SELECT /*as_q1*/ @n = COUNT_BIG(*) FROM dbo.as_t AS t WHERE t.v > 0;', N'@n bigint OUTPUT', @n OUTPUT;
     EXECUTE sys.sp_executesql N'SELECT /*as_q2*/ @n = SUM(t.v) FROM dbo.as_t AS t;', N'@n bigint OUTPUT', @n OUTPUT;
     EXECUTE sys.sp_executesql N'SELECT /*as_q3*/ @n = MAX(t.id) FROM dbo.as_t AS t WHERE t.id % 3 = 0;', N'@n bigint OUTPUT', @n OUTPUT;
     SET @i += 1;
+    IF @i >= 5
+    BEGIN
+        EXECUTE sys.sp_query_store_flush_db;
+        SELECT @have = COUNT(DISTINCT q.query_id)
+        FROM sys.query_store_query AS q
+        JOIN sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+        JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+        JOIN sys.query_store_runtime_stats AS r ON r.plan_id = p.plan_id
+        WHERE t.query_sql_text LIKE N'%/*as[_]q[123]*/%';
+        IF @have < 3
+        BEGIN
+            ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE;
+            WAITFOR DELAY '00:00:00.250';
+        END;
+    END;
 END;
+IF @have < 3 RAISERROR(N'Query Store has %d of the 3 workload queries', 16, 1, @have);
+/* Nothing new from here on, or a monitoring tool changes the store between two calls that are compared */
+ALTER DATABASE CURRENT SET QUERY_STORE (QUERY_CAPTURE_MODE = NONE);
 EXECUTE sys.sp_query_store_flush_db;
 """
 
@@ -1288,6 +1307,11 @@ def as_wait_closed(server, password):
     return False
 
 
+# A monitoring tool on the server leaves its own queries in these databases, and
+# they can fill the default top 10, so the checks that look for one ask for more.
+AS_TOP = ", @top = 100"
+
+
 def as_messages(text):
     return re.findall(r"Msg \d+, Level \d+[^\n]*", text)[:2]
 
@@ -1335,7 +1359,7 @@ def access_state_tests(server, password, R):
                     and "does not exist" not in combined and not as_messages(combined),
                     combined.strip()[:200])
         closed = as_wait_closed(server, password)
-        out, combined = run_qs(server, password, database_name=AS_AUTO)
+        out, combined = run_qs(server, password, AS_TOP, database_name=AS_AUTO)
         R.check(group, "a closed AUTO_CLOSE database is read",
                 closed and completed(out) and "as_q1" in out
                 and "does not exist" not in combined,
@@ -1345,13 +1369,13 @@ def access_state_tests(server, password, R):
         out, err = _sqlcmd(
             server, password,
             "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
-            "@include_databases = N'%s';" % AS_AUTO)
+            "@include_databases = N'%s'%s;" % (AS_AUTO, AS_TOP))
         R.check(group, "a closed AUTO_CLOSE database is in @get_all_databases",
                 closed and completed(out) and "as_q1" in out
                 and "skipped: None" in out and "does not exist" not in out + err,
                 "closed=%s completed=%s %s" % (closed, completed(out),
                                                (out + err).strip()[:200]))
-        out, combined = run_qs(server, password, database_name=AS_EMERGENCY)
+        out, combined = run_qs(server, password, AS_TOP, database_name=AS_EMERGENCY)
         R.check(group, "an emergency database is still read",
                 completed(out) and "as_q1" in out and "is not online" not in combined,
                 combined.strip()[:200])
@@ -1361,10 +1385,15 @@ def access_state_tests(server, password, R):
                          "SET NOCOUNT ON; SELECT 'QSON:' + d.name FROM sys.databases AS d "
                          "WHERE d.is_query_store_on = 1;")
         qs_on = set(re.findall(r"QSON:(\S+)", out))
-        out, err = _sqlcmd(server, password,
-                           AS_ALL_DATABASES_SQL.format(excluded=AS_PREFIX, before="", after=""),
-                           width=4000)
-        footer = out[out.find("skipped: "):].split("\t")[0]
+        # The AUTO_CLOSE database can close while its options are read, and then
+        # has none, so a run that meets that is done again.
+        for _ in range(3):
+            out, err = _sqlcmd(server, password,
+                               AS_ALL_DATABASES_SQL.format(excluded=AS_PREFIX, before="", after=""),
+                               width=4000)
+            footer = out[out.find("skipped: "):].split("\t")[0]
+            if "%s (Query Store not enabled)" % AS_AUTO not in footer:
+                break
         R.check(group, "@get_all_databases with databases to skip completes",
                 completed(out) and not find_sql_errors(out + err), str(as_messages(out + err)))
         wanted = [(AS_RO, "Database is read-only")]
@@ -1430,7 +1459,7 @@ def access_state_tests(server, password, R):
                 rows(plain) > 0 and rows(out) == rows(plain)
                 and summary(out) == summary(plain),
                 "without=%d with=%d" % (rows(plain), rows(out)))
-        out, err = _sqlcmd(server, password, call % (AS_DATA, ""))
+        out, err = _sqlcmd(server, password, call % (AS_DATA, AS_TOP))
         R.check(group, "SET ROWCOUNT 1 does not break the normal mode",
                 completed(out) and "as_q1" in out and "as_q3" in out
                 and not as_messages(out + err), str(as_messages(out + err)))
@@ -5407,6 +5436,25 @@ END;
 """
 
 
+# Query Store adds up executions in the background, so wait until it has them all.
+RD_WAIT_SQL = """
+SET NOCOUNT ON;
+DECLARE @stop datetime2 = DATEADD(SECOND, 30, SYSUTCDATETIME()), @n bigint = 0;
+WHILE @n < {total} AND SYSUTCDATETIME() < @stop
+BEGIN
+    SELECT @n = SUM(r.count_executions)
+    FROM sys.query_store_runtime_stats AS r
+    JOIN sys.query_store_plan AS p ON p.plan_id = r.plan_id
+    JOIN sys.query_store_query AS q ON q.query_id = p.query_id
+    JOIN sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+    WHERE t.query_sql_text LIKE N'SELECT /*rd[_]exec*/%';
+    SET @n = ISNULL(@n, 0);
+    IF @n < {total} WAITFOR DELAY '00:00:00.250';
+END;
+IF @n < {total} RAISERROR(N'Query Store has %I64d of {total} rd_exec executions', 16, 1, @n);
+"""
+
+
 def regression_date_tests(server, password, R):
     """Regression comparisons (executions, relative change from 0, overlapping
     periods, hash totals per period) and the dates (long intervals, a replaced
@@ -5439,6 +5487,7 @@ def regression_date_tests(server, password, R):
         begin = value(now)
         out, err = _sqlcmd(server, password,
                            RD_RUN_SQL.format(new=0, new2=0, grow=200, fall=1600, count=3)
+                           + RD_WAIT_SQL.format(total=3)
                            + "EXECUTE sys.sp_query_store_flush_db;", database=RD_DB)
         errs += find_sql_errors(out + "\n" + err)
         # Of the two changes from 0, the larger goes to the larger query_hash
@@ -5451,7 +5500,8 @@ def regression_date_tests(server, password, R):
         split = value("WAITFOR DELAY '00:00:00.100'; " + now)
         out, err = _sqlcmd(server, password,
                            "WAITFOR DELAY '00:00:00.100';"
-                           + RD_RUN_SQL.format(grow=400, fall=200, count=60, **sizes),
+                           + RD_RUN_SQL.format(grow=400, fall=200, count=60, **sizes)
+                           + RD_WAIT_SQL.format(total=63),
                            database=RD_DB)
         errs += find_sql_errors(out + "\n" + err)
         end = value("SELECT 'RD|' + CONVERT(varchar(40), DATEADD(MINUTE, 5, SYSDATETIMEOFFSET()), 121);")
@@ -5795,6 +5845,270 @@ def plan_rules_tests(server, password, R):
         out, err = _sqlcmd(server, password, PR_CLEANUP_SQL)
         R.check(G, "scratch database dropped",
                 not find_sql_errors(out + "\n" + err), "cleanup failed")
+
+
+# Plan finding shapes (#1095). Each query names itself with a zq_ column alias, which,
+# unlike a comment, is kept when SQL Server parameterizes the statement.
+# 65 characters: a short database name hides dynamic SQL that is cut at 4,000
+PS_DB = "fix_dd_1095_qs_" + "x" * 50
+# set offline before the procedure runs: a plan names a table in it
+PS_OFF_DB = "fix_dd_1095_off"
+PS_LONG = "L" * 124
+
+PS_FIXTURE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET RECOVERY SIMPLE;
+ALTER DATABASE {db} SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+""".format(db=PS_DB)
+
+PS_OBJECTS_SQL = """
+SET NOCOUNT ON;
+/* the 1,000,000 row table for rules 9 and 18; its name has "and " in it */
+CREATE TABLE dbo.[Brand Sales] (id integer NOT NULL PRIMARY KEY CLUSTERED, k integer NOT NULL, b integer NULL, dt datetime NOT NULL);
+INSERT dbo.[Brand Sales] WITH (TABLOCK) (id, k, b, dt)
+SELECT x.n, x.n % 50000, x.n % 1000, DATEADD(MINUTE, x.n % 100000, '20250101')
+FROM (SELECT TOP (1000000) n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b) AS x;
+CREATE TABLE dbo.few (id integer NOT NULL PRIMARY KEY CLUSTERED, a integer NOT NULL, b integer NOT NULL);
+INSERT dbo.few (id, a, b) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
+CREATE TABLE dbo.t
+(
+    id integer NOT NULL PRIMARY KEY CLUSTERED, i integer NOT NULL, n integer NULL, vs varchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL,
+    vw varchar(20) COLLATE Latin1_General_CI_AS NOT NULL, sd varchar(20) NOT NULL, dt datetime NOT NULL, dto datetimeoffset(0) NOT NULL
+);
+INSERT dbo.t WITH (TABLOCK) (id, i, n, vs, vw, sd, dt, dto)
+SELECT b.id, b.k, CASE WHEN b.id % 10 = 0 THEN NULL ELSE b.id END, CONVERT(varchar(20), b.id), CONVERT(varchar(20), b.id), CONVERT(varchar(20), b.id), b.dt, b.dt
+FROM dbo.[Brand Sales] AS b WHERE b.id <= 5000;
+CREATE INDEX x_vs ON dbo.t (vs);
+CREATE TABLE dbo.h (a integer NOT NULL, st integer NOT NULL);
+INSERT dbo.h WITH (TABLOCK) (a, st) SELECT t.id, t.id % 5 FROM dbo.t AS t;
+CREATE TABLE dbo.{long} (a integer NOT NULL, st integer NOT NULL);
+INSERT dbo.{long} WITH (TABLOCK) (a, st) SELECT h.a, h.st FROM dbo.h AS h;
+CREATE TABLE dbo.nt (nv nvarchar(20) NOT NULL);
+INSERT dbo.nt WITH (TABLOCK) (nv) SELECT t.sd FROM dbo.t AS t;
+""".replace("{long}", PS_LONG)
+
+_PS_APPLY = "OPTION (LOOP JOIN, FORCE ORDER, MAXDOP 1, QUERYTRACEON 8690);"
+_PS_HASH = "OPTION (HASH JOIN, FORCE ORDER, QUERYTRACEON 8649);"
+
+# name: (statement, rules that must fire, rules that must not)
+PS_QUERIES = {
+    "isnull": ("SELECT zq_isnull = COUNT_BIG(*) FROM dbo.[Brand Sales] AS s WHERE ISNULL(s.b, 0) = 5;", (9, 10), ()),
+    "plain": ("SELECT zq_plain = COUNT_BIG(*) FROM dbo.[Brand Sales] AS s WHERE s.b = 5;", (9,), (10,)),
+    "bitmap": ("SELECT zq_bitmap = COUNT_BIG(*) FROM dbo.h AS h JOIN dbo.[Brand Sales] AS b ON b.k = h.a WHERE h.st = 3 " + _PS_HASH, (), (8, 9)),
+    "implicit": ("EXECUTE sys.sp_executesql N'SELECT zq_implicit = COUNT_BIG(*) FROM dbo.t AS s WHERE s.vs = @p;', N'@p nvarchar(20)', N'5';", (6, 10), ()),
+    "written": ("SELECT zq_written = COUNT_BIG(*) FROM dbo.t AS s WHERE CAST(s.vs AS integer) = 500;", (6, 10), ()),
+    "cast": ("SELECT zq_cast = COUNT_BIG(*) FROM dbo.t AS s WHERE CAST(s.i AS varchar(10)) = '5';", (10,), ()),
+    "convert": ("SELECT zq_convert = COUNT_BIG(*) FROM dbo.t AS s WHERE CONVERT(varchar(8), s.dt, 112) = '20250105';", (10,), ()),
+    "trycast": ("SELECT zq_trycast = COUNT_BIG(*) FROM dbo.t AS s WHERE TRY_CAST(s.sd AS integer) = 5;", (10,), ()),
+    "tryconv": ("SELECT zq_tryconv = COUNT_BIG(*) FROM dbo.t AS s WHERE TRY_CONVERT(datetime, s.sd, 112) = '20250105';", (10,), ()),
+    "dtodate": ("SELECT zq_dtodate = COUNT_BIG(*) FROM dbo.t AS s WHERE CAST(s.dto AS date) = '20250105';", (10,), ()),
+    "dtdate": ("SELECT zq_dtdate = COUNT_BIG(*) FROM dbo.t AS s WHERE CAST(s.dt AS date) = '20250101';", (), (10,)),
+    "intbig": ("SELECT zq_intbig = COUNT_BIG(*) FROM dbo.t AS s WHERE CAST(s.i AS bigint) = 5;", (), (10,)),
+    "winnv": ("SELECT zq_winnv = COUNT_BIG(*) FROM dbo.t AS s WHERE CAST(s.vw AS nvarchar(20)) = N'5';", (), (10,)),
+    "tempdate": ("CREATE TABLE #tt (dt datetime NOT NULL, i integer NOT NULL); INSERT #tt (dt, i) SELECT t.dt, t.i FROM dbo.t AS t; "
+                 "SELECT zq_tempdate = COUNT_BIG(*) FROM #tt AS s WHERE CAST(s.dt AS date) = '20250101';", (), (10,)),
+    "tempchar": ("CREATE TABLE #tc (i integer NOT NULL); INSERT #tc (i) SELECT t.i FROM dbo.t AS t; "
+                 "SELECT zq_tempchar = COUNT_BIG(*) FROM #tc AS s WHERE CAST(s.i AS varchar(10)) = '5';", (10,), ()),
+    "likevar": ("DECLARE @x varchar(10) = '7'; SELECT zq_likevar = COUNT_BIG(*) FROM dbo.t AS s WHERE s.sd LIKE '%' + @x + '%';", (10,), ()),
+    "likeconcat": ("DECLARE @x varchar(10) = '7'; SELECT zq_likeconcat = COUNT_BIG(*) FROM dbo.t AS s WHERE s.sd LIKE CONCAT('%', @x);", (10,), ()),
+    "likeexpr": ("SELECT zq_likeexpr = SUM(x.c) FROM (SELECT TOP (3) v = '%' + q.sd + '%' FROM dbo.t AS q ORDER BY q.id) AS q "
+                 "CROSS APPLY (SELECT c = COUNT_BIG(*) FROM dbo.t AS s WHERE s.sd LIKE q.v) AS x OPTION (LOOP JOIN, FORCE ORDER);", (10,), ()),
+    "liketrail": ("DECLARE @x varchar(10) = '7'; SELECT zq_liketrail = COUNT_BIG(*) FROM dbo.t AS s WHERE s.sd LIKE @x + '%';", (), (10,)),
+    "top1": ("SELECT zq_top1 = SUM(x.id) FROM dbo.few AS f CROSS APPLY (SELECT TOP (1) b.id FROM dbo.[Brand Sales] AS b WHERE b.b = f.a ORDER BY b.dt DESC) AS x " + _PS_APPLY, (18,), ()),
+    "notexists": ("SELECT zq_notexists = COUNT_BIG(*) FROM dbo.few AS f WHERE NOT EXISTS (SELECT 1/0 FROM dbo.[Brand Sales] AS b WHERE b.b = f.a OR b.k = f.b + 100) " + _PS_APPLY, (18,), ()),
+    "max": ("SELECT zq_max = SUM(x.m) FROM dbo.few AS f CROSS APPLY (SELECT m = MAX(b.k) FROM dbo.[Brand Sales] AS b WHERE b.b = f.a) AS x " + _PS_APPLY, (18,), ()),
+    "notin": ("SELECT zq_notin = COUNT_BIG(*) FROM dbo.h AS f WHERE f.a NOT\r\n\t    IN (SELECT t.n FROM dbo.t AS t WHERE t.i > 7);", (5,), ()),
+    "neall": ("SELECT zq_neall = COUNT_BIG(*) FROM dbo.h AS f WHERE f.a <>ALL (SELECT t.n FROM dbo.t AS t WHERE t.i > 8);", (5,), ()),
+    "longname": ("SELECT zq_longname = SUM(x.m) FROM dbo.h AS o CROSS APPLY (SELECT m = MAX(l.st) FROM dbo." + PS_LONG
+                 + " AS l WHERE l.a = o.a) AS x OPTION (LOOP JOIN, MAXDOP 1);", (1,), ()),
+    "otherdb": ("SELECT zq_otherdb = COUNT_BIG(*) FROM " + PS_OFF_DB + ".dbo.o AS s WHERE CAST(s.i AS varchar(10)) = '5';", (10,), ()),
+    "topfirst": ("SELECT zq_topfirst = SUM(x.id) FROM dbo.few AS f OUTER APPLY (SELECT TOP (1) b.id FROM dbo.[Brand Sales] AS b) AS x " + _PS_APPLY, (), (18,)),
+    "topwhere": ("SELECT zq_topwhere = SUM(x.id) FROM dbo.few AS f CROSS APPLY (SELECT TOP (1) b.id FROM dbo.[Brand Sales] AS b WHERE b.b = f.a) AS x " + _PS_APPLY, (18,), ()),
+    "valueside": ("SELECT zq_valueside = COUNT_BIG(*) FROM dbo.t AS s WHERE CONVERT(nvarchar(8), GETDATE(), 112) = s.vs;", (6,), ()),
+    "likenv": ("DECLARE @x varchar(10) = '7'; SELECT zq_likenv = COUNT_BIG(*) FROM dbo.nt AS s WHERE s.nv LIKE '%' + @x + '%';", (10,), ()),
+    "likenvexpr": ("SELECT zq_likenvexpr = SUM(x.c) FROM (SELECT TOP (3) v = '%' + q.sd + '%' FROM dbo.t AS q ORDER BY q.id) AS q "
+                   "CROSS APPLY (SELECT c = COUNT_BIG(*) FROM dbo.nt AS s WHERE s.nv LIKE q.v) AS x OPTION (LOOP JOIN, FORCE ORDER);", (10,), ()),
+    "samecast": ("SELECT zq_samecast = COUNT_BIG(*) FROM dbo.nt AS s WHERE CAST(s.nv AS nvarchar(20)) = N'5';", (), (10,)),
+    "floatside": ("SELECT zq_floatside = COUNT_BIG(*) FROM dbo.[Brand Sales] AS s WHERE s.k = 5e0;", (9, 10), ()),
+    "inhouse": ("SELECT zq_inhouse = COUNT_BIG(*) /* not in-house */ FROM dbo.h AS f WHERE NOT EXISTS "
+                "(SELECT 1/0 FROM dbo.t AS t WHERE t.n = f.a OR t.n IS NULL);", (), (5,)),
+    "notincomment": ("SELECT zq_notincomment = COUNT_BIG(*) FROM dbo.h AS f WHERE f.a NOT IN /* list */ (SELECT t.n FROM dbo.t AS t WHERE t.i > 9);", (5,), ()),
+}
+# a predicate with emoji across the cut: one of the two offsets splits a pair. NCHAR keeps the
+# emoji off the command line, and the subquery keeps the literal in the plan. SQL Server 2017
+# writes them as ? in the plan, so there these two only prove that rule 10 reads the predicate.
+for _n in (0, 1):
+    PS_QUERIES["emoji%d" % _n] = (
+        "DECLARE @s nvarchar(max) = N'SELECT zq_emoji%d = COUNT_BIG(*) FROM dbo.t AS s WHERE ABS(s.i) = 5 "
+        "AND s.vw + N'''' <> N''%s' + REPLICATE(NCHAR(55357) + NCHAR(56832), 190) + N''' AND 1 = (SELECT 1);'; "
+        "EXECUTE (@s);" % (_n, "x" * _n), (10,), ())
+
+# finding text: (query, rule, must have, must not have)
+PS_TEXT = (
+    ("isnull", 9, "has to be rewritten", "would let it seek"),
+    ("plain", 9, "would let it seek", "rewritten"),
+    ("implicit", 6, "An implicit conversion", "written in the query"),
+    ("written", 6, "written in the query", "implicit conversion"),
+    ("written", 10, "an explicit conversion", "an implicit conversion"),
+    ("longname", 1, "CREATE INDEX [ix_" + "L" * 119 + "_spool]", "NULL"),
+    ("valueside", 6, "An implicit conversion", "written in the query"),
+    ("likenv", 10, "LIKE starts with a wildcard", "NULL"),
+    ("likenvexpr", 10, "LIKE starts with a wildcard", "NULL"),
+    ("implicit", 10, "a Windows collation can still seek", "NULL"),
+    ("floatside", 9, "a Windows collation can still seek", "would let it seek"),
+    ("isnull", 9, "has to be rewritten", "Windows collation"),
+)
+
+
+def plan_shapes_all_databases(server, password, R, G):
+    """With @get_all_databases = 1, the column types that rules 9 and 10 read are those of each
+    plan's own database, not only of the last database."""
+    databases = ("fix_dd_1095_all_a", "fix_dd_1095_all_b")
+    queries = {
+        "seeks": "SELECT zq_allseeks = COUNT_BIG(*) FROM dbo.o AS s WHERE CAST(s.i AS bigint) = 5;",
+        "noseek": "SELECT zq_allnoseek = COUNT_BIG(*) FROM dbo.o AS s WHERE CAST(s.i AS varchar(10)) = '5';",
+    }
+    try:
+        ids = {}
+        for database in databases:
+            out, err = _sqlcmd(
+                server, password,
+                "CREATE DATABASE {0}; ALTER DATABASE {0} SET QUERY_STORE = ON "
+                "(OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);".format(database))
+            errs = pp_sql_errors(out + "\n" + err)
+            out, err = _sqlcmd(
+                server, password,
+                "CREATE TABLE dbo.o (i integer NOT NULL); INSERT dbo.o (i) VALUES (5);", database=database)
+            errs += pp_sql_errors(out + "\n" + err)
+            if errs:
+                R.check(G, "%s built" % database, False, str(errs[:2]))
+                return
+            # Query Store can miss the first compiles after it is turned on
+            for _ in range(5):
+                for statement in queries.values():
+                    _sqlcmd(server, password, "SET NOCOUNT ON; " + statement, database=database)
+                out, _ = _sqlcmd(
+                    server, password,
+                    "SET NOCOUNT ON; EXECUTE sys.sp_query_store_flush_db; "
+                    "SELECT 'ZQ|' + CONVERT(varchar(20), q.query_id) + '|' + "
+                    "SUBSTRING(t.query_sql_text, CHARINDEX(N'zq_', t.query_sql_text), 40) "
+                    "FROM sys.query_store_query AS q JOIN sys.query_store_query_text AS t "
+                    "ON t.query_text_id = q.query_text_id "
+                    "WHERE t.query_sql_text LIKE N'%zq[_]all%' AND t.query_sql_text NOT LIKE N'%query_store%';",
+                    database=database, width=100)
+                for m in re.finditer(r"ZQ\|(\d+)\|zq_all([a-z]+)", out):
+                    ids[(database, m.group(2))] = m.group(1)
+                if all((database, name) in ids for name in queries):
+                    break
+                time.sleep(2)
+        missing = [(d, n) for d in databases for n in queries if (d, n) not in ids]
+        R.check(G, "both databases have both queries in Query Store", not missing, "missing: %s" % missing)
+
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+            "@include_databases = '%s', @plan_parsing = 1, @top = 1000;" % ", ".join(databases),
+            timeout=600, width=1500)
+        errs = pp_sql_errors(out + "\n" + err)
+        R.check(G, "@get_all_databases = 1 with @plan_parsing = 1 runs to the end",
+                completed(out) and not errs, str(errs[:2]))
+        fired = set()
+        for parts in (line.split("\t") for line in out.splitlines()):
+            if len(parts) >= 6 and parts[0] in databases and parts[1].isdigit() and parts[3] == "10":
+                fired.add((parts[0], parts[1]))
+        for database in databases:
+            R.check(G, "rule 10 stays quiet for int to bigint in %s" % database,
+                    (database, ids.get((database, "seeks"))) not in fired, sorted(fired))
+            R.check(G, "rule 10 fires for int to varchar in %s" % database,
+                    (database, ids.get((database, "noseek"))) in fired, sorted(fired))
+    finally:
+        for database in databases:
+            out, err = _sqlcmd(
+                server, password,
+                "IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+                "DROP DATABASE {0}; END;".format(database))
+            errs = pp_sql_errors(out + "\n" + err)
+            R.check(G, "%s dropped" % database, not errs, str(errs))
+
+
+def plan_shapes_tests(server, password, R):
+    """Plan finding rules over shapes they got wrong or missed (#1095)."""
+    G = "PlanShapes"
+
+    def sql(text, database=PS_DB, **kwargs):
+        out, err = _sqlcmd(server, password, text, database=database, **kwargs)
+        return out, pp_sql_errors(out + "\n" + err)
+
+    try:
+        for text, database in (
+                (PS_FIXTURE_SQL, "master"), (PS_OBJECTS_SQL, PS_DB),
+                ("IF DB_ID(N'{0}') IS NULL CREATE DATABASE {0};".format(PS_OFF_DB), "master"),
+                ("CREATE TABLE dbo.o (i integer NOT NULL); INSERT dbo.o (i) VALUES (5);", PS_OFF_DB)):
+            _, errs = sql(text, database=database)
+            if errs:
+                R.check(G, "scratch database built", False, str(errs[:2]))
+                return
+        for name, (statement, _, _) in PS_QUERIES.items():
+            _, errs = sql("SET NOCOUNT ON; " + statement)
+            if errs:
+                R.check(G, "%s ran" % name, False, str(errs[:2]))
+        out, errs = sql(
+            "SET NOCOUNT ON; EXECUTE sys.sp_query_store_flush_db; "
+            "SELECT 'ZQ|' + CONVERT(varchar(20), q.query_id) + '|' + SUBSTRING(t.query_sql_text, CHARINDEX(N'zq_', t.query_sql_text), 40) "
+            "FROM sys.query_store_query AS q JOIN sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id "
+            "WHERE t.query_sql_text LIKE N'%zq[_]%' AND t.query_sql_text NOT LIKE N'%query_store%';", width=100)
+        ids = {}
+        for m in re.finditer(r"ZQ\|(\d+)\|zq_([a-z0-9]+)", out):
+            ids.setdefault(m.group(2), set()).add(int(m.group(1)))
+        missing = sorted(set(PS_QUERIES) - set(ids))
+        R.check(G, "every query is in Query Store", not missing, "missing: %s" % missing)
+
+        _, errs = sql("ALTER DATABASE %s SET OFFLINE WITH ROLLBACK IMMEDIATE;" % PS_OFF_DB, database="master")
+        R.check(G, "the other database is offline", not errs, str(errs))
+        out, combined = run_qs(
+            server, password,
+            ", @plan_parsing = 1, @top = 1000, @include_query_ids = '%s'"
+            % ",".join(str(i) for i in sorted(set().union(*ids.values()))),
+            timeout=600, database_name=PS_DB, width=1500)
+        errs = pp_sql_errors(combined)
+        R.check(G, "@plan_parsing = 1 runs to the end with emoji on the cut",
+                completed(out) and not errs, str(errs[:2]))
+        rows = [dict(zip(PP_COLUMNS, parts)) for parts in (line.split("\t") for line in out.splitlines())
+                if len(parts) >= 6 and parts[0] == PS_DB and parts[1].isdigit()
+                and parts[2].isdigit() and parts[3].isdigit()]
+
+        def finding(name, rule):
+            return " ".join(r["finding"] for r in rows
+                            if int(r["query_id"]) in ids.get(name, ()) and int(r["rule_id"]) == rule)
+
+        for name, (_, fires, quiet) in PS_QUERIES.items():
+            if name not in ids:
+                continue
+            for rule in fires:
+                R.check(G, "rule %d fires for %s" % (rule, name), bool(finding(name, rule)),
+                        "rules found: %s" % sorted({int(r["rule_id"]) for r in rows if int(r["query_id"]) in ids[name]}))
+            for rule in quiet:
+                R.check(G, "rule %d stays quiet for %s" % (rule, name), not finding(name, rule),
+                        finding(name, rule)[:400])
+        for name, rule, has, has_not in PS_TEXT:
+            text = finding(name, rule)
+            R.check(G, "rule %d text for %s says %s" % (rule, name, has[:40]),
+                    has in text and has_not not in text, text[:600] or "no finding")
+        plan_shapes_all_databases(server, password, R, G)
+    finally:
+        _, errs = sql("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+                      "DROP DATABASE %s; END;" % (PS_DB, PS_DB, PS_DB), database="master")
+        R.check(G, "scratch database dropped", not errs, str(errs))
+        # back online first, so that the drop removes the files
+        _, errs = sql("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET ONLINE; "
+                      "DROP DATABASE {0}; END;".format(PS_OFF_DB), database="master")
+        R.check(G, "other database dropped", not errs, str(errs))
 
 
 # Parameter, date and Query Store state checks (#1026)
@@ -6624,6 +6938,7 @@ GROUPS = (
     (misc_fix_tests, 2, False),
     (plan_parsing_tests, 1, False),
     (plan_rules_tests, 2, False),
+    (plan_shapes_tests, 2, False),
     (setup_tests, 1, False),
     (special_modes_tests, 2, False),
     (waits_forcing_tests, 1, False),
