@@ -396,11 +396,136 @@ def group_logging(server, password, R):
           (first, second))
 
 
+def group_memory(server, password, R):
+    """Memory results, read from made-up tables in the place of the system views."""
+    T, check = begin(server, password, R, "memory")
+    snapshot = DATABASE + "_snapshot"
+    drop_snapshot = "IF DB_ID(N'%s') IS NOT NULL DROP DATABASE %s;" % (snapshot, snapshot)
+    T.sql(drop_snapshot, "master")
+    T.sql("""
+DROP TABLE IF EXISTS dbo.mem_caches, dbo.mem_semaphores, dbo.mem_health,
+    dbo.mem_files, dbo.mem_clerks, dbo.mem_groups;
+CREATE TABLE dbo.mem_caches (name nvarchar(256), pages_kb bigint, pages_in_use_kb bigint,
+    entries_count bigint, entries_in_use_count bigint);
+INSERT dbo.mem_caches VALUES (N'TokenAndPermUserStore', 2097152, NULL, 1, 0),
+    (N'Bound Trees', 1048576, 0, 1, 0), (N'Empty Cache', 0, 0, 0, 0);
+CREATE TABLE dbo.mem_semaphores (resource_semaphore_id smallint, target_memory_kb bigint,
+    max_target_memory_kb bigint, total_memory_kb bigint, available_memory_kb bigint,
+    granted_memory_kb bigint, used_memory_kb bigint, grantee_count int, waiter_count int,
+    timeout_error_count bigint, forced_grant_count bigint, pool_id int);
+INSERT dbo.mem_semaphores (resource_semaphore_id, max_target_memory_kb, grantee_count,
+    waiter_count, timeout_error_count, pool_id)
+VALUES (0, 1024, 0, 0, 0, 1), (1, NULL, 0, 0, 0, 1), (0, 1024, 0, 0, 0, 2), (1, NULL, 1, 0, 0, 2),
+    (1, NULL, 0, 1, 0, 3), (1, NULL, 0, 0, 1, 4);
+CREATE TABLE dbo.mem_health (snapshot_time datetime, severity_level int,
+    allocation_potential_memory_mb bigint, reclaimable_cache_memory_mb bigint,
+    top_memory_clerks nvarchar(max));
+CREATE TABLE dbo.mem_clerks (type nvarchar(60), memory_node_id smallint, pages_kb bigint,
+    virtual_memory_committed_kb bigint, awe_allocated_kb bigint,
+    shared_memory_committed_kb bigint);
+INSERT dbo.mem_clerks VALUES (N'MEMORYCLERK_SQLBUFFERPOOL', 0, 2097152, 1048576, 1048576, 1048576);
+CREATE TABLE dbo.mem_groups (name sysname, request_max_memory_grant_percent int,
+    request_max_memory_grant_percent_numeric float, total_reduced_memgrant_count bigint,
+    pool_id int, total_cpu_usage_ms bigint, active_request_count int, queued_request_count int,
+    blocked_task_count int, active_parallel_thread_count bigint);
+INSERT dbo.mem_groups (name, request_max_memory_grant_percent,
+    request_max_memory_grant_percent_numeric, pool_id)
+VALUES (N'whole', 25, 25, 1), (N'half', 0, 0.5, 2);
+CREATE TABLE dbo.mem_files (database_id int, size int);
+GO
+DECLARE @sql nvarchar(max) = N'CREATE DATABASE {1} ON ';
+SELECT @sql += N'(NAME = ' + QUOTENAME(df.name) + N', FILENAME = N''' +
+    REPLACE(df.physical_name, N'''', N'''''') + N'.ss''),'
+FROM sys.database_files AS df
+WHERE df.type = 0;
+SET @sql = LEFT(@sql, LEN(@sql) - 1) + N' AS SNAPSHOT OF {0};';
+EXECUTE (@sql);
+GO
+INSERT dbo.mem_files VALUES (DB_ID(N'{0}'), 131072), (DB_ID(N'{1}'), 131072);
+""".format(DATABASE, snapshot))
+
+    copy = {"sys.dm_os_memory_cache_counters": "dbo.mem_caches",
+            "sys.dm_exec_query_resource_semaphores": "dbo.mem_semaphores",
+            "sys.dm_os_memory_health_history": "dbo.mem_health",
+            "sys.master_files": "dbo.mem_files",
+            "sys.dm_os_memory_clerks": "dbo.mem_clerks",
+            "sys.dm_resource_governor_workload_groups": "dbo.mem_groups",
+            "CONVERT(bigint, c.value_in_use)": "CONVERT(bigint, 6656)"}
+    def run(parameters="@what_to_check = 'memory'", procedure="dbo.sp_pd_memory"):
+        out = T.run_proc(parameters, procedure)
+        check("%s runs without an error" % parameters[:40], not out.errors, out.errors[:3])
+        return out
+
+    def column(out, wanted):
+        """One column of the first result set that has it, as a list."""
+        sets = out.with_columns(wanted)
+        return [r[wanted] for r in sets[0]] if sets else []
+
+    try:
+        name = T.install("sp_pd_memory", copy)
+        out = run()
+        caches = "".join(column(out, "cache_memory"))
+        check("a cache with pages but none in use is listed",
+              "UserStore" in caches and "Bound Trees" in caches and "Empty Cache" not in caches,
+              caches)
+        rows = [(r["pool_id"], r["resource_semaphore_id"]) for s in
+                out.with_columns("resource_semaphore_id") for r in s]
+        check("semaphore 1 is shown only with a grantee, waiter or timeout",
+              rows == [(1, 0), (2, 0), (2, 1), (3, 1), (4, 1)], rows)
+        size = column(out, "total_database_size_gb")
+        check("a database snapshot is not counted", size[:1] == ["1.00"], size[:1])
+        pool = [r["memory_consumed_gb"] for s in out.with_columns("memory_source") for r in s
+                if r["memory_source"] == "Buffer Pool Memory"]
+        check("buffer pool is pages only", pool == [2.0], pool)
+        cap = "".join(column(out, "max_memory_grant_cap")[:1])
+        check("a grant cap keeps its fraction, a whole one stays whole",
+              ">25<" in cap and ">0.5<" in cap, cap)
+
+        history = "".join(column(out, "memory_health_history"))
+        check("an empty history", "No memory health history available" in history, history)
+        T.sql("INSERT dbo.mem_health VALUES (GETDATE(), 1, 1, 1, N'[]');")
+        history = "".join(column(run(), "memory_health_history"))
+        check("a healthy history",
+              "No medium or high severity memory health history" in history, history)
+
+        log = "@log_to_table = 1, @log_database_name = N'%s', @log_table_name_prefix = N'MemLog'" % DATABASE
+        logged = ("SELECT type_name = TYPE_NAME(c.system_type_id), c.scale, "
+                  "gb = (SELECT TOP (1) m.max_server_memory_gb FROM dbo.MemLog_Memory AS m "
+                  "ORDER BY m.id DESC) FROM sys.columns AS c WHERE c.object_id = "
+                  "OBJECT_ID(N'dbo.MemLog_Memory') AND c.name = N'max_server_memory_gb';")
+        T.sql("DROP TABLE IF EXISTS dbo.MemLog_Memory;")
+        # Logging reads more of these views than the copy's tables hold.
+        log_copy = T.install("sp_pd_memory_log",
+                             {"CONVERT(bigint, c.value_in_use)": "CONVERT(bigint, 6656)"})
+        run(log, log_copy)
+        row = T.rows(logged)[0]
+        check("a new log table keeps the decimals",
+              (row["type_name"], row["scale"], row["gb"]) == ("decimal", 2, 6.5), row)
+        T.sql("ALTER TABLE dbo.MemLog_Memory ALTER COLUMN max_server_memory_gb bigint NULL;")
+        run(log, log_copy)
+        row = T.rows(logged)[0]
+        check("a bigint column is changed to decimal",
+              (row["type_name"], row["scale"], row["gb"]) == ("decimal", 2, 6.5), row)
+
+        T.sql("ALTER TABLE dbo.mem_groups DROP COLUMN request_max_memory_grant_percent_numeric;")
+        cap = "".join(column(run(), "max_memory_grant_cap")[:1])
+        check("without the _numeric column the integer one is read",
+              ">25<" in cap and ">0<" in cap, cap)
+
+        copy["sys.dm_os_memory_health_history"] = "dbo.mem_no_view"
+        T.install("sp_pd_memory", copy)
+        history = "".join(column(run(), "memory_health_history"))
+        check("no history view", "No memory health history available" in history, history)
+    finally:
+        T.sql(drop_snapshot, "master")
+
+
 GROUPS = [
     group_basic,
     group_sample,
     group_blocking,
     group_logging,
+    group_memory,
 ]
 
 
