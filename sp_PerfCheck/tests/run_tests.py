@@ -858,6 +858,138 @@ def linux_path_tests(server, password, R):
             str(got) + err[:200])
 
 
+def server_tests(server, password, R):
+    """Memory dumps, memory grants, LPIM, Instant File Initialization and the
+    configuration checks, in scratch copies of the proc that read made-up rows
+    and pinned settings. No server setting is changed."""
+    grp = "Server"
+    name = "perfcheck_test_server_" + uuid.uuid4().hex[:8]
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    source = text[text.index("ALTER PROCEDURE"):].rstrip()
+    if source.endswith("GO"):
+        source = source[:-2]
+    source = re.sub(r"ALTER PROCEDURE\s+dbo\.sp_PerfCheck(?![A-Za-z_])",
+                    "CREATE OR ALTER PROCEDURE dbo.%s" % name, source, count=1)
+
+    def dump(file_name, when):
+        return "(N'%s', CONVERT(datetimeoffset(7), %s))" % (file_name, when)
+
+    def option(option_name, value, in_use, dynamic):
+        return ("(N'%s', CONVERT(sql_variant, %d), CONVERT(sql_variant, %d), CONVERT(bit, %d))"
+                % (option_name, value, in_use, dynamic))
+
+    no_date = "'1601-01-01T00:00:00+00:00'"
+    days_ago = "DATEADD(DAY, -%d, SYSDATETIMEOFFSET())"
+    agent = "(N'SQL Server Agent (MSSQLSERVER)', N'C:\\Binn\\sqlagent.exe', N'N')"
+    engine = "(N'MSSQLSERVER', N'C:\\binn\\sqlservr.exe', N'%s')"
+
+    def run(label, dumps, grants, services, options, platform, memory_gb, maxdop):
+        body = source
+        views = [
+            ("FROM sys.dm_server_memory_dumps AS dsmd", dumps, "dsmd (filename, creation_time)"),
+            ("FROM sys.dm_exec_query_resource_semaphores AS ders",
+             ["(CONVERT(bigint, %d), CONVERT(bigint, %d))" % g for g in grants],
+             "ders (forced_grant_count, timeout_error_count)"),
+            ("FROM sys.dm_server_services AS dss", services,
+             "dss (servicename, filename, instant_file_initialization_enabled)"),
+            ("FROM sys.configurations AS c\n", options, "c (name, value, value_in_use, is_dynamic)\n"),
+        ]
+        swaps = [(old, "FROM (VALUES %s) AS %s" % (", ".join(rows), alias)) for old, rows, alias in views]
+        swaps += [
+            ("osi.sql_memory_model_desc = N'CONVENTIONAL'", "1 = 1"),
+            ("/* Check if Lock Pages in Memory is enabled.",
+             "SET @physical_memory_gb = %s;\n/* Check if Lock Pages in Memory is enabled." % memory_gb),
+            ("IF OBJECT_ID(N'sys.dm_os_host_info') IS NOT NULL",
+             "SET @host_platform = N'%s';\nIF 1 = 0" % platform),
+            ("IF  @cost_threshold < 50", "SELECT @cost_threshold = 5, @max_dop = %d;\nIF  @cost_threshold < 50" % maxdop),
+        ]
+        missing = [old for old, _new in swaps if old not in body]
+        for old, replacement in swaps:
+            body = body.replace(old, replacement)
+        R.check(grp, label + ": every made-up source is in place", not missing, str(missing))
+        folder = tempfile.mkdtemp(prefix="pc_server_")
+        tmp = os.path.join(folder, "scratch.sql")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n")
+        try:
+            cmd = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-b", "-i", tmp]
+            r = subprocess.run(cmd, capture_output=True, timeout=300)
+            R.check(grp, label + ": scratch proc created", r.returncode == 0,
+                    (r.stdout or b"").decode("utf-8", errors="replace")[:200])
+            out, err = _sqlcmd(server, password, "EXECUTE dbo.%s;" % name)
+        finally:
+            os.remove(tmp)
+            os.rmdir(folder)
+        errors = find_sql_errors(out + "\n" + err)
+        R.check(grp, label + ": runs without error", not errors and SERVER_INFO_MARKER in out, str(errors))
+        found = {}
+        for row in parse_result_rows(out):
+            found.setdefault(row[0], []).append(row)
+        ifi = re.findall(r"^Instant File Initialization\t([^\t\r\n]*)", out, re.M)
+        return found, ifi
+
+    def one(found, check_id, priority, *parts):
+        rows = found.get(check_id, [])
+        return len(rows) == 1 and rows[0][1] == priority and all(p in rows[0][7] for p in parts)
+
+    try:
+        found, ifi = run(
+            "Windows, 31.9 GB",
+            [dump("Z:\\old\\SQLDump0009.mdmp", days_ago % 5), dump("C:\\new\\SQLDump0001.mdmp", days_ago % 1),
+             dump("Z:\\SQLDump0099.mdmp", no_date), dump("Z:\\SQLDump0098.mdmp", days_ago % 200)],
+            [(60, 6), (60, 6)], [agent, engine % "Y"],
+            [option("min server memory (MB)", 8192, 16, 1), option("priority boost", 1, 0, 0)],
+            "Windows", "31.9", 1)
+        R.check(grp, "4102: the newest dump's time and file come from one row, and dumps without a date are named",
+                one(found, "4102", "10", "2 memory dump(s)", "C:\\new\\SQLDump0001.mdmp", "1 dump(s)", "no date"),
+                str(found.get("4102")))
+        R.check(grp, "4101 adds up the semaphores", one(found, "4101", "30", " 120 forced"), str(found.get("4101")))
+        R.check(grp, "4103 adds up the semaphores", one(found, "4103", "30", " 12 memory grant"), str(found.get("4103")))
+        R.check(grp, "4105 is raised at 31.9 GB", one(found, "4105", "40"), str(found.get("4105")))
+        R.check(grp, "an engine service without 'SQL Server' in its name is read", ifi == ["Enabled"], str(ifi))
+        R.check(grp, "1004 is not raised at MAXDOP 1", "1004" not in found, str(found.get("1004")))
+        pending = {name_: [r[7] for r in found.get("1007", []) if name_ in r[7]]
+                   for name_ in ("min server memory", "priority boost")}
+        R.check(grp, "1007 reports a pending min server memory while 16 is in use",
+                len(pending["min server memory"]) == 1 and "restart" not in pending["min server memory"][0], str(pending))
+        R.check(grp, "1007 says restart for an option that is not dynamic",
+                len(pending["priority boost"]) == 1 and "restart" in pending["priority boost"][0], str(pending))
+
+        found, ifi = run(
+            "Linux, 64 GB",
+            [dump("/log/SQLDump0001.mdmp", no_date), dump("/log/SQLDump0002.mdmp", no_date)],
+            [(6000000000, 6000000000), (6000000000, 6000000000)], [agent],
+            [option("min server memory (MB)", 0, 16, 1)],
+            "Linux", "64", 0)
+        R.check(grp, "4102 is Medium when no dump has a date",
+                one(found, "4102", "30", "2 memory dump(s)", "no date", "may be old"), str(found.get("4102")))
+        R.check(grp, "4101 and 4103 hold a total of 11 digits",
+                one(found, "4101", "20", "12000000000") and one(found, "4103", "20", "12000000000"),
+                str(found.get("4101")))
+        R.check(grp, "4105 is not raised on Linux", "4105" not in found, str(found.get("4105")))
+        R.check(grp, "no engine row gives a row that says so", ifi == ["Not reported by this platform"], str(ifi))
+        R.check(grp, "1004 is High at MAXDOP 0", one(found, "1004", "20"), str(found.get("1004")))
+        R.check(grp, "1007 leaves out the default min server memory", "1007" not in found, str(found.get("1007")))
+
+        found, ifi = run(
+            "Windows, 31.4 GB",
+            [dump("C:\\SQLDump0001.mdmp", days_ago % 200)], [(0, 0)], [engine % "N", agent],
+            [option("min server memory (MB)", 0, 16, 1)],
+            "Windows", "31.4", 8)
+        R.check(grp, "a dump of 200 days ago, no forced grants and 31.4 GB raise nothing",
+                not {"4101", "4102", "4103", "4105"} & set(found), str(sorted(found)))
+        R.check(grp, "1004 is High at MAXDOP 8", one(found, "1004", "20"), str(found.get("1004")))
+        R.check(grp, "IFI off gives Disabled and 4106", ifi == ["Disabled"] and one(found, "4106", "40"), str(ifi))
+    finally:
+        _sqlcmd(server, password, "DROP PROCEDURE IF EXISTS dbo.%s;" % name, headers=False)
+
+    out, _err = run_perfcheck(server, password)
+    ifi = re.findall(r"^Instant File Initialization\t([^\t\r\n]*)", out, re.M)
+    R.check(grp, "the installed proc gives one Instant File Initialization row", len(ifi) == 1, str(ifi))
+
+
 def preflight(server, password):
     """Confirm sp_PerfCheck is installed before running anything."""
     out, err = _sqlcmd(
@@ -898,6 +1030,7 @@ def main():
     scratch_wait_tests(args.server, args.password, R)
     long_name_and_query_store_tests(args.server, args.password, R)
     linux_path_tests(args.server, args.password, R)
+    server_tests(args.server, args.password, R)
 
     for r in R.items:
         status = "PASS" if r["passed"] else "FAIL"
