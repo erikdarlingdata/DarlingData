@@ -764,11 +764,15 @@ BEGIN
                 @start_date_original
             );
 
-    SELECT
-        @replaced_start_date = CONVERT(nvarchar(19), @start_date, 121),
-        @replaced_end_date = CONVERT(nvarchar(19), @end_date, 121);
+    /*A plan passed in @query_plan_xml is not searched for by date*/
+    IF @query_plan_xml IS NULL
+    BEGIN
+        SELECT
+            @replaced_start_date = CONVERT(nvarchar(19), @start_date, 121),
+            @replaced_end_date = CONVERT(nvarchar(19), @end_date, 121);
 
-    RAISERROR('@end_date is at or before @start_date (%s UTC). The end date used is %s UTC.', 10, 1, @replaced_start_date, @replaced_end_date) WITH NOWAIT;
+        RAISERROR('@end_date is at or before @start_date (%s UTC). The end date used is %s UTC.', 10, 1, @replaced_start_date, @replaced_end_date) WITH NOWAIT;
+    END;
 END;
 
 /*

@@ -198,12 +198,11 @@ def _run_sql_file(server, password, path):
 
 
 def find_sql_errors(text):
-    """Return SQL errors of severity 16 or higher. go-sqlcmd reports errors on
-    stdout, so callers pass the combined stream. Matching severity numerically
-    catches Level 16 and higher rather than only the literal 'Level 16'."""
+    """Return SQL errors of severity 15 (syntax) or higher. go-sqlcmd reports
+    errors on stdout, so callers pass the combined stream."""
     if not text:
         return []
-    return re.findall(r"Msg \d+, Level (?:1[6-9]|2\d)[^\n]*", text)
+    return re.findall(r"Msg \d+, Level (?:1[5-9]|2\d)[^\n]*", text)
 
 
 def generate(server, password, plan_text):
@@ -1677,7 +1676,7 @@ CREATE DATABASE qrb_ww_db;
 GO
 ALTER DATABASE qrb_ww_db SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
-     QUERY_CAPTURE_MODE = ALL, WAIT_STATS_CAPTURE_MODE = ON);
+     QUERY_CAPTURE_MODE = ALL);
 GO
 USE qrb_ww_db;
 GO
@@ -1881,6 +1880,11 @@ def ww_blocked(server, password):
 def wait_window_setup(server, password):
     """Build the wait window database and run slot A. Returns
     (state for slot B or None, setup error or None)."""
+    major = re.search(r"V\|(\d+)", _run_pipe(
+        server, password, "SET NOCOUNT ON;\nSELECT 'V', SERVERPROPERTY('ProductMajorVersion');\n", "ww_version"))
+    if major and int(major.group(1)) < 14:
+        print("SKIP  waitwindow:* (needs SQL Server 2017 or later)")
+        return None, None
     out = _run_inline(server, password, WW_SETUP, "ww_setup")
     errs = find_sql_errors(out)
     m = re.search(r"WW_WARM:(\d+)", out)
@@ -1998,7 +2002,7 @@ CREATE DATABASE qrb_lv_db;
 GO
 ALTER DATABASE qrb_lv_db SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
-     QUERY_CAPTURE_MODE = ALL, WAIT_STATS_CAPTURE_MODE = ON);
+     QUERY_CAPTURE_MODE = ALL);
 GO
 USE qrb_lv_db;
 GO
@@ -2477,7 +2481,7 @@ GO
 EXECUTE sys.sp_query_store_flush_db;
 """
 
-WIN_HOLDER = ("SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo.w_t SET c = c WHERE id = 1; "
+WIN_HOLDER = ("SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo.w_t SET c = c + 1 WHERE id = 1; "
               "WAITFOR DELAY '00:00:04'; ROLLBACK;")
 
 # Logical reads and writes (MB) and physical reads (MB) of the busy plan
@@ -2612,6 +2616,9 @@ def run_window_cases(server, password, only=None, verbose=False):
         out, errs = run("%s, @start_date = '2025-01-20', @end_date = '2025-01-10'" % db, "win_swapped")
         check(not errs and message in out and "2025-01-27" in out,
               "an end before the start says which window is used", out[:300])
+        out, errs = run("@query_plan_xml = N'<x/>', @start_date = '2025-01-20', @end_date = '2025-01-10'",
+                        "win_swapped_xml")
+        check(message not in out, "no date message with @query_plan_xml, which uses no date", out[:300])
         out, errs = run("%s, @start_date = '2025-01-10', @end_date = '2025-01-20'" % db, "win_ordered")
         check(not errs and message not in out, "a correct window says nothing", out[:300])
 
