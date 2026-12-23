@@ -990,6 +990,236 @@ INSERT dbo.mem_files VALUES (DB_ID(N'{0}'), 131072), (DB_ID(N'{1}'), 131072);
         T.sql(drop_snapshot, "master")
 
 
+def group_queries(server, password, R):
+    """The two lists of running queries and the thread counts.
+
+    A copy of the procedure reads made-up tables in place of the request, memory
+    grant and task views, so the rows are known on a busy server too.
+    """
+    T, check = begin(server, password, R, "queries")
+    rcsi = DATABASE + "_rcsi"
+    drop_rcsi = ("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH "
+                 "ROLLBACK IMMEDIATE; DROP DATABASE %s; END;" % ((rcsi,) * 3))
+    T.sql(drop_rcsi, "master")
+    T.sql("CREATE DATABASE %s;\nGO\nALTER DATABASE %s SET READ_COMMITTED_SNAPSHOT ON;\nGO\n"
+          "ALTER DATABASE %s SET ALLOW_SNAPSHOT_ISOLATION ON;" % (rcsi, rcsi, DATABASE), "master")
+    T.sql("DROP TABLE IF EXISTS dbo.pd_q_write, dbo.pd_requests, dbo.pd_grants, dbo.pd_tasks, "
+          "dbo.pd_q_CPUQueries, dbo.pd_q_MemoryQueries;\n"
+          "CREATE TABLE dbo.pd_q_write (x integer NOT NULL);\n"
+          "INSERT dbo.pd_q_write (x) VALUES (0);\n"
+          "SELECT TOP (0) r.* INTO dbo.pd_requests FROM sys.dm_exec_requests AS r;\n"
+          "SELECT TOP (0) g.* INTO dbo.pd_grants FROM sys.dm_exec_query_memory_grants AS g;\n"
+          "CREATE TABLE dbo.pd_tasks (task_address varbinary(8) NULL, request_id integer NULL, "
+          "session_id smallint NULL, worker_address varbinary(8) NULL);")
+    copy = T.install("pd_queries_copy", {
+        "sys.dm_exec_requests": "dbo.pd_requests",
+        "sys.dm_exec_query_memory_grants": "dbo.pd_grants",
+        "sys.dm_os_tasks": "dbo.pd_tasks",
+    })
+    # NULs, a half of each kind, and a whole pair, in the batch of a real request.
+    batch = ("N'/*z' + NCHAR(0) + N'y' + NCHAR(0) + NCHAR(0) + N' h:' + NCHAR(55357) + N' l:' "
+             "+ NCHAR(56832) + N' e:' + NCHAR(55357) + NCHAR(56832) + N' x*/ "
+             "WAITFOR DELAY ''00:02:00'';'")
+    spid = ("SELECT r.session_id FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s "
+            "ON s.session_id = r.session_id WHERE s.program_name = N'{app}' "
+            "AND r.wait_type = N'WAITFOR'")
+
+    def rows_of(out, column):
+        return {r["session_id"]: r for s in out.with_columns("query_text", column) for r in s}
+
+    def text_of(row):
+        found = re.match(r"<\?query (.*)\?>$", row.get("query_text") or "", re.S)
+        return found.group(1) if found else row.get("query_text")
+
+    # A plain write in a database that allows snapshot isolation, for the isolation level.
+    # It is a session of its own: the text above must not reach the list of snapshot
+    # transactions, which reads the text of each session that has one.
+    idle = ("SELECT s.session_id FROM sys.dm_exec_sessions AS s WHERE s.program_name = N'{app}' "
+            "AND s.status = N'sleeping' AND s.open_transaction_count > 0")
+    with T.background("writer", "BEGIN TRANSACTION; UPDATE dbo.pd_q_write SET x = 1;",
+                      idle) as holder, \
+         T.background("text", "DECLARE @q nvarchar(max) = %s; EXECUTE sys.sp_executesql @q;"
+                      % batch, spid) as app:
+        real = T.rows(idle.replace("{app}", holder))[0]["session_id"]
+        running = T.rows(spid.replace("{app}", app))[0]["session_id"]
+        # One made-up request for each case, all with the text of the real one.
+        T.sql("""
+SELECT r.* INTO #r FROM sys.dm_exec_requests AS r WHERE r.session_id = %d;
+
+DECLARE
+    @text nvarchar(max), @w integer, @semi integer, @e integer;
+
+SELECT
+    @text = t.text COLLATE Latin1_General_BIN2
+FROM #r AS r
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t;
+
+SELECT
+    @w = CHARINDEX(N'WAITFOR', @text),
+    @semi = DATALENGTH(@text) / 2,
+    @e = CHARINDEX(N' e:', @text) + 3;
+
+DECLARE
+    @cases table
+    (
+        id integer, s integer, f integer, level integer,
+        db integer, age_seconds integer
+    );
+
+INSERT @cases VALUES
+    (30001, 0, -1, 2, DB_ID(), 10),
+    (30002, (@w - 1) * 2, (@semi - 1) * 2, 2, DB_ID(N'%s'), -3600),
+    (30003, @e * 2, -1, 4, DB_ID(), 2520000),
+    (30004, 0, (@e - 1) * 2, 4, DB_ID(), 10),
+    (%d, (@w - 1) * 2, -1, 2, DB_ID(), 10);
+
+DECLARE @id integer, @s integer, @f integer, @level integer, @db integer, @age integer;
+DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT * FROM @cases;
+OPEN c;
+FETCH NEXT FROM c INTO @id, @s, @f, @level, @db, @age;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    UPDATE #r SET session_id = @id, statement_start_offset = @s, statement_end_offset = @f,
+        transaction_isolation_level = @level, database_id = @db,
+        start_time = DATEADD(SECOND, -@age, SYSDATETIME());
+    INSERT dbo.pd_requests SELECT * FROM #r;
+    INSERT dbo.pd_grants (session_id, request_id, sql_handle, plan_handle, requested_memory_kb)
+    SELECT r.session_id, r.request_id, r.sql_handle, r.plan_handle, 1024 FROM #r AS r;
+    FETCH NEXT FROM c INTO @id, @s, @f, @level, @db, @age;
+END;
+""" % (running, rcsi, real))
+        positions = T.rows("SELECT w = CHARINDEX(N'WAITFOR', t.text COLLATE Latin1_General_BIN2), "
+                           "n = DATALENGTH(t.text) / 2 FROM dbo.pd_requests AS r "
+                           "CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t "
+                           "WHERE r.session_id = 30001;")[0]
+        out = T.run_proc("@what_to_check = 'all'", procedure=copy)
+        logged = T.run_proc("@log_to_table = 1, @log_database_name = N'%s', "
+                            "@log_table_name_prefix = N'pd_q'" % DATABASE, procedure=copy)
+
+        cpu = rows_of(out, "statement_start_offset")
+        memory = rows_of(out, "requested_memory_gb")
+        ids = {30001, 30002, 30003, 30004, real}
+        check("both lists have the made-up requests",
+              not out.errors and set(cpu) == ids and set(memory) == ids,
+              (out.errors[:3], sorted(cpu), sorted(memory), [m["text"] for m in out.messages][:3]))
+
+        whole = "/*z?y?? h:? l:? e:\U0001F600 x*/ WAITFOR DELAY '00:02:00';"
+        statement = "WAITFOR DELAY '00:02:00';"
+        for name, rows in (("cpu", cpu), ("memory", memory)):
+            text = {i: text_of(r) for i, r in rows.items()}
+            check(name + ": NUL and half of a pair show as ?, a whole pair stays",
+                  text.get(30001) == whole, repr(text.get(30001)))
+            check(name + ": the statement is cut right after NULs",
+                  text.get(30002) == statement and text.get(real) == statement,
+                  (text.get(30002), text.get(real)))
+            check(name + ": a statement that starts or ends with half of a pair",
+                  text.get(30003) == "? x*/ " + statement
+                  and text.get(30004) == whole[:whole.index(" e:")] + " e:?",
+                  (repr(text.get(30003)), repr(text.get(30004))))
+            elapsed = {i: r["dd hh:mm:ss.mss"] for i, r in rows.items()}
+            check(name + ": a request that started after the statement shows 0",
+                  re.match(r"00 +00:00:00\.000$", elapsed.get(30002, "")), elapsed.get(30002))
+            check(name + ": elapsed time, short and older than 576 hours",
+                  re.match(r"00 +00:00:\d\d\.\d{3}$", elapsed.get(30001, ""))
+                  and re.match(r"29 +04:0\d:\d\d\.000$", elapsed.get(30003, "")),
+                  (elapsed.get(30001), elapsed.get(30003)))
+
+        level = {i: r["transaction_isolation_level"] for i, r in cpu.items()}
+        check("RCSI only when the database of the request has it on",
+              (level.get(30002), level.get(real), level.get(30001))
+              == ("Read Committed Snapshot Isolation", "Read Committed", "Read Committed"), level)
+        ends = {i: (r["statement_start_offset"], r["statement_end_offset"]) for i, r in cpu.items()}
+        want = {30001: (1, positions["n"]), 30002: (positions["w"], positions["n"])}
+        check("statement_end_offset is the end position in characters",
+              all(ends.get(i) == v for i, v in want.items()), (ends, want))
+        log = T.sql("SELECT q.session_id, q.statement_end_offset, "
+                    "sql_text = CONVERT(nvarchar(max), q.sql_text) "
+                    "FROM dbo.pd_q_CPUQueries AS q WHERE q.session_id = 30001;", check=False)
+        row = log.sets[0][0] if log.sets and log.sets[0] else {}
+        check("the log table has the same end position and text",
+              not logged.errors and row.get("statement_end_offset") == positions["n"]
+              and "? l:?" in (row.get("sql_text") or ""), (logged.errors[:3], log.errors[:3], row))
+
+    # Threads: 2 tasks of a user session with a worker, 1 without, 5 of a system session.
+    threads = lambda: T.run_proc("@what_to_check = 'cpu', @skip_queries = 1", procedure=copy)
+    add = ("INSERT dbo.pd_tasks (session_id, worker_address) "
+           "SELECT TOP (%s) %s, %s FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;")
+    with T.background("user", "WAITFOR DELAY '00:02:00';", spid) as app:
+        user = T.rows(spid.replace("{app}", app))[0]["session_id"]
+        T.sql("\n".join((add % (2, user, "0x01"), add % (1, user, "NULL"), add % (5, 1, "0x02"))))
+        few = threads()
+        T.sql(add % (40000, user, "0x01"))
+        many = threads()
+    for name, out, used in (("2", few, 2), ("40002", many, 40002)):
+        row = (out.with_columns("used_threads") or [[{}]])[0][0]
+        check("%s user tasks with a worker are the used threads" % name,
+              not out.errors and row.get("used_threads") == used
+              and row.get("available_threads") == max(row.get("total_threads", 0) - used, 0),
+              (out.errors[:3], row))
+
+    # A statement at the end of a batch of 5 million characters.
+    T.sql("DELETE dbo.pd_requests; DELETE dbo.pd_grants;")
+
+    def seconds(size):
+        """The time of the list of CPU queries for 6 requests of a batch of this size."""
+        big = ("DECLARE @q nvarchar(max) = N'/*' + REPLICATE(CONVERT(nvarchar(max), N'a'), %d) "
+               "+ N'*/ WAITFOR DELAY ''00:02:00'';'; EXECUTE sys.sp_executesql @q;" % size)
+        with T.background("big%d" % size, big, spid) as app:
+            T.sql("DELETE dbo.pd_requests;\n"
+                  "SELECT r.* INTO #r FROM sys.dm_exec_requests AS r WHERE r.session_id = %d;\n"
+                  "UPDATE #r SET session_id = 30001, statement_start_offset = %d;\n"
+                  "INSERT dbo.pd_requests SELECT r.* FROM #r AS r CROSS JOIN "
+                  "(VALUES (1), (2), (3), (4), (5), (6)) AS v (x);"
+                  % (T.rows(spid.replace("{app}", app))[0]["session_id"], (size + 5) * 2))
+            times = []
+            for _ in range(3):
+                started = time.monotonic()
+                out = T.run_proc("@what_to_check = 'cpu'", procedure=copy)
+                times.append(time.monotonic() - started)
+            return min(times), out
+
+    small, _ = seconds(10)
+    large, out = seconds(5000000)
+    texts = [text_of(r) for s in out.with_columns("query_text", "statement_start_offset") for r in s]
+    check("a batch of 5 million characters costs nothing",
+          texts == ["WAITFOR DELAY '00:02:00';"] * 6 and large - small < 4,
+          (round(small, 2), round(large, 2), texts[:1]))
+
+    def listed(case, comment):
+        """Each list's text and time for a whole batch that has this in a comment."""
+        sql = ("DECLARE @q nvarchar(max) = N'/*' + %s + N'*/ WAITFOR DELAY ''00:02:00'';'; "
+               "EXECUTE sys.sp_executesql @q;" % comment)
+        found = {}
+        with T.background(case, sql, spid) as app:
+            T.sql("DELETE dbo.pd_requests; DELETE dbo.pd_grants;\n"
+                  "SELECT r.* INTO #r FROM sys.dm_exec_requests AS r WHERE r.session_id = %d;\n"
+                  "UPDATE #r SET session_id = 30001, statement_start_offset = 0, "
+                  "statement_end_offset = -1;\n"
+                  "INSERT dbo.pd_requests SELECT * FROM #r;\n"
+                  "INSERT dbo.pd_grants (session_id, request_id, sql_handle, plan_handle, requested_memory_kb) "
+                  "SELECT r.session_id, r.request_id, r.sql_handle, r.plan_handle, 1024 FROM #r AS r;"
+                  % T.rows(spid.replace("{app}", app))[0]["session_id"])
+            for what in ("cpu", "memory"):
+                started = time.monotonic()
+                out = T.run_proc("@what_to_check = '%s', @skip_plan_xml = 1" % what, procedure=copy)
+                seconds = time.monotonic() - started
+                texts = [text_of(r) for s in out.sets if "query_text" in s.columns for r in s]
+                found[what] = (texts, seconds, out.errors[:1])
+        return found
+
+    tail = "*/ WAITFOR DELAY '00:02:00';"
+    long = "/*" + "a" * 16000
+    for what, (texts, seconds, errors) in listed(
+            "half", "REPLICATE(CONVERT(nvarchar(max), N'a'), 16000) + NCHAR(55357)").items():
+        check(what + ": half of a pair in a long statement is listed within 20 seconds",
+              not errors and texts == [long + "?" + tail] and seconds < 20,
+              (errors, round(seconds, 1), [t[-40:] for t in texts]))
+    for what, (texts, seconds, errors) in listed("fffe", "NCHAR(65534) + N'b' + NCHAR(65535)").items():
+        check(what + ": U+FFFE and U+FFFF show as ?",
+              not errors and texts == ["/*?b?" + tail], (errors, texts))
+    T.sql(drop_rcsi, "master")
+
+
 GROUPS = [
     group_basic,
     group_grants,
@@ -998,6 +1228,7 @@ GROUPS = [
     group_blocking,
     group_logging,
     group_memory,
+    group_queries,
 ]
 
 
