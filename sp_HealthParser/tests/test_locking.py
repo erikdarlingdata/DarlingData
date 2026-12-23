@@ -1,0 +1,218 @@
+"""Blocked process reports, deadlocks and the plans of their queries."""
+
+from xml.sax.saxutils import escape, quoteattr
+
+from run_tests import DATABASE, diagnostics_event, find_sql_errors, plain_event
+
+DAY = "@what_to_check = 'locking', @start_date = '2026-11-09', @end_date = '2026-11-12'"
+BLOCKS = "blocked process report"
+DEADLOCKS = "xml deadlock report"
+DB_A, DB_B = DATABASE + "_a", DATABASE + "_b"
+NO_HANDLE = "0x" + "0" * 88
+
+
+def process(spid=None, db="db_one", dbid=201, resource=None, text="SELECT 1;",
+            frames=(), process_id=None):
+    """One <process>. Without a spid it is the empty one of a missing blocker."""
+    if spid is None:
+        return "<process/>"
+    attributes = {
+        "id": process_id or "process%d" % spid, "spid": spid, "ecid": 0,
+        "currentdb": dbid, "currentdbname": db, "waittime": 5000, "trancount": 1,
+        "status": "suspended", "lastbatchstarted": "2026-11-10T00:59:50.000",
+        "lastbatchcompleted": "2026-11-10T00:59:49.000"}
+    if resource:
+        attributes["waitresource"] = resource
+        attributes["lockMode"] = "S"
+    stack = "".join(
+        '<frame sqlhandle="%s" stmtstart="%d" stmtend="%d"/>' % f for f in frames)
+    return "<process %s><executionStack>%s</executionStack><inputbuf>%s</inputbuf></process>" % (
+        " ".join("%s=%s" % (k, quoteattr(str(v))) for k, v in attributes.items()),
+        stack, escape(text))
+
+
+def report(blocked, blocking):
+    return ('<blocked-process-report monitorLoop="1"><blocked-process>%s</blocked-process>'
+            '<blocking-process>%s</blocking-process></blocked-process-report>' % (blocked, blocking))
+
+
+def blocking_event(*reports):
+    return diagnostics_event(
+        "2026-11-10T01:00:00", "QUERY_PROCESSING", "WARNING",
+        "<queryProcessing><blockingTasks>%s</blockingTasks></queryProcessing>" % "".join(reports))
+
+
+def deadlock_event(*processes):
+    return plain_event(
+        "xml_deadlock_report", "2026-11-10T01:00:00",
+        {"xml_report": ("", "")}, package="sqlserver")[:2] + (
+        '<event name="xml_deadlock_report" package="sqlserver" timestamp="2026-11-10T01:00:00.000Z">'
+        '<data name="xml_report"><value><deadlock><victim-list><victimProcess id="process51"/>'
+        '</victim-list><process-list>%s</process-list><resource-list/></deadlock></value></data>'
+        '</event>' % "".join(processes),)
+
+
+def spids(rows, activity):
+    return sorted(r["spid"] for r in rows if r["activity"] == activity)
+
+
+def report_filter_tests(T, R):
+    G = "Reports that show no blocking"
+    key = "KEY: 201:72057594043170816 (8194443284a0)"
+    # (blocked spid, wait resource, blocker spid or None)
+    dropped = [(51, None, None), (52, "2:3:130", None), (53, "NESTING_TRANSACTION_FULL (0x0)", None),
+               (54, "SPACEMGR_ALLOCEXTENT_CACHE (0x0)", None), (55, None, 55), (56, key, 56)]
+    locks = ["KEY", "PAGE", "RID", "OBJECT", "APPLICATION", "DATABASE", "FILE", "EXTENT",
+             "METADATA", "HOBT", "ALLOCATION_UNIT", "XACT"]
+    kept = [(60 + i, "%s: 201:1" % name, None) for i, name in enumerate(locks)]
+    kept += [(80, key, 81), (82, None, 83)]
+    T.events([blocking_event(*[
+        report(process(s, resource=w), process(b)) for s, w, b in dropped + kept])])
+    found, out = T.run(DAY)
+    rows = found.get(BLOCKS, [])
+    R.check(G, "the run has no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
+    R.check(G, "only lock waits and waits on another spid are blocked",
+            spids(rows, "blocked") == sorted(k[0] for k in kept), spids(rows, "blocked"))
+    R.check(G, "a report that goes takes its blocking row with it",
+            spids(rows, "blocking") == [81, 83], spids(rows, "blocking"))
+    pairs = {r["spid"]: r.get("blocking_spid") for r in rows}
+    R.check(G, "blocking_spid names the blocker of each blocked row",
+            (pairs.get(80), pairs.get(82), pairs.get(60)) == (81, 83, None), pairs)
+    R.check(G, "blocking_spid is NULL on blocker rows",
+            [pairs.get(81, 0), pairs.get(83, 0)] == [None, None], pairs)
+    names = list(rows[0]) if rows else []
+    R.check(G, "blocking_spid comes after ecid",
+            "blocking_spid" in names and names[names.index("ecid") + 1] == "blocking_spid", names)
+    R.check(G, "the batch times have their own names",
+            "last_batch_started" in names and "last_batch_completed" in names
+            and "last_transaction_started" not in names, names)
+
+    T.events([blocking_event(report(process(51), process()))])
+    found, out = T.run(DAY)
+    R.check(G, "with nothing left the result says so", not found.get(BLOCKS)
+            and "no blocking found between" in out, out[-600:])
+
+
+def logging_tests(T, R):
+    G = "Logging tables"
+    T.events([blocking_event(report(process(80, resource="KEY: 201:1"), process(81))),
+              deadlock_event(process(51), process(52))])
+    tables = "hp_lock_Blocking"
+    out = T.sql("EXECUTE dbo.sp_HealthParser %s, @log_to_table = 1, @log_database_name = N'%s', "
+                "@log_table_name_prefix = 'hp_lock', @log_retention_days = 3650;" % (DAY, DATABASE))
+    R.check(G, "the logging run has no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
+    rows = T.rows("SELECT * FROM dbo.%s ORDER BY activity" % tables)
+    logged = T.rows("SELECT * FROM dbo.hp_lock_Deadlocks")
+    R.check(G, "the deadlock is logged with its query", len(logged) == 2
+            and "SELECT 1;" in logged[0]["query_text"], logged)
+    R.check(G, "the logging table keeps its columns", len(rows) == 2
+            and "blocking_spid" not in rows[0]
+            and rows[0]["last_transaction_started"] is not None, rows)
+
+
+def database_filter_tests(T, R):
+    G = "@database_name"
+    # The filter needs a database that exists.
+    T.sql("IF DB_ID(N'%s') IS NULL CREATE DATABASE %s;" % (DB_A, DB_A), "master")
+    try:
+        dbid = T.rows("SELECT d = DB_ID(N'%s')" % DB_A, "master")[0]["d"]
+        key = "KEY: 201:1"
+        T.events([
+            blocking_event(
+                report(process(61, db=DB_A, dbid=dbid, resource=key), process(62)),
+                report(process(63, resource=key), process(64, db=DB_A, dbid=dbid)),
+                report(process(65, db="old_name", dbid=dbid, resource=key), process(66)),
+                report(process(67, resource=key), process(68))),
+            deadlock_event(process(51, db=DB_A, dbid=dbid), process(52)),
+            deadlock_event(process(53), process(54))])
+        found, out = T.run("%s, @database_name = '%s'" % (DAY, DB_A))
+        rows = found.get(BLOCKS, [])
+        R.check(G, "the run has no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
+        R.check(G, "both sides of a pair stay when one is in the database",
+                (spids(rows, "blocked"), spids(rows, "blocking")) == ([61, 63, 65], [62, 64, 66]),
+                (spids(rows, "blocked"), spids(rows, "blocking")))
+        names = sorted(r["current_database_name"] for r in found.get(DEADLOCKS, []))
+        R.check(G, "a deadlock keeps every process", names == sorted([DB_A, "db_one"]), names)
+    finally:
+        T.sql("DROP DATABASE IF EXISTS %s;" % DB_A, "master")
+
+
+def frame(T, database, marker):
+    """The handle and offsets of the cached statement that holds marker."""
+    row = T.rows(
+        "SELECT TOP (1) h = CONVERT(varchar(130), qs.sql_handle, 1), s = qs.statement_start_offset, "
+        "e = qs.statement_end_offset FROM sys.dm_exec_query_stats AS qs "
+        "CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st "
+        "WHERE st.text LIKE N'%%%s%%' AND st.text NOT LIKE N'%%dm[_]exec%%'" % marker, database)[0]
+    return row["h"], row["s"], row["e"]
+
+
+def plan_tests(T, R):
+    G = "Plans"
+    adhoc = "SELECT /*hp_lock_same*/ COUNT_BIG(*) FROM dbo.t AS t;"
+    try:
+        for db in (DB_A, DB_B):
+            T.sql("CREATE DATABASE %s;" % db, "master")
+            T.sql("CREATE TABLE dbo.t (i integer NOT NULL); INSERT dbo.t VALUES (1);", db)
+            T.sql("EXECUTE sys.sp_executesql N'%s';" % adhoc, db)
+        ids = T.rows("SELECT a = DB_ID(N'%s'), b = DB_ID(N'%s')" % (DB_A, DB_B), "master")[0]
+        T.sql("CREATE PROCEDURE dbo.p AS SELECT /*hp_lock_proc*/ COUNT_BIG(*) FROM dbo.t AS t;", DB_A)
+        T.sql("EXECUTE dbo.p;", DB_A)
+        # More than 128 levels of XML: a long chain of joins
+        deep = "SELECT /*hp_lock_deep*/ COUNT_BIG(*) FROM dbo.t AS t0 " + " ".join(
+            "JOIN dbo.t AS t%d ON t%d.i = t%d.i" % (n, n, n - 1) for n in range(1, 90)
+        ) + " OPTION (FORCE ORDER, LOOP JOIN, MAXDOP 1);"
+        T.sql("EXECUTE sys.sp_executesql N'%s';" % deep, DB_A)
+
+        same = frame(T, DB_A, "hp_lock_same")
+        R.check(G, "both databases have the same handle", same == frame(T, DB_B, "hp_lock_same")
+                and same[0].startswith("0x02"), same)
+        proc = frame(T, DB_A, "hp_lock_proc")
+        rpc = "\nProc [Database Id = %d Object Id = %d]    " % (
+            ids["a"], T.rows("SELECT o = OBJECT_ID(N'dbo.p')", DB_A)[0]["o"])
+        nothing = (NO_HANDLE, 0, -1)
+
+        def mine(spid, database, frames, text, resource="KEY: 201:1"):
+            return process(spid, db=database, dbid=ids["a" if database == DB_A else "b"],
+                           frames=frames, text=text, resource=resource)
+
+        T.events([
+            blocking_event(report(mine(61, DB_A, [same], adhoc), process(62))),
+            deadlock_event(mine(51, DB_A, [same, nothing], adhoc),
+                           # a procedure's handle needs no database filter
+                           mine(52, DB_B, [proc], rpc))])
+        found, out = T.run(DAY)
+        R.check(G, "the run has no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
+        for kind in ("blocking", "deadlocks"):
+            rows = found.get("available plans for " + kind, [])
+            plans = [r for r in rows if "hp_lock_same" in r["query_text"]]
+            R.check(G, "one plan for the ad hoc query of one database (%s)" % kind,
+                    len(plans) == 1 and plans[0]["currentdbname"] == DB_A, rows)
+        rows = found.get("available plans for deadlocks", [])
+        R.check(G, "the plan of a procedure shows its name",
+                any("dbo.p" in r["query_text"] and "Proc [" not in r["query_text"] for r in rows),
+                [r["query_text"] for r in rows])
+        texts = [r["query_text"] for r in found.get(DEADLOCKS, [])]
+        R.check(G, "the deadlock result shows the same name",
+                any("dbo.p" in t and "Proc [" not in t for t in texts), texts)
+
+        deep_frame = frame(T, DB_A, "hp_lock_deep")
+        T.events([blocking_event(report(mine(61, DB_A, [deep_frame], "deep"), process(62)))])
+        found, out = T.run(DAY)
+        rows = found.get("available plans for blocking", [])
+        R.check(G, "a plan that is not XML keeps its numbers", len(rows) == 1
+                and rows[0]["execution_count"] == 1
+                and "cannot be shown as XML" in rows[0]["query_plan"], (rows, out[-600:]))
+
+        missing = ("0x02" + "1" * 86, 0, -1)
+        T.events([
+            blocking_event(report(mine(61, DB_A, [missing], "gone"), process(62))),
+            deadlock_event(mine(51, DB_A, [missing], "gone"))])
+        found, out = T.run(DAY)
+        for kind in ("blocking", "deadlock"):
+            R.check(G, "the message says what was looked for (%s)" % kind,
+                    "no cached plans with execution statistics found for %s queries" % kind in out,
+                    out[-600:])
+    finally:
+        for db in (DB_A, DB_B):
+            T.sql("DROP DATABASE IF EXISTS %s;" % db, "master")
