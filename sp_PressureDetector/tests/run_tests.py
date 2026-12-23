@@ -930,16 +930,16 @@ def group_blocking_chains(server, password, R):
           [(found.get(i, {}).get("blocking_level"), found.get(i, {}).get("blocked_session_count"))
            for i in ids] == [(0, 1), (0, 1), (1, 0)], (out.errors[:3], ids, shape(found)))
 
-    # A NUL in front of the statement and half of an emoji inside it.
+    # A NUL in front of the statement, half of an emoji and U+FFFE inside it.
     odd = ("DECLARE @s nvarchar(max) = N'/*' + NCHAR(0) + N'*/ UPDATE dbo.chain_me SET x = 2 /*' "
-           "+ NCHAR(55357) + N'*/ WHERE id = 1 OPTION (MAXDOP 1);'; EXECUTE (@s);")
+           "+ NCHAR(55357) + N'|' + NCHAR(65534) + N'*/ WHERE id = 1 OPTION (MAXDOP 1);'; EXECUTE (@s);")
     with T.background("holder", "BEGIN TRANSACTION; UPDATE dbo.chain_me SET x = 1;", holds):
         with T.background("odd", odd, blocked) as app:
             victim = session(app)
             out, found = real()
             text_of = str(found.get(victim, {}).get("query_text"))
-            check("half a surrogate pair and a NUL become ?",
-                  not out.errors and "UPDATE dbo.chain_me SET x = 2 /*?*/ WHERE id = 1" in text_of,
+            check("half a surrogate pair, a NUL and U+FFFE become ?",
+                  not out.errors and "UPDATE dbo.chain_me SET x = 2 /*?|?*/ WHERE id = 1" in text_of,
                   (out.errors[:3], text_of))
             out, found = real(", @skip_plan_xml = 1")
             check("@skip_plan_xml = 1 reads no plans",
