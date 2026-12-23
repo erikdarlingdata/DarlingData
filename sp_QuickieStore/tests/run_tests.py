@@ -4559,6 +4559,77 @@ PS_TEXT = (
 )
 
 
+def plan_shapes_all_databases(server, password, R, G):
+    """With @get_all_databases = 1, the column types that rules 9 and 10 read are those of each
+    plan's own database, not only of the last database."""
+    databases = ("fix_dd_1095_all_a", "fix_dd_1095_all_b")
+    queries = {
+        "seeks": "SELECT zq_allseeks = COUNT_BIG(*) FROM dbo.o AS s WHERE CAST(s.i AS bigint) = 5;",
+        "noseek": "SELECT zq_allnoseek = COUNT_BIG(*) FROM dbo.o AS s WHERE CAST(s.i AS varchar(10)) = '5';",
+    }
+    try:
+        ids = {}
+        for database in databases:
+            out, err = _sqlcmd(
+                server, password,
+                "CREATE DATABASE {0}; ALTER DATABASE {0} SET QUERY_STORE = ON "
+                "(OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);".format(database))
+            errs = pp_sql_errors(out + "\n" + err)
+            out, err = _sqlcmd(
+                server, password,
+                "CREATE TABLE dbo.o (i integer NOT NULL); INSERT dbo.o (i) VALUES (5);", database=database)
+            errs += pp_sql_errors(out + "\n" + err)
+            if errs:
+                R.check(G, "%s built" % database, False, str(errs[:2]))
+                return
+            # Query Store can miss the first compiles after it is turned on
+            for _ in range(5):
+                for statement in queries.values():
+                    _sqlcmd(server, password, "SET NOCOUNT ON; " + statement, database=database)
+                out, _ = _sqlcmd(
+                    server, password,
+                    "SET NOCOUNT ON; EXECUTE sys.sp_query_store_flush_db; "
+                    "SELECT 'ZQ|' + CONVERT(varchar(20), q.query_id) + '|' + "
+                    "SUBSTRING(t.query_sql_text, CHARINDEX(N'zq_', t.query_sql_text), 40) "
+                    "FROM sys.query_store_query AS q JOIN sys.query_store_query_text AS t "
+                    "ON t.query_text_id = q.query_text_id "
+                    "WHERE t.query_sql_text LIKE N'%zq[_]all%' AND t.query_sql_text NOT LIKE N'%query_store%';",
+                    database=database, width=100)
+                for m in re.finditer(r"ZQ\|(\d+)\|zq_all([a-z]+)", out):
+                    ids[(database, m.group(2))] = m.group(1)
+                if all((database, name) in ids for name in queries):
+                    break
+                time.sleep(2)
+        missing = [(d, n) for d in databases for n in queries if (d, n) not in ids]
+        R.check(G, "both databases have both queries in Query Store", not missing, "missing: %s" % missing)
+
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+            "@include_databases = '%s', @plan_parsing = 1, @top = 1000;" % ", ".join(databases),
+            timeout=600, width=1500)
+        errs = pp_sql_errors(out + "\n" + err)
+        R.check(G, "@get_all_databases = 1 with @plan_parsing = 1 runs to the end",
+                completed(out) and not errs, str(errs[:2]))
+        fired = set()
+        for parts in (line.split("\t") for line in out.splitlines()):
+            if len(parts) >= 6 and parts[0] in databases and parts[1].isdigit() and parts[3] == "10":
+                fired.add((parts[0], parts[1]))
+        for database in databases:
+            R.check(G, "rule 10 stays quiet for int to bigint in %s" % database,
+                    (database, ids.get((database, "seeks"))) not in fired, sorted(fired))
+            R.check(G, "rule 10 fires for int to varchar in %s" % database,
+                    (database, ids.get((database, "noseek"))) in fired, sorted(fired))
+    finally:
+        for database in databases:
+            out, err = _sqlcmd(
+                server, password,
+                "IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+                "DROP DATABASE {0}; END;".format(database))
+            errs = pp_sql_errors(out + "\n" + err)
+            R.check(G, "%s dropped" % database, not errs, str(errs))
+
+
 def plan_shapes_tests(server, password, R):
     """Plan finding rules over shapes they got wrong or missed (#1095)."""
     G = "PlanShapes"
@@ -4622,6 +4693,7 @@ def plan_shapes_tests(server, password, R):
             text = finding(name, rule)
             R.check(G, "rule %d text for %s says %s" % (rule, name, has[:40]),
                     has in text and has_not not in text, text[:600] or "no finding")
+        plan_shapes_all_databases(server, password, R, G)
     finally:
         _, errs = sql("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
                       "DROP DATABASE %s; END;" % (PS_DB, PS_DB, PS_DB), database="master")

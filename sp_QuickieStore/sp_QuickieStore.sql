@@ -19328,7 +19328,10 @@ BEGIN
         @pp_has_expr_filter bit = 0,
         @pp_troubleshoot_sql nvarchar(max) = N'(static statements of the plan parsing section, no dynamic SQL)',
         @pp_sql nvarchar(max) = N'',
-        @pp_print_start integer = 1;
+        @pp_print_start integer = 1,
+        @pp_database_cursor CURSOR,
+        @pp_database_id integer,
+        @pp_database_name_quoted nvarchar(258);
 
     /*
     With @workdays = 1 the runtime stats only cover weekdays, Monday to Friday in server local time
@@ -20329,17 +20332,32 @@ BEGIN
     /*
     A written CAST, CONVERT or TRY_CAST does not stop a seek for every pair of types, such as
     datetime to date or int to bigint. The plan has no column types, so they are read from the database.
+    With @get_all_databases = 1 the plans come from many databases, so each one is read in turn.
     */
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #plan_operators AS po
-           WHERE po.database_id = @database_id
-           AND   po.is_scan = 1
-           AND   po.pred_cast = 1
-       )
+    SET @pp_database_cursor =
+        CURSOR
+        LOCAL
+        STATIC
+        FORWARD_ONLY
+        READ_ONLY
+    FOR
+    SELECT DISTINCT
+        po.database_id
+    FROM #plan_operators AS po
+    WHERE po.is_scan = 1
+    AND   po.pred_cast = 1;
+
+    OPEN @pp_database_cursor;
+
+    FETCH NEXT
+    FROM @pp_database_cursor
+    INTO @pp_database_id;
+
+    WHILE @@FETCH_STATUS = 0
     BEGIN
+        SELECT
+            @pp_database_name_quoted = QUOTENAME(DB_NAME(@pp_database_id));
+
         SELECT
             @pp_sql = CONVERT(nvarchar(max), N'') +
             N'
@@ -20388,7 +20406,7 @@ AND   NOT EXISTS
                   /* NULL when the conversion is around an expression, which cannot seek */
                   column_name = c.n.value(N''(ScalarOperator/Identifier/ColumnReference/@Column)[1]'', N''nvarchar(128)'')
           ) AS v
-          LEFT JOIN ' + @database_name_quoted + N'.sys.columns AS sc
+          LEFT JOIN ' + @pp_database_name_quoted + N'.sys.columns AS sc
             /* OBJECT_ID opens the database in the name, so only the one being read is asked for */
             ON  sc.object_id =
                     OBJECT_ID
@@ -20399,7 +20417,7 @@ AND   NOT EXISTS
                         END
                     )
             AND sc.name COLLATE Latin1_General_BIN2 = v.column_name
-          LEFT JOIN ' + @database_name_quoted + N'.sys.types AS t
+          LEFT JOIN ' + @pp_database_name_quoted + N'.sys.types AS t
             ON t.user_type_id = sc.system_type_id
           CROSS APPLY
           (
@@ -20448,13 +20466,33 @@ OPTION(RECOMPILE);';
 
         IF @debug = 1
         BEGIN
-            PRINT @pp_sql;
+            /* PRINT cuts off at 4,000 characters for nvarchar, so print in chunks */
+            PRINT LEN(@pp_sql);
+
+            SELECT
+                @pp_print_start = 1;
+
+            WHILE @pp_print_start <= LEN(@pp_sql)
+            BEGIN
+                PRINT SUBSTRING(@pp_sql, @pp_print_start, 4000);
+
+                SELECT
+                    @pp_print_start += 4000;
+            END;
+
+            /* the MAXDOP query below prints in chunks too */
+            SELECT
+                @pp_print_start = 1;
         END;
 
         EXECUTE sys.sp_executesql
             @pp_sql,
           N'@database_id integer',
-            @database_id;
+            @pp_database_id;
+
+        FETCH NEXT
+        FROM @pp_database_cursor
+        INTO @pp_database_id;
     END;
 
     /*
