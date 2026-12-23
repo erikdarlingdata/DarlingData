@@ -1840,9 +1840,9 @@ AND   ca.utc_timestamp < @end_date';
     Every area an output section reads under must have a row here for
     every event that section consumes, or that section silently returns
     nothing for that @what_to_check value — the readers do not collect
-    for themselves. Multiple rows may share a temp_table safely: the
-    collection cursor marks the whole table collected after its first
-    pass, so it is still read exactly once.
+    for themselves. The collection cursor reads each object_name once,
+    also when more areas name it, and several event types can fill one
+    temp_table.
 
     The scheduler event's real name is
     scheduler_monitor_system_health_ring_buffer_recorded — the short
