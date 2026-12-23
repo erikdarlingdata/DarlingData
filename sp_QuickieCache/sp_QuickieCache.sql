@@ -568,87 +568,93 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     SELECT
                         [processing-instruction(query)] =
-                        CASE
-                            /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
-                            WHEN CASE
-                                    WHEN PATINDEX(@nonchar_any, v.t) > 0
-                                    THEN 1
-                                    WHEN PATINDEX(@surrogate_any, v.t) = 0
-                                    THEN 0
-                                    WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
-                                    OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
-                                    OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
-                                    OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
-                                    THEN 1
-                                    ELSE 0
-                                END = 1
-                            THEN CONVERT
-                                (
-                                    nvarchar(max),
-                                    CONVERT
-                                    (
-                                        varbinary(max),
+                            /* A query text with the mark that ends the instruction would break the XML */
+                            REPLACE
+                            (
+                                CASE
+                                    /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
+                                    WHEN CASE
+                                            WHEN PATINDEX(@nonchar_any, v.t) > 0
+                                            THEN 1
+                                            WHEN PATINDEX(@surrogate_any, v.t) = 0
+                                            THEN 0
+                                            WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
+                                            OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
+                                            OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
+                                            OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
+                                            THEN 1
+                                            ELSE 0
+                                        END = 1
+                                    THEN CONVERT
                                         (
-                                            SELECT
-                                                CASE
-                                                    WHEN u.this_unit = 0
-                                                    THEN ''
-                                                    /* control characters, U+FFFE and U+FFFF */
-                                                    WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
-                                                        22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
-                                                    THEN '3F00'
-                                                    /* a high half with no low half after it */
-                                                    WHEN u.this_unit BETWEEN 55296 AND 56319
-                                                    AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
-                                                    THEN '3F00'
-                                                    /* a low half with no high half before it */
-                                                    WHEN u.this_unit BETWEEN 56320 AND 57343
-                                                    AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
-                                                    THEN '3F00'
-                                                    ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
-                                                END
-                                            FROM
+                                            nvarchar(max),
+                                            CONVERT
                                             (
-                                                SELECT TOP (DATALENGTH(v.t) / 2)
-                                                    n =
-                                                        ROW_NUMBER() OVER
-                                                            (
-                                                                ORDER BY
-                                                                    1/0
-                                                            )
-                                                /* up to 16 million characters, with no catalog views in the plan */
-                                                FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
-                                            ) AS n
-                                            CROSS APPLY
-                                            (
-                                                SELECT
-                                                    previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
-                                                    this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)),
-                                                    next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n + 1, 1))
-                                            ) AS u
-                                            ORDER BY
-                                                n.n
-                                            FOR
-                                                XML
-                                                PATH('')
-                                        ),
-                                        2
-                                    )
-                                )
-                            ELSE
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    v.t,
-                                NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                                NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                                NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
-                        END
+                                                varbinary(max),
+                                                (
+                                                    SELECT
+                                                        CASE
+                                                            WHEN u.this_unit = 0
+                                                            THEN ''
+                                                            /* control characters, U+FFFE and U+FFFF */
+                                                            WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
+                                                                22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
+                                                            THEN '3F00'
+                                                            /* a high half with no low half after it */
+                                                            WHEN u.this_unit BETWEEN 55296 AND 56319
+                                                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                                            THEN '3F00'
+                                                            /* a low half with no high half before it */
+                                                            WHEN u.this_unit BETWEEN 56320 AND 57343
+                                                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                                            THEN '3F00'
+                                                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
+                                                        END
+                                                    FROM
+                                                    (
+                                                        SELECT TOP (DATALENGTH(v.t) / 2)
+                                                            n =
+                                                                ROW_NUMBER() OVER
+                                                                    (
+                                                                        ORDER BY
+                                                                            1/0
+                                                                    )
+                                                        /* up to 16 million characters, with no catalog views in the plan */
+                                                        FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                                                    ) AS n
+                                                    CROSS APPLY
+                                                    (
+                                                        SELECT
+                                                            previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
+                                                            this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)),
+                                                            next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n + 1, 1))
+                                                    ) AS u
+                                                    ORDER BY
+                                                        n.n
+                                                    FOR
+                                                        XML
+                                                        PATH('')
+                                                ),
+                                                2
+                                            )
+                                        )
+                                    ELSE
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                            v.t,
+                                        NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+                                        NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+                                        NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
+                                END,
+                                N'?>',
+                                N'??'
+                            )
                     FROM
                     (
                         VALUES
@@ -774,87 +780,93 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     SELECT
                         [processing-instruction(query)] =
-                        CASE
-                            /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
-                            WHEN CASE
-                                    WHEN PATINDEX(@nonchar_any, v.t) > 0
-                                    THEN 1
-                                    WHEN PATINDEX(@surrogate_any, v.t) = 0
-                                    THEN 0
-                                    WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
-                                    OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
-                                    OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
-                                    OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
-                                    THEN 1
-                                    ELSE 0
-                                END = 1
-                            THEN CONVERT
-                                (
-                                    nvarchar(max),
-                                    CONVERT
-                                    (
-                                        varbinary(max),
+                            /* A query text with the mark that ends the instruction would break the XML */
+                            REPLACE
+                            (
+                                CASE
+                                    /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
+                                    WHEN CASE
+                                            WHEN PATINDEX(@nonchar_any, v.t) > 0
+                                            THEN 1
+                                            WHEN PATINDEX(@surrogate_any, v.t) = 0
+                                            THEN 0
+                                            WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
+                                            OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
+                                            OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
+                                            OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
+                                            THEN 1
+                                            ELSE 0
+                                        END = 1
+                                    THEN CONVERT
                                         (
-                                            SELECT
-                                                CASE
-                                                    WHEN u.this_unit = 0
-                                                    THEN ''
-                                                    /* control characters, U+FFFE and U+FFFF */
-                                                    WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
-                                                        22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
-                                                    THEN '3F00'
-                                                    /* a high half with no low half after it */
-                                                    WHEN u.this_unit BETWEEN 55296 AND 56319
-                                                    AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
-                                                    THEN '3F00'
-                                                    /* a low half with no high half before it */
-                                                    WHEN u.this_unit BETWEEN 56320 AND 57343
-                                                    AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
-                                                    THEN '3F00'
-                                                    ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
-                                                END
-                                            FROM
+                                            nvarchar(max),
+                                            CONVERT
                                             (
-                                                SELECT TOP (DATALENGTH(v.t) / 2)
-                                                    n =
-                                                        ROW_NUMBER() OVER
-                                                            (
-                                                                ORDER BY
-                                                                    1/0
-                                                            )
-                                                /* up to 16 million characters, with no catalog views in the plan */
-                                                FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
-                                                CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
-                                            ) AS n
-                                            CROSS APPLY
-                                            (
-                                                SELECT
-                                                    previous_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
-                                                    this_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)),
-                                                    next_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n + 1, 1))
-                                            ) AS u
-                                            ORDER BY
-                                                n.n
-                                            FOR
-                                                XML
-                                                PATH('')
-                                        ),
-                                        2
-                                    )
-                                )
-                            ELSE
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                    v.t,
-                                NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                                NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                                NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
-                        END
+                                                varbinary(max),
+                                                (
+                                                    SELECT
+                                                        CASE
+                                                            WHEN u.this_unit = 0
+                                                            THEN ''
+                                                            /* control characters, U+FFFE and U+FFFF */
+                                                            WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
+                                                                22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
+                                                            THEN '3F00'
+                                                            /* a high half with no low half after it */
+                                                            WHEN u.this_unit BETWEEN 55296 AND 56319
+                                                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                                            THEN '3F00'
+                                                            /* a low half with no high half before it */
+                                                            WHEN u.this_unit BETWEEN 56320 AND 57343
+                                                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                                            THEN '3F00'
+                                                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
+                                                        END
+                                                    FROM
+                                                    (
+                                                        SELECT TOP (DATALENGTH(v.t) / 2)
+                                                            n =
+                                                                ROW_NUMBER() OVER
+                                                                    (
+                                                                        ORDER BY
+                                                                            1/0
+                                                                    )
+                                                        /* up to 16 million characters, with no catalog views in the plan */
+                                                        FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                                                    ) AS n
+                                                    CROSS APPLY
+                                                    (
+                                                        SELECT
+                                                            previous_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
+                                                            this_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)),
+                                                            next_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n + 1, 1))
+                                                    ) AS u
+                                                    ORDER BY
+                                                        n.n
+                                                    FOR
+                                                        XML
+                                                        PATH('')
+                                                ),
+                                                2
+                                            )
+                                        )
+                                    ELSE
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                            v.t,
+                                        NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+                                        NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+                                        NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
+                                END,
+                                N'?>',
+                                N'??'
+                            )
                     FROM
                     (
                         VALUES
@@ -4388,98 +4400,104 @@ OPTION(RECOMPILE, MAXDOP 1);';
             (
                 SELECT
                     [processing-instruction(query)] =
-                    CASE
-                        /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
-                        WHEN CASE
-                                WHEN PATINDEX(@nonchar_any, v.t) > 0
-                                THEN 1
-                                WHEN PATINDEX(@surrogate_any, v.t) = 0
-                                THEN 0
-                                WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
-                                OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
-                                OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
-                                OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
-                                THEN 1
-                                ELSE 0
-                            END = 1
-                        THEN CONVERT
-                            (
-                                nvarchar(max),
-                                CONVERT
-                                (
-                                    varbinary(max),
+                        /* A query text with the mark that ends the instruction would break the XML */
+                        REPLACE
+                        (
+                            CASE
+                                /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
+                                WHEN CASE
+                                        WHEN PATINDEX(@nonchar_any, v.t) > 0
+                                        THEN 1
+                                        WHEN PATINDEX(@surrogate_any, v.t) = 0
+                                        THEN 0
+                                        WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
+                                        OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
+                                        OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
+                                        OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
+                                        THEN 1
+                                        ELSE 0
+                                    END = 1
+                                THEN CONVERT
                                     (
-                                        SELECT
-                                            CASE
-                                                WHEN u.this_unit = 0
-                                                THEN ''
-                                                /* control characters, U+FFFE and U+FFFF */
-                                                WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
-                                                    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
-                                                THEN '3F00'
-                                                /* a high half with no low half after it */
-                                                WHEN u.this_unit BETWEEN 55296 AND 56319
-                                                AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
-                                                THEN '3F00'
-                                                /* a low half with no high half before it */
-                                                WHEN u.this_unit BETWEEN 56320 AND 57343
-                                                AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
-                                                THEN '3F00'
-                                                ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)), 2)
-                                            END
-                                        FROM
+                                        nvarchar(max),
+                                        CONVERT
                                         (
-                                            SELECT TOP (DATALENGTH(v.t) / 2)
-                                                n =
-                                                    ROW_NUMBER() OVER
-                                                        (
-                                                            ORDER BY
-                                                                1/0
-                                                        )
-                                            /* up to 16 million characters, with no catalog views in the plan */
-                                            FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
-                                            CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
-                                            CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
-                                            CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
-                                            CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
-                                            CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
-                                        ) AS n
-                                        /* the statement is read in place: a copy for each character is too slow */
-                                        CROSS APPLY
-                                        (
-                                            SELECT
-                                                skipped =
+                                            varbinary(max),
+                                            (
+                                                SELECT
                                                     CASE
-                                                        WHEN s.query_type = 'Statement'
-                                                        THEN s.sample_statement_start / 2
-                                                        ELSE 0
+                                                        WHEN u.this_unit = 0
+                                                        THEN ''
+                                                        /* control characters, U+FFFE and U+FFFF */
+                                                        WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
+                                                            22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
+                                                        THEN '3F00'
+                                                        /* a high half with no low half after it */
+                                                        WHEN u.this_unit BETWEEN 55296 AND 56319
+                                                        AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                                        THEN '3F00'
+                                                        /* a low half with no high half before it */
+                                                        WHEN u.this_unit BETWEEN 56320 AND 57343
+                                                        AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                                        THEN '3F00'
+                                                        ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)), 2)
                                                     END
-                                        ) AS b
-                                        CROSS APPLY
-                                        (
-                                            SELECT
-                                                previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n - 1, 1)),
-                                                this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)),
-                                                next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n + 1, 1))
-                                        ) AS u
-                                        ORDER BY
-                                            n.n
-                                        FOR
-                                            XML
-                                            PATH('')
-                                    ),
-                                    2
-                                )
-                            )
-                        ELSE
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                v.t,
-                            NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                            NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                            NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
-                    END
+                                                FROM
+                                                (
+                                                    SELECT TOP (DATALENGTH(v.t) / 2)
+                                                        n =
+                                                            ROW_NUMBER() OVER
+                                                                (
+                                                                    ORDER BY
+                                                                        1/0
+                                                                )
+                                                    /* up to 16 million characters, with no catalog views in the plan */
+                                                    FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                                                ) AS n
+                                                /* the statement is read in place: a copy for each character is too slow */
+                                                CROSS APPLY
+                                                (
+                                                    SELECT
+                                                        skipped =
+                                                            CASE
+                                                                WHEN s.query_type = 'Statement'
+                                                                THEN s.sample_statement_start / 2
+                                                                ELSE 0
+                                                            END
+                                                ) AS b
+                                                CROSS APPLY
+                                                (
+                                                    SELECT
+                                                        previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n - 1, 1)),
+                                                        this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)),
+                                                        next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n + 1, 1))
+                                                ) AS u
+                                                ORDER BY
+                                                    n.n
+                                                FOR
+                                                    XML
+                                                    PATH('')
+                                            ),
+                                            2
+                                        )
+                                    )
+                                ELSE
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        v.t,
+                                    NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+                                    NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+                                    NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
+                            END,
+                            N'?>',
+                            N'??'
+                        )
                 FROM
                 (
                     VALUES
