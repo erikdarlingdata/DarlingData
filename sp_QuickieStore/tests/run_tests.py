@@ -35,6 +35,7 @@ Exits 1 if any assertion fails.
 
 import argparse
 import calendar
+import datetime
 import math
 import os
 import re
@@ -4587,9 +4588,273 @@ def end_date_tests(server, password, R):
     R.check(G, "a database with Query Store data runs to the end with only an old @end_date",
             completed(out) and not find_sql_errors(combined),
             str(find_sql_errors(combined)[:2]))
-    R.check(G, "the period line shows the same window",
-            "query store data for period 2020-09-24 12:00:00 through 2020-10-01 12:00:00" in out,
-            "period line not found")
+    # The line is in server local time with its offset, so compare the instants
+    line = re.search(r"query store data for period (.{19}) (.{6}) through (.{19}) (.{6})", out)
+    shown = [datetime.datetime.fromisoformat(line.group(i) + line.group(i + 1))
+             for i in (1, 3)] if line else []
+    wanted = [datetime.datetime(2020, m, d, 17, tzinfo=datetime.timezone.utc)
+              for m, d in ((9, 24), (10, 1))]
+    R.check(G, "the period line shows the same window", shown == wanted,
+            str(line and line.groups()))
+
+
+# Regression comparison and date handling
+RD_DB = "fix_dd_1092_reg"
+RD_DAY_DB = "fix_dd_1092_day"
+
+RD_DROP_SQL = """
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+"""
+
+# The flush interval is long, so the baseline runs stay in their own runtime
+# stats rows: they are flushed, and the current runs after them are not.
+RD_CREATE_SQL = RD_DROP_SQL + """
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET RECOVERY SIMPLE;
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL,
+     DATA_FLUSH_INTERVAL_SECONDS = 3600, INTERVAL_LENGTH_MINUTES = {minutes});
+"""
+
+RD_SCHEMA_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.w (n integer NOT NULL PRIMARY KEY);
+/* One table for each proc, so that each has its own query hash */
+DECLARE @p nvarchar(10), @s nvarchar(max);
+DECLARE p CURSOR LOCAL FAST_FORWARD FOR SELECT v.p FROM (VALUES (N'new'), (N'new2'), (N'grow'), (N'fall')) AS v (p);
+OPEN p;
+FETCH NEXT FROM p INTO @p;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @s = N'CREATE TABLE dbo.w_' + @p + N' (n integer NOT NULL PRIMARY KEY, pad char(200) NOT NULL);
+INSERT dbo.w_' + @p + N' (n, pad)
+SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), ''x''
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;';
+    EXECUTE (@s);
+    SET @s = N'CREATE PROCEDURE dbo.rd_' + @p + N' @m integer AS UPDATE /*rd_' + @p + N'*/ w SET w.pad = CONVERT(char(200), NEWID()) FROM dbo.w_' + @p + N' AS w WHERE w.n <= @m;';
+    EXECUTE (@s);
+    FETCH NEXT FROM p INTO @p;
+END;
+"""
+
+# One run of each proc, and {count} ad hoc queries with one query hash. Each
+# update starts from clean pages, so its writes are counted.
+RD_RUN_SQL = """
+SET NOCOUNT ON;
+CHECKPOINT; EXECUTE dbo.rd_new {new};
+CHECKPOINT; EXECUTE dbo.rd_new2 {new2};
+CHECKPOINT; EXECUTE dbo.rd_grow {grow};
+CHECKPOINT; EXECUTE dbo.rd_fall {fall};
+DECLARE @i integer = 0, @s nvarchar(500);
+WHILE @i < {count}
+BEGIN
+    SET @s = N'SELECT /*rd_exec*/ c = COUNT_BIG(*) FROM dbo.w AS w WHERE w.n = ' + CONVERT(nvarchar(10), {count} * 100 + @i) + N' AND w.n > (SELECT -1);';
+    EXECUTE (@s);
+    SET @i += 1;
+END;
+"""
+
+
+def regression_date_tests(server, password, R):
+    """Regression comparisons (executions, relative change from 0, overlapping
+    periods, hash totals per period) and the dates (long intervals, a replaced
+    @end_date, offsets, dates at the end of 9999)."""
+    G = "RegressionDates"
+    change = "change_in_average_for_query_hash_since_regression_time_period"
+    period = "from_regression_baseline_time_period"
+
+    def run(extra, database=RD_DB):
+        out, combined = run_qs(server, password, extra, database_name=database)
+        return out, combined, source_rows(out, "runtime_stats")
+
+    def mark(row):
+        found = re.search(r"/\*(rd_\w+)\*/", row.get("query_sql_text", ""))
+        return found.group(1) if found else ""
+
+    def value(sql, database="master"):
+        out, _ = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        found = re.search(r"RD\|([^\r\n\t]+)", out)
+        return found.group(1).strip() if found else ""
+
+    try:
+        errs = []
+        for db, minutes in ((RD_DB, 60), (RD_DAY_DB, 1440)):
+            out, err = _sqlcmd(server, password, RD_CREATE_SQL.format(db=db, minutes=minutes))
+            errs += find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, RD_SCHEMA_SQL, database=RD_DB)
+        errs += find_sql_errors(out + "\n" + err)
+        now = "SELECT 'RD|' + CONVERT(varchar(40), SYSDATETIMEOFFSET(), 121);"
+        begin = value(now)
+        out, err = _sqlcmd(server, password,
+                           RD_RUN_SQL.format(new=0, new2=0, grow=200, fall=1600, count=3)
+                           + "EXECUTE sys.sp_query_store_flush_db;", database=RD_DB)
+        errs += find_sql_errors(out + "\n" + err)
+        # Of the two changes from 0, the larger goes to the larger query_hash
+        big = value("SELECT TOP (1) 'RD|' + OBJECT_NAME(q.object_id) FROM sys.query_store_query AS q "
+                    "WHERE q.object_id IN (OBJECT_ID(N'dbo.rd_new'), OBJECT_ID(N'dbo.rd_new2')) "
+                    "ORDER BY q.query_hash DESC;", database=RD_DB)
+        small = "rd_new" if big == "rd_new2" else "rd_new2"
+        sizes = {"new": 200, "new2": 200}
+        sizes[big[3:] or "new"] = 1600
+        split = value("WAITFOR DELAY '00:00:00.100'; " + now)
+        out, err = _sqlcmd(server, password,
+                           "WAITFOR DELAY '00:00:00.100';"
+                           + RD_RUN_SQL.format(grow=400, fall=200, count=60, **sizes),
+                           database=RD_DB)
+        errs += find_sql_errors(out + "\n" + err)
+        end = value("SELECT 'RD|' + CONVERT(varchar(40), DATEADD(MINUTE, 5, SYSDATETIMEOFFSET()), 121);")
+        R.check(G, "fixture built", not errs and bool(begin and split and end and big), str(errs[:2]))
+        if errs:
+            return
+
+        current = (", @start_date = '%s', @end_date = '%s', @format_output = 0"
+                   ", @query_text_search = 'rd_'" % (split, end))
+        baseline = ", @regression_baseline_start_date = '%s'" % begin
+        both = baseline + ", @regression_baseline_end_date = '%s'" % split + current
+
+        out, combined, rows = run(both + ", @sort_order = 'executions', @top = 10"
+                                  ", @include_query_hash_totals = 1")
+        execs = [r for r in rows if mark(r) == "rd_exec"]
+        changes = sorted(set(number(r.get(change)) for r in execs), key=str)
+        R.check(G, "'executions' compares the total executions of the query hash",
+                changes == [57.0], "%s %s" % (changes, find_sql_errors(combined)[:2]))
+        totals = sorted(set((r.get(period), r.get("count_executions_by_query_hash"))
+                            for r in execs))
+        R.check(G, "each period has its own query hash totals",
+                totals == [("No", "60"), ("Yes", "3")], str(totals))
+
+        relative = both + ", @sort_order = 'writes', @regression_comparator = 'relative'"
+        out, combined, rows = run(relative + ", @top = 1")
+        picked = sorted(set(mark(r) for r in rows))
+        R.check(G, "relative: the largest change from 0 is first in the TOP",
+                picked == [big], "%s %s" % (picked, find_sql_errors(combined)[:2]))
+        for direction, fmt in (("regressed", 0), ("regressed", 1),
+                               ("improved", 0), ("improved", 1)):
+            out, combined, rows = run(
+                relative.replace("@format_output = 0", "@format_output = %d" % fmt)
+                + ", @top = 10, @regression_direction = '%s'" % direction)
+            order = [mark(r) for r in rows]
+            new = [r.get(change) for r in rows if mark(r) in (big, small)]
+            expected = (order[:4] if direction == "regressed" else order[-4:])
+            R.check(G, "relative %s, @format_output = %d: changes from 0 sort %s, largest first"
+                    % (direction, fmt, "first" if direction == "regressed" else "last"),
+                    expected == [big, big, small, small] and new == ["NULL"] * 4,
+                    "%s %s %s" % (order[:3] + order[-3:], new, find_sql_errors(combined)[:2]))
+            if direction == "regressed" and fmt == 0:
+                zero = sorted(set(r.get(change) for r in rows if mark(r) == "rd_exec"))
+                R.check(G, "relative: 0 before and 0 now is a change of 0",
+                        [number(z) for z in zero] == [0.0], str(zero))
+
+        out, combined, rows = run(baseline + current + ", @top = 10, @sort_order = 'executions'")
+        changes = sorted(set(number(r.get(change)) for r in rows
+                             if mark(r) == "rd_exec"), key=str)
+        R.check(G, "a filled-in baseline end stops at @start_date",
+                changes == [57.0], "%s %s" % (changes, find_sql_errors(combined)[:2]))
+        out, combined, rows = run(baseline + ", @regression_baseline_end_date = '%s'" % end
+                                  + current)
+        R.check(G, "overlapping periods are an error",
+                "overlaps the current period" in combined and not completed(out),
+                combined[-300:])
+
+        for mode in ("@find_high_impact", "@find_parameter_sensitive"):
+            out, combined, rows = run(baseline + ", @regression_baseline_end_date = '%s'" % end
+                                      + current + ", %s = 1" % mode)
+            R.check(G, "%s ignores an overlapping baseline" % mode,
+                    "are ignored with" in combined and "overlaps the current" not in combined
+                    and not find_sql_errors(combined), combined[-300:])
+
+        def day(ago):
+            return value("SELECT 'RD|' + CONVERT(char(10), "
+                         "DATEADD(DAY, -%d, SYSUTCDATETIME()), 23);" % ago)
+
+        moved = "starts where the baseline ends"
+        west = value("SELECT 'RD|' + CONVERT(varchar(11), "
+                     "DATEDIFF(MINUTE, SYSDATETIME(), SYSUTCDATETIME()));")
+        week = (", @regression_baseline_start_date = '%s'"
+                ", @regression_baseline_end_date = '%s'")
+        out, combined, rows = run(week % (day(14), day(7)))
+        # West of UTC the local end of the baseline is after the default start
+        R.check(G, "the week before, without @start_date, runs",
+                completed(out) and not find_sql_errors(combined)
+                and (moved in combined) == (int(west or 0) > 0), combined[-300:])
+        ago = day(3)
+        out, combined, rows = run(week % (day(10), ago))
+        line = re.search(r"query store data for period (.{19})", out)
+        R.check(G, "without @start_date the current period starts at the baseline end",
+                completed(out) and moved in combined
+                and bool(line) and line.group(1) == ago + " 00:00:00",
+                "%s %s" % (line and line.group(1), combined[-300:]))
+        out, combined, rows = run(baseline + ", @regression_baseline_end_date = '%s'" % split
+                                  + ", @format_output = 0, @query_text_search = 'rd_'"
+                                  ", @top = 10, @sort_order = 'executions'")
+        changes = sorted(set(number(r.get(change)) for r in rows
+                             if mark(r) == "rd_exec"), key=str)
+        R.check(G, "the moved start filters the current period",
+                moved in combined and changes == [57.0],
+                "%s %s" % (changes, combined[-300:]))
+        out, combined, rows = run(week % (day(10), ago) + ", @start_date = '%s'" % day(7))
+        R.check(G, "with @start_date given, an overlap is still an error",
+                "overlaps the current period" in combined and moved not in combined
+                and not completed(out), combined[-300:])
+
+        long_interval = "uses intervals of 1440 minutes"
+        for label, extra, database, said in (
+            ("@workdays with a 1440 minute interval", ", @workdays = 1", RD_DAY_DB, True),
+            ("a time of day with a 1440 minute interval",
+             ", @start_date = '20200101 12:00'", RD_DAY_DB, True),
+            ("the default dates", "", RD_DAY_DB, False),
+            ("@workdays with a 60 minute interval", ", @workdays = 1", RD_DB, False),
+        ):
+            out, combined, rows = run(extra, database)
+            R.check(G, "%s: %s message" % (label, "a" if said else "no"),
+                    (long_interval in combined or "uses intervals of" in combined) == said
+                    and not find_sql_errors(combined), combined[-300:])
+
+        out, combined, rows = run(", @start_date = '20200110', @end_date = '20200101'")
+        R.check(G, "a replaced @end_date is reported with the date used",
+                "is at or before @start_date" in combined
+                and "The end date used is 2020-01-17" in combined, combined[:400])
+
+        # 2022 and later show each date with its own offset, older with today's
+        offset = value(
+            "DECLARE @o varchar(6) = DATENAME(TZOFFSET, SYSDATETIMEOFFSET()); "
+            "IF CONVERT(integer, SERVERPROPERTY('ProductMajorVersion')) >= 16 "
+            "EXECUTE sys.sp_executesql N'SELECT @o = DATENAME(TZOFFSET, "
+            "CONVERT(datetime2(0), ''20260701'') AT TIME ZONE CURRENT_TIMEZONE_ID());', "
+            "N'@o varchar(6) OUTPUT', @o OUTPUT; SELECT 'RD|' + @o;")
+        out, combined, rows = run(", @start_date = '20260701'")
+        line = re.search(r"query store data for period (.{26}) through (.{26})", out)
+        R.check(G, "the last result set shows the dates with their offset",
+                bool(line) and line.group(1) == "2026-07-01 00:00:00 " + offset
+                and bool(re.match(r"\d{4}-\d\d-\d\d \d\d:00:00 [+-]\d\d:\d\d", line.group(2))),
+                str(line and line.groups()))
+        out, combined, rows = run(", @start_date = '20260701', @find_high_impact = 1")
+        # start_date of the high impact rows has seven decimals, the last result set none
+        shown = re.findall(r"2026-(?:06-30|07-01) \d\d:\d\d:\d\d\.\d{7} [+-]\d\d:\d\d", out)
+        R.check(G, "a date across a clock change is shown with its own offset",
+                set(shown) == {"2026-07-01 00:00:00.0000000 " + offset},
+                "%s expected offset %s %s" % (shown[:2], offset, find_sql_errors(combined)[:2]))
+
+        last = "'99991231 23:59:59'"
+        for label, extra in (
+            ("@end_date", ", @end_date = " + last),
+            ("@start_date", ", @start_date = " + last),
+            ("baseline dates", ", @regression_baseline_start_date = " + last),
+            ("@regression_baseline_end_date",
+             ", @regression_baseline_start_date = '20200101', @regression_baseline_end_date = "
+             + last + ", @start_date = '20190101', @end_date = '20190102'"),
+        ):
+            out, combined, rows = run(extra)
+            R.check(G, "%s at the end of 9999 runs to the end" % label,
+                    completed(out) and not find_sql_errors(combined),
+                    str(find_sql_errors(combined)[:2]))
+    finally:
+        for db in (RD_DB, RD_DAY_DB):
+            _sqlcmd(server, password, RD_DROP_SQL.format(db=db))
 
 
 # Plan rule fixes and error handling in debug mode
@@ -4843,7 +5108,8 @@ def setup_tests(server, password, R):
          ", @regression_baseline_start_date = '99991231'"),
         ("@regression_baseline_end_date of 9999-12-31",
          ", @regression_baseline_start_date = '20200101', "
-         "@regression_baseline_end_date = '99991231'"),
+         "@regression_baseline_end_date = '99991231', "
+         "@start_date = '20190101', @end_date = '20190102'"),
         ("a blank @execution_type_desc", ", @execution_type_desc = ''"),
     ):
         out, combined = run_qs(server, password, extra, database_name=SU_DB)
@@ -4912,7 +5178,9 @@ def setup_parameter_tests(server, password, R, G):
     if base:
         # The start has no offset (server local time) and the end has one
         start, later, earlier = base.groups()
-        dates = ", @regression_baseline_start_date = '%s', @regression_baseline_end_date = '%s'"
+        # The current period is put before the baseline: the two cannot overlap
+        dates = (", @regression_baseline_start_date = '%s', @regression_baseline_end_date = '%s'"
+                 ", @start_date = '20190101', @end_date = '20190102'")
         out, combined = run_qs(server, password, dates % (start, later), database_name=SU_DB)
         R.check(G, "a baseline end after the start in UTC is accepted",
                 completed(out) and refused not in combined,
@@ -5601,6 +5869,7 @@ GROUPS = (
     (access_state_tests, 2, True),
     (id_list_tests, 2, True),
     (end_date_tests, 2, True),
+    (regression_date_tests, 2, False),
     (last_values_tests, 2, False),
     (misc_fix_tests, 2, False),
     (plan_parsing_tests, 1, False),

@@ -164,8 +164,8 @@ BEGIN
                 WHEN N'@sort_order' THEN 'the runtime metric you want to prioritize results by'
                 WHEN N'@top' THEN 'the number of queries you want to pull back'
                 WHEN N'@start_date' THEN 'the begin date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results'
+                WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; an end date at or before @start_date is replaced with one seven days after it, with a message'
+                WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results; without it they are in server local time, with the offset of each date on SQL Server 2022 and later and Azure, and with today''s offset on older versions'
                 WHEN N'@execution_count' THEN 'the minimum number of executions a query must have'
                 WHEN N'@duration_ms' THEN 'a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period'
                 WHEN N'@execution_type_desc' THEN 'the type of execution you want to filter by (regular, aborted, exception, failed); failed bundles aborted and exception'
@@ -202,8 +202,8 @@ BEGIN
                 WHEN N'@work_start' THEN 'use this to set a specific start of your work days'
                 WHEN N'@work_end' THEN 'use this to set a specific end of your work days'
                 WHEN N'@regression_baseline_start_date' THEN 'the begin date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@regression_comparator' THEN 'what difference to use (''relative'' or ''absolute'') when comparing @sort_order''s metric for the normal time period with any regression time period.'
+                WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; the baseline period cannot overlap the current period, and without @start_date the current period starts at this date if it is later than the default start'
+                WHEN N'@regression_comparator' THEN 'what difference to use (''relative'' or ''absolute'') when comparing @sort_order''s metric for the normal time period with any regression time period. With ''relative'', a change from 0 shows as NULL and ranks as the biggest regression, and 0 in both periods is 0.'
                 WHEN N'@regression_direction' THEN 'when comparing against any regression baseline, what do you want the results sorted by (''magnitude'', ''improved'', or ''regressed'')?'
                 WHEN N'@include_query_hash_totals' THEN N'will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides'
                 WHEN N'@include_maintenance' THEN N'Set this bit to 1 to add maintenance operations such as index creation to the result set'
@@ -332,7 +332,7 @@ BEGIN
                 WHEN N'@work_start' THEN '9am'
                 WHEN N'@work_end' THEN '5pm'
                 WHEN N'@regression_baseline_start_date' THEN 'NULL'
-                WHEN N'@regression_baseline_end_date' THEN 'NULL; One week after @regression_baseline_start_date if that is specified'
+                WHEN N'@regression_baseline_end_date' THEN 'NULL; One week after @regression_baseline_start_date if that is specified, but no later than @start_date if the baseline starts before it'
                 WHEN N'@regression_comparator' THEN 'NULL; absolute if @regression_baseline_start_date is specified'
                 WHEN N'@regression_direction' THEN 'NULL; regressed if @regression_baseline_start_date is specified'
                 WHEN N'@include_query_hash_totals' THEN N'0'
@@ -1335,6 +1335,7 @@ CREATE TABLE
     plan_id bigint NOT NULL,
     query_hash binary(8) NOT NULL,
     change_since_regression_time_period float NULL,
+    current_metric_average float NULL,
     PRIMARY KEY CLUSTERED (database_id, plan_id, query_hash)
 );
 
@@ -2354,7 +2355,9 @@ CREATE TABLE
     total_num_physical_io_reads decimal(19,2) NULL,
     total_log_bytes_used_mb decimal(19,2) NULL,
     total_tempdb_space_used_mb decimal(19,2) NULL,
-    PRIMARY KEY CLUSTERED(query_hash, database_id)
+    /* 'No' is the current period, 'Yes' the regression baseline */
+    from_regression_baseline varchar(3) NOT NULL,
+    PRIMARY KEY CLUSTERED(query_hash, database_id, from_regression_baseline)
 );
 
 /*
@@ -3823,6 +3826,14 @@ it after an older @end_date, and the window was then quietly moved to
 seven days after the default start. @start_date keeps the offset of
 @end_date, so both are read the same way in the UTC conversion below.
 */
+DECLARE
+    @start_date_given bit =
+        CASE
+            WHEN @start_date IS NULL
+            THEN 0
+            ELSE 1
+        END;
+
 IF
 (
     @start_date IS NULL
@@ -3885,6 +3896,24 @@ SELECT
         );
 
 /*
+Converting to UTC adds up to 14 hours, which fails at the end of 9999.
+Later dates move back to December 30th and keep their offset.
+*/
+SELECT
+    @start_date_original =
+        CASE
+            WHEN @start_date_original > '99991230'
+            THEN SWITCHOFFSET(CONVERT(datetimeoffset(7), '99991230'), DATEPART(TZOFFSET, @start_date_original))
+            ELSE @start_date_original
+        END,
+    @end_date_original =
+        CASE
+            WHEN @end_date_original > '99991230'
+            THEN SWITCHOFFSET(CONVERT(datetimeoffset(7), '99991230'), DATEPART(TZOFFSET, @end_date_original))
+            ELSE @end_date_original
+        END;
+
+/*
 Set the _original variables, as we have
 for other values that would break inside
 the loop without them.
@@ -3914,6 +3943,21 @@ SELECT
                 @regression_baseline_start_date
             )
         );
+
+/* The same limit as for @start_date and @end_date above */
+SELECT
+    @regression_baseline_start_date_original =
+        CASE
+            WHEN @regression_baseline_start_date_original > '99991230'
+            THEN SWITCHOFFSET(CONVERT(datetimeoffset(7), '99991230'), DATEPART(TZOFFSET, @regression_baseline_start_date_original))
+            ELSE @regression_baseline_start_date_original
+        END,
+    @regression_baseline_end_date_original =
+        CASE
+            WHEN @regression_baseline_end_date_original > '99991230'
+            THEN SWITCHOFFSET(CONVERT(datetimeoffset(7), '99991230'), DATEPART(TZOFFSET, @regression_baseline_end_date_original))
+            ELSE @regression_baseline_end_date_original
+        END;
 
 /*
 Error out if the @execution_type_desc value is invalid.
@@ -4540,6 +4584,12 @@ BEGIN
                 CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date_original
             );
+
+    DECLARE
+        @replaced_start_date nvarchar(19) = CONVERT(nvarchar(19), @start_date, 121),
+        @replaced_end_date nvarchar(19) = CONVERT(nvarchar(19), @end_date, 121);
+
+    RAISERROR('@end_date is at or before @start_date (%s UTC). The end date used is %s UTC.', 10, 1, @replaced_start_date, @replaced_end_date) WITH NOWAIT;
 END;
 
 /*
@@ -4618,6 +4668,16 @@ Offsets work the same way as for @start_date and @end_date.
                     )
             END;
 
+    /* A filled-in end date stops at @start_date when the baseline starts before it */
+    IF  @regression_baseline_end_date_given = 0
+    AND @regression_baseline_start_date < @start_date
+    AND @regression_baseline_end_date > @start_date
+    BEGIN
+        SELECT
+            @regression_baseline_end_date = @start_date,
+            @regression_baseline_end_date_original = @start_date_original;
+    END;
+
     /*
     Error out if the @regression_baseline_start_date and
     @regression_baseline_end_date are incompatible.
@@ -4631,6 +4691,48 @@ Offsets work the same way as for @start_date and @end_date.
     BEGIN
         RAISERROR('@regression_baseline_start_date has been set greater than or equal to @regression_baseline_end_date.
 This does not make sense. Check that the values of both parameters are as you intended them to be.', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /*
+    A @start_date that was not given moves up to a baseline end that falls
+    inside the current period. The takeover modes ignore the baseline.
+    */
+    IF  @start_date_given = 0
+    AND @regression_baseline_end_date_given = 1
+    AND @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
+    AND @regression_baseline_end_date > @start_date
+    AND @regression_baseline_end_date < @end_date
+    BEGIN
+        SELECT
+            @start_date = @regression_baseline_end_date,
+            @start_date_original = @regression_baseline_end_date_original;
+
+        DECLARE
+            @moved_start_date nvarchar(19) = CONVERT(nvarchar(19), @start_date, 121);
+
+        RAISERROR('@start_date was not given, so the current period starts where the baseline ends: %s UTC.', 10, 1, @moved_start_date) WITH NOWAIT;
+    END;
+
+    /*
+    A row in both periods would count only for the current one, which makes
+    the baseline too small. We do not guess which of the two periods to cut:
+    either one could be the one that was meant. Touching periods are fine.
+    */
+    IF  @regression_baseline_start_date < @end_date
+    AND @regression_baseline_end_date > @start_date
+    AND @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
+    BEGIN
+        DECLARE
+            @overlap_baseline_start nvarchar(19) = CONVERT(nvarchar(19), @regression_baseline_start_date, 121),
+            @overlap_baseline_end nvarchar(19) = CONVERT(nvarchar(19), @regression_baseline_end_date, 121),
+            @overlap_start nvarchar(19) = CONVERT(nvarchar(19), @start_date, 121),
+            @overlap_end nvarchar(19) = CONVERT(nvarchar(19), @end_date, 121);
+
+        RAISERROR('The baseline period (%s to %s UTC) overlaps the current period (%s to %s UTC).
+Change @start_date or the baseline dates, so that the two periods do not overlap.', 11, 1, @overlap_baseline_start, @overlap_baseline_end, @overlap_start, @overlap_end) WITH NOWAIT;
         RETURN;
     END;
 END;
@@ -5287,6 +5389,17 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
     @work_end_utc = @work_end;
 
 /*
+With the server's time zone known and no @timezone, show each time with the
+offset in effect on its own date, not today's.
+*/
+IF  @timezone IS NULL
+AND @server_time_zone IS NOT NULL
+BEGIN
+    SELECT
+        @timezone = @server_time_zone;
+END;
+
+/*
 Some parameters can't be NULL,
 and some shouldn't be empty strings
 */
@@ -5600,6 +5713,47 @@ BEGIN
         INTO @database_name;
 
         CONTINUE;
+    END;
+END;
+
+/*
+A runtime stats row covers a whole interval, and the date and @workdays
+filters test the time of its last execution.
+*/
+IF
+(
+    @workdays = 1
+ OR CONVERT(time(7), @start_date) <> '00:00'
+ OR CONVERT(time(7), @end_date) <> '00:00'
+ OR CONVERT(time(7), @regression_baseline_start_date) <> '00:00'
+ OR CONVERT(time(7), @regression_baseline_end_date) <> '00:00'
+)
+BEGIN
+    DECLARE
+        @interval_length_minutes integer;
+
+    SELECT
+        @sql = @isolation_level + N'
+SELECT
+    @interval_length_minutes =
+        MAX(dqso.interval_length_minutes)
+FROM ' + @database_name_quoted + N'.sys.database_query_store_options AS dqso
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@interval_length_minutes integer OUTPUT',
+        @interval_length_minutes OUTPUT;
+
+    IF @interval_length_minutes > 60
+    BEGIN
+        RAISERROR('Query Store in %s uses intervals of %d minutes. A runtime stats row covers its whole interval and counts for the time of its last execution, so results near the limits of @workdays and of the dates can be missing or too large.', 10, 1, @database_name_quoted, @interval_length_minutes) WITH NOWAIT;
     END;
 END;
 
@@ -13974,8 +14128,8 @@ BEGIN
                      WHEN 'memory' THEN N'SUM(qsrs.avg_query_max_used_memory * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
-                     /* count_executions per interval is meaningful as a plain mean — it''s a count, not an average-of-averages. */
-                     WHEN 'executions' THEN N'AVG(CONVERT(float, qsrs.count_executions))'
+                     /* executions compares the period''s total for the query hash, like the count_executions column beside it */
+                     WHEN 'executions' THEN N'SUM(CONVERT(float, qsrs.count_executions))'
                      WHEN 'rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'total cpu' THEN N'SUM(qsrs.avg_cpu_time * qsrs.count_executions)'
                      WHEN 'total logical reads' THEN N'SUM(qsrs.avg_logical_io_reads * qsrs.count_executions)'
@@ -14112,9 +14266,9 @@ BEGIN
     SELECT
         qsq.query_hash,
         /* All of these but count_executions are already floats.
-           Weighted by count_executions so the current-window average
-           matches the baseline-window computation (see baseline block
-           above) and regression percentages compare like with like. */
+           Averages are weighted by count_executions, and executions and
+           the totals are sums, the same as the baseline block above, so
+           the two periods compare like with like. */
         current_metric_average =
             CONVERT
             (
@@ -14129,7 +14283,7 @@ BEGIN
                      WHEN 'memory' THEN N'SUM(qsrs.avg_query_max_used_memory * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
-                     WHEN 'executions' THEN N'AVG(CONVERT(float, qsrs.count_executions))'
+                     WHEN 'executions' THEN N'SUM(CONVERT(float, qsrs.count_executions))'
                      WHEN 'rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'total cpu' THEN N'SUM(qsrs.avg_cpu_time * qsrs.count_executions)'
                      WHEN 'total logical reads' THEN N'SUM(qsrs.avg_logical_io_reads * qsrs.count_executions)'
@@ -14274,7 +14428,10 @@ BEGIN
     we used for #plan_ids_with_query_hashes.
     */
     SELECT
-        @sql += N'
+        @sql +=
+    /* nvarchar(max) first, or this statement's right side is cut at 4,000 characters */
+    CONVERT(nvarchar(max), N'') +
+    N'
     SELECT
         @database_id,
         plans_for_hashes.plan_id,
@@ -14317,24 +14474,56 @@ BEGIN
                      ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'hashes_with_changes.change_since_regression_time_period' ELSE N'hashes_with_changes.change_since_regression_time_period / 1000.' END
                 END
             ELSE N'hashes_with_changes.change_since_regression_time_period' END
-        + N'
+        + N',
+        hashes_with_changes.current_metric_average
     FROM
     (
         SELECT TOP (@top)
             compared_stats.query_hash,
-            compared_stats.change_since_regression_time_period
+            compared_stats.change_since_regression_time_period,
+            compared_stats.current_metric_average
         FROM
         (
             SELECT
                 current_stats.query_hash,
+                current_stats.current_metric_average,
                 change_since_regression_time_period =
                 '
                 + CASE @regression_comparator
                       WHEN 'relative'
+                      /*
+                      0 before and 0 now is no change. 0 before and more now has
+                      no percentage: the change stays NULL, and from_zero ranks it
+                      as the biggest regression. A wait with no row is 0.
+                      */
                       THEN CASE
                                WHEN @sort_order_is_a_wait = 1
-                               THEN N'((ISNULL(current_stats.current_metric_average, 0.0) / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)'
-                               ELSE N'((current_stats.current_metric_average / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)'
+                               THEN N'CASE
+                    WHEN ISNULL(current_stats.current_metric_average, 0.0) = 0.0
+                    AND  ISNULL(baseline.regression_metric_average, 0.0) = 0.0
+                    THEN 0.0
+                    ELSE ((ISNULL(current_stats.current_metric_average, 0.0) / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)
+                END,
+                from_zero =
+                CASE
+                    WHEN ISNULL(baseline.regression_metric_average, 0.0) = 0.0
+                    AND  current_stats.current_metric_average > 0.0
+                    THEN 1
+                    ELSE 0
+                END'
+                               ELSE N'CASE
+                    WHEN current_stats.current_metric_average = 0.0
+                    AND  baseline.regression_metric_average = 0.0
+                    THEN 0.0
+                    ELSE ((current_stats.current_metric_average / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)
+                END,
+                from_zero =
+                CASE
+                    WHEN baseline.regression_metric_average = 0.0
+                    AND  current_stats.current_metric_average > 0.0
+                    THEN 1
+                    ELSE 0
+                END'
                            END
                       WHEN 'absolute'
                       THEN CASE
@@ -14369,6 +14558,13 @@ BEGIN
             need to account for this. We could use dynamic SQL,
             but mathematics has given us better tools.
             */
+            + CASE
+                  WHEN @regression_comparator = 'relative'
+                  AND  @regression_direction IN ('regressed', 'worse')
+                  THEN N'compared_stats.from_zero DESC,
+            '
+                  ELSE N''
+              END
             + CASE @regression_direction
                    WHEN 'regressed' THEN N'change_since_regression_time_period'
                    WHEN 'worse' THEN N'change_since_regression_time_period'
@@ -14386,7 +14582,15 @@ BEGIN
                    WHEN 'absolute' THEN N'ABS(change_since_regression_time_period)'
               END
             + N' DESC,
-            compared_stats.query_hash
+            '
+            /* The changes from 0 are all NULL: the largest current metric first */
+            + CASE
+                  WHEN @regression_comparator = 'relative'
+                  THEN N'CASE WHEN compared_stats.from_zero = 1 THEN compared_stats.current_metric_average END DESC,
+            '
+                  ELSE N''
+              END
+            + N'compared_stats.query_hash
     ) AS hashes_with_changes
     JOIN
     (
@@ -14429,7 +14633,8 @@ BEGIN
         database_id,
         plan_id,
         query_hash,
-        change_since_regression_time_period
+        change_since_regression_time_period,
+        current_metric_average
     )
     EXECUTE sys.sp_executesql
         @sql,
@@ -15671,7 +15876,8 @@ BEGIN
         NULL,
         NULL'
   END +
-  N'
+  N',
+        @from_regression_baseline
     FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
     JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
       ON qsrs.plan_id = qsp.plan_id
@@ -15722,16 +15928,55 @@ BEGIN
         total_rowcount,
         total_num_physical_io_reads,
         total_log_bytes_used_mb,
-        total_tempdb_space_used_mb
+        total_tempdb_space_used_mb,
+        from_regression_baseline
     )
     EXECUTE sys.sp_executesql
         @sql,
       N'@database_id integer,
         @start_date datetimeoffset(7),
-        @end_date datetimeoffset(7)',
+        @end_date datetimeoffset(7),
+        @from_regression_baseline varchar(3)',
         @database_id,
         @start_date,
-        @end_date;
+        @end_date,
+        'No';
+
+    /* The baseline rows get their own totals, from the baseline's dates */
+    IF @regression_mode = 1
+    BEGIN
+        INSERT INTO
+            #query_hash_totals
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            query_hash,
+            total_executions,
+            total_duration_ms,
+            total_cpu_time_ms,
+            total_logical_reads_mb,
+            total_physical_reads_mb,
+            total_logical_writes_mb,
+            total_clr_time_ms,
+            total_memory_mb,
+            total_rowcount,
+            total_num_physical_io_reads,
+            total_log_bytes_used_mb,
+            total_tempdb_space_used_mb,
+            from_regression_baseline
+        )
+        EXECUTE sys.sp_executesql
+            @sql,
+          N'@database_id integer,
+            @start_date datetimeoffset(7),
+            @end_date datetimeoffset(7),
+            @from_regression_baseline varchar(3)',
+            @database_id,
+            @regression_baseline_start_date,
+            @regression_baseline_end_date,
+            'Yes';
+    END;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -17786,8 +18031,34 @@ SELECT
             @sql += N'
     JOIN #query_hash_totals AS qht
       ON  qsq.query_hash = qht.query_hash
-      AND qsq.database_id = qht.database_id';
+      AND qsq.database_id = qht.database_id' +
+            CASE
+                WHEN @regression_mode = 1
+                THEN N'
+      AND qsrs.from_regression_baseline = qht.from_regression_baseline'
+                ELSE N''
+            END;
     END;
+
+    /* The changes from 0 are all NULL: the largest current metric first, as in the TOP */
+    DECLARE
+        @from_zero_order nvarchar(max) =
+            CASE
+                WHEN @regression_comparator = 'relative'
+                THEN N'CASE
+        WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL
+        THEN
+        (
+            SELECT
+                MAX(rc.current_metric_average)
+            FROM #regression_changes AS rc
+            WHERE rc.database_id = DB_ID(x.database_name)
+            AND   rc.query_hash = x.query_hash_from_regression_checking
+        )
+    END DESC,
+    '
+                ELSE N''
+            END;
 
     SELECT
         @sql +=
@@ -17805,13 +18076,24 @@ ORDER BY
          THEN
              CASE WHEN @regression_mode = 1
              AND @regression_direction IN ('improved', 'better')
-             THEN 'x.change_in_average_for_query_hash_since_regression_time_period ASC,
-                   x.query_hash_from_regression_checking,
+             /* A NULL relative change is a change from 0: last here, first for regressed */
+             THEN CASE
+                      WHEN @regression_comparator = 'relative'
+                      THEN 'CASE WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL THEN 1 ELSE 0 END,
+                   '
+                      ELSE ''
+                  END + 'x.change_in_average_for_query_hash_since_regression_time_period ASC,
+                   ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                    x.from_regression_baseline_time_period'
              WHEN @regression_mode = 1
              AND @regression_direction IN ('regressed', 'worse')
-             THEN 'x.change_in_average_for_query_hash_since_regression_time_period DESC,
-                   x.query_hash_from_regression_checking,
+             THEN CASE
+                      WHEN @regression_comparator = 'relative'
+                      THEN 'CASE WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL THEN 0 ELSE 1 END,
+                   '
+                      ELSE ''
+                  END + 'x.change_in_average_for_query_hash_since_regression_time_period DESC,
+                   ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                    x.from_regression_baseline_time_period'
              WHEN @regression_mode = 1
              AND @regression_direction IN ('magnitude', 'absolute')
@@ -17852,13 +18134,23 @@ ORDER BY
          THEN
              CASE WHEN @regression_mode = 1
                   AND @regression_direction IN ('improved', 'better')
-                  THEN 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) ASC,
-                        x.query_hash_from_regression_checking,
+                  THEN CASE
+                           WHEN @regression_comparator = 'relative'
+                           THEN 'CASE WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL THEN 1 ELSE 0 END,
+                        '
+                           ELSE ''
+                       END + 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) ASC,
+                        ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                         x.from_regression_baseline_time_period'
                   WHEN @regression_mode = 1
                   AND @regression_direction IN ('regressed', 'worse')
-                  THEN 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) DESC,
-                        x.query_hash_from_regression_checking,
+                  THEN CASE
+                           WHEN @regression_comparator = 'relative'
+                           THEN 'CASE WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL THEN 0 ELSE 1 END,
+                        '
+                           ELSE ''
+                       END + 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) DESC,
+                        ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                         x.from_regression_baseline_time_period'
                   WHEN @regression_mode = 1
                   AND @regression_direction IN ('magnitude', 'absolute')
@@ -24464,6 +24756,30 @@ IF
 AND @log_to_table = 0
 )
 BEGIN
+    /*
+    The dates the queries used, shown with their offset the way the high
+    impact results show start_date
+    */
+    DECLARE
+        @period_start datetimeoffset(7) =
+            SWITCHOFFSET(@start_date, ISNULL(@utc_offset_string, RIGHT(SYSDATETIMEOFFSET(), 6))),
+        @period_end datetimeoffset(7) =
+            SWITCHOFFSET(@end_date, ISNULL(@utc_offset_string, RIGHT(SYSDATETIMEOFFSET(), 6)));
+
+    /* An invalid @timezone gets here when every database was skipped */
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.time_zone_info AS tzi
+        WHERE tzi.name = @timezone
+    )
+    BEGIN
+        SELECT
+            @period_start = @start_date AT TIME ZONE @timezone,
+            @period_end = @end_date AT TIME ZONE @timezone;
+    END;
+
     SELECT
         x.all_done,
         x.period,
@@ -24481,37 +24797,13 @@ BEGIN
                 1,
             period =
                 N'query store data for period ' +
-                CONVERT
-                (
-                    nvarchar(19),
-                    ISNULL
-                    (
-                        @start_date_original,
-                        DATEADD
-                        (
-                            DAY,
-                            -7,
-                            DATEDIFF
-                            (
-                                DAY,
-                                '19000101',
-                                SYSDATETIME()
-                            )
-                        )
-                    ),
-                    21
-                ) +
+                CONVERT(nvarchar(19), @period_start, 21) +
+                N' ' +
+                DATENAME(TZOFFSET, @period_start) +
                 N' through ' +
-                CONVERT
-                (
-                    nvarchar(19),
-                    ISNULL
-                    (
-                        @end_date_original,
-                        SYSDATETIME()
-                    ),
-                    21
-                ),
+                CONVERT(nvarchar(19), @period_end, 21) +
+                N' ' +
+                DATENAME(TZOFFSET, @period_end),
             all_done =
                 'brought to you by darling data!',
             databases =
@@ -24570,37 +24862,13 @@ BEGIN
                 2,
             period =
                 N'query store data for period ' +
-                CONVERT
-                (
-                    nvarchar(19),
-                    ISNULL
-                    (
-                        @start_date_original,
-                        DATEADD
-                        (
-                            DAY,
-                            -7,
-                            DATEDIFF
-                            (
-                                DAY,
-                                '19000101',
-                                SYSDATETIME()
-                            )
-                        )
-                    ),
-                    21
-                ) +
+                CONVERT(nvarchar(19), @period_start, 21) +
+                N' ' +
+                DATENAME(TZOFFSET, @period_start) +
                 N' through ' +
-                CONVERT
-                (
-                    nvarchar(19),
-                    ISNULL
-                    (
-                        @end_date_original,
-                        SYSDATETIME()
-                    ),
-                    21
-                ),
+                CONVERT(nvarchar(19), @period_end, 21) +
+                N' ' +
+                DATENAME(TZOFFSET, @period_end),
             all_done =
                 'https://www.erikdarling.com/',
             databases =
