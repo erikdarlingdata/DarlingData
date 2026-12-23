@@ -38,7 +38,7 @@ positive control:
 
 Severity 10 is deliberate: it reaches the log while emitting no client-side
 "Msg ..., Level 16" that the error detector would flag. The marker is chosen so
-that NONE of the ~88 canned search strings match it and none of the noise
+that NONE of the canned search strings match it and none of the noise
 filters delete it, which makes the bidirectional pair meaningful:
 
   * @custom_message = marker            -> the row IS returned
@@ -63,12 +63,17 @@ finds on purpose, because they prove two things at once:
     (custom run MUST return it)
   * a real error is not removed just because a name inside it contains "spn"
 
-SIDE EFFECT: this harness writes a handful of informational lines to the SQL Server
-error log (the markers). That cannot be undone without cycling the log, which
-would be far more disruptive than the two lines, so the harness does not try.
-The marker text is fixed rather than random so repeated runs do not accumulate
-distinct junk. Nothing else on the instance is touched: no databases, no
-configuration, no sessions.
+A third group, Lines, writes the text of real SQL Server messages: lines that a
+default run must return (they report trouble) and lines that it must remove. It
+also checks the messages about permissions and dates.
+
+SIDE EFFECT: this harness writes informational lines to the SQL Server error log
+(the markers). That cannot be undone without cycling the log, which would be far
+more disruptive than the lines, so the harness does not try. The marker text is
+fixed, except in the Lines group: there it is new for each run, so that a line
+of an earlier run cannot make a check pass. The Lines group also creates one
+login with a user in master, and drops both. Nothing else on the instance is
+touched: no databases, no configuration, no sessions.
 
 Usage:
     python run_tests.py [--server SQL2022] [--password L!nt0044]
@@ -83,10 +88,11 @@ import shlex
 import subprocess
 import sys
 import time
+import uuid
 
 
 # Written to the error log via RAISERROR ... WITH LOG, then searched for.
-# Chosen so that none of sp_LogHunter's ~88 canned search strings match it
+# Chosen so that none of sp_LogHunter's canned search strings match it
 # (so a default run must NOT return it) and none of the "dumb messages"
 # DELETE filters remove it (so a targeted run MUST return it).
 MARKER = "DarlingDataLogHunterCanary"
@@ -663,6 +669,157 @@ def validation_tests(server, password, R):
                 "no warning for language_id %s" % other)
 
 
+INFO = " This is an informational message only. No user action is required."
+
+# Texts of real messages that a default run must return. {m} is the marker.
+# The first list also carries the informational sentence, which the noise filter removes.
+TROUBLE_INFO_LINES = [
+    (1480, 'The availability group database "{m}" is changing roles from "PRIMARY" to "RESOLVING" because the '
+           'mirroring session or availability group failed over due to role synchronization.'),
+    (5276, "Exhaustive search of '{m}' (database ID 5) for inconsistencies failed due to exception 1, state 1. "),
+    (8562, "The connection has been lost with Microsoft Distributed Transaction Coordinator (MS DTC). {m}"),
+    (17147, "SQL Server is terminating because of a system shutdown. {m}"),
+    (17148, "SQL Server is terminating in response to a 'stop' request from Service Control Manager. {m}"),
+    (17676, "SQL Server shutdown due to Ctrl-C or Ctrl-Break signal. {m}"),
+    (18400, "The background checkpoint thread has encountered an unrecoverable error. The checkpoint process is "
+            "terminating so that the thread can clean up its resources. {m}"),
+    (19432, 'Always On Availability Groups transport has detected a missing log block for availability database "{m}".'),
+    (19491, "Always On: The Windows Server Failover Clustering (WSFC) service was started using /forcequorum. {m}"),
+    (35267, "Always On Availability Groups connection with secondary database terminated for primary database '{m}' "
+            "on the availability replica 'r' with Replica ID: {{0}}."),
+    (41048, "Always On Availability Groups: Local Windows Server Failover Clustering service has become unavailable. {m}"),
+    (41049, "Always On Availability Groups: Local Windows Server Failover Clustering node is no longer online. {m}"),
+    (41091, "Always On: The local replica of availability group '{m}' is going offline because either the lease "
+            "expired or lease renewal failed."),
+    (41095, "Always On: Explicitly transitioning the state of the Windows Server Failover Clustering (WSFC) resource "
+            "that corresponds to availability group '{m}' to Failed. The resource state is not consistent with the "
+            "availability group state in the instance of SQL Server."),
+    (41096, "Always On: The local replica of availability group '{m}' is being removed. The instance of SQL Server "
+            "failed to validate the integrity of the availability group configuration in the Windows Server Failover "
+            "Clustering (WSFC) store."),
+    (41098, "Always On: The local replica of availability group '{m}' is restarting, because it failed to read the "
+            "persisted configuration."),
+    (41354, "The XTP background checkpoint thread encountered an unrecoverable error ('1') for database '{m}'. The "
+            "checkpoint process is terminating so that the thread can clean up its resources."),
+]
+
+TROUBLE_LINES = [
+    (908, "Filegroup f in database {m} is unavailable because it is Offline. Restore or alter the filegroup to be available."),
+    (3410, "Data in filegroup {m} is offline, and deferred transactions exist. Use RESTORE to recover the filegroup."),
+    (3412, "Warning: The server instance was started using minimal configuration startup option (-f). {m}"),
+    (3908, "Could not run BEGIN TRANSACTION in database '{m}' because the database is in emergency mode or is damaged."),
+    (6532, ".NET Framework execution was aborted by escalation policy because of out of memory. {m}"),
+    (14420, "The log shipping primary database {m} has backup threshold of 60 minutes and has not performed a backup."),
+    (17305, "SQL server is started in a safe boot mode. No new connections can be created. {m}"),
+    (17750, "Could not load the DLL {m}, or one of the DLLs it references. Reason: 126."),
+    (26015, "Unable to load user-specified certificate. {m}"),
+    (28025, "The security certificate bound to database principal (Id: 5) has expired. {m}"),
+    (35201, "A connection timeout has occurred while attempting to establish a connection to availability replica '{m}'."),
+    (35264, "Always On Availability Groups data movement for database '{m}' has been suspended for the following reason: \"user\"."),
+    ("Long Sync IO", "Long Sync IO: Scheduler 1 had 1 Sync IOs in nonpreemptive mode longer than 1000 ms {m}"),
+    ("shutdown", "SQL Server shutdown has been initiated {m}"),
+    ("1204", "Deadlock encountered .... Printing deadlock information {m}"),
+    ("1222 list", "deadlock-list {m}"),
+    ("1222 victim", " deadlock victim=process{m}"),
+]
+
+# A canned search finds each of these, and the noise filter must remove it.
+HARMLESS_LINES = [
+    ("41058", "Always On: The local replica of availability group '{m}' is starting. (error)" + INFO),
+    ("35266", "Always On Availability Groups connection with secondary database established for primary database "
+              "'{m}'. (error)" + INFO),
+    ("41092", "Always On: The availability replica manager is going offline because SQL Server is shutting down. {m}" + INFO),
+    ("lock allocation", "Using dynamic lock allocation.  Initial allocation of 2500 Lock blocks and 5000 Lock Owner "
+                        "blocks per node.  This is an informational message only.  No user action is required. {m}"),
+    ("xpstar.dll", "Using 'xpstar.dll' version '{m}' to execute extended stored procedure 'xp_readerrorlog'. This is "
+                   "an informational message only; no user action is required."),
+]
+
+
+def lines_tests(server, password, R):
+    """Which lines a default run returns and removes, and the messages about
+    permissions and dates."""
+    grp = "Lines"
+    run = uuid.uuid4().hex[:12]
+
+    wanted = [("w%02dq%s" % (i, run), label, text + (INFO if i < len(TROUBLE_INFO_LINES) else ""))
+              for i, (label, text) in enumerate(TROUBLE_INFO_LINES + TROUBLE_LINES)]
+    harmless = [("h%02dq%s" % (i, run), label, text)
+                for i, (label, text) in enumerate(HARMLESS_LINES)]
+    sql = "SET NOCOUNT ON; "
+    for m, _label, text in wanted + harmless:
+        sql += "RAISERROR(N'%s', 10, 1) WITH LOG; " % _esc(text.format(m=m))
+    bare = ["executionStack", "stackFrames"]
+    for text in bare:
+        sql += "RAISERROR(N'  %s', 10, 1) WITH LOG; " % text
+    _sqlcmd(server, password, sql)
+
+    out, err = run_loghunter(server, password)
+    rows = clean_run(R, grp, "default run", out, err)
+    for m, label, _text in wanted:
+        R.check(grp, "default run: %s PRESENT" % label, marker_found(out, m), "line missing")
+    for m, label, _text in harmless:
+        R.check(grp, "default run: %s ABSENT" % label, not marker_found(out, m), "harmless line returned")
+    for text in bare:
+        R.check(grp, "default run: bare %s line ABSENT" % text,
+                not any(row[-1] == text for row in rows), "bare line returned")
+
+    # The removed lines are in the log: a custom search returns them.
+    out, err = run_loghunter(server, password, "@custom_message = N'q%s', @custom_message_only = 1" % run)
+    for m, label, _text in harmless:
+        R.check(grp, "custom search: %s PRESENT" % label, marker_found(out, m), "line was not written")
+    for text in bare:
+        out, err = run_loghunter(server, password, "@custom_message = N'%s', @custom_message_only = 1" % text)
+        R.check(grp, "custom search: bare %s line PRESENT" % text,
+                any(row[-1] == text for row in log_rows(out)), "line was not written")
+
+    # A future @start_date alone names @start_date, not an @end_date nobody gave.
+    out, err = run_loghunter(server, password, "@start_date = '29990101'")
+    R.check(grp, "future @start_date alone: message says so",
+            "@start_date is in the future" in out + err and "@end_date" not in out + err, repr((out + err)[:200]))
+    out, err = run_loghunter(server, password, "@start_date = '29990102', @end_date = '29990101'")
+    R.check(grp, "reversed dates: message unchanged",
+            "@start_date must be earlier than @end_date" in out + err, repr((out + err)[:200]))
+
+    # Azure SQL Database cannot run here, so check the order of the two tests in the code.
+    out, _ = _sqlcmd(server, password,
+                     "SET NOCOUNT ON; SELECT CASE WHEN CHARINDEX(N'This will not run on Azure', d.t) BETWEEN 1 AND "
+                     "CHARINDEX(N'does not have EXECUTE permission', d.t) THEN 'OK' ELSE 'BAD' END "
+                     "FROM (SELECT t = OBJECT_DEFINITION(OBJECT_ID(N'dbo.sp_LogHunter'))) AS d;", headers=False)
+    R.check(grp, "platform test comes before the permission test", "OK" in out, out.strip())
+
+    # Archived logs: a login with only EXECUTE gets a message that names a
+    # permission, and that permission alone makes the message go away.
+    login = "lh_lines_" + run
+    note = "Archived error logs need the "
+    try:
+        out, err = _sqlcmd(
+            server, password,
+            "CREATE LOGIN {0} WITH PASSWORD = N'Aa1!{1}', CHECK_POLICY = OFF; CREATE USER {0} FOR LOGIN {0}; "
+            "GRANT EXECUTE ON sys.xp_readerrorlog TO {0}; GRANT EXECUTE ON dbo.sp_LogHunter TO {0};"
+            .format(login, uuid.uuid4().hex))
+        R.check(grp, "test login created", not find_sql_errors(out + "\n" + err), (out + err)[:200])
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT CASE WHEN CONVERT(integer, SERVERPROPERTY('ProductMajorVersion')) >= 16 "
+                         "THEN 'VIEW ANY ERROR LOG' ELSE 'VIEW SERVER STATE' END;", headers=False)
+        permission = out.strip()
+        args = "@custom_message = N'q%s', @custom_message_only = 1" % run
+        as_login = "EXECUTE AS LOGIN = N'%s'; " % login
+        out, err = run_loghunter(server, password, args, as_login)
+        clean_run(R, grp, "login without the permission", out, err)
+        R.check(grp, "login without the permission: message names %s" % permission,
+                note + permission + " permission" in out + err, repr((out + err)[:200]))
+        R.check(grp, "login without the permission: current log is read",
+                marker_found(out, "q" + run), "no rows from the current log")
+        _sqlcmd(server, password, "GRANT %s TO %s;" % (permission, login))
+        out, err = run_loghunter(server, password, args, as_login)
+        clean_run(R, grp, "login with %s" % permission, out, err)
+        R.check(grp, "login with %s: no message, log is read" % permission,
+                note not in out + err and marker_found(out, "q" + run), repr((out + err)[:200]))
+    finally:
+        _sqlcmd(server, password, "DROP USER IF EXISTS {0}; DROP LOGIN {0};".format(login))
+
+
 def preflight(server, password):
     out, _ = _sqlcmd(
         server, password,
@@ -696,6 +853,7 @@ def main():
     smoke_tests(args.server, args.password, R)
     canary_tests(args.server, args.password, R)
     noise_filter_tests(args.server, args.password, R)
+    lines_tests(args.server, args.password, R)
     date_range_tests(args.server, args.password, R)
     generated_command_tests(args.server, args.password, R)
     validation_tests(args.server, args.password, R)
