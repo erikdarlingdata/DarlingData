@@ -5496,6 +5496,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @session_id smallint,
             @unread_sessions bigint = 0,
             @unread_reason nvarchar(2048),
+            @snapshot_start datetime2(7),
+            @minimum_wait bigint = 1000,
             @ignored_parameters nvarchar(200);
 
         SELECT
@@ -5531,6 +5533,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
         /*
         One snapshot of sysprocesses, so every step sees the same sessions
         */
+        SELECT
+            @snapshot_start = SYSDATETIME();
+
         SELECT
             sp.spid,
             sp.ecid,
@@ -5573,6 +5578,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             session_id smallint NOT NULL,
             blocking_session_id smallint NOT NULL,
             wait_time bigint NOT NULL,
+            in_sysprocesses integer NOT NULL,
             PRIMARY KEY
                 (blocking_session_id, session_id)
         );
@@ -5582,18 +5588,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
         (
             session_id,
             blocking_session_id,
-            wait_time
+            wait_time,
+            in_sysprocesses
         )
         SELECT
             e.session_id,
             e.blocking_session_id,
-            wait_time = MAX(e.wait_time)
+            wait_time = MAX(e.wait_time),
+            in_sysprocesses = MAX(e.in_sysprocesses)
         FROM
         (
             SELECT
                 session_id = bp.spid,
                 blocking_session_id = bp.blocked,
-                wait_time = CONVERT(bigint, bp.waittime)
+                wait_time = CONVERT(bigint, bp.waittime),
+                in_sysprocesses = 1
             FROM #blocking_processes AS bp
             WHERE bp.blocked > 0
             AND   bp.blocked <> bp.spid
@@ -5603,10 +5612,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
             SELECT
                 session_id = wt.session_id,
                 blocking_session_id = wt.blocking_session_id,
-                wait_time = wt.wait_duration_ms
+                wait_time = wt.wait_duration_ms,
+                in_sysprocesses = 0
             FROM sys.dm_os_waiting_tasks AS wt
             WHERE wt.blocking_session_id > 0
             AND   wt.blocking_session_id <> wt.session_id
+            /*
+            Only waits that had begun when the snapshot did: edges of
+            two different moments can make a cycle that never existed
+            */
+            AND   wt.wait_duration_ms >= DATEDIFF(MILLISECOND, @snapshot_start, SYSDATETIME())
             /*
             Both sessions must be in the snapshot
             */
@@ -5722,7 +5737,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     be.blocking_session_id,
                     bc.top_level_blocker,
                     /*
-                    With several parents: longest wait, then lowest blocker
+                    With several parents: the one in sysprocesses, longest wait, lowest blocker
                     */
                     n =
                         ROW_NUMBER() OVER
@@ -5730,6 +5745,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             PARTITION BY
                                 be.session_id
                             ORDER BY
+                                be.in_sysprocesses DESC,
                                 be.wait_time DESC,
                                 be.blocking_session_id
                         )
@@ -5761,7 +5777,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
             /*
             What is blocked and not reached is in a cycle, or behind one.
             Drop the sessions that block none of the others, then start
-            again from the lowest session_id that is left.
+            again from the lowest session_id that is left. A cycle is a
+            deadlock only if each wait in it has lasted @minimum_wait;
+            after those, the rest get a plain lead blocker.
             */
             DECLARE
                 @cycle table
@@ -5782,7 +5800,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
             SELECT DISTINCT
                 be.session_id
             FROM @blocking_edges AS be
-            WHERE NOT EXISTS
+            WHERE be.wait_time >= @minimum_wait
+            AND   NOT EXISTS
                   (
                       SELECT
                           1/0
@@ -5806,6 +5825,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                           JOIN @cycle AS c2
                             ON c2.session_id = be.session_id
                           WHERE be.blocking_session_id = c.session_id
+                          AND   be.wait_time >= @minimum_wait
                       );
 
                 SELECT
@@ -5826,6 +5846,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
             IF @session_id IS NULL
             BEGIN
+                IF @minimum_wait > 0
+                BEGIN
+                    SELECT
+                        @minimum_wait = 0;
+
+                    CONTINUE;
+                END;
+
                 BREAK;
             END;
 
@@ -5848,9 +5876,18 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     END,
                 blocking_level = 0,
                 top_level_blocker = @session_id,
-                blocking_chain = CONVERT(nvarchar(20), @session_id) + N' blocking cycle (deadlock)'
+                blocking_chain =
+                    CONVERT(nvarchar(20), @session_id) +
+                    CASE
+                        WHEN @minimum_wait > 0
+                        THEN N' blocking cycle (deadlock)'
+                        ELSE N' lead blocker'
+                    END
             FROM #blocking_processes AS bp
             WHERE bp.spid = @session_id;
+
+            SELECT
+                @minimum_wait = 1000;
         END;
 
         /*
@@ -6029,9 +6066,19 @@ OPTION(MAXDOP 1, RECOMPILE);',
             elapsed_time_ms =
                 CASE
                     WHEN DATEDIFF(HOUR, ISNULL(der.start_time, sp.last_batch), SYSDATETIME()) > 576
-                    THEN DATEDIFF(SECOND, SYSDATETIME(), ISNULL(der.start_time, sp.last_batch))
+                    THEN DATEDIFF(SECOND, ISNULL(der.start_time, sp.last_batch), SYSDATETIME())
+                    /* a request that started after SYSDATETIME() was read */
+                    WHEN ISNULL(der.start_time, sp.last_batch) > SYSDATETIME()
+                    THEN 0
                     ELSE DATEDIFF(MILLISECOND, ISNULL(der.start_time, sp.last_batch), SYSDATETIME())
                 END,
+            is_seconds =
+                CASE
+                    WHEN DATEDIFF(HOUR, ISNULL(der.start_time, sp.last_batch), SYSDATETIME()) > 576
+                    THEN 1
+                    ELSE 0
+                END,
+            text_unread = CONVERT(bit, 0),
             query_text = CONVERT(nvarchar(max), NULL) COLLATE Latin1_General_BIN2,
             query_plan = CONVERT(nvarchar(max), NULL)
         INTO #blocking_report
@@ -6060,7 +6107,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                              FROM #blocking_processes AS spb
                              WHERE spb.spid = spm.spid
                              AND   spb.request_id = spm.request_id
-                             AND   spb.blocked = bc.blocking_session_id
+                             AND
+                             (
+                                  spb.blocked = bc.blocking_session_id
+                               OR spb.lastwaittype LIKE N'LCK[_]%'
+                             )
                          )
                     THEN 0
                     ELSE 1
@@ -6077,8 +6128,25 @@ OPTION(MAXDOP 1, RECOMPILE);',
             FROM #blocking_processes AS spw
             WHERE spw.spid = bc.session_id
             AND   spw.request_id = sp.request_id
-            AND   spw.blocked = bc.blocking_session_id
+            AND
+            (
+                 spw.blocked = bc.blocking_session_id
+              OR spw.lastwaittype LIKE N'LCK[_]%'
+            )
+            /*
+            A lock wait says more than a parallelism wait
+            */
             ORDER BY
+                CASE
+                    WHEN spw.lastwaittype LIKE N'LCK[_]%'
+                    THEN 0
+                    ELSE 1
+                END,
+                CASE
+                    WHEN spw.blocked = bc.blocking_session_id
+                    THEN 0
+                    ELSE 1
+                END,
                 spw.ecid
         ) AS w
         LEFT JOIN sys.dm_exec_requests AS der
@@ -6209,10 +6277,15 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     SELECT
                         @unread_reason = ERROR_MESSAGE();
 
-                    SELECT
-                        @unread_sessions += COUNT_BIG(*)
+                    UPDATE
+                        br
+                    SET
+                        br.text_unread = 1
                     FROM #blocking_report AS br
                     WHERE br.sql_handle = @handle;
+
+                    SELECT
+                        @unread_sessions += ROWCOUNT_BIG();
                 END CATCH;
 
                 DELETE
@@ -6228,6 +6301,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 @session_id = MIN(br.session_id)
             FROM #blocking_report AS br
             WHERE br.plan_handle IS NOT NULL
+            AND   br.text_unread = 0
             AND   @skip_plan_xml = 0;
 
             WHILE @session_id IS NOT NULL
@@ -6254,6 +6328,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     @session_id = MIN(br.session_id)
                 FROM #blocking_report AS br
                 WHERE br.plan_handle IS NOT NULL
+                AND   br.text_unread = 0
                 AND   br.session_id > @session_id;
             END;
         END CATCH;
@@ -6355,11 +6430,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
         SELECT
             [dd hh:mm:ss.mss] =
                 CASE
-                    WHEN br.elapsed_time_ms < 0
-                    THEN CASE WHEN (-1 * br.elapsed_time_ms) / 86400 < 10 THEN '0' ELSE '' END +
-                         CONVERT(varchar(10), (-1 * br.elapsed_time_ms) / 86400) +
+                    WHEN br.is_seconds = 1
+                    THEN CASE WHEN br.elapsed_time_ms / 86400 < 10 THEN '0' ELSE '' END +
+                         CONVERT(varchar(10), br.elapsed_time_ms / 86400) +
                          ' ' +
-                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, (-1 * br.elapsed_time_ms), 0), 120), 9) +
+                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, br.elapsed_time_ms, 0), 120), 9) +
                          '.000'
                     ELSE CASE WHEN br.elapsed_time_ms / 86400000 < 10 THEN '0' ELSE '' END +
                          CONVERT(varchar(10), br.elapsed_time_ms / 86400000) +
