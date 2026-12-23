@@ -628,6 +628,11 @@ def plan_filter_tests(server, password, R):
         check_hash("one hash with both kinds of text", ", @query_text_search = 'x.a = 1 AND x.c = @p'",
                    "x.a = 1", 2, "2 query texts are parameterized already.")
 
+        major = values("SELECT 'PF|' + CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
+        major = int((major + ["0"])[0])
+        if major < 14:
+            return  # Query Store has no wait stats before SQL Server 2017
+
         check("@wait_filter without an execution type has the failed run",
               ", @wait_filter = 'lock'", "pf_wait", plans_of("pf_wait"))
         check("@wait_filter with failed executions has the plan",
@@ -667,8 +672,7 @@ def plan_filter_tests(server, password, R):
                 R.check(G, "@wait_filter in regression mode %s the work hours" % name,
                         not errs and got == expected, "expected %s got %s %s" % (expected, got, errs[:2]))
 
-        major = values("SELECT 'PF|' + CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
-        if int((major + ["0"])[0]) < 16:
+        if major < 16:
             return
 
         # Parameter Sensitive Plan: a parent query, its dispatcher plan, and two variants
