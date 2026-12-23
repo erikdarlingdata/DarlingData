@@ -2794,7 +2794,9 @@ monitorLoop starts again at a restart, and one table can hold the reports of
 several servers, so reports of one loop more than 60 seconds apart get
 different numbers. wait_id is one number per wait: the same victim,
 transaction and wait_resource, and the same start of the wait (event time
-minus waittime) within a second of the report before.
+minus waittime) within 4 seconds of the report before: a report can be written
+late, and the next wait on the same resource starts 5 seconds later or more,
+because only waits of 5 seconds and more are reported.
 */
 SELECT
     w.event_id,
@@ -2859,7 +2861,7 @@ FROM
                          DATEADD
                          (
                              SECOND,
-                             -1,
+                             -4,
                              LAG(ws.wait_start) OVER
                              (
                                  PARTITION BY
@@ -2875,7 +2877,7 @@ FROM
                      AND DATEADD
                          (
                              SECOND,
-                             1,
+                             4,
                              LAG(ws.wait_start) OVER
                              (
                                  PARTITION BY
@@ -5492,6 +5494,28 @@ BEGIN
         WHERE cs.monitor_loop = b.monitor_loop
         AND   cs.lead_spid = ISNULL(b.blocking_spid, -1)
     )
+    /* another database can have this id by now: the report has the name it had */
+    AND   CASE
+              WHEN b.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+              THEN
+                  CASE
+                      TRY_CONVERT
+                      (
+                          integer,
+                          SUBSTRING
+                          (
+                              b.query_text_pre,
+                              CHARINDEX(N'Database Id = ', b.query_text_pre) + 14,
+                              CHARINDEX(N'Object Id', b.query_text_pre) - (CHARINDEX(N'Database Id = ', b.query_text_pre) + 14)
+                          )
+                      )
+                      WHEN b.database_id
+                      THEN CASE WHEN ISNULL(DB_NAME(b.database_id), N'') <> b.database_name THEN 0 ELSE 1 END
+                      WHEN b.currentdbid
+                      THEN CASE WHEN ISNULL(DB_NAME(b.currentdbid), N'') <> b.currentdbname THEN 0 ELSE 1 END
+                      ELSE 1
+                  END
+          END = 1
     OPTION(RECOMPILE);
 
     IF @@LOCK_TIMEOUT = -1
@@ -5600,11 +5624,19 @@ BEGIN
     when it has none. A sleeping lead (open transaction, nothing running) has
     an empty execution stack. Those leads are the classic culprit, so they
     stay, and different sleeping leads in one database do not merge.
+    lead_object_name is what the detail output shows: for an inputbuf of the
+    form "Proc [Database Id = N Object Id = M]", the schema.procedure name
+    resolved above, else the raw text.
     */
     SELECT
         l.monitor_loop,
         l.lead_spid,
-        l.query_text_pre,
+        lead_object_name =
+            ISNULL
+            (
+                lon.lead_object_name,
+                l.query_text_pre
+            ),
         lead_key =
             DENSE_RANK() OVER
             (
@@ -5634,6 +5666,8 @@ BEGIN
             lf.monitor_loop,
             lf.lead_spid
     ) AS l
+    LEFT JOIN #lead_object_names AS lon
+      ON lon.query_text_pre = l.query_text_pre
     OPTION(RECOMPILE);
 
     /*
@@ -5648,6 +5682,7 @@ BEGIN
         w.database_name,
         w.lead_key,
         w.victim_key,
+        lead_object_name = MAX(w.lead_object_name),
         wait_time_ms = SUM(w.wait_time_ms)
     INTO #lead_waits
     FROM
@@ -5655,6 +5690,7 @@ BEGIN
         SELECT
             bl.database_name,
             ls.lead_key,
+            ls.lead_object_name,
             bl.victim_key,
             wait_time_ms =
                 ISNULL(bl.wait_time_ms, 0) -
@@ -5726,7 +5762,7 @@ BEGIN
                     (
                         ISNULL
                         (
-                            n.lead_object_name,
+                            pv.lead_object_name,
                             N'[Unknown]'
                         ),
                         NCHAR(13),
@@ -5791,11 +5827,13 @@ BEGIN
     (
         /*
         The share is of all lead wait time, not only of the leads that pass
-        the 10 percent bar.
+        the 10 percent bar. One statement text can run in several databases,
+        so the name comes from the waits of this database.
         */
         SELECT
             lw.database_name,
             lw.lead_key,
+            lead_object_name = MAX(lw.lead_object_name),
             wait_time_ms = SUM(lw.wait_time_ms),
             victims = COUNT_BIG(DISTINCT lw.victim_key)
         FROM #lead_waits AS lw
@@ -5805,31 +5843,6 @@ BEGIN
         HAVING
             SUM(lw.wait_time_ms) * 10 >= @lead_wait_total_ms
     ) AS pv
-    LEFT JOIN
-    (
-        /*
-        The lead blocker's identity, the same way the detail output shows it:
-        for an inputbuf of the form "Proc [Database Id = N Object Id = M]",
-        the schema.procedure name resolved above, else the raw text.
-        */
-        SELECT
-            ls.lead_key,
-            lead_object_name =
-                MAX
-                (
-                    ISNULL
-                    (
-                        lon.lead_object_name,
-                        ls.query_text_pre
-                    )
-                )
-        FROM #lead_sql AS ls
-        LEFT JOIN #lead_object_names AS lon
-          ON lon.query_text_pre = ls.query_text_pre
-        GROUP BY
-            ls.lead_key
-    ) AS n
-      ON n.lead_key = pv.lead_key
     OPTION(RECOMPILE);
 
     IF @debug = 1

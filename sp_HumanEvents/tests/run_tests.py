@@ -68,7 +68,7 @@ def find_sql_errors(text):
     """Return any SQL errors of severity 16 or higher found in text.
 
     go-sqlcmd reports errors on stdout, so callers pass BOTH streams. Matching
-    the severity numerically catches Level 16 through 19 rather than only the
+    the severity numerically catches Level 16 and higher rather than only the
     literal "Level 16". Note: sp_HumanEvents reports user-input problems with
     RAISERROR severity 11 (invalid @event_type, missing blocked process report,
     etc.); those are intentionally NOT matched here -- they are asserted on by
@@ -78,7 +78,7 @@ def find_sql_errors(text):
     """
     if not text:
         return []
-    return re.findall(r"Msg \d+, Level 1[6-9][^\n]*", text)
+    return re.findall(r"Msg \d+, Level (?:1[6-9]|2\d)[^\n]*", text)
 
 
 # ---------------------------------------------------------------- sqlcmd plumbing
@@ -1621,6 +1621,31 @@ def group_blockviewer_chains(server, password, R, caps):
                                  ev(400, 12000, 3, 70, 71, stmt="C"), ev(410, 22000, 4, 70, 72, stmt="D")])
         R.check(group, "lead blockers: each second of a wait is counted once, and they add up to the total",
                 totals(o) == ([45], [10, 10, 12, 13]), "totals=%s" % (totals(o),))
+
+        # --- one statement in two databases, the same wait reported late, a reused database id
+        master = ev(100, 20000, 1, 62, 57).replace("<value>{dbid}</value>", "<value>1</value>", 1)
+        master = master.replace('currentdb="{dbid}" currentdbname="{dbname}"', 'currentdb="1" currentdbname="master"')
+        o = run("bv_shared", [ev(100, 20000, 1, 60, 55), master])
+        leads = dict((m.group(1), m.group(2)) for m in
+                     (re.search(r"findings\s+9\s+(\S+)\s+(update \d+ A;)", l) for l in finding(o, 9)) if m)
+        R.check(group, "lead blockers: one statement in two databases has the text of its own database",
+                leads == {db: "update 55 A;", "master": "update 57 A;"}, str(finding(o, 9)))
+        o = run("bv_late", [ev(100, 8000, 1, 60, 55), ev(105, 13000, 2, 60, 55), ev(111, 18000, 3, 60, 55, ms=600)])
+        R.check(group, "one wait with a report written late is counted once",
+                totals(o) == ([18], [18]), "totals=%s" % (totals(o),))
+        o, _ = _sqlcmd(server, password, "SET NOCOUNT ON; SELECT line = CONCAT('RESULT|id|', OBJECT_ID(N'dbo.t1'));",
+                       database=db)
+        proc = "&#x0A;Proc [Database Id = {dbid} Object Id = %s]" % re.search(r"RESULT\|id\|(\d+)", o).group(1)
+        live = ev(100, 20000, 1, 60, 55).replace("update 55 A;", proc)
+        gone = live.replace('currentdbname="{dbname}"', 'currentdbname="gone_db"').replace(
+            '<data name="object_id">', '<data name="database_name"><value>gone_db</value></data><data name="object_id">')
+        o = run("bv_live", [live])
+        R.check(group, "lead blockers: a procedure call shows the procedure's name",
+                len(finding(o, 9)) == 1 and "dbo.t1" in finding(o, 9)[0], str(finding(o, 9)))
+        o = run("bv_gone", [gone])
+        R.check(group, "lead blockers: a reused database id does not give another database's name",
+                len(finding(o, 9)) == 1 and "dbo.t1" not in finding(o, 9)[0]
+                and "Proc [Database Id" in finding(o, 9)[0], str(finding(o, 9)))
 
         # --- @database_name: a session of this database blocked in another one
         cross = ev(100, 20000, 1, 60, 55).replace("<value>{dbid}</value>", "<value>1</value>", 1)
