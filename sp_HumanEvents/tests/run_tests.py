@@ -2224,7 +2224,7 @@ def group_blockviewer_results(server, password, R, caps):
                 "rows=%s" % [c[:300] for _, _, c in rows])
 
         # --- the plan rows keep query text that holds the end of an XML instruction
-        plan_text = "select bv_plan_text = count_big(*) from dbo.t1 as t where t.id < 5 and '<?a?>' <> '';"
+        plan_text = "select bv_plan_text = count_big(*) from dbo.t1 as t where t.id < 5 and '<?a?>' <> '<?b?>>';"
         execute("SET NOCOUNT ON; DECLARE @s nvarchar(max) = N'" + _esc(plan_text) + "'; "
                 "EXECUTE (@s); EXECUTE (@s);", db)
         o = execute("SET NOCOUNT ON; SELECT line = 'RESULT|h|' + CONVERT(varchar(130), qs.sql_handle, 1) + '|' + "
@@ -2244,6 +2244,18 @@ def group_blockviewer_results(server, password, R, caps):
             R.check(group, "plan text: the plan row shows the query text",
                     at >= 0 and "bv_plan_text" in o[at:at + 400],
                     "row=%s" % (o[at:at + 300] if at >= 0 else "none"))
+
+        # --- ?> in a query text becomes ? > (#1147)
+        R.check(group, "end mark: the text of the report and of the plan", bool(mm) and
+                o.count("<?a? >'") >= 2 and o.count("<?b? >>'") >= 2 and "<?b?>>';?>" not in o, "o=%s" % re.findall(r".{60}<\?a.{60}", o)[:6])
+        execute("CREATE PROCEDURE dbo.[bv_end?>>] AS RETURN;", db)
+        end = "&#x0A;Proc [Database Id = {dbid} Object Id = %s]" % scalar(
+            "SELECT OBJECT_ID(N'dbo.[bv_end?>>]')")
+        load("end_mark", [_bv_event(30, 20000, 1, 8261, 60, "{t1}", "select 60;", 55, "sleeping",
+                                    "", "", end)])
+        o = run_viewer("end_mark")
+        R.check(group, "end mark: a procedure name", "<?query dbo.bv_end? >>?>" in o and "<?query dbo.bv_end?>" not in o,
+                "rows=%s" % [c[:300] for _, _, c in details(o)])
 
         # --- logging does not reach back past the retention period
         ev = [
@@ -2839,6 +2851,11 @@ def group_blockviewer_sources(server, password, R, caps):
                 rows(o) == [("blocked", 61), ("blocked", 62), ("blocking", 55)], "rows=%s" % rows(o))
         R.check(group, "system_health: the left out reports are counted",
                 "2 system_health reports were left out" in o, o[-600:])
+
+        ring([_bv_sh_event(30, [(61, "KEY: 5:1:1 (a)", "dba", 55, "dba", "end?&gt; ?&gt;&gt;")])], 0)
+        o = viewer(sh_args)
+        R.check(group, "system_health: ?> in a query text becomes ? >",
+                "victim_end? > ? >>" in o and "blocker_end? > ? >>" in o and "_end?>" not in o, o[-600:])
 
         ring([_bv_sh_event(30, [(61, "KEY: 5:1:1 (a)", "dba", 55, "dba", "old")]),
               _bv_sh_event(20, []), _bv_sh_event(10, [])], 0)

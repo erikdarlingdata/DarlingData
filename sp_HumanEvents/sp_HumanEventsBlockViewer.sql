@@ -2261,7 +2261,7 @@ BEGIN
                         (
                             SELECT
                                 [processing-instruction(query)] =
-                                    ISNULL
+                                    REPLACE(ISNULL
                                     (
                                         OBJECT_SCHEMA_NAME
                                         (
@@ -2297,7 +2297,7 @@ BEGIN
                                              )
                                         ),
                                         kheb.query_text_pre
-                                    )
+                                    ) COLLATE Latin1_General_BIN2, N'?>', N'? >')
                             FOR XML
                                 PATH(N''),
                                 TYPE
@@ -2306,7 +2306,7 @@ BEGIN
                         (
                             SELECT
                                 [processing-instruction(query)] =
-                                    kheb.query_text_pre
+                                    REPLACE(kheb.query_text_pre COLLATE Latin1_General_BIN2, N'?>', N'? >')
                             FOR XML
                                 PATH(N''),
                                 TYPE
@@ -2328,7 +2328,7 @@ BEGIN
                 (
                     SELECT
                         [processing-instruction(query)] =
-                            kheb.query_text_pre
+                            REPLACE(kheb.query_text_pre COLLATE Latin1_General_BIN2, N'?>', N'? >')
                     FOR XML
                         PATH(N''),
                         TYPE
@@ -2554,7 +2554,7 @@ BEGIN
             (
                 SELECT
                     [processing-instruction(query)] =
-                        ap.query_text
+                        REPLACE(ap.query_text COLLATE Latin1_General_BIN2, N'?>', N'? >')
                 FOR XML
                     PATH(N''),
                     TYPE
@@ -4004,7 +4004,7 @@ BEGIN TRY
                     (
                         SELECT
                             [processing-instruction(query)] =
-                                ISNULL
+                                REPLACE(ISNULL
                                 (
                                     OBJECT_SCHEMA_NAME
                                     (
@@ -4040,7 +4040,7 @@ BEGIN TRY
                                          )
                                     ),
                                     kheb.query_text_pre
-                                )
+                                ) COLLATE Latin1_General_BIN2, N'?>', N'? >')
                         FOR XML
                             PATH(N''),
                             TYPE
@@ -4049,7 +4049,7 @@ BEGIN TRY
                     (
                         SELECT
                             [processing-instruction(query)] =
-                                kheb.query_text_pre
+                                REPLACE(kheb.query_text_pre COLLATE Latin1_General_BIN2, N'?>', N'? >')
                         FOR XML
                             PATH(N''),
                             TYPE
@@ -4071,7 +4071,7 @@ BEGIN CATCH
             (
                 SELECT
                     [processing-instruction(query)] =
-                        kheb.query_text_pre
+                        REPLACE(kheb.query_text_pre COLLATE Latin1_General_BIN2, N'?>', N'? >')
                 FOR XML
                     PATH(N''),
                     TYPE
@@ -5007,7 +5007,7 @@ BEGIN
             (
                 SELECT
                     [processing-instruction(query)] =
-                        ap.query_text
+                        REPLACE(ap.query_text COLLATE Latin1_General_BIN2, N'?>', N'? >')
                 FOR XML
                     PATH(N''),
                     TYPE
