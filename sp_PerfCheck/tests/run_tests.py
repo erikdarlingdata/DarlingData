@@ -1077,6 +1077,21 @@ def storage_tests(server, password, R):
                 not [x for x in rows if x[0] == "3003"]
                 and re.search(r"^Total Database Size\tUnable to determine", out, re.M) is not None,
                 str(re.findall(r"^Total Database.*", out, re.M)))
+        hidden = re.search(r"locations of (\d+) database files", got[0][7]) if got else None
+        want, _ = _sqlcmd(server, password,
+                          "SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sys.dm_io_virtual_file_stats(NULL, NULL) AS fs "
+                          "WHERE fs.num_of_reads + fs.num_of_writes > 0 AND EXISTS (SELECT 1/0 FROM sys.master_files AS f "
+                          "WHERE f.database_id = fs.database_id AND f.file_id = fs.file_id);", headers=False)
+        R.check(grp, "VIEW SERVER STATE only: 9996 does not count files that nobody can see",
+                hidden is not None and int(hidden.group(1)) <= int(want), "%s, listed %s" % (got, want.strip()))
+
+        # CREATE DATABASE in master shows every row of sys.master_files.
+        _sqlcmd(server, password, "GRANT CREATE DATABASE TO [%s];" % login)
+        out, err = _sqlcmd(server, password, "EXECUTE AS LOGIN = N'%s'; EXECUTE dbo.sp_PerfCheck;" % login)
+        R.check(grp, "a login that sees every file by CREATE DATABASE gets the size and no 9996 row",
+                not [x for x in parse_result_rows(out) if x[0] == "9996"]
+                and re.search(r"^Total Database Size\tAllocated: ", out, re.M) is not None,
+                str(re.findall(r"^Total Database.*", out, re.M)) + str(any_sql_errors(out + err)))
     finally:
         out, err = _sqlcmd(server, password, drop)
         R.check(grp, "cleanup: everything dropped", not any_sql_errors(out + err), str(any_sql_errors(out + err)))
