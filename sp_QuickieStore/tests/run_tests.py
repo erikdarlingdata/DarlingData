@@ -1235,6 +1235,45 @@ END;
 """
 
 
+# Query Store can miss the first executions after it starts, so run again what
+# it does not have yet.
+SF_CAPTURE_SQL = """
+DECLARE @again nvarchar(max), @missing nvarchar(2000),
+    @stop datetime2 = DATEADD(SECOND, 20, SYSUTCDATETIME());
+WHILE 1 = 1
+BEGIN
+    SELECT @again = NULL, @missing = NULL;
+    SELECT
+        @again = CONCAT(@again, N'EXECUTE ', n.name, N' WITH RECOMPILE;'),
+        @missing = CONCAT(@missing, n.name, N' (', n.marker, N') ')
+    FROM @need AS n
+    WHERE NOT EXISTS
+    (
+        SELECT 1/0
+        FROM sys.query_store_query AS q
+        JOIN sys.query_store_query_text AS t
+          ON t.query_text_id = q.query_text_id
+        JOIN sys.query_store_plan AS p
+          ON p.query_id = q.query_id
+        JOIN sys.query_store_runtime_stats AS r
+          ON r.plan_id = p.plan_id
+        WHERE q.object_id = OBJECT_ID(n.name)
+        AND   CHARINDEX(N'm1090_' + n.marker + N'*' COLLATE DATABASE_DEFAULT,
+                      t.query_sql_text COLLATE DATABASE_DEFAULT) > 0
+    );
+    IF @missing IS NULL BREAK;
+    IF SYSUTCDATETIME() > @stop
+    BEGIN
+        RAISERROR(N'Query Store did not capture: %s', 16, 1, @missing);
+        BREAK;
+    END;
+    EXECUTE sys.sp_executesql @again;
+    EXECUTE sys.sp_query_store_flush_db;
+    WAITFOR DELAY '00:00:00.500';
+END;
+"""
+
+
 def sf_workload(procs, maintenance):
     sql = SF_WAIT_SQL + """
 CREATE TABLE dbo.t (id integer NOT NULL);
@@ -1263,7 +1302,13 @@ CREATE STATISTICS st_t ON dbo.t (id);
 UPDATE STATISTICS dbo.t WITH FULLSCAN;
 DBCC CHECKCONSTRAINTS (N'dbo.child') WITH ALL_CONSTRAINTS, NO_INFOMSGS;
 """
-    return sql + "EXECUTE sys.sp_query_store_flush_db;\n"
+    need = list(procs)
+    if maintenance:
+        need += [("dbo.sf_maintenance", "update"), ("dbo.sf_maintenance", "statman")]
+    return (sql + "EXECUTE sys.sp_query_store_flush_db;\n"
+            + "DECLARE @need table (name nvarchar(300), marker varchar(50));\n"
+            + "".join("INSERT @need VALUES (N'%s', '%s');\n" % pair for pair in need)
+            + SF_CAPTURE_SQL)
 
 
 def sf_run(server, password, extra, database=SF_DB, home="master", before=""):
@@ -1352,6 +1397,16 @@ def search_filter_permission_checks(server, password, R):
                 and not rows and not find_sql_errors(combined),
                 combined[-400:])
 
+    for label, extra, message in (
+            ("the schema error", "@procedure_name = 's2.p_same', @procedure_schema = 'dbo'",
+             "names the schema s2"),
+            ("the pattern message", "@procedure_name = 'p_sam_'",
+             "has exactly the name")):
+        _, _, combined, _ = sf_run(server, password, ", " + extra, before=as_login)
+        line = combined[combined.find(message):]
+        R.check("SearchFilter", "%s names VIEW DEFINITION" % label,
+                message in combined and hidden in line[:400], combined[-400:])
+
 
 def search_filter_checks(server, password, R):
     everything = set(m for _, m in SF_PROCS) | {"update", "statman"}
@@ -1400,10 +1455,43 @@ def search_filter_checks(server, password, R):
            ["s2_same"], database=None)
     expect("a name with two dots is found in the current database",
            ", @procedure_name = 'v.1.x'", ["two_dots"], database=None, home=SF_DB)
-    expect("each database matches the name for itself",
-           ", @get_all_databases = 1, @include_databases = '%s,%s', "
-           "@procedure_name = 'usp_get_x'" % (SF_DB, SF_DB2),
-           ["get_x", "other_get1"], database=None)
+    both = ", @get_all_databases = 1, @include_databases = '%s,%s'" % (SF_DB, SF_DB2)
+    expect("with @get_all_databases a name with only _ is a plain name",
+           both + ", @procedure_name = 'usp_get_x'", ["get_x"], database=None)
+    expect("with @get_all_databases a name with % is a pattern",
+           both + ", @procedure_name = 'usp%get_x'",
+           ["get_x", "get1", "other_get1"], database=None)
+
+    # A name with a dot, and a schema
+    for label, value in (("a dotted name", "my.proc"),
+                         ("a dotted name with %", "%my.proc%")):
+        got, _, combined, _ = sf_run(
+            server, password,
+            both + ", @procedure_schema = 'dbo', @procedure_name = '%s'" % value,
+            database=None)
+        R.check("SearchFilter",
+                "with @get_all_databases %s in one database is not an error" % label,
+                got == {"dotted"} and not find_sql_errors(combined),
+                "got=%s errors=%s" % (sorted(got), find_sql_errors(combined)))
+    for value in ("%my.proc%", "my.pr%"):
+        expect("%s is found in the given schema" % value,
+               ", @procedure_schema = 'dbo', @procedure_name = '%s'" % value,
+               ["dotted"])
+
+    # Saying that a name is searched for as a pattern
+    for label, extra, said in (
+            ("a name with _ that no object has", "@procedure_name = 'p_sam_'", True),
+            ("an existing name with _", "@procedure_name = 'usp_get_x'", False),
+            ("a name with %", "@procedure_name = 'p_sam%'", False),
+            ("@get_all_databases", "@procedure_name = 'p[_]same', @get_all_databases = 1, "
+             "@include_databases = '%s'" % SF_DB, False)):
+        _, _, combined, _ = sf_run(server, password, ", " + extra,
+                                   database=None if said is False and "get_all" in extra
+                                   else SF_DB)
+        R.check("SearchFilter",
+                "%s: the pattern message is %s" % (label, "shown" if said else "not shown"),
+                combined.count("has exactly the name") == int(said)
+                and not find_sql_errors(combined), combined[-300:])
 
     # A schema alone
     expect("@procedure_schema alone means all procedures of the schema",

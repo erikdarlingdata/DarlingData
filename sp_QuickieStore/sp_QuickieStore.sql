@@ -234,7 +234,7 @@ BEGIN
                 WHEN N'@duration_ms' THEN 'a positive integer between 1 and 9,223,372,036,854,775,807'
                 WHEN N'@execution_type_desc' THEN 'regular, aborted, exception, failed'
                 WHEN N'@procedure_schema' THEN 'a valid schema in your database'
-                WHEN N'@procedure_name' THEN 'a valid programmable object in your database, can use wildcards; an exact name wins over a wildcard match'
+                WHEN N'@procedure_name' THEN 'a valid programmable object in your database, can use wildcards; an exact name wins over a wildcard match. With @get_all_databases = 1, a name whose only wildcard is _ is a plain name'
                 WHEN N'@include_plan_ids' THEN 'a string; comma separated for multiple ids'
                 WHEN N'@include_query_ids' THEN 'a string; comma separated for multiple ids'
                 WHEN N'@include_query_hashes' THEN 'a string; comma separated for multiple hashes'
@@ -5664,14 +5664,16 @@ BEGIN
     An object with exactly this name wins, also when the name has a dot,
     an underscore or brackets in it. Otherwise the name is split into
     schema and name, without brackets, and if that is not an object
-    either, a name with %, _ or [ is a LIKE pattern.
+    either, a name with %, _ or [ is a LIKE pattern. With
+    @get_all_databases = 1 a name whose only wildcard is _ is a plain name.
     */
     SELECT
         @current_table = 'checking procedure existence',
         @sql = @isolation_level,
         @procedure_schema = ISNULL(@procedure_schema_original, N'dbo'),
         @procedure_name = @procedure_name_original,
-        @procedure_name_is_pattern = 0;
+        @procedure_name_is_pattern = 0,
+        @procedure_schema_differs = 0;
 
     SELECT
         @procedure_name_quoted =
@@ -5705,33 +5707,50 @@ SELECT
                 @procedure_schema_named,
                 @procedure_schema_differs OUTPUT;
 
-            IF @procedure_schema_differs = 1
+        END;
+
+        /*
+        Two different schemas: the name is not split. A wildcard is tried on
+        the whole name in @procedure_schema. In one database, finding nothing
+        is an error. With @get_all_databases = 1 the database is skipped.
+        */
+        IF @procedure_schema_differs = 1
+        BEGIN
+            IF @get_all_databases = 0
+            OR @procedure_name LIKE N'%[%[]%'
             BEGIN
-                RAISERROR('@procedure_schema is %s, but @procedure_name names the schema %s. Use the same schema in both, or leave @procedure_schema out.', 11, 1, @procedure_schema, @procedure_schema_named) WITH NOWAIT;
-                RETURN;
+                SELECT
+                    @procedure_name_is_pattern = 1;
             END;
         END;
-
-        /* PARSENAME returns NULL for a name that it can't split, such as p[_]x */
-        IF PARSENAME(@procedure_name_original, 2) IS NOT NULL
-        OR PARSENAME(@procedure_name_original, 3) IS NULL
+        ELSE
         BEGIN
-            SELECT
-                @procedure_schema = ISNULL(PARSENAME(@procedure_name_original, 2), @procedure_schema),
-                @procedure_name = ISNULL(PARSENAME(@procedure_name_original, 1), @procedure_name_original);
-        END;
+            /* PARSENAME returns NULL for a name that it can't split, such as p[_]x */
+            IF PARSENAME(@procedure_name_original, 2) IS NOT NULL
+            OR PARSENAME(@procedure_name_original, 3) IS NULL
+            BEGIN
+                SELECT
+                    @procedure_schema = ISNULL(PARSENAME(@procedure_name_original, 2), @procedure_schema),
+                    @procedure_name = ISNULL(PARSENAME(@procedure_name_original, 1), @procedure_name_original);
+            END;
 
-        SELECT
-            @procedure_name_quoted =
-                @database_name_quoted + N'.' +
-                QUOTENAME(@procedure_schema) + N'.' +
-                QUOTENAME(@procedure_name);
-
-        IF  OBJECT_ID(@procedure_name_quoted) IS NULL
-        AND @procedure_name LIKE N'%[%_[]%'
-        BEGIN
             SELECT
-                @procedure_name_is_pattern = 1;
+                @procedure_name_quoted =
+                    @database_name_quoted + N'.' +
+                    QUOTENAME(@procedure_schema) + N'.' +
+                    QUOTENAME(@procedure_name);
+
+            IF  OBJECT_ID(@procedure_name_quoted) IS NULL
+            AND @procedure_name LIKE N'%[%_[]%'
+            AND
+            (
+                 @get_all_databases = 0
+              OR @procedure_name LIKE N'%[%[]%'
+            )
+            BEGIN
+                SELECT
+                    @procedure_name_is_pattern = 1;
+            END;
         END;
     END;
 
@@ -5750,6 +5769,14 @@ SELECT
                     @database_name +
                     N' is needed.'
             END;
+
+    IF  @procedure_name_is_pattern = 1
+    AND @get_all_databases = 0
+    AND @procedure_name LIKE N'%[_[]%'
+    AND @procedure_name NOT LIKE N'%[%]%'
+    BEGIN
+        RAISERROR('No procedure has exactly the name %s in schema %s, so it is searched for as a pattern.%s', 10, 1, @procedure_name, @procedure_schema, @procedure_permission_note) WITH NOWAIT;
+    END;
 
     IF @procedure_name_is_pattern = 1
     BEGIN
@@ -5806,7 +5833,15 @@ OPTION(RECOMPILE);' + @nc10;
         IF  ROWCOUNT_BIG() = 0
         AND @get_all_databases = 0
         BEGIN
-            RAISERROR('No object_ids were found for %s in schema %s%s', 10, 1, @procedure_name, @procedure_schema, @procedure_permission_note) WITH NOWAIT;
+            IF @procedure_schema_differs = 1
+            BEGIN
+                RAISERROR('@procedure_schema is %s, but @procedure_name names the schema %s. Use the same schema in both, or leave @procedure_schema out.%s', 11, 1, @procedure_schema, @procedure_schema_named, @procedure_permission_note) WITH NOWAIT;
+            END;
+            ELSE
+            BEGIN
+                RAISERROR('No object_ids were found for %s in schema %s%s', 10, 1, @procedure_name, @procedure_schema, @procedure_permission_note) WITH NOWAIT;
+            END;
+
             RETURN;
         END;
 
