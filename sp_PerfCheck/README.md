@@ -16,6 +16,7 @@
 
 - SQL Server 2016 SP2 or newer
 - VIEW SERVER STATE permissions for full functionality. A login without it still gets both result sets, with "Information unavailable" rows for what it cannot read
+- VIEW ANY DEFINITION to see the names, locations and sizes of database files
 - Database access permissions for database-level checks
 
 ## Parameters
@@ -109,12 +110,12 @@ and AWS RDS have no trace flag row and no check 1012.
 
 | Check | Finding | Priority | Description |
 |-------|---------|----------|-------------|
-| 2001 | Single TempDB Data File | Medium (30) | Single file causes allocation contention |
-| 2002 | Odd Number of TempDB Files | Informational (50) | File count not optimal for CPU count |
+| 2001 | Single TempDB Data File | Medium (30) | Single file causes allocation contention. Not raised with one logical processor |
+| 2002 | Odd Number of TempDB Files | Informational (50) | File count not optimal for CPU count. Not raised for a single file |
 | 2003 | More TempDB Files Than CPUs | Informational (50) | More data files than logical processors |
 | 2004 | Uneven TempDB Data File Sizes | Low (40) | Data files vary in size by more than 10% |
-| 2005 | Mixed TempDB Autogrowth Settings | Low (40) | Inconsistent growth settings across files |
-| 2006 | Percentage Auto-Growth Setting in TempDB | Low (40) | Percentage-based growth in TempDB files |
+| 2005 | Mixed TempDB Autogrowth Settings | Low (40) | Data files do not all grow the same way: percent and fixed growth, different sizes, or growth off for some files |
+| 2006 | Percentage Auto-Growth Setting in TempDB | Low (40) | Percentage-based growth in TempDB data or log files |
 | 2010 | Possible TempDB Allocation Contention | Medium (30) | Cumulative PAGELATCH waits since startup are 1% or more of uptime, with fewer than 8 data files and no more files than logical processors. The wait stats are server-wide, so the waits can be in any database |
 
 ### Storage Performance
@@ -123,11 +124,15 @@ and AWS RDS have no trace flag row and no check 1012.
 |-------|---------|----------|-------------|
 | 3001 | Slow Read Latency | High (20) / Medium (30) | Medium above @slow_read_ms (20 ms default), High above 5x that (100 ms default) |
 | 3002 | Slow Write Latency | High (20) / Medium (30) | Medium above @slow_write_ms (20 ms default), High above 5x that (100 ms default) |
-| 3003 | Multiple Slow Files on Storage Location | High (20) | More than one slow file sharing a drive or volume (on Linux, a directory) |
+| 3003 | Multiple Slow Files on Storage Location | High (20) / Medium (30) | More than one slow file sharing a drive or mounted volume (on Linux, a directory). High when the average latency of all files there is above the lower of @slow_read_ms and @slow_write_ms |
 
-Checks 3001, 3002 and 3003 only count files with more than 1,000 reads or writes.
+Checks 3001, 3002 and 3003 only count files as slow with more than 1,000 reads or writes.
 A barely-used file cannot trip them on a handful of slow samples. Check 3003
-reports the total stall over the total I/O for the storage location.
+reports the total stall over the total I/O for all files of the storage location.
+
+Without `VIEW ANY DEFINITION`, SQL Server hides the names and locations of database
+files. Checks 3001 and 3002 then name a file by its id, check 3003 leaves it out, the
+total database size is unknown, and an Informational row (9996) says so.
 
 ### Server Health
 

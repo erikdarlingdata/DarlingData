@@ -817,6 +817,10 @@ def long_name_and_query_store_tests(server, password, R):
         "MAX_PLANS_PER_QUERY = %d);"
     )
     try:
+        # The I/O stall row needs over 1,000 reads or writes: each insert is a log write.
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; USE [%s]; CREATE TABLE dbo.t (i integer); DECLARE @i integer = 0; "
+                "WHILE @i < 1100 BEGIN INSERT dbo.t VALUES (@i); SET @i += 1; END;" % db)
         out, err = run_perfcheck(server, password, scoped + ", @slow_read_ms = 0, @slow_write_ms = 0")
         errors = find_sql_errors(out + chr(10) + err)
         R.check(grp, "long database name in the I/O stall label does not fail",
@@ -840,7 +844,7 @@ def linux_path_tests(server, password, R):
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
     with open(src, encoding="utf-8") as f:
         text = f.read()
-    location = re.search(r"drive_location =\s+(CASE.*?END),\s+physical_name = mf\.physical_name", text, re.S)
+    location = re.search(r"drive_location =\s+(CASE.*?END),\s+physical_name = ", text, re.S)
     split = re.search(r"(RIGHT\s+\(\s+i\.physical_name,\s+CHARINDEX.*?- 1\s+\))\s+END \+", text, re.S)
     R.check(grp, "setup: expressions found in source", bool(location and split), "not found")
     if not (location and split):
@@ -856,6 +860,246 @@ def linux_path_tests(server, password, R):
     want = [["/var/opt/mssql/data", "a.mdf"], ["/vol2", "b.ndf"], ["/", "c.ldf"], ["D:", "d.mdf"]]
     R.check(grp, "Linux locations are directories; Windows locations are unchanged", got == want,
             str(got) + err[:200])
+
+
+def storage_tests(server, password, R):
+    """Slow files, sizes and tempdb. A scratch copy of the proc reads made-up
+    file statistics, file lists and settings from tables in a scratch database.
+    A login with only VIEW SERVER STATE and a real snapshot use the installed proc."""
+    grp = "Storage"
+    db = "perfcheck_test_storage_db"
+    snap = "perfcheck_test_storage_snap"
+    name = "perfcheck_test_storage_proc"
+    login = "perfcheck_test_storage_login"
+    drop = (
+        "SET NOCOUNT ON; DROP PROCEDURE IF EXISTS dbo.%s; DROP USER IF EXISTS [%s]; "
+        "IF SUSER_ID('%s') IS NOT NULL DROP LOGIN [%s]; "
+        "IF DB_ID('%s') IS NOT NULL DROP DATABASE [%s]; "
+        "IF DB_ID('%s') IS NOT NULL BEGIN ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [%s]; END;" % (name, login, login, login, snap, snap, db, db, db)
+    )
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("ALTER PROCEDURE"):].rstrip()
+    if body.endswith("GO"):
+        body = body[:-2]
+    body = re.sub(r"ALTER PROCEDURE\s+dbo\.sp_PerfCheck(?![A-Za-z_])",
+                  "CREATE OR ALTER PROCEDURE dbo.%s" % name, body, count=1)
+    body, io_reads = re.subn(r"sys\.dm_io_virtual_file_stats\s*\(.*?\) AS fs",
+                             "%s.dbo.io AS fs" % db, body, flags=re.S)
+    body = body.replace("tempdb.sys.database_files AS mf", "%s.dbo.temp_files AS mf" % db)
+    body = body.replace("sys.master_files AS", "%s.dbo.files AS" % db)
+    body = body.replace(
+        "sys.dm_os_volume_stats(mf.database_id, mf.file_id)",
+        "(SELECT vs.volume_mount_point FROM %s.dbo.volumes AS vs "
+        "WHERE vs.database_id = mf.database_id AND vs.file_id = mf.file_id)" % db)
+    marker = "/* Get file counts and size range */"
+    settings = body.count(marker)
+    body = body.replace(marker, "SELECT @processors = st.processors, @pagelatch_wait_hours = 5, "
+                        "@pagelatch_ratio_to_uptime = 5 FROM %s.dbo.settings AS st; " % db + marker)
+    tables = (
+        "USE [%s]; "
+        "CREATE TABLE dbo.io (database_id integer, file_id integer, num_of_reads bigint, io_stall_read_ms bigint, "
+        "num_of_writes bigint, io_stall_write_ms bigint, io_stall AS io_stall_read_ms + io_stall_write_ms, "
+        "num_of_bytes_read bigint DEFAULT 0, num_of_bytes_written bigint DEFAULT 0); "
+        "CREATE TABLE dbo.files (database_id integer, file_id integer, name sysname, type_desc nvarchar(60), "
+        "size integer, physical_name nvarchar(260)); "
+        "CREATE TABLE dbo.volumes (database_id integer, file_id integer, volume_mount_point nvarchar(512)); "
+        "CREATE TABLE dbo.temp_files (file_id integer IDENTITY, name AS CONVERT(sysname, N'f' + CONVERT(nvarchar(10), file_id)), "
+        "type_desc nvarchar(60), size integer DEFAULT 1024, max_size integer DEFAULT -1, growth integer, is_percent_growth bit); "
+        "CREATE TABLE dbo.settings (processors integer);" % db
+    )
+
+    def run_io(files, args=""):
+        """files: (file_id, path, mount point, reads, read stall, writes, write stall)"""
+        sql = "SET NOCOUNT ON; USE [%s]; TRUNCATE TABLE dbo.io; TRUNCATE TABLE dbo.files; TRUNCATE TABLE dbo.volumes; " % db
+        for fid, path, mount, reads, rstall, writes, wstall in files:
+            sql += ("INSERT dbo.io (database_id, file_id, num_of_reads, io_stall_read_ms, num_of_writes, io_stall_write_ms) "
+                    "VALUES (DB_ID(), %d, %d, %d, %d, %d); " % (fid, reads, rstall, writes, wstall))
+            sql += "INSERT dbo.files VALUES (DB_ID(), %d, N'n%d', N'ROWS', 1024, N'%s'); " % (fid, fid, path)
+            sql += "INSERT dbo.volumes VALUES (DB_ID(), %d, N'%s'); " % (fid, mount)
+        out, err = _sqlcmd(server, password, sql + "EXECUTE master.dbo.%s %s;" % (name, args))
+        errors = any_sql_errors(out + chr(10) + err)
+        if errors:
+            R.check(grp, "no SQL error", False, str(errors))
+        return out, parse_result_rows(out)
+
+    def run_tempdb(processors, data, log=("LOG", 8192, 0)):
+        """data: (growth, is_percent_growth) for each data file"""
+        sql = "SET NOCOUNT ON; USE [%s]; TRUNCATE TABLE dbo.temp_files; TRUNCATE TABLE dbo.settings; " % db
+        sql += "INSERT dbo.settings VALUES (%d); " % processors
+        for kind, growth, percent in [("ROWS", g, p) for g, p in data] + [log]:
+            sql += ("INSERT dbo.temp_files (type_desc, growth, is_percent_growth) VALUES (N'%s', %d, %d); "
+                    % (kind, growth, percent))
+        out, err = _sqlcmd(server, password, sql + "EXECUTE master.dbo.%s;" % name)
+        errors = any_sql_errors(out + chr(10) + err)
+        R.check(grp, "tempdb run with %d processors and %d files: no SQL error" % (processors, len(data)),
+                not errors and SERVER_INFO_MARKER in out, str(errors))
+        return {x[0]: x[7] for x in parse_result_rows(out) if x[0] in ("2001", "2002", "2005", "2006", "2010")}
+
+    tmp = os.path.join(tempfile.mkdtemp(prefix="pc_storage_"), "scratch.sql")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n")
+    try:
+        _sqlcmd(server, password, drop)
+        out, err = _sqlcmd(server, password, "CREATE DATABASE [%s];" % db)
+        out2, err2 = _sqlcmd(server, password, tables)
+        errors = any_sql_errors(out + err + out2 + err2)
+        cmd = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-b", "-i", tmp]
+        r = subprocess.run(cmd, capture_output=True, timeout=300)
+        ready = r.returncode == 0 and not errors and io_reads == 2 and settings == 1
+        R.check(grp, "setup: scratch proc and tables created", ready,
+                str(errors) + (r.stdout or b"").decode("utf-8", errors="replace")[:200])
+        if not ready:
+            return
+
+        # Two slow files and two fast, busy ones on one drive.
+        slow = [(1, "E:\\a.mdf", "E:\\", 2000, 200000, 0, 0), (3, "E:\\b.ndf", "E:\\", 2000, 200000, 0, 0)]
+        fast = [(4, "E:\\c.ndf", "E:\\", 98000, 98000, 0, 0), (5, "E:\\d.ndf", "E:\\", 98000, 98000, 0, 0)]
+        _, rows = run_io(slow + fast)
+        got = [x for x in rows if x[0] == "3003"]
+        R.check(grp, "3003 averages all files of the location, and is Medium when that is fast",
+                len(got) == 1 and got[0][1] == "30" and got[0][6] == "E:"
+                and "2 of 4 database files have slow I/O. Average latency of all of them: 2.98 ms." in got[0][7], str(got))
+        _, rows = run_io(slow)
+        got = [x for x in rows if x[0] == "3003"]
+        R.check(grp, "3003 is High when the average of the location is over the threshold",
+                len(got) == 1 and got[0][1] == "20" and "2 of 2 " in got[0][7] and "100.00 ms" in got[0][7], str(got))
+        _, rows = run_io(slow, "@slow_read_ms = 200, @slow_write_ms = 50")
+        _, rows2 = run_io(slow, "@slow_read_ms = 50, @slow_write_ms = 200")
+        R.check(grp, "3003 needs slow files, and High uses the lower threshold",
+                not [x for x in rows if x[0] == "3003"]
+                and [x[1] for x in rows2 if x[0] == "3003"] == ["20"], str(rows2))
+        _, rows = run_io(slow[:1] + fast)
+        R.check(grp, "one slow file gives no 3003", not [x for x in rows if x[0] == "3003"]
+                and [x for x in rows if x[0] == "3001"], str([x for x in rows if x[0][0] == "3"]))
+
+        # Two volumes mounted under one drive letter.
+        mounts = [(1, "E:\\Data1\\a.mdf", "E:\\Data1\\", 2000, 200000, 0, 0),
+                  (3, "E:\\Data2\\b.ndf", "E:\\Data2\\", 2000, 200000, 0, 0)]
+        _, rows = run_io(mounts)
+        names = sorted(x[6] for x in rows if x[0] == "3001")
+        R.check(grp, "two mount points on one drive letter are two locations",
+                not [x for x in rows if x[0] == "3003"]
+                and names == ["E:\\Data1 a.mdf (ROWS)", "E:\\Data2 b.ndf (ROWS)"], str(rows)[:300])
+        _, rows = run_io(mounts + [(4, "E:\\Data2\\c.ndf", "E:\\Data2\\", 2000, 200000, 0, 0)])
+        R.check(grp, "two slow files on one mount point are still one location",
+                [x[6] for x in rows if x[0] == "3003"] == ["E:\\Data2"], str([x for x in rows if x[0] == "3003"]))
+
+        # Decimals of the threshold, for reads and for writes.
+        _, rows = run_io([(1, "E:\\a.mdf", "E:\\", 2000, 20000, 2000, 20000)], "@slow_read_ms = 0.5, @slow_write_ms = 7.5")
+        texts = {x[0]: x[7] for x in rows if x[0] in ("3001", "3002")}
+        R.check(grp, "slow file findings print the threshold with its decimals",
+                "above the 0.50 ms" in texts.get("3001", "") and "above the 7.50 ms" in texts.get("3002", ""), str(texts))
+
+        # I/O stall rows: over 1,000 on the slow side.
+        for label, reads, rstall, writes, wstall, expected in (
+                ("three slow reads", 3, 3000, 0, 0, False),
+                ("three slow reads and many fast writes", 3, 3000, 5000, 5000, False),
+                ("1,001 slow reads", 1001, 100100, 0, 0, True),
+                ("1,001 slow writes", 0, 0, 1001, 100100, True)):
+            out, _ = run_io([(1, "E:\\a.mdf", "E:\\", reads, rstall, writes, wstall)])
+            R.check(grp, "I/O stall row with %s: %s" % (label, "yes" if expected else "no"),
+                    ("Database I/O Stall: " + db in out) == expected, str(re.findall(r"^Database I/O.*", out, re.M)))
+
+        # tempdb: growth is in 8 KB pages, or in percent.
+        mb64, mb1024 = (8192, 0), (131072, 0)
+        got = run_tempdb(16, [mb64, mb64, mb64, mb1024])
+        R.check(grp, "2005 with two fixed growth sizes",
+                "3 files by 64.00 MB, 1 file by 1024.00 MB." in got.get("2005", "") and "2006" not in got, str(got))
+        R.check(grp, "2010 with room for more files says how many", "adding files up to 8 total" in got.get("2010", ""), str(got))
+        got = run_tempdb(4, [mb64, mb64, mb64, (0, 0)])
+        R.check(grp, "2005 with a file that does not grow",
+                "1 file with growth off, 3 files by 64.00 MB." in got.get("2005", ""), str(got))
+        R.check(grp, "2010 with one file per processor does not say to add files",
+                "2010" in got and "adding files" not in got["2010"] and "already one for each" in got["2010"], str(got))
+        got = run_tempdb(16, [mb64, (10, 1)], ("LOG", 10, 1))
+        R.check(grp, "2005 and 2006 with percent and fixed growth",
+                "1 file by 64.00 MB, 1 file by 10%." in got.get("2005", "")
+                and got.get("2006", "").startswith("TempDB data files and a log file are"), str(got))
+        got = run_tempdb(16, [mb64, mb64], ("LOG", 10, 1))
+        R.check(grp, "2006 for the log file alone, and no 2005 when all data files are the same",
+                got.get("2006", "").startswith("A TempDB log file is") and "2005" not in got, str(got))
+        got = run_tempdb(1, [mb64])
+        R.check(grp, "one processor and one file: no 2001 and no 2002", not {"2001", "2002"} & set(got), str(got))
+        got = run_tempdb(4, [mb64])
+        R.check(grp, "four processors and one file: 2001 without 2002", "2001" in got and "2002" not in got, str(got))
+        got = run_tempdb(16, [mb64] * 3)
+        R.check(grp, "three files: 2002", "2002" in got, str(got))
+
+        # The total size, with a snapshot.
+        path, _ = _sqlcmd(server, password,
+                          "SET NOCOUNT ON; SELECT f.name + N'|' + f.physical_name FROM sys.master_files AS f "
+                          "WHERE f.database_id = DB_ID('%s') AND f.type = 0;" % db, headers=False)
+        logical, physical = path.strip().split("|")
+        out, err = _sqlcmd(server, password,
+                           "ALTER DATABASE [%s] MODIFY FILE (NAME = [%s], SIZE = 128MB); CREATE DATABASE [%s] ON "
+                           "(NAME = [%s], FILENAME = N'%s.ss') AS SNAPSHOT OF [%s];"
+                           % (db, logical, snap, logical, physical, db))
+        R.check(grp, "setup: snapshot created", not any_sql_errors(out + err), str(any_sql_errors(out + err)))
+        want, _ = _sqlcmd(server, password,
+                          "SET NOCOUNT ON; SELECT CONVERT(decimal(10, 2), SUM(f.size * 8.0 / 1024.0 / 1024.0)) "
+                          "FROM sys.master_files AS f JOIN sys.databases AS d ON d.database_id = f.database_id "
+                          "WHERE f.type = 0 AND d.source_database_id IS NULL;", headers=False)
+        out, _ = run_perfcheck(server, password)
+        size = re.findall(r"^Total Database Size\t(.*?)\s*$", out, re.M)
+        R.check(grp, "the total size leaves out snapshots", size == ["Allocated: %s GB" % want.strip()],
+                "%s, expected %s" % (size, want.strip()))
+        R.check(grp, "a login that sees every file gets no 9996 row",
+                not [x for x in parse_result_rows(out) if x[0] == "9996"])
+        out, _ = run_perfcheck(server, password, "@database_name = N'%s'" % snap)
+        size = re.findall(r"^Total Database Size\t(.*?)\s*$", out, re.M)
+        R.check(grp, "@database_name of a snapshot gives its size", size == ["Allocated: 0.13 GB"], str(size))
+
+        # A login with only VIEW SERVER STATE. Over 1,000 reads or writes: each insert is a log write.
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; CREATE LOGIN [%s] WITH PASSWORD = N'%sAa!'; CREATE USER [%s] FOR LOGIN [%s]; "
+            "GRANT EXECUTE ON dbo.sp_PerfCheck TO [%s]; GRANT VIEW SERVER STATE TO [%s]; "
+            "USE [%s]; DECLARE @i integer = 0; WHILE @i < 1100 BEGIN INSERT dbo.settings VALUES (1); SET @i += 1; END;"
+            % (login, uuid.uuid4(), login, login, login, login, db))
+        R.check(grp, "setup: login created", not any_sql_errors(out + err), str(any_sql_errors(out + err)))
+        out, err = _sqlcmd(server, password,
+                           "EXECUTE AS LOGIN = N'%s'; EXECUTE dbo.sp_PerfCheck @slow_read_ms = 0, @slow_write_ms = 0;" % login)
+        errors = any_sql_errors(out + chr(10) + err)
+        rows = parse_result_rows(out)
+        R.check(grp, "VIEW SERVER STATE only: no SQL error", not errors and SERVER_INFO_MARKER in out, str(errors))
+        got = [x for x in rows if x[0] == "3002" and x[5] == db]
+        R.check(grp, "VIEW SERVER STATE only: a slow file is named by its id",
+                "file id 2" in [x[6] for x in got], str(got))
+        R.check(grp, "VIEW SERVER STATE only: the I/O stall row is there",
+                "Database I/O Stall: " in out, str(re.findall(r"^Database I/O.*", out, re.M)))
+        got = [x for x in rows if x[0] == "9996"]
+        R.check(grp, "VIEW SERVER STATE only: one 9996 row names what is missing and the permission",
+                len(got) == 1 and got[0][1] == "50" and "3003" in got[0][7] and "VIEW ANY DEFINITION" in got[0][7], str(got))
+        R.check(grp, "VIEW SERVER STATE only: no 3003, and the size is not NULL",
+                not [x for x in rows if x[0] == "3003"]
+                and re.search(r"^Total Database Size\tUnable to determine", out, re.M) is not None,
+                str(re.findall(r"^Total Database.*", out, re.M)))
+        hidden = re.search(r"locations of (\d+) database files", got[0][7]) if got else None
+        want, _ = _sqlcmd(server, password,
+                          "SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sys.dm_io_virtual_file_stats(NULL, NULL) AS fs "
+                          "WHERE fs.num_of_reads + fs.num_of_writes > 0 AND EXISTS (SELECT 1/0 FROM sys.master_files AS f "
+                          "WHERE f.database_id = fs.database_id AND f.file_id = fs.file_id);", headers=False)
+        R.check(grp, "VIEW SERVER STATE only: 9996 does not count files that nobody can see",
+                hidden is not None and int(hidden.group(1)) <= int(want), "%s, listed %s" % (got, want.strip()))
+
+        # CREATE DATABASE in master shows every row of sys.master_files.
+        _sqlcmd(server, password, "GRANT CREATE DATABASE TO [%s];" % login)
+        out, err = _sqlcmd(server, password, "EXECUTE AS LOGIN = N'%s'; EXECUTE dbo.sp_PerfCheck;" % login)
+        R.check(grp, "a login that sees every file by CREATE DATABASE gets the size and no 9996 row",
+                not [x for x in parse_result_rows(out) if x[0] == "9996"]
+                and re.search(r"^Total Database Size\tAllocated: ", out, re.M) is not None,
+                str(re.findall(r"^Total Database.*", out, re.M)) + str(any_sql_errors(out + err)))
+    finally:
+        out, err = _sqlcmd(server, password, drop)
+        R.check(grp, "cleanup: everything dropped", not any_sql_errors(out + err), str(any_sql_errors(out + err)))
+        try:
+            os.remove(tmp)
+            os.rmdir(os.path.dirname(tmp))
+        except OSError:
+            pass
 
 
 def server_tests(server, password, R):
@@ -1190,6 +1434,7 @@ def main():
     scratch_wait_tests(args.server, args.password, R)
     long_name_and_query_store_tests(args.server, args.password, R)
     linux_path_tests(args.server, args.password, R)
+    storage_tests(args.server, args.password, R)
     server_tests(args.server, args.password, R)
     trace_tests(args.server, args.password, R)
 
