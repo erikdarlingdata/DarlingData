@@ -2179,6 +2179,31 @@ def lv_blocked(server, password, hold, timeout):
 # Parameter values (issue 1153): values the plan cannot hold or cuts, a
 # backslash before a line break, OPTIMIZE FOR, and a module that assigns to its
 # parameter. Each needs the value SQL Server itself puts in a Query Store plan.
+# Modules that do or do not assign to @a before the statement that reads it.
+# (name, body before the statement, whether the script must warn)
+VAL_MODULES = [
+    ("local", "DECLARE @x integer; SET @x = 0;", False),
+    ("top", "SELECT TOP (1) @a = t.a FROM dbo.vt AS t ORDER BY t.a;", True),
+    ("compound", "DECLARE @x integer; SELECT @x = 1, @a += 5;", True),
+    ("output", "EXECUTE sys.sp_executesql N'SET @o = 5;', N'@o integer OUTPUT', @a OUTPUT;", True),
+    ("fetch", "DECLARE c CURSOR LOCAL FOR SELECT t.a FROM dbo.vt AS t; OPEN c; "
+     "FETCH NEXT FROM c INTO @a; CLOSE c;", True),
+    ("named", "DECLARE @x integer = 0; EXECUTE dbo.qrb_val_after @a = 1;", False),
+    ("comment", "/* SET @a = 1 */\n-- SET @a = 2\nDECLARE @s nvarchar(20) = N'SET @a = 3';", False),
+    ("casing", "DECLARE @A integer; SET @A = 1;", False),
+    ("loop", "DECLARE @i integer = 0; WHILE @i < 1 BEGIN SET @i += 1; END;", False),
+]
+VAL_MODULE_SQL = "".join(
+    """CREATE PROCEDURE dbo.qrb_val_m_%s (@a integer) AS
+BEGIN
+    %s
+    SELECT /* qrb_val_m_%s_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a%s;
+END;
+GO
+""" % (name, body, name, " AND t.a > @x" if name in ("local", "named") else "")
+    for name, body, _w in VAL_MODULES)
+VAL_MODULE_CALLS = "".join(
+    "EXECUTE dbo.qrb_val_m_%s @a = 5;\n" % name for name, _b, _w in VAL_MODULES)
 VAL_SETUP = """\
 SET NOCOUNT ON;
 IF DB_ID(N'qrb_values_db') IS NOT NULL
@@ -2186,7 +2211,7 @@ BEGIN
     ALTER DATABASE qrb_values_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
     DROP DATABASE qrb_values_db;
 END;
-CREATE DATABASE qrb_values_db;
+CREATE DATABASE qrb_values_db COLLATE Latin1_General_100_CS_AS;
 ALTER DATABASE qrb_values_db SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
 GO
@@ -2220,9 +2245,9 @@ BEGIN
     SELECT /* qrb_val_passed_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a;
 END;
 GO
-"""
+""" + VAL_MODULE_SQL
 # The first statements after Query Store starts are often lost
-VAL_WORKLOAD = """\
+VAL_WORKLOAD = ("""\
 SET NOCOUNT ON;
 DECLARE @n integer = 0;
 WHILE @n < 20
@@ -2272,8 +2297,22 @@ EXECUTE dbo.qrb_val_changed @a = NULL;
 EXECUTE dbo.qrb_val_listed @a = 1;
 EXECUTE dbo.qrb_val_after @a = 5;
 EXECUTE dbo.qrb_val_passed @a = 5;
-GO
-""".replace("TEXT400", "a" * 400)
+DECLARE @cr nvarchar(100) = N'ab\\' + NCHAR(13) + N'cd';
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_cr */ r = N''QV='' + CONVERT(nvarchar(20), DATALENGTH(@v)) + N'':'' + CONVERT(nvarchar(20), CHECKSUM(@v)) FROM dbo.vt AS t WHERE t.a = 1;',
+    N'@v nvarchar(100)', @cr;
+DECLARE @vs sql_variant = N'Showplan: failed to convert';
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_variant_text */ r = N''QV='' + CONVERT(nvarchar(100), @p) FROM dbo.vt AS t WHERE t.a = 1;',
+    N'@p sql_variant', @vs;
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_hint_other */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @g AND t.a <> @h OPTION(OPTIMIZE FOR (@h = 1), MAXDOP 1);',
+    N'@g integer, @h integer', 5, 9;
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_hint_after */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @g OPTION(OPTIMIZE FOR (@g UNKNOWN)) /* @g = 1 */;',
+    N'@g integer', 5;
+""" + VAL_MODULE_CALLS + """GO
+""").replace("TEXT400", "a" * 400)
 # json and vector: SQL Server 2025 and later
 VAL_WORKLOAD_2025 = """\
 DECLARE @j json = N'{"a":"' + REPLICATE(CONVERT(nvarchar(max), N'a'), 400) + N'"}';
@@ -2313,12 +2352,21 @@ VAL_CASES = [
     ("qrb_val_cut_xml", False, [VAL_CUT], None, "a cut xml value warns"),
     ("qrb_val_cut_variant", False, [VAL_CUT], True, "a cut sql_variant value warns"),
     ("qrb_val_short", False, [], True, "a short value has no warning"),
-    ("qrb_val_hint", False, [VAL_HINT], True, "OPTIMIZE FOR with a value warns"),
+    ("qrb_val_hint", False, [VAL_HINT, "value of @g in the repro"], True, "OPTIMIZE FOR with a value warns"),
     ("qrb_val_unknown", False, [], False, "OPTIMIZE FOR UNKNOWN has no hint warning"),
     ("qrb_val_changed_q", False, [VAL_CHANGED], True, "SET @a before the statement warns"),
     ("qrb_val_listed_q", False, [VAL_CHANGED], True, "a later name of a SELECT list warns"),
     ("qrb_val_after_q", False, [], True, "an assignment after the statement has no warning"),
     ("qrb_val_passed_q", False, [], True, "@a = in EXECUTE is not an assignment"),
+    ("qrb_val_cr", False, [], True, "a backslash before a lone CR is kept"),
+    ("qrb_val_variant_text", False, [], True, "a sql_variant with that text is kept"),
+    ("qrb_val_hint_other", False, [VAL_HINT], True, "a hint for @h does not warn for @g"),
+    ("qrb_val_hint_after", False, [], False, "@g = after the hint does not warn"),
+] + [
+    ("qrb_val_m_%s_q" % name, False,
+     [VAL_CHANGED] if warns else [], None, "module %s: warning %s" % (name, warns))
+    for name, _body, warns in VAL_MODULES
+] + [
     ("qrb_val_cut_json", True, [VAL_CUT], None, "a cut json value warns"),
     ("qrb_val_vector", True, [], True, "a vector value is quoted"),
     ("qrb_val_long_vector", True, [VAL_ABSENT, "vector value was cut off"], False,
@@ -2360,7 +2408,8 @@ def run_value_cases(server, password, only=None, verbose=False):
             repros = [r for r in re.findall(r"<\?_(.*?)\?>", out, re.DOTALL) if marker in r]
             ok = bool(repros) and not find_sql_errors(out)
             detail = "errors=%s repros=%d" % (find_sql_errors(out)[:2], len(repros))
-            for text in (VAL_CUT, VAL_ABSENT, VAL_HINT, VAL_CHANGED):
+            for text in (VAL_CUT, VAL_ABSENT, VAL_HINT, VAL_CHANGED,
+                         "assigns a value to @x", "value of @g in the repro"):
                 if (text in out) != (text in warnings):
                     ok = False
                     detail += " warning '%s': %s" % (text, text in out)
@@ -2378,7 +2427,8 @@ def run_value_cases(server, password, only=None, verbose=False):
                     if not set(got) <= set(want):
                         ok = False
                         detail += " got %s wanted %s" % (got, want)
-                elif runs and marker in ("qrb_val_bs", "qrb_val_vector"):
+                elif runs and marker in ("qrb_val_bs", "qrb_val_cr", "qrb_val_variant_text",
+                                             "qrb_val_vector"):
                     ok = False
                     detail += " no value back"
             results.append((name, ok, label, detail))

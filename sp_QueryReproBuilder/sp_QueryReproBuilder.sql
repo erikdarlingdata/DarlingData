@@ -5807,6 +5807,7 @@ SELECT
             to convert (or encrypted), or an image, written as unreadable text
             */
             WHEN v.value LIKE N'Showplan: failed to convert%'
+            AND  ps.param_data_type <> N'sql_variant'
             THEN N'?'
             WHEN ps.param_data_type = N'image'
             AND  v.value COLLATE Latin1_General_100_BIN2 <> N'NULL'
@@ -5883,8 +5884,8 @@ CROSS APPLY
 (
     /*
     A parameter that was not sniffed has only a runtime value.
-    T-SQL drops a backslash and the line break after it from a string, so
-    each such pair is doubled, which gives back one of each
+    T-SQL drops a backslash before a line break, and a line feed with it, so
+    the backslash is doubled, and a CR LF or LF after it too
     */
     SELECT
         value =
@@ -5892,8 +5893,13 @@ CROSS APPLY
             (
                 REPLACE
                 (
-                    ISNULL(ps.param_compiled_value, ps.param_runtime_value) COLLATE Latin1_General_100_BIN2,
-                    N'\' + NCHAR(13) + NCHAR(10),
+                    REPLACE
+                    (
+                        ISNULL(ps.param_compiled_value, ps.param_runtime_value) COLLATE Latin1_General_100_BIN2,
+                        N'\' + NCHAR(13),
+                        N'\\' + NCHAR(13)
+                    ),
+                    N'\\' + NCHAR(13) + NCHAR(10),
                     N'\\' + NCHAR(13) + NCHAR(10) + NCHAR(13) + NCHAR(10)
                 ),
                 N'\' + NCHAR(10),
@@ -6713,31 +6719,22 @@ WHERE
 AND qp.parameter_compiled_value LIKE N'%'''
 AND DATALENGTH
     (
-        REPLACE
-        (
-            REPLACE
+        /*Count the value as it was, without the doubled backslashes*/
+        REPLACE(REPLACE(REPLACE(REPLACE(
+            SUBSTRING
             (
-                REPLACE
-                (
-                    SUBSTRING
-                    (
-                        qp.parameter_compiled_value COLLATE Latin1_General_100_BIN2,
-                        t.value_start,
-                        CASE
-                            WHEN DATALENGTH(qp.parameter_compiled_value) / 2 > t.value_start
-                            THEN DATALENGTH(qp.parameter_compiled_value) / 2 - t.value_start
-                            ELSE 0
-                        END
-                    ),
-                    N'''''',
-                    N''''
-                ),
-                N'\\' + NCHAR(13) + NCHAR(10) + NCHAR(13) + NCHAR(10),
-                N'\' + NCHAR(13) + NCHAR(10)
+                qp.parameter_compiled_value COLLATE Latin1_General_100_BIN2,
+                t.value_start,
+                CASE
+                    WHEN DATALENGTH(qp.parameter_compiled_value) / 2 > t.value_start
+                    THEN DATALENGTH(qp.parameter_compiled_value) / 2 - t.value_start
+                    ELSE 0
+                END
             ),
-            N'\\' + NCHAR(10) + NCHAR(10),
-            N'\' + NCHAR(10)
-        )
+            N'''''', N''''),
+            N'\\' + NCHAR(13) + NCHAR(10) + NCHAR(13) + NCHAR(10), N'\' + NCHAR(13) + NCHAR(10)),
+            N'\\' + NCHAR(13), N'\' + NCHAR(13)),
+            N'\\' + NCHAR(10) + NCHAR(10), N'\' + NCHAR(10))
     ) / 2 = 256
 )
 OR
@@ -6769,6 +6766,7 @@ SELECT DISTINCT
         LTRIM(RTRIM(ps.param_column)) +
         CASE
             WHEN v.value LIKE N'Showplan: failed to convert%'
+            AND  ps.param_data_type <> N'sql_variant'
             THEN N': it is too long for the plan, or it is encrypted.'
             WHEN ps.param_data_type = N'image'
             THEN N': SQL Server cannot write an image value in a plan.'
@@ -6785,7 +6783,7 @@ CROSS APPLY
 WHERE v.value COLLATE Latin1_General_100_BIN2 <> N'NULL'
 AND
 (
-    v.value LIKE N'Showplan: failed to convert%'
+    (v.value LIKE N'Showplan: failed to convert%' AND ps.param_data_type <> N'sql_variant')
 OR  ps.param_data_type = N'image'
 OR  (
         ps.param_data_type LIKE N'vector%'
@@ -7385,6 +7383,31 @@ OR    qtn.query_sql_text_normalized LIKE N'%MERGE @%'
 OR    qtn.query_sql_text_normalized LIKE N'%MERGE INTO @%'
 OPTION(RECOMPILE);
 
+DECLARE
+    @case_sensitive bit,
+    @module_cursor cursor,
+    @module_id bigint,
+    @module_loaded bigint = 0,
+    @module_name sysname,
+    @module_upper nvarchar(max),
+    @module_search nvarchar(max),
+    @name_search sysname,
+    @name_length integer,
+    @name_at bigint,
+    @has_operator bit,
+    @after_clean nvarchar(40),
+    @near_name nvarchar(40),
+    @before_name nvarchar(1000),
+    @before_clean nvarchar(1000),
+    @reversed nvarchar(1000),
+    @line_text nvarchar(1000),
+    @comment_closed integer,
+    @comment_opened integer,
+    @after_select nvarchar(1000),
+    @after_exec nvarchar(1000),
+    @after_into nvarchar(1000),
+    @after_fetch nvarchar(1000);
+
 /*
 With OPTIMIZE FOR (@p = value), the plan's compiled value is the hint's
 */
@@ -7409,19 +7432,22 @@ WITH
 SELECT
     qtn.query_text_id,
     hint_text =
-        REPLACE
-        (
+        /*The hint's parentheses; its values are constants*/
+        REPLACE(LEFT(h.hint, CHARINDEX(N')', h.hint + N')')), N' =', N'=')
+FROM #query_text_normalized AS qtn
+CROSS APPLY
+(
+    SELECT
+        hint =
             SUBSTRING
             (
                 qtn.query_sql_text_normalized,
-                CHARINDEX(N'OPTIMIZE FOR', qtn.query_sql_text_normalized),
+                NULLIF(CHARINDEX(N'OPTIMIZE FOR', qtn.query_sql_text_normalized), 0),
                 DATALENGTH(qtn.query_sql_text_normalized) / 2
-            ),
-            N' =',
-            N'='
-        )
-FROM #query_text_normalized AS qtn
-WHERE qtn.query_sql_text_normalized LIKE N'%OPTIMIZE FOR%'
+            )
+) AS h
+WHERE h.hint LIKE N'OPTIMIZE FOR (%'
+OR    h.hint LIKE N'OPTIMIZE FOR(%'
 OPTION(RECOMPILE);
 
 INSERT
@@ -7454,22 +7480,19 @@ OPTION(RECOMPILE);
 
 /*
 The plan has the value from the call. A module that assigns to its parameter
-may have run the statement with another one.
+may have run the statement with another one. A module over 1 MB of text is
+left out. Each module is read into a variable once and searched for each name
 */
 IF @query_plan_xml IS NULL
 BEGIN
     SELECT
         @current_table = N'checking for parameters that a module changes';
 
-    /*
-    A row per module (query_text_id is NULL) and per statement of a module
-    */
     CREATE TABLE
-        #assignment_texts
+        #module_texts
     (
-        object_id bigint NOT NULL,
-        query_text_id bigint NULL,
-        text_value nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL
+        object_id bigint NOT NULL PRIMARY KEY CLUSTERED,
+        definition nvarchar(max) NOT NULL
     );
 
     SELECT
@@ -7478,18 +7501,18 @@ BEGIN
     SELECT
         @sql += N'
     INSERT
-        #assignment_texts
+        #module_texts
     WITH
         (TABLOCK)
     (
         object_id,
-        text_value
+        definition
     )
     SELECT
         sm.object_id,
         sm.definition
     FROM ' + @database_name_quoted + N'.sys.sql_modules AS sm
-    WHERE sm.definition IS NOT NULL
+    WHERE DATALENGTH(sm.definition) <= 2097152
     AND   EXISTS
           (
               SELECT
@@ -7500,6 +7523,7 @@ BEGIN
               JOIN #query_parameters AS qp
                 ON qp.plan_id = qsp.plan_id
               WHERE qsq.object_id = sm.object_id
+              AND   qp.parameter_compiled_value <> N''?''
           )
     OPTION(RECOMPILE);' + @nc10;
 
@@ -7512,163 +7536,362 @@ BEGIN
     EXECUTE sys.sp_executesql
         @sql;
 
+    /*
+    The parameters to look for in each module, and WHILE: an assignment in a
+    loop comes before the next pass of a statement above it
+    */
+    CREATE TABLE
+        #module_names
+    (
+        object_id bigint NOT NULL,
+        name sysname NOT NULL
+    );
+
     INSERT
-        #assignment_texts
+        #module_names
     WITH
         (TABLOCK)
     (
         object_id,
-        query_text_id,
-        text_value
+        name
     )
-    SELECT DISTINCT
+    SELECT
         qsq.object_id,
-        qsq.query_text_id,
-        text_value =
-            SUBSTRING
-            (
-                qsqt.query_sql_text,
-                ISNULL(rts.text_start, 1),
-                DATALENGTH(qsqt.query_sql_text) / 2
-            )
+        qp.parameter_name
     FROM #query_store_query AS qsq
-    JOIN #query_store_query_text AS qsqt
-      ON qsqt.query_text_id = qsq.query_text_id
-    LEFT JOIN #repro_text_starts AS rts
-      ON rts.query_text_id = qsq.query_text_id
-    WHERE EXISTS
+    JOIN #query_store_plan AS qsp
+      ON qsp.query_id = qsq.query_id
+    JOIN #query_parameters AS qp
+      ON qp.plan_id = qsp.plan_id
+    WHERE qp.parameter_compiled_value <> N'?'
+    AND   EXISTS
           (
               SELECT
                   1/0
-              FROM #assignment_texts AS a
-              WHERE a.object_id = qsq.object_id
+              FROM #module_texts AS mt
+              WHERE mt.object_id = qsq.object_id
           )
+
+    UNION
+
+    SELECT
+        mt.object_id,
+        N'WHILE'
+    FROM #module_texts AS mt
     OPTION(RECOMPILE);
 
-    /*
-    Upper case, one space for any run of white space, no space before = or
-    after a comma: the same for both, so a statement can be found in its module
-    */
-    UPDATE
-        a
-    SET
-        a.text_value =
-            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                UPPER(a.text_value),
-                NCHAR(13), N' '),
-                NCHAR(10), N' '),
-                NCHAR(9), N' '),
-                N' ', NCHAR(1) + NCHAR(2)),
-                NCHAR(2) + NCHAR(1), N''),
-                NCHAR(1) + NCHAR(2), N' '),
-                N' =', N'='),
-                N', ', N',')
-    FROM #assignment_texts AS a
-    OPTION(RECOMPILE);
-
-    /*
-    The first assignment to each parameter in each module: SET @p =,
-    SELECT @p =, a compound operator, or a later name in a SELECT list
-    */
+    /* The first place in a module that assigns to a name (or says WHILE) */
     CREATE TABLE
         #module_assignments
     (
         object_id bigint NOT NULL,
-        parameter_name sysname NOT NULL,
-        assigned_at bigint NOT NULL
+        name sysname NOT NULL,
+        found_at bigint NOT NULL
     );
 
+    /* Names are compared as the database compares them */
+    SELECT
+        @case_sensitive =
+            CASE
+                WHEN @collation LIKE N'%[_]CI%'
+                THEN 0
+                ELSE 1
+            END;
+
+    SET @module_cursor =
+        CURSOR
+        LOCAL
+        FAST_FORWARD
+    FOR
+    SELECT
+        mn.object_id,
+        mn.name
+    FROM #module_names AS mn
+    ORDER BY
+        mn.object_id
+    OPTION(RECOMPILE);
+
+    OPEN @module_cursor;
+
+    FETCH NEXT
+    FROM @module_cursor
+    INTO
+        @module_id,
+        @module_name;
+
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        IF @module_id <> @module_loaded
+        BEGIN
+            SELECT
+                @module_upper =
+                    UPPER(mt.definition) COLLATE Latin1_General_100_BIN2,
+                @module_loaded = mt.object_id
+            FROM #module_texts AS mt
+            WHERE mt.object_id = @module_id;
+        END;
+
+        SELECT
+            @name_search =
+                CASE
+                    WHEN @case_sensitive = 1
+                    AND  @module_name <> N'WHILE'
+                    THEN @module_name
+                    ELSE UPPER(@module_name)
+                END,
+            @name_length = DATALENGTH(@module_name) / 2;
+
+        /* Picked once per name: a CASE at each search would copy the module */
+        IF  @case_sensitive = 1
+        AND @module_name <> N'WHILE'
+        BEGIN
+            SELECT
+                @module_search =
+                    mt.definition COLLATE Latin1_General_100_BIN2
+            FROM #module_texts AS mt
+            WHERE mt.object_id = @module_id;
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                @module_search = @module_upper;
+        END;
+
+        SELECT
+            @name_at = CHARINDEX(@name_search COLLATE Latin1_General_100_BIN2, @module_search);
+
+        WHILE @name_at > 0
+        BEGIN
+            /* What follows the name and what comes just before it */
+            SELECT
+                @after_clean =
+                    LTRIM(REPLACE(REPLACE(REPLACE(
+                        SUBSTRING(@module_upper, @name_at + @name_length, 40) COLLATE Latin1_General_100_BIN2,
+                        NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' ')),
+                @near_name =
+                    RTRIM(REPLACE(REPLACE(REPLACE(
+                        SUBSTRING(@module_upper, CASE WHEN @name_at > 40 THEN @name_at - 40 ELSE 1 END, CASE WHEN @name_at > 40 THEN 40 ELSE @name_at - 1 END) COLLATE Latin1_General_100_BIN2,
+                        NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' '));
+
+            SELECT
+                @has_operator =
+                    CASE
+                        WHEN @after_clean LIKE N'=%'
+                        OR   @after_clean LIKE N'[-+*/%&|^]=%'
+                        THEN 1
+                        ELSE 0
+                    END;
+
+            /* A whole name, in a place that could be an assignment */
+            IF  SUBSTRING(@module_upper, @name_at + @name_length, 1) NOT LIKE N'[A-Z0-9_@#$]'
+            AND SUBSTRING(@module_upper, @name_at - 1, CASE WHEN @name_at > 1 THEN 1 ELSE 0 END) NOT LIKE N'[A-Z0-9_@#$]'
+            AND
+            (
+                @module_name = N'WHILE'
+             /* Only after what can start an assignment: not IF @p =, not AND @p = */
+             OR (
+                    @has_operator = 1
+                AND (
+                        @near_name LIKE N'%SET'
+                     OR @near_name LIKE N'%SELECT'
+                     OR @near_name LIKE N'%DISTINCT'
+                     OR @near_name LIKE N'%[,)0-9]'
+                    )
+                )
+             OR @after_clean LIKE N'OUT%'
+             OR @near_name LIKE N'%INTO'
+             OR @near_name LIKE N'%,'
+            )
+            BEGIN
+                /* In a comment or a string: after -- or an odd quote on its line, or inside a block comment */
+                SELECT
+                    @before_name =
+                        SUBSTRING
+                        (
+                            @module_upper,
+                            CASE WHEN @name_at > 1000 THEN @name_at - 1000 ELSE 1 END,
+                            CASE WHEN @name_at > 1000 THEN 1000 ELSE @name_at - 1 END
+                        ) COLLATE Latin1_General_100_BIN2;
+
+                SELECT
+                    @reversed = REVERSE(@before_name);
+
+                SELECT
+                    @line_text =
+                        LEFT(@reversed, ISNULL(NULLIF(CHARINDEX(NCHAR(10), @reversed), 0) - 1, 1000)),
+                    @comment_closed = CHARINDEX(N'/*', @reversed),
+                    @comment_opened = CHARINDEX(N'*/', @reversed);
+
+                IF  CHARINDEX(N'--', @line_text) = 0
+                AND (DATALENGTH(@line_text) - DATALENGTH(REPLACE(@line_text, N'''', N''))) / 2 % 2 = 0
+                AND NOT
+                (
+                    @comment_opened > 0
+                AND (@comment_closed = 0 OR @comment_opened < @comment_closed)
+                )
+                BEGIN
+                    /* One space for any white space, none beside a comma */
+                    SELECT
+                        @before_clean =
+                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                @before_name,
+                                NCHAR(13), N' '),
+                                NCHAR(10), N' '),
+                                NCHAR(9), N' '),
+                                N' ', NCHAR(1) + NCHAR(2)),
+                                NCHAR(2) + NCHAR(1), N''),
+                                NCHAR(1) + NCHAR(2), N' '),
+                                N' ,', N','),
+                                N', ', N',');
+
+                    SELECT
+                        @reversed = REVERSE(@before_clean);
+
+                    /* The text after the last SELECT, EXEC, INTO, and FETCH */
+                    SELECT
+                        @after_select = RIGHT(@before_clean, NULLIF(CHARINDEX(REVERSE(N'SELECT '), @reversed), 0) - 1),
+                        @after_exec = RIGHT(@before_clean, NULLIF(CHARINDEX(REVERSE(N'EXEC'), @reversed), 0) - 1),
+                        @after_into = RIGHT(@before_clean, NULLIF(CHARINDEX(REVERSE(N'INTO '), @reversed), 0) - 1),
+                        @after_fetch = RIGHT(@before_clean, NULLIF(CHARINDEX(REVERSE(N'FETCH '), @reversed), 0) - 1);
+
+                    IF  @module_name = N'WHILE'
+                    OR  (@has_operator = 1 AND @before_clean LIKE N'%SET ')
+                    /* SELECT @p =, with DISTINCT or TOP */
+                    OR  (
+                            @has_operator = 1
+                        AND (
+                                @before_clean LIKE N'%SELECT '
+                             OR @after_select = N'DISTINCT '
+                             OR (@after_select LIKE N'TOP%[)0-9] ' AND @after_select NOT LIKE N'%[,=]%')
+                            )
+                        )
+                    /* A later name of such a list */
+                    OR  (
+                            @has_operator = 1
+                        AND @before_clean LIKE N'%,'
+                        AND (@after_select LIKE N'@%' OR @after_select LIKE N'TOP%@%' OR @after_select LIKE N'DISTINCT @%')
+                        AND N' ' + @after_select NOT LIKE N'% FROM %'
+                        AND @after_select NOT LIKE N'% WHERE %'
+                        AND @after_select NOT LIKE N'% SET %'
+                        AND @after_select NOT LIKE N'%EXEC%'
+                        AND @after_select NOT LIKE N'%;%'
+                        )
+                    /* EXECUTE ... @p OUTPUT */
+                    OR  (
+                            (@after_clean LIKE N'OUTPUT%' OR @after_clean LIKE N'OUT[^A-Z0-9_]%' OR @after_clean = N'OUT')
+                        AND @after_exec NOT LIKE N'%MERGE %'
+                        AND @after_exec NOT LIKE N'%SELECT %'
+                        AND @after_exec NOT LIKE N'% SET %'
+                        AND @after_exec NOT LIKE N'%UPDATE %'
+                        AND @after_exec NOT LIKE N'%INSERT %'
+                        AND @after_exec NOT LIKE N'%DELETE %'
+                        )
+                    /* FETCH ... INTO @p */
+                    OR  (
+                            @has_operator = 0
+                        AND @after_into NOT LIKE N'%[^@A-Z0-9_#$,]%'
+                        AND @after_fetch LIKE N'%INTO %'
+                        AND @after_fetch NOT LIKE N'%;%'
+                        )
+                    BEGIN
+                        INSERT
+                            #module_assignments
+                        (
+                            object_id,
+                            name,
+                            found_at
+                        )
+                        VALUES
+                        (
+                            @module_id,
+                            @module_name,
+                            @name_at
+                        );
+
+                        BREAK;
+                    END;
+                END;
+            END;
+
+            SELECT
+                @name_at = CHARINDEX(@name_search COLLATE Latin1_General_100_BIN2, @module_search, @name_at + 1);
+        END;
+
+        FETCH NEXT
+        FROM @module_cursor
+        INTO
+            @module_id,
+            @module_name;
+    END;
+
+    /*
+    Where each statement starts in its module, from Query Store, and only
+    where the module still has the statement there
+    */
+    CREATE TABLE
+        #statement_positions
+    (
+        query_id bigint NOT NULL,
+        statement_at bigint NOT NULL
+    );
+
+    SELECT
+        @sql = @isolation_level;
+
+    SELECT
+        @sql += N'
     INSERT
-        #module_assignments
+        #statement_positions
     WITH
         (TABLOCK)
     (
-        object_id,
-        parameter_name,
-        assigned_at
+        query_id,
+        statement_at
     )
     SELECT
-        a.object_id,
-        p.parameter_name,
-        assigned_at =
-            MIN(f.found_at)
-    FROM #assignment_texts AS a
-    JOIN
+        qsq.query_id,
+        p.statement_at
+    FROM #query_store_query AS qsq
+    JOIN ' + @database_name_quoted + N'.sys.query_store_query AS q
+      ON q.query_id = qsq.query_id
+    JOIN #query_store_query_text AS qsqt
+      ON qsqt.query_text_id = qsq.query_text_id
+    LEFT JOIN #repro_text_starts AS rts
+      ON rts.query_text_id = qsq.query_text_id
+    JOIN #module_texts AS mt
+      ON mt.object_id = qsq.object_id
+    CROSS APPLY
     (
-        SELECT DISTINCT
-            qsq.object_id,
-            qp.parameter_name
-        FROM #query_store_query AS qsq
-        JOIN #query_store_plan AS qsp
-          ON qsp.query_id = qsq.query_id
-        JOIN #query_parameters AS qp
-          ON qp.plan_id = qsp.plan_id
+        SELECT
+            statement_at =
+                q.last_compile_batch_offset_start / 2 + 1,
+            statement_start =
+                SUBSTRING(qsqt.query_sql_text, ISNULL(rts.text_start, 1), 100)
     ) AS p
-      ON p.object_id = a.object_id
-    CROSS APPLY
-    (
-        SELECT
-            name =
-                UPPER(p.parameter_name) COLLATE Latin1_General_100_BIN2,
-            list_at =
-                CHARINDEX(N',' + UPPER(p.parameter_name) COLLATE Latin1_General_100_BIN2 + N'=', a.text_value)
-    ) AS n
-    CROSS APPLY
-    (
-        SELECT
-            found_at =
-                CHARINDEX(s.verb + n.name + o.op, a.text_value)
-        FROM
-        (
-            VALUES
-                (N'SET '),
-                (N'SELECT ')
-        ) AS s (verb)
-        CROSS JOIN
-        (
-            VALUES
-                (N'='), (N'+='), (N' +='), (N'-='), (N' -='), (N'*='), (N' *='),
-                (N'/='), (N' /='), (N'%='), (N' %='), (N'&='), (N' &='),
-                (N'|='), (N' |='), (N'^='), (N' ^=')
-        ) AS o (op)
+    WHERE EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #module_assignments AS ma
+              WHERE ma.object_id = qsq.object_id
+              AND   ma.name <> N''WHILE''
+          )
+    AND   SUBSTRING(mt.definition, p.statement_at, DATALENGTH(p.statement_start) / 2) COLLATE Latin1_General_100_BIN2 =
+          p.statement_start COLLATE Latin1_General_100_BIN2
+    OPTION(RECOMPILE);' + @nc10;
 
-        UNION ALL
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
 
-        /*
-        A later name counts when no other statement starts between it and
-        the SELECT @ before it
-        */
-        SELECT
-            n.list_at
-        FROM
-        (
-            SELECT
-                before_name =
-                    REVERSE(LEFT(a.text_value, n.list_at))
-        ) AS b
-        CROSS APPLY
-        (
-            SELECT
-                select_back =
-                    CHARINDEX(REVERSE(N'SELECT @'), b.before_name)
-        ) AS r
-        WHERE n.list_at > 0
-        AND   r.select_back > 0
-        AND   LEFT(b.before_name, r.select_back) NOT LIKE N'%' + REVERSE(N' FROM ') + N'%'
-        AND   LEFT(b.before_name, r.select_back) NOT LIKE N'%' + REVERSE(N'EXEC') + N'%'
-        AND   LEFT(b.before_name, r.select_back) NOT LIKE N'%' + REVERSE(N' SET ') + N'%'
-        AND   LEFT(b.before_name, r.select_back) NOT LIKE N'%;%'
-    ) AS f
-    WHERE a.query_text_id IS NULL
-    AND   f.found_at > 0
-    GROUP BY
-        a.object_id,
-        p.parameter_name
-    OPTION(RECOMPILE);
+    EXECUTE sys.sp_executesql
+        @sql;
 
     /*
-    No warning when the statement is in the module once, before the first
-    assignment and before any WHILE
+    No warning when the statement starts before the first assignment and
+    before any WHILE
     */
     INSERT
         #reproduction_warnings
@@ -7693,25 +7916,17 @@ BEGIN
       ON qsq.query_id = qsp.query_id
     JOIN #module_assignments AS ma
       ON  ma.object_id = qsq.object_id
-      AND ma.parameter_name = qp.parameter_name
-    JOIN #assignment_texts AS m
-      ON  m.object_id = qsq.object_id
-      AND m.query_text_id IS NULL
-    JOIN #assignment_texts AS st
-      ON  st.object_id = qsq.object_id
-      AND st.query_text_id = qsq.query_text_id
-    CROSS APPLY
+      AND ma.name = qp.parameter_name
+    JOIN #statement_positions AS sp
+      ON sp.query_id = qsq.query_id
+    LEFT JOIN #module_assignments AS w
+      ON  w.object_id = qsq.object_id
+      AND w.name = N'WHILE'
+    WHERE qp.parameter_compiled_value <> N'?'
+    AND
     (
-        SELECT
-            statement_at =
-                CHARINDEX(LEFT(st.text_value, 4000), m.text_value)
-    ) AS x
-    WHERE NOT
-    (
-        x.statement_at > 0
-    AND x.statement_at <= ma.assigned_at
-    AND CHARINDEX(LEFT(st.text_value, 4000), m.text_value, x.statement_at + 1) = 0
-    AND CHARINDEX(N' WHILE ', LEFT(m.text_value, x.statement_at)) = 0
+        sp.statement_at > ma.found_at
+     OR sp.statement_at > w.found_at
     )
     OPTION(RECOMPILE);
 END;
