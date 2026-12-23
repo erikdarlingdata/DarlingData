@@ -1513,6 +1513,10 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     THEN N'Potential tempdb contention'
                     WHEN dows.wait_type = N'PAGELATCH_UP'
                     THEN N'Potential tempdb contention'
+                    WHEN dows.wait_type = N'LATCH_EX'
+                    THEN N'Non-page latches: parallel scans, file and heap growth'
+                    WHEN dows.wait_type = N'LATCH_SH'
+                    THEN N'Non-page latches: parallel scans, file and heap growth'
                     WHEN dows.wait_type LIKE N'LCK%'
                     THEN N'Queries waiting to acquire locks'
                     WHEN dows.wait_type = N'WRITELOG'
@@ -1541,9 +1545,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     THEN N'Potential batch mode performance issues'
                     WHEN dows.wait_type = N'HTBUILD'
                     THEN N'Potential batch mode performance issues'
+                    WHEN dows.wait_type = N'HTBUILD_AGG'
+                    THEN N'Potential batch mode performance issues'
+                    WHEN dows.wait_type = N'HTBUILD_JOIN'
+                    THEN N'Potential batch mode performance issues'
                     WHEN dows.wait_type = N'HTMEMO'
                     THEN N'Potential batch mode performance issues'
                     WHEN dows.wait_type = N'HTDELETE'
+                    THEN N'Potential batch mode performance issues'
+                    WHEN dows.wait_type = N'HTDELETE_AGG'
+                    THEN N'Potential batch mode performance issues'
+                    WHEN dows.wait_type = N'HTDELETE_JOIN'
                     THEN N'Potential batch mode performance issues'
                     WHEN dows.wait_type = N'HTREINIT'
                     THEN N'Potential batch mode performance issues'
@@ -1652,6 +1664,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
                      N'PAGELATCH_EX',
                      N'PAGELATCH_SH',
                      N'PAGELATCH_UP',
+                     /*Latches that are not on data pages*/
+                     N'LATCH_EX',
+                     N'LATCH_SH',
                      /*Transaction log*/
                      N'WRITELOG',
                      N'LOGBUFFER',
@@ -1664,7 +1679,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                      N'SLEEP_TASK',
                      /*Batch Mode*/
                      N'HTBUILD',
+                     N'HTBUILD_AGG',
+                     N'HTBUILD_JOIN',
                      N'HTDELETE',
+                     N'HTDELETE_AGG',
+                     N'HTDELETE_JOIN',
                      N'HTMEMO',
                      N'HTREINIT',
                      N'HTREPARTITION',
@@ -1719,6 +1738,31 @@ OPTION(MAXDOP 1, RECOMPILE);',
             AND @pass = 1
             )
             BEGIN
+                /*
+                A lower count or wait time in the second sample means the
+                wait statistics were cleared, so count that wait from zero.
+                */
+                UPDATE
+                    w
+                SET
+                    w.hours_wait_time = 0,
+                    w.max_wait_time_ms = 0,
+                    w.signal_wait_time_ms = 0,
+                    w.wait_time_ms = 0,
+                    w.waiting_tasks_count_n = 0
+                FROM @waits AS w
+                JOIN @waits AS w2
+                  ON  w2.wait_type = w.wait_type
+                  AND w2.sample_time > w.sample_time
+                WHERE w2.waiting_tasks_count_n < w.waiting_tasks_count_n
+                OR    w2.wait_time_ms < w.wait_time_ms
+                OPTION(MAXDOP 1, RECOMPILE);
+
+                IF ROWCOUNT_BIG() > 0
+                BEGIN
+                    RAISERROR('Wait statistics were cleared during the sample, so the waits since the clear are shown.', 10, 1) WITH NOWAIT;
+                END;
+
                 SELECT
                     w.wait_type,
                     w.description,
@@ -1908,6 +1952,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 ),
             drive =
                 CASE
+                    WHEN f.physical_name IS NULL
+                    THEN N''Unknown''
                     WHEN f.physical_name LIKE N''http%''
                     THEN f.physical_name
                     /* Linux paths: use the first directory, not the first two characters */
@@ -1936,45 +1982,56 @@ OPTION(MAXDOP 1, RECOMPILE);',
             database_name =
                  DB_NAME(vfs.database_id),
             database_file_details =
-                ISNULL
-                (
-                    f.name COLLATE DATABASE_DEFAULT,
-                    N''''
-                ) +
-                SPACE(1) +
-                ISNULL
-                (
-                    CASE f.type
-                         WHEN 0
-                         THEN N''(data file)''
-                         WHEN 1
-                         THEN N''(transaction log)''
-                         WHEN 2
-                         THEN N''(filestream)''
-                         WHEN 4
-                         THEN N''(full-text)''
-                         ELSE QUOTENAME
-                              (
-                                  f.type_desc COLLATE DATABASE_DEFAULT,
-                                  N''()''
-                              )
-                    END,
-                    N''''
-                ) +
-                SPACE(1) +
-                ISNULL
-                (
-                    N''('' +
-                    f.physical_name COLLATE DATABASE_DEFAULT +
-                    N'')'',
-                    N''''
-                ),
+                CASE
+                    WHEN f.file_id IS NULL
+                    THEN N''file id '' +
+                         CONVERT(nvarchar(11), vfs.file_id) +
+                         N'' (file names and sizes need VIEW ANY DEFINITION)''
+                    ELSE
+                        ISNULL
+                        (
+                            f.name COLLATE DATABASE_DEFAULT,
+                            N''''
+                        ) +
+                        SPACE(1) +
+                        ISNULL
+                        (
+                            CASE f.type
+                                 WHEN 0
+                                 THEN N''(data file)''
+                                 WHEN 1
+                                 THEN N''(transaction log)''
+                                 WHEN 2
+                                 THEN N''(filestream)''
+                                 WHEN 4
+                                 THEN N''(full-text)''
+                                 ELSE QUOTENAME
+                                      (
+                                          f.type_desc COLLATE DATABASE_DEFAULT,
+                                          N''()''
+                                      )
+                            END,
+                            N''''
+                        ) +
+                        SPACE(1) +
+                        ISNULL
+                        (
+                            N''('' +
+                            f.physical_name COLLATE DATABASE_DEFAULT +
+                            N'')'',
+                            N''''
+                        )
+                END,
             file_size_gb =
-                CONVERT
-                (
-                    decimal(38, 2),
-                    vfs.size_on_disk_bytes / 1073741824.
-                ),
+                CASE
+                    WHEN f.file_id IS NOT NULL
+                    THEN
+                        CONVERT
+                        (
+                            decimal(38, 2),
+                            vfs.size_on_disk_bytes / 1073741824.
+                        )
+                END,
             total_gb_read =
                 CASE
                     WHEN vfs.num_of_bytes_read > 0
@@ -2098,16 +2155,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
         END + N',
             NULL
         ) AS vfs
-        JOIN ' +
+        ' +
         CONVERT
         (
             nvarchar(max),
             CASE
                 WHEN @azure = 1
-                THEN N'sys.database_files AS f
+                THEN N'JOIN sys.database_files AS f
           ON  vfs.file_id = f.file_id
           AND vfs.database_id = DB_ID()'
-                ELSE N'sys.master_files AS f
+                ELSE N'LEFT JOIN sys.master_files AS f
           ON  vfs.file_id = f.file_id
           AND vfs.database_id = f.database_id'
         END +
@@ -2117,11 +2174,22 @@ OPTION(MAXDOP 1, RECOMPILE);',
         and would drop out of the join. The final select filters on the
         change in I/O.
         */
+        /*
+        A file with no sys.master_files row is kept only when the login
+        cannot see that view, and never for a database that was just dropped.
+        */
+        N'
+        WHERE DB_NAME(vfs.database_id) IS NOT NULL
+        AND
+        (
+             f.file_id IS NOT NULL
+          OR HAS_PERMS_BY_NAME(NULL, NULL, N''VIEW ANY DEFINITION'') = 0
+        )' +
         CASE
             WHEN @sample_seconds > 0
             THEN N''
             ELSE N'
-        WHERE
+        AND
         (
              vfs.num_of_reads  > 0
           OR vfs.num_of_writes > 0
@@ -2163,6 +2231,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
         )
         EXECUTE sys.sp_executesql
             @disk_check;
+
+        IF
+        (
+            @pass = 1
+        AND EXISTS
+            (
+                SELECT
+                    1/0
+                FROM @file_metrics AS fm
+                WHERE fm.database_file_details LIKE N'file id %(file names and sizes need VIEW ANY DEFINITION)'
+            )
+        )
+        BEGIN
+            RAISERROR('This login does not have VIEW ANY DEFINITION, so file names, drives and sizes are missing from the file stats.', 10, 1) WITH NOWAIT;
+        END;
 
         IF @log_to_table = 0
         BEGIN
@@ -2356,12 +2439,50 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             fm.sample_time,
                         sample_time_t =
                             fm2.sample_time
-                    FROM @file_metrics AS fm
-                    JOIN @file_metrics AS fm2
-                      ON  fm.drive = fm2.drive
-                      AND fm.database_name = fm2.database_name
-                      AND fm.database_file_details = fm2.database_file_details
-                      AND fm.sample_time < fm2.sample_time
+                    FROM @file_metrics AS fm2
+                    LEFT JOIN @file_metrics AS fm1
+                      ON  fm1.drive = fm2.drive
+                      AND fm1.database_name = fm2.database_name
+                      AND fm1.database_file_details = fm2.database_file_details
+                      AND fm1.sample_time < fm2.sample_time
+                    /* A file that is new in the sample starts from zero */
+                    CROSS APPLY
+                    (
+                        SELECT
+                            fm2.drive,
+                            fm2.database_name,
+                            fm2.database_file_details,
+                            file_size_gb =
+                                CASE
+                                    WHEN fm1.sample_time IS NULL
+                                    THEN fm2.file_size_gb
+                                    ELSE fm1.file_size_gb
+                                END,
+                            total_mb_read = ISNULL(fm1.total_mb_read, 0),
+                            total_mb_written = ISNULL(fm1.total_mb_written, 0),
+                            total_read_count = ISNULL(fm1.total_read_count, 0),
+                            total_write_count = ISNULL(fm1.total_write_count, 0),
+                            num_of_bytes_read = ISNULL(fm1.num_of_bytes_read, 0),
+                            num_of_bytes_written = ISNULL(fm1.num_of_bytes_written, 0),
+                            io_stall_read_ms = ISNULL(fm1.io_stall_read_ms, 0),
+                            io_stall_write_ms = ISNULL(fm1.io_stall_write_ms, 0),
+                            sample_time =
+                                ISNULL
+                                (
+                                    fm1.sample_time,
+                                    (
+                                        SELECT
+                                            MIN(fm0.sample_time)
+                                        FROM @file_metrics AS fm0
+                                    )
+                                )
+                    ) AS fm
+                    WHERE fm2.sample_time =
+                    (
+                        SELECT
+                            MAX(fm9.sample_time)
+                        FROM @file_metrics AS fm9
+                    )
                 )
                 SELECT
                     f.drive,
@@ -2720,16 +2841,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
                                 THEN
                                     FORMAT
                                     (
-                                        (dopc2.cntr_value - dopc.cntr_value) /
-                                        ISNULL
+                                        (dopc2.cntr_value - dopc.cntr_value) * 1000 /
+                                        NULLIF
                                         (
                                             DATEDIFF
                                             (
-                                                SECOND,
+                                                MILLISECOND,
                                                 dopc.sample_time,
                                                 dopc2.sample_time
                                             ),
-                                            1
+                                            0
                                         ),
                                         'N0'
                                     )
