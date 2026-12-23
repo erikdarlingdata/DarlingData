@@ -321,6 +321,7 @@ def row(kind="statement", hash=1, plan=None, execs=10, cpu=0, dur=0, reads=0, wr
     string. db None is the scratch database. plan is a number that stands for
     the plan handle; rows with one number share a plan. A statement of a
     procedure has the procedure's plan number.
+    A statement with obj is a statement of that module.
     more: sql, start, gen, shape, objtype, usecounts, size, text, cached.
     """
     r = dict(kind=kind, hash=hash, plan=hash if plan is None else plan, execs=execs, cpu=cpu,
@@ -349,7 +350,8 @@ DROP TABLE IF EXISTS dbo.made_query_stats, dbo.made_procedure_stats, dbo.made_fu
     dbo.made_memory_clerks;
 %s
 CREATE TABLE dbo.made_attributes (plan_handle varbinary(64) NOT NULL, dbid integer NOT NULL);
-CREATE TABLE dbo.made_texts (handle varbinary(64) NOT NULL, text nvarchar(max) NOT NULL);
+CREATE TABLE dbo.made_texts (handle varbinary(64) NOT NULL, dbid integer NULL, objectid integer NULL,
+    text nvarchar(max) NOT NULL);
 CREATE TABLE dbo.made_memory_clerks (type nvarchar(60) NOT NULL, pages_kb bigint NOT NULL);
 GO
 CREATE OR ALTER FUNCTION dbo.made_plan_attributes (@handle varbinary(64))
@@ -359,7 +361,7 @@ FROM dbo.made_attributes AS a WHERE a.plan_handle = @handle;
 GO
 CREATE OR ALTER FUNCTION dbo.made_sql_text (@handle varbinary(64))
 RETURNS TABLE AS RETURN
-SELECT t.text FROM dbo.made_texts AS t WHERE t.handle = @handle;
+SELECT t.dbid, t.objectid, t.text FROM dbo.made_texts AS t WHERE t.handle = @handle;
 GO
 CREATE OR ALTER FUNCTION dbo.made_query_plan (@handle varbinary(64), @start integer, @end integer)
 RETURNS TABLE AS RETURN
@@ -382,14 +384,17 @@ def workload(self, rows, replacements=None, name="qc_made"):
 
     replacements are extra changes to the source, on top of MADE.
     """
-    script, objects, plans, texts = [], {}, {}, {}
+    script, objects, plans, texts, modules = [], {}, {}, {}, {}
     # As on a server: the sql_handle of an object starts with 0x03, any other with 0x02.
-    object_sql = {r["sql"] for r in rows if r["objtype"] in ("Proc", "Trigger")}
+    object_sql = {r["sql"] for r in rows if r["obj"] or r["objtype"] in ("Proc", "Trigger")}
     for r in rows:
         plan, sql = handle("0600", r["plan"]), handle("0300" if r["sql"] in object_sql else "0200", r["sql"])
         dbid = "DB_ID(N'%s')" % r["db"]
         times = {"last_execution_time": "GETDATE()"}
         texts.setdefault(sql, r["text"] or "SELECT /* made %d */ 1;" % r["sql"])
+        if r["obj"]:
+            objects[r["obj"]] = None
+            modules[sql] = ("DB_ID(N'%s')" % r["db"], "OBJECT_ID(N'%s')" % r["obj"])
         if r["cached"]:
             plans.setdefault(plan, (r, dbid))
         if r["kind"] == "statement":
@@ -410,7 +415,6 @@ def workload(self, rows, replacements=None, name="qc_made"):
                 values["min_" + column] = values["max_" + column] = total // per
             script.append(insert("made_query_stats", values))
         elif r["kind"] in OBJECT_KINDS:
-            objects[r["obj"]] = None
             per = max(r["execs"], 1)
             extra = {}
             for column, total in (("worker_time", r["cpu"] * 1000), ("elapsed_time", r["dur"] * 1000),
@@ -432,7 +436,8 @@ def workload(self, rows, replacements=None, name="qc_made"):
         script.append(insert("made_attributes", dict(plan_handle=plan, dbid=dbid)))
     for sql, text in texts.items():
         literal = "N'%s'" % text.replace("'", "''")
-        script.append(insert("made_texts", dict(handle=sql, text=literal)))
+        dbid, objectid = modules.get(sql, ("NULL", "NULL"))
+        script.append(insert("made_texts", dict(handle=sql, dbid=dbid, objectid=objectid, text=literal)))
         # A plan with no stats gets its text from the plan handle.
         script.append(insert("made_texts", dict(handle="0x0600" + sql[6:], text=literal)))
     # Real procedures, so that OBJECT_NAME has a name to give.
@@ -529,7 +534,8 @@ def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
 
     candidates = set()
     for d in DIMENSIONS:
-        ranked = [e for e in entries if e[d] > 0 or d not in ("grant", "spills")]
+        ranked = [e for e in entries
+                  if e[d] > 0 or d not in ("reads", "writes", "grant", "spills")]
         candidates |= {e["key"] for e in sorted(ranked, key=lambda e: -e[d])[:top]}
 
     surfaced = []
@@ -542,7 +548,8 @@ def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
         if not ranks or e["key"] not in candidates:
             continue
         score = rounded(sum(ranks.values()) / len(ranks), 2)
-        if score >= Decimal(threshold):
+        big = ["cpu"] + (["reads"] if totals["reads"] >= 10000 else [])
+        if score >= Decimal(threshold) or any(percent(e[d], totals[d]) >= 20 for d in big):
             names = ("cpu", "duration", "physical reads", "writes", "memory", "spills", "executions")
             signals = [n for n, d in zip(names, DIMENSIONS) if ranks.get(d, 0) >= Decimal("0.80")]
             surfaced.append(dict(
@@ -553,9 +560,13 @@ def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
     hashes = {e["key"] for e in surfaced if e["kind"] == "statement"}
     plans = set().union(*[e["plans"] for e in surfaced if e["kind"] != "statement"])
     captured = [r for r in statements if "0x%016X" % r["hash"] in hashes or r["plan"] in plans]
-    return dict(entries=len(entries), surfaced=surfaced,
-                captured={d: percent(sum(r[d] for r in captured), totals[d])
-                          for d in ("cpu", "reads", "dur", "grant")})
+    shown = {d: max([percent(sum(r[d] for r in captured), totals[d])]
+                    + [e["shares"][d] for e in surfaced if e["shares"][d] is not None])
+             for d in ("cpu", "reads", "dur", "writes", "grant")}
+    # Reads and writes count from 10,000 pages, grants from 100 MB.
+    counted = [shown[d] for d, least in (("cpu", 0), ("dur", 0), ("reads", 10000),
+                                         ("writes", 10000), ("grant", 100)) if totals[d] >= least]
+    return dict(entries=len(entries), surfaced=surfaced, captured=shown, most=max(counted))
 
 
 SHARE_COLUMNS = ("cpu_share", "duration_share", "reads_share", "writes_share", "grant_share",
@@ -612,7 +623,7 @@ def report_checks(check, name, out, want):
     want_pct = [want["captured"][d] for d in ("cpu", "reads", "dur", "grant")]
     check(name + ": captured", all(abs(g - w) <= 0.011 for g, w in zip(got_pct, want_pct)),
           "got %s, expected %s" % (got_pct, want_pct))
-    most = max(want_pct[0], want_pct[1])
+    most = want["most"]
     profile = "Concentrated" if most >= 50 else "Moderate" if most >= 25 else "Flat"
     check(name + ": profile", summary["workload_profile"].startswith(profile),
           (summary["workload_profile"], profile))
@@ -688,6 +699,145 @@ def group_shares(server, password, R):
             check("@sort_order %s, row %d has the larger share" % (order, winner),
                   [g[0] for g in got] == ["0x%016X" % n for n in (winner, 3 - winner)]
                   and got[0][1] == got[1][1], (out.errors[:2], got))
+
+
+def group_totals(server, password, R):
+    T, check = made(server, password, R, "totals")
+    every = "@impact_threshold = 0"
+
+    def s(number, cpu, execs=10, **more):
+        return row(hash=number, execs=execs, cpu=cpu, dur=cpu, **more)
+
+    def obj(kind, name, plan, cpu, execs=10, **more):
+        return row(kind, plan=plan, obj=name, execs=execs, cpu=cpu, dur=cpu, **more)
+
+    def run(rows, parameters=every):
+        out = T.run_proc(parameters, T.workload(rows))
+        ran(check, "call without error", out, 3)
+        if len(out.sets) != 3:
+            return {}, {}
+        queries = {(int(q["query_hash"], 16) if q["query_type"] == "Statement"
+                    else q["object_name"].split(".")[-1].strip("[]")): q for q in out.sets[1]}
+        return out.sets[0][0], queries
+
+    def share(queries, key):
+        return queries.get(key, {}).get("cpu_share")
+
+    def total(name, true_total, rows, parameters=every):
+        out = T.run_proc(parameters + ", @debug = 1", T.workload(rows))
+        found = [m.group(1) for m in (re.search(r"Workload totals .*?CPU: ([0-9.]+)", x["text"])
+                                      for x in out.messages) if m]
+        check(name, not out.errors and len(found) == 1 and float(found[0]) == true_total,
+              (found, out.errors[:2]))
+
+    def module(kind, name, plan, cpu):
+        """A module's object row and its one statement."""
+        return [s(plan, cpu, plan=plan, obj=name), obj(kind, name, plan, cpu)]
+
+    filler = s(1, 100)
+    fn = module("function", "dbo.made_fa", 101, 900)
+
+    def caller(text, cpu, number=2, **more):
+        return s(number, cpu, text=text, **more)
+
+    total("a function with no caller row counts", 1000, [filler] + fn)
+    total("three functions with no caller row count", 1000,
+          [filler] + module("function", "dbo.made_fa", 101, 300)
+          + module("function", "dbo.made_fb", 102, 300) + module("function", "dbo.made_fc", 103, 300))
+    total("a cached caller's work is counted once", 1000,
+          [filler, caller("SELECT dbo.made_fa(1);", 900)] + fn)
+    total("a caller that holds only its last run", 1000,
+          [filler, caller("SELECT dbo.MADE_FA(1);", 90)] + fn)
+    total("a caller outside @database_name", 1000,
+          [filler, caller("SELECT dbo.made_fa(1);", 900, db="master")] + fn,
+          every + ", @database_name = '%s'" % DATABASE)
+    total("a caller before @start_date", 1000,
+          [filler, caller("SELECT dbo.made_fa(1);", 900, created="20190101")] + fn,
+          every + ", @start_date = '20200101'")
+    total("a multi-statement function", 1000,
+          [filler, caller("SELECT * FROM dbo.made_ms(1);", 900),
+           s(101, 400, plan=101, obj="dbo.made_ms"),
+           s(102, 500, plan=101, obj="dbo.made_ms", start=2)])
+    proc = module("procedure", "dbo.made_ie", 101, 800)
+    total("INSERT ... EXECUTE is counted once", 900,
+          [filler, caller("INSERT #t (c) EXECUTE dbo.made_ie;", 800)] + proc)
+    total("a procedure's name without INSERT ... EXECUTE takes nothing", 1700,
+          [filler, caller("SELECT c FROM dbo.made_ie;", 800)] + proc)
+    # A trigger is named by its table, so this one is real.
+    T.sql("DROP TABLE IF EXISTS dbo.made_tt; CREATE TABLE dbo.made_tt (c integer);")
+    T.sql("CREATE OR ALTER TRIGGER dbo.made_tr ON dbo.made_tt AFTER INSERT AS RETURN;")
+    trigger = module("trigger", "dbo.made_tr", 101, 600)
+    total("a trigger", 800,
+          [filler, caller("INSERT dbo.made_tt (c) VALUES (1);", 700)] + trigger)
+    total("a data change of another table is no caller of a trigger", 1400,
+          [filler, caller("UPDATE dbo.made_tt2 SET c = 1;", 700)] + trigger)
+    total("a call after character 4,000 is not found", 1900,
+          [filler, caller("SELECT " + "1, " * 1500 + "dbo.made_fa(1);", 900)] + fn)
+    for text in ("SELECT made_fa = SUM(c) FROM dbo.t;", "SELECT t.made_fa FROM dbo.t AS t WHERE made_fa IN (1);"):
+        total("an alias or a column is no caller of a function: " + text[:22], 1900,
+              [filler, caller(text, 900)] + fn)
+    for text in ("SELECT [dbo].[made_fa] (1);", 'SELECT "dbo"."made_fa"(1);'):
+        total("a quoted function name: " + text, 1000, [filler, caller(text, 900)] + fn)
+    # One run of a caller holds no more than one average run of the module.
+    total("a caller holds at most an average run for each of its runs", 1720,
+          [filler, caller("INSERT dbo.t (c) VALUES (N'EXEC dbo.made_ie');", 900, execs=1)] + proc)
+    total("the same for a trigger", 1540,
+          [filler, caller("INSERT dbo.made_tt (c) VALUES (1);", 900, execs=1)] + trigger)
+    total("a nested function", 1100,
+          [filler, caller("SELECT dbo.made_outer(1);", 1000),
+           s(101, 900, plan=101, obj="dbo.made_outer", text="SELECT @r = dbo.made_inner(1);"),
+           obj("function", "dbo.made_outer", 101, 900)]
+          + module("function", "dbo.made_inner", 102, 800))
+    total("a name that is part of a longer name", 1000,
+          [filler, caller("SELECT dbo.made_f10(1);", 400)]
+          + module("function", "dbo.made_f1", 101, 500)
+          + module("function", "dbo.made_f10", 102, 400))
+    for name, runs in (("a statistics recompile right before the last run", 1),
+                       ("a statistics recompile two runs before the last", 2)):
+        total(name, 1000,
+              [s(1, 8 * runs, execs=runs, gen=3, plan=100), s(2, 200, execs=100, plan=100),
+               obj("procedure", "dbo.made_stats", 100, 1000, execs=100)])
+
+    hinted = "SELECT /* made */ 1 OPTION (RECOMPILE);"
+    # 500 runs of an OPTION (RECOMPILE) statement in a loop: one is cached.
+    _, got = run([s(1, 8, execs=1, gen=501, plan=100, text=hinted), s(2, 39),
+                  obj("procedure", "dbo.made_loop", 100, 4075, execs=1)])
+    check("recompiles in a loop are in the total", share(got, 2) == 0.97, share(got, 2))
+    # The branch ran twice in 20 calls; the rest of the gap is a called procedure.
+    _, got = run([s(1, 10, execs=1, gen=3, plan=100, text=hinted), s(2, 980),
+                  obj("procedure", "dbo.made_branch", 100, 1200, execs=20)])
+    check("a rare branch adds one run", share(got, 2) == 98.0, share(got, 2))
+
+    flat = [s(n, 10, execs=5) for n in range(100, 200)]
+    summary, got = run(flat + [obj("procedure", "dbo.made_dynamic", 500, 3000)],
+                       "@impact_threshold = 0.5")
+    check("captured is at least a surfaced row's share",
+          summary.get("cpu_captured_pct", 0) >= share(got, "made_dynamic") > 50,
+          (summary.get("cpu_captured_pct"), share(got, "made_dynamic")))
+
+    summary, _ = run(flat + [s(1, 4000, execs=1)], "@impact_threshold = 0.99")
+    note = "80% of the CPU is in queries that ran fewer than 2 times: lower"
+    check("hidden work: Unclear and the sentence",
+          summary.get("workload_profile", "").startswith("Unclear")
+          and note in summary.get("recommendation", ""), summary)
+
+    summary, _ = run(flat + [s(1, 10, execs=5, reads=2)])
+    check("2 physical reads do not make a profile",
+          summary.get("workload_profile", "").startswith("Flat"), summary.get("workload_profile"))
+    summary, _ = run(flat + [s(1, 10, execs=5, writes=50000)], "@impact_threshold = 0.25")
+    check("writes decide a profile and are named",
+          summary.get("workload_profile", "").startswith("Concentrated")
+          and summary.get("workload_profile", "").endswith("(writes)"), summary.get("workload_profile"))
+
+    _, got = run([s(n, n, execs=n + 2) for n in range(1, 61)], "@top = 3, @impact_threshold = 0")
+    check("no reads or writes add no candidates", sorted(got) == [58, 59, 60], sorted(got))
+
+    _, got = run([s(1, 100, plan=100), obj("procedure", "dbo.made_one", 100, 100)], "")
+    check("one procedure of one statement is listed", sorted(map(str, got)) == ["1", "made_one"], got)
+    check("and says why", all((q["diagnostics"] or "").startswith(
+        "Listed for its share (under @impact_threshold)") for q in got.values()), got)
+    check("and the statement has its object's name",
+          got.get(1, {}).get("object_name") == "[dbo].[made_one]", got.get(1))
 
 
 def findings(out):
@@ -1224,6 +1374,7 @@ GROUPS = [
     group_basic,
     group_rows,
     group_shares,
+    group_totals,
     group_health,
     group_findings,
     group_lists,

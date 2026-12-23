@@ -36,7 +36,8 @@ https://code.erikdarling.com
 Uses the Pareto principle to find the vital few queries consuming
 disproportionate resources across statements, procedures, functions,
 and triggers. Scores across 7 dimensions using PERCENT_RANK and
-surfaces queries with impact_score >= @impact_threshold.
+surfaces queries with impact_score >= @impact_threshold, and those with
+20% or more of the CPU or of the physical reads.
 
 Data sources:
  * sys.dm_exec_query_stats      (statements)
@@ -134,7 +135,7 @@ BEGIN
                     WHEN N'@ignore_system_databases'
                     THEN N'exclude system databases (master, model, msdb, tempdb), unless @database_name names one'
                     WHEN N'@impact_threshold'
-                    THEN N'minimum impact_score to surface in results'
+                    THEN N'minimum impact_score to surface in results; a large CPU or reads share is listed anyway'
                     WHEN N'@find_single_use_plans'
                     THEN N'show single-use plans consuming the most memory (with @find_duplicate_plans = 1 as well, both lists return)'
                     WHEN N'@find_duplicate_plans'
@@ -2905,15 +2906,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
     fewer times than @minimum_execution_count, and so is every statement
     of a collected procedure, function, or trigger.
 
+    A statement of a function or trigger, and a procedure run by
+    INSERT ... EXECUTE, also runs inside its caller's statement. Only the
+    work that a cached caller is shown to hold is taken from these rows,
+    further down.
+
     The cache keeps only the last execution of a statement that
-    recompiles each time, so its work is nearly all missing, and an
-    object's share of the total came out as 100%. For a statement of an
-    object with plan_generation_num > 1 and fewer executions than the
-    object, the missing executions are estimated at its average. The
-    estimates of one object plan are held to the difference between
-    the object's total and its cached statements, so they are never
-    more than the object really used. Grants and spills have no object
-    total to hold them to, so they get no estimate.
+    recompiles each time. For a statement of an object with
+    plan_generation_num > 1, the missing executions are estimated at its
+    average: the object's executions less the statement's, or, for a
+    statement with the word RECOMPILE and one cached execution, one run
+    for each earlier plan generation after the first. The estimates of
+    one object plan are held to the difference between the object's total
+    and its cached statements. Grants and spills have no object total to
+    hold them to, so they get no estimate.
     */
     CREATE TABLE
         #statement_work
@@ -2933,6 +2939,95 @@ OPTION(RECOMPILE, MAXDOP 1);';
         grant_kb bigint NOT NULL,
         spills bigint NOT NULL
     );
+
+    /* The statements that may get an estimate by plan generation */
+    CREATE TABLE
+        #recompile_statements
+    (
+        plan_handle varbinary(64) NULL,
+        sql_handle varbinary(64) NULL,
+        statement_start_offset integer NULL
+    );
+
+    INSERT
+        #recompile_statements
+    WITH
+        (TABLOCK)
+    (
+        plan_handle,
+        sql_handle,
+        statement_start_offset
+    )
+    SELECT
+        c.plan_handle,
+        c.sql_handle,
+        c.statement_start_offset
+    FROM
+    (
+        SELECT TOP (1000)
+            s.plan_handle,
+            s.sql_handle,
+            s.statement_start_offset,
+            s.statement_end_offset
+        FROM #dm_exec_query_stats AS s
+        JOIN
+        (
+            SELECT
+                os.plan_handle,
+                os.sql_handle,
+                execution_count = SUM(os.execution_count)
+            FROM #dm_exec_object_stats AS os
+            GROUP BY
+                os.plan_handle,
+                os.sql_handle
+        ) AS op
+          ON  op.plan_handle = s.plan_handle
+          AND op.sql_handle = s.sql_handle
+        WHERE s.plan_generation_num > 1
+        AND
+        (
+             s.execution_count < op.execution_count
+          OR
+          (
+                  s.execution_count = 1
+              AND s.plan_generation_num > 2
+          )
+        )
+        ORDER BY
+            s.total_worker_time * 1.0E0 * op.execution_count DESC
+    ) AS c
+    CROSS APPLY sys.dm_exec_sql_text(c.sql_handle) AS st
+    CROSS APPLY
+    (
+        /* The statement's last offset, and its last 4,000 characters, where a hint is */
+        SELECT
+            last_offset =
+                CASE c.statement_end_offset
+                    WHEN -1
+                    THEN DATALENGTH(st.text)
+                    ELSE c.statement_end_offset
+                END
+    ) AS o
+    WHERE UPPER
+          (
+              N' ' +
+              SUBSTRING
+              (
+                  st.text,
+                  CASE
+                      WHEN o.last_offset - c.statement_start_offset > 7998
+                      THEN (o.last_offset - 7998) / 2 + 1
+                      ELSE (c.statement_start_offset / 2) + 1
+                  END,
+                  CASE
+                      WHEN o.last_offset - c.statement_start_offset > 7998
+                      THEN 4000
+                      ELSE (o.last_offset - c.statement_start_offset) / 2 + 1
+                  END
+              ) +
+              N' ' COLLATE Latin1_General_100_BIN2
+          ) LIKE N'%[^A-Z0-9_@#$]RECOMPILE[^A-Z0-9_@#$]%'
+    OPTION(RECOMPILE);
 
     WITH
         object_plans AS
@@ -2981,8 +3076,26 @@ OPTION(RECOMPILE, MAXDOP 1);';
             total_spills = ISNULL(s.total_spills, 0),
             missing_executions =
                 CASE
-                    WHEN s.plan_generation_num > 1
-                    AND  s.execution_count < op.execution_count
+                    WHEN op.plan_handle IS NULL
+                    OR   s.plan_generation_num <= 1
+                    THEN 0
+                    WHEN s.execution_count = 1
+                    AND  EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #recompile_statements AS rs
+                             WHERE rs.plan_handle = s.plan_handle
+                             AND   rs.sql_handle = s.sql_handle
+                             AND   rs.statement_start_offset = s.statement_start_offset
+                         )
+                    THEN
+                        CASE
+                            WHEN s.plan_generation_num > 2
+                            THEN s.plan_generation_num - 2
+                            ELSE 0
+                        END
+                    WHEN s.execution_count < op.execution_count
                     THEN op.execution_count - s.execution_count
                     ELSE 0
                 END,
@@ -3148,6 +3261,467 @@ OPTION(RECOMPILE, MAXDOP 1);';
     OPTION(RECOMPILE);
 
     /*
+    Take from a function, trigger, or procedure what a cached caller is
+    shown to hold. A caller is a statement of another batch or object
+    that names it: a function's name has to be followed by a parenthesis,
+    a procedure's name has to come after INSERT and EXEC, and a trigger's
+    caller is a data change that names the trigger's table or view. Only
+    the first 4,000 characters of a caller are read. For a trigger or a
+    procedure one caller holds at most an average run for each of its own
+    runs. Without such a caller, as with a view or SET, the work counts by
+    itself. One heavy query that calls a function once, beside SET that
+    calls it often, is taken to hold that work too: the DMVs don't show
+    the split. Grants, spills, and executions are kept.
+    */
+    CREATE TABLE
+        #held_objects
+    (
+        sql_handle varbinary(64) NOT NULL,
+        worker_time bigint NOT NULL,
+        elapsed_time bigint NOT NULL,
+        physical_reads bigint NOT NULL,
+        logical_writes bigint NOT NULL,
+        database_id integer NULL,
+        object_id integer NULL,
+        object_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NULL,
+        name_pattern nvarchar(600) COLLATE Latin1_General_100_BIN2 NULL,
+        is_procedure bit NOT NULL,
+        is_trigger bit NOT NULL,
+        average_worker_time float NULL,
+        average_elapsed_time float NULL,
+        average_physical_reads float NULL,
+        average_logical_writes float NULL
+    );
+
+    WITH
+        handles AS
+    (
+        SELECT
+            w.sql_handle,
+            worker_time = SUM(w.worker_time),
+            elapsed_time = SUM(w.elapsed_time),
+            physical_reads = SUM(w.physical_reads),
+            logical_writes = SUM(w.logical_writes),
+            all_worker_time = SUM(SUM(w.worker_time)) OVER (),
+            all_elapsed_time = SUM(SUM(w.elapsed_time)) OVER (),
+            all_physical_reads = SUM(SUM(w.physical_reads)) OVER (),
+            all_logical_writes = SUM(SUM(w.logical_writes)) OVER ()
+        FROM #statement_work AS w
+        GROUP BY
+            w.sql_handle
+    ),
+        large_objects AS
+    (
+        SELECT TOP (20)
+            h.*
+        FROM handles AS h
+        WHERE SUBSTRING(h.sql_handle, 1, 1) = 0x03
+        AND
+        (
+             (h.worker_time > 0 AND h.worker_time >= h.all_worker_time / 100.0)
+          OR (h.elapsed_time > 0 AND h.elapsed_time >= h.all_elapsed_time / 100.0)
+          OR (h.physical_reads > 0 AND h.physical_reads >= h.all_physical_reads / 100.0)
+          OR (h.logical_writes > 0 AND h.logical_writes >= h.all_logical_writes / 100.0)
+        )
+        ORDER BY
+            h.worker_time DESC
+    )
+    INSERT
+        #held_objects
+    WITH
+        (TABLOCK)
+    (
+        sql_handle,
+        worker_time,
+        elapsed_time,
+        physical_reads,
+        logical_writes,
+        database_id,
+        object_id,
+        object_name,
+        is_procedure,
+        is_trigger,
+        average_worker_time,
+        average_elapsed_time,
+        average_physical_reads,
+        average_logical_writes
+    )
+    SELECT
+        l.sql_handle,
+        l.worker_time,
+        l.elapsed_time,
+        l.physical_reads,
+        l.logical_writes,
+        st.dbid,
+        st.objectid,
+        /* A trigger is named by its table, read further down */
+        object_name =
+            CASE
+                WHEN ts.executions IS NULL
+                THEN UPPER(OBJECT_NAME(st.objectid, st.dbid) COLLATE Latin1_General_100_BIN2)
+            END,
+        is_procedure =
+            CASE
+                WHEN ps.executions IS NOT NULL
+                THEN 1
+                ELSE 0
+            END,
+        is_trigger =
+            CASE
+                WHEN ts.executions IS NOT NULL
+                THEN 1
+                ELSE 0
+            END,
+        average_worker_time = ISNULL(ps.worker_time, ts.worker_time),
+        average_elapsed_time = ISNULL(ps.elapsed_time, ts.elapsed_time),
+        average_physical_reads = ISNULL(ps.physical_reads, ts.physical_reads),
+        average_logical_writes = ISNULL(ps.logical_writes, ts.logical_writes)
+    FROM large_objects AS l
+    CROSS APPLY sys.dm_exec_sql_text(l.sql_handle) AS st
+    OUTER APPLY
+    (
+        SELECT
+            executions = SUM(x.execution_count),
+            worker_time = SUM(x.total_worker_time) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            elapsed_time = SUM(x.total_elapsed_time) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            physical_reads = SUM(x.total_physical_reads) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            logical_writes = SUM(x.total_logical_writes) * 1.0E0 / NULLIF(SUM(x.execution_count), 0)
+        FROM sys.dm_exec_procedure_stats AS x
+        WHERE x.sql_handle = l.sql_handle
+    ) AS ps
+    OUTER APPLY
+    (
+        SELECT
+            executions = SUM(x.execution_count),
+            worker_time = SUM(x.total_worker_time) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            elapsed_time = SUM(x.total_elapsed_time) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            physical_reads = SUM(x.total_physical_reads) * 1.0E0 / NULLIF(SUM(x.execution_count), 0),
+            logical_writes = SUM(x.total_logical_writes) * 1.0E0 / NULLIF(SUM(x.execution_count), 0)
+        FROM sys.dm_exec_trigger_stats AS x
+        WHERE x.sql_handle = l.sql_handle
+    ) AS ts
+    OPTION(RECOMPILE);
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #held_objects AS ho
+    )
+    BEGIN
+        CREATE TABLE
+            #callers
+        (
+            sql_handle varbinary(64) NULL,
+            worker_time bigint NOT NULL,
+            elapsed_time bigint NOT NULL,
+            physical_reads bigint NOT NULL,
+            logical_writes bigint NOT NULL,
+            execution_count bigint NOT NULL,
+            statement_text nvarchar(4000) COLLATE Latin1_General_100_BIN2 NULL,
+            exec_position integer NOT NULL DEFAULT 0,
+            is_data_change bit NOT NULL DEFAULT 0
+        );
+
+        INSERT
+            #callers
+        WITH
+            (TABLOCK)
+        (
+            sql_handle,
+            worker_time,
+            elapsed_time,
+            physical_reads,
+            logical_writes,
+            execution_count,
+            statement_text
+        )
+        SELECT
+            c.sql_handle,
+            c.worker_time,
+            c.elapsed_time,
+            c.physical_reads,
+            c.logical_writes,
+            c.execution_count,
+            x.statement_text
+        FROM
+        (
+            SELECT TOP (1000)
+                w.sql_handle,
+                w.statement_start_offset,
+                w.statement_end_offset,
+                w.worker_time,
+                w.elapsed_time,
+                w.physical_reads,
+                w.logical_writes,
+                w.execution_count
+            FROM #statement_work AS w
+            ORDER BY
+                w.worker_time DESC
+        ) AS c
+        CROSS APPLY sys.dm_exec_sql_text(c.sql_handle) AS st
+        CROSS APPLY
+        (
+            SELECT
+                characters =
+                (
+                    CASE c.statement_end_offset
+                        WHEN -1
+                        THEN DATALENGTH(st.text)
+                        ELSE c.statement_end_offset
+                    END - c.statement_start_offset
+                ) / 2 + 1
+        ) AS n
+        CROSS APPLY
+        (
+            SELECT
+                statement_text =
+                    UPPER
+                    (
+                        N' ' +
+                        SUBSTRING
+                        (
+                            st.text,
+                            (c.statement_start_offset / 2) + 1,
+                            CASE
+                                WHEN n.characters > 3998
+                                THEN 3998
+                                ELSE n.characters
+                            END
+                        ) +
+                        N' ' COLLATE Latin1_General_100_BIN2
+                    )
+        ) AS x
+        OPTION(RECOMPILE);
+
+        /* The words of each caller, found once and from the stored text */
+        UPDATE
+            c
+        SET
+            c.exec_position =
+                CASE
+                    WHEN i.insert_position > 0
+                    THEN ISNULL
+                         (
+                             NULLIF(PATINDEX(N'%[^A-Z0-9_@#$]EXEC%', SUBSTRING(c.statement_text, i.insert_position + 7, 4000)), 0) +
+                             i.insert_position + 6,
+                             0
+                         )
+                    ELSE 0
+                END,
+            c.is_data_change =
+                CASE
+                    WHEN i.insert_position > 0
+                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]UPDATE[^A-Z0-9_@#$]%'
+                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]DELETE[^A-Z0-9_@#$]%'
+                    OR   c.statement_text LIKE N'%[^A-Z0-9_@#$]MERGE[^A-Z0-9_@#$]%'
+                    THEN 1
+                    ELSE 0
+                END
+        FROM #callers AS c
+        CROSS APPLY
+        (
+            SELECT
+                insert_position = PATINDEX(N'%[^A-Z0-9_@#$]INSERT[^A-Z0-9_@#$]%', c.statement_text)
+        ) AS i
+        OPTION(RECOMPILE);
+
+        /* A trigger's table or view, from its own database */
+        DECLARE
+            @trigger_database_name sysname,
+            @trigger_object_id integer,
+            @trigger_table_name sysname,
+            @trigger_sql nvarchar(max),
+            @triggers CURSOR;
+
+        SET @triggers =
+            CURSOR
+            LOCAL
+            FAST_FORWARD
+        FOR
+        SELECT
+            DB_NAME(ho.database_id),
+            ho.object_id
+        FROM #held_objects AS ho
+        WHERE ho.is_trigger = 1
+        AND   HAS_DBACCESS(DB_NAME(ho.database_id)) = 1;
+
+        OPEN @triggers;
+
+        FETCH NEXT
+        FROM @triggers
+        INTO
+            @trigger_database_name,
+            @trigger_object_id;
+
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SELECT
+                @trigger_table_name = NULL,
+                @trigger_sql = N'
+                SELECT
+                    @trigger_table_name = o.name
+                FROM ' + QUOTENAME(@trigger_database_name) + N'.sys.triggers AS t
+                JOIN ' + QUOTENAME(@trigger_database_name) + N'.sys.objects AS o
+                  ON o.object_id = t.parent_id
+                WHERE t.object_id = @trigger_object_id;';
+
+            BEGIN TRY
+                EXECUTE sys.sp_executesql
+                    @trigger_sql,
+                    N'@trigger_object_id integer, @trigger_table_name sysname OUTPUT',
+                    @trigger_object_id,
+                    @trigger_table_name OUTPUT;
+            END TRY
+            BEGIN CATCH
+                IF @debug = 1
+                BEGIN
+                    RAISERROR(N'A trigger''s table could not be read: its work counts by itself.', 0, 1) WITH NOWAIT;
+                END;
+            END CATCH;
+
+            UPDATE
+                ho
+            SET
+                ho.object_name = UPPER(@trigger_table_name COLLATE Latin1_General_100_BIN2)
+            FROM #held_objects AS ho
+            WHERE ho.is_trigger = 1
+            AND   ho.object_id = @trigger_object_id
+            AND   DB_NAME(ho.database_id) = @trigger_database_name
+            OPTION(RECOMPILE);
+
+            FETCH NEXT
+            FROM @triggers
+            INTO
+                @trigger_database_name,
+                @trigger_object_id;
+        END;
+
+        UPDATE
+            ho
+        SET
+            ho.name_pattern =
+                N'%[^A-Z0-9_@#$]' +
+                REPLACE(REPLACE(REPLACE(ho.object_name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]')
+        FROM #held_objects AS ho
+        OPTION(RECOMPILE);
+
+        /* What each object keeps of its work, one measure at a time */
+        WITH
+            held AS
+        (
+            SELECT
+                ho.sql_handle,
+                worker_time =
+                    SUM
+                    (
+                        CASE
+                            WHEN c.worker_time > ho.average_worker_time * c.execution_count
+                            THEN ho.average_worker_time * c.execution_count
+                            ELSE c.worker_time
+                        END
+                    ) / NULLIF(MAX(ho.worker_time), 0),
+                elapsed_time =
+                    SUM
+                    (
+                        CASE
+                            WHEN c.elapsed_time > ho.average_elapsed_time * c.execution_count
+                            THEN ho.average_elapsed_time * c.execution_count
+                            ELSE c.elapsed_time
+                        END
+                    ) / NULLIF(MAX(ho.elapsed_time), 0),
+                physical_reads =
+                    SUM
+                    (
+                        CASE
+                            WHEN c.physical_reads > ho.average_physical_reads * c.execution_count
+                            THEN ho.average_physical_reads * c.execution_count
+                            ELSE c.physical_reads * 1.0E0
+                        END
+                    ) / NULLIF(MAX(ho.physical_reads), 0),
+                logical_writes =
+                    SUM
+                    (
+                        CASE
+                            WHEN c.logical_writes > ho.average_logical_writes * c.execution_count
+                            THEN ho.average_logical_writes * c.execution_count
+                            ELSE c.logical_writes * 1.0E0
+                        END
+                    ) / NULLIF(MAX(ho.logical_writes), 0)
+            FROM #held_objects AS ho
+            JOIN #callers AS c
+              ON c.sql_handle <> ho.sql_handle
+            WHERE
+                /* CHARINDEX first: it is much cheaper than LIKE */
+                CASE
+                    WHEN ISNULL(CHARINDEX(ho.object_name, c.statement_text), 0) = 0
+                    THEN 0
+                    WHEN ho.is_trigger = 1
+                    THEN
+                        CASE
+                            WHEN c.is_data_change = 1
+                            AND  c.statement_text LIKE ho.name_pattern + N'[^A-Z0-9_@#$]%'
+                            THEN 1
+                            ELSE 0
+                        END
+                    WHEN ho.is_procedure = 1
+                    THEN
+                        CASE
+                            WHEN c.exec_position > 0
+                            AND  SUBSTRING(c.statement_text, c.exec_position + 5, 4000) LIKE ho.name_pattern + N'[^A-Z0-9_@#$]%'
+                            THEN 1
+                            ELSE 0
+                        END
+                    WHEN c.statement_text LIKE ho.name_pattern + N'(%'
+                    OR   c.statement_text LIKE ho.name_pattern + N' (%'
+                    OR   c.statement_text LIKE ho.name_pattern + N'](%'
+                    OR   c.statement_text LIKE ho.name_pattern + N'] (%'
+                    OR   c.statement_text LIKE ho.name_pattern + N'"(%'
+                    OR   c.statement_text LIKE ho.name_pattern + N'" (%'
+                    THEN 1
+                    ELSE 0
+                END = 1
+            GROUP BY
+                ho.sql_handle
+        )
+        UPDATE
+            w
+        SET
+            w.worker_time =
+                w.worker_time *
+                CASE
+                    WHEN h.worker_time >= 1
+                    THEN 0
+                    ELSE 1.0E0 - ISNULL(h.worker_time, 0)
+                END,
+            w.elapsed_time =
+                w.elapsed_time *
+                CASE
+                    WHEN h.elapsed_time >= 1
+                    THEN 0
+                    ELSE 1.0E0 - ISNULL(h.elapsed_time, 0)
+                END,
+            w.physical_reads =
+                w.physical_reads *
+                CASE
+                    WHEN h.physical_reads >= 1
+                    THEN 0
+                    ELSE 1.0E0 - ISNULL(h.physical_reads, 0)
+                END,
+            w.logical_writes =
+                w.logical_writes *
+                CASE
+                    WHEN h.logical_writes >= 1
+                    THEN 0
+                    ELSE 1.0E0 - ISNULL(h.logical_writes, 0)
+                END
+        FROM #statement_work AS w
+        JOIN held AS h
+          ON h.sql_handle = w.sql_handle
+        OPTION(RECOMPILE);
+    END;
+
+    /*
     ╔══════════════════════════════════════════════════╗
     ║  Compute workload totals for share calculations  ║
     ╚══════════════════════════════════════════════════╝
@@ -3244,7 +3818,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             qs.id
         FROM #query_stats AS qs
         ORDER BY
-            qs.total_cpu_ms DESC
+            qs.total_cpu_ms DESC,
+            qs.id
 
         UNION
 
@@ -3252,23 +3827,28 @@ OPTION(RECOMPILE, MAXDOP 1);';
             qs.id
         FROM #query_stats AS qs
         ORDER BY
-            qs.total_duration_ms DESC
+            qs.total_duration_ms DESC,
+            qs.id
 
         UNION
 
         SELECT TOP (@top)
             qs.id
         FROM #query_stats AS qs
+        WHERE qs.total_physical_reads > 0
         ORDER BY
-            qs.total_physical_reads DESC
+            qs.total_physical_reads DESC,
+            qs.id
 
         UNION
 
         SELECT TOP (@top)
             qs.id
         FROM #query_stats AS qs
+        WHERE qs.total_logical_writes > 0
         ORDER BY
-            qs.total_logical_writes DESC
+            qs.total_logical_writes DESC,
+            qs.id
 
         UNION
 
@@ -3277,7 +3857,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM #query_stats AS qs
         WHERE qs.total_grant_mb > 0
         ORDER BY
-            qs.total_grant_mb DESC
+            qs.total_grant_mb DESC,
+            qs.id
 
         UNION
 
@@ -3286,7 +3867,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM #query_stats AS qs
         WHERE qs.total_spills > 0
         ORDER BY
-            qs.total_spills DESC
+            qs.total_spills DESC,
+            qs.id
 
         UNION
 
@@ -3294,7 +3876,17 @@ OPTION(RECOMPILE, MAXDOP 1);';
             qs.id
         FROM #query_stats AS qs
         ORDER BY
-            qs.total_executions DESC
+            qs.total_executions DESC,
+            qs.id
+
+        UNION
+
+        /* A large share of the workload is listed whatever its score */
+        SELECT
+            qs.id
+        FROM #query_stats AS qs
+        WHERE (@total_cpu_ms > 0 AND qs.total_cpu_ms >= @total_cpu_ms * 0.195)
+        OR    (@total_physical_reads >= 10000 AND qs.total_physical_reads >= @total_physical_reads * 0.195)
     ) AS x
     OPTION(RECOMPILE);
 
@@ -3372,6 +3964,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         /* composite score */
         impact_score decimal(5, 2) NULL,
+        surfaced bit NOT NULL DEFAULT 0,
         high_signals nvarchar(500) NULL,
         diagnostics nvarchar(max) NULL,
 
@@ -3842,6 +4435,24 @@ OPTION(RECOMPILE, MAXDOP 1);';
     OPTION(RECOMPILE);
 
     /*
+    A row surfaces on its score, or on 20% or more of the CPU, or of the
+    physical reads when there are 10,000 pages of them or more
+    */
+    UPDATE
+        s
+    SET
+        s.surfaced = 1
+    FROM #scored AS s
+    WHERE s.impact_score >= @impact_threshold
+    OR    s.cpu_share >= 20.0
+    OR
+    (
+          @total_physical_reads >= 10000
+      AND s.reads_share >= 20.0
+    )
+    OPTION(RECOMPILE);
+
+    /*
     The objects of the statement rows that result set 2 shows, one row
     for each place a statement is in the cache.
     */
@@ -3879,7 +4490,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
       AND s.query_hash = w.query_hash
     WHERE w.in_date_range = 1
     AND   s.query_type = 'Statement'
-    AND   s.impact_score >= @impact_threshold
+    AND   s.surfaced = 1
     OPTION(RECOMPILE, MAXDOP 1);
 
     UPDATE
@@ -4241,12 +4852,29 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @surfaced_cpu_pct decimal(5, 2) = 0,
         @surfaced_reads_pct decimal(5, 2) = 0,
         @surfaced_duration_pct decimal(5, 2) = 0,
-        @surfaced_grant_pct decimal(5, 2) = 0;
+        @surfaced_grant_pct decimal(5, 2) = 0,
+        @surfaced_writes_pct decimal(5, 2) = 0,
+        @hidden_cpu_pct decimal(5, 2) = 0,
+        @hidden_note nvarchar(200) = N'',
+        @profile_floor decimal(5, 2) = 0,
+        @profile_measures nvarchar(200) = N'';
+
+    /* A row under the threshold says why it is listed */
+    UPDATE
+        s
+    SET
+        s.diagnostics =
+            N'Listed for its share (under @impact_threshold)' +
+            ISNULL(N'; ' + s.diagnostics, N'')
+    FROM #scored AS s
+    WHERE s.surfaced = 1
+    AND   ISNULL(s.impact_score, 0) < @impact_threshold
+    OPTION(RECOMPILE);
 
     SELECT
         @surfaced_count = COUNT_BIG(*)
     FROM #scored AS s
-    WHERE s.impact_score >= @impact_threshold
+    WHERE s.surfaced = 1
     OPTION(RECOMPILE);
 
     /*
@@ -4293,6 +4921,15 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     WHEN @total_grant_mb > 0
                     THEN ISNULL(SUM(w.grant_kb), 0) / 1024.0 * 100.0 / @total_grant_mb
                     ELSE 0
+                END,
+            @surfaced_writes_pct =
+                CASE
+                    WHEN @total_logical_writes > 0
+                    AND  ISNULL(SUM(w.logical_writes), 0) >= @total_logical_writes
+                    THEN 100
+                    WHEN @total_logical_writes > 0
+                    THEN ISNULL(SUM(w.logical_writes), 0) * 100.0 / @total_logical_writes
+                    ELSE 0
                 END
         FROM #statement_work AS w
         WHERE
@@ -4306,7 +4943,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     WHERE s.query_type = 'Statement'
                     AND   s.database_id = w.database_id
                     AND   s.query_hash = w.query_hash
-                    AND   s.impact_score >= @impact_threshold
+                    AND   s.surfaced = 1
                 )
         )
         OR EXISTS
@@ -4320,7 +4957,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
               AND os.object_id = s.object_id
             WHERE os.plan_handle = w.plan_handle
             AND   os.sql_handle = w.sql_handle
-            AND   s.impact_score >= @impact_threshold
+            AND   s.surfaced = 1
         )
         OPTION(RECOMPILE);
     END;
@@ -4351,10 +4988,146 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     WHEN ISNULL(SUM(ISNULL(s.grant_share, 0)), 0) > 100
                     THEN 100
                     ELSE ISNULL(SUM(ISNULL(s.grant_share, 0)), 0)
+                END,
+            @surfaced_writes_pct =
+                CASE
+                    WHEN ISNULL(SUM(ISNULL(s.writes_share, 0)), 0) > 100
+                    THEN 100
+                    ELSE ISNULL(SUM(ISNULL(s.writes_share, 0)), 0)
                 END
         FROM #scored AS s
-        WHERE s.impact_score >= @impact_threshold
+        WHERE s.surfaced = 1
         OPTION(RECOMPILE);
+    END;
+
+    /* What one surfaced row holds is captured, so no percentage is under its share */
+    SELECT
+        @surfaced_cpu_pct =
+            CASE
+                WHEN MAX(s.cpu_share) > @surfaced_cpu_pct
+                THEN MAX(s.cpu_share)
+                ELSE @surfaced_cpu_pct
+            END,
+        @surfaced_reads_pct =
+            CASE
+                WHEN MAX(s.reads_share) > @surfaced_reads_pct
+                THEN MAX(s.reads_share)
+                ELSE @surfaced_reads_pct
+            END,
+        @surfaced_duration_pct =
+            CASE
+                WHEN MAX(s.duration_share) > @surfaced_duration_pct
+                THEN MAX(s.duration_share)
+                ELSE @surfaced_duration_pct
+            END,
+        @surfaced_grant_pct =
+            CASE
+                WHEN MAX(s.grant_share) > @surfaced_grant_pct
+                THEN MAX(s.grant_share)
+                ELSE @surfaced_grant_pct
+            END,
+        @surfaced_writes_pct =
+            CASE
+                WHEN MAX(s.writes_share) > @surfaced_writes_pct
+                THEN MAX(s.writes_share)
+                ELSE @surfaced_writes_pct
+            END
+    FROM #scored AS s
+    WHERE s.surfaced = 1
+    OPTION(RECOMPILE);
+
+    /*
+    The CPU of statements that @minimum_execution_count left out, and that
+    no listed procedure, function, or trigger holds
+    */
+    WITH
+        hidden AS
+    (
+        SELECT
+            worker_time = SUM(w.worker_time)
+        FROM #statement_work AS w
+        WHERE w.in_date_range = 1
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #dm_exec_object_stats AS os
+                  JOIN #query_stats AS qs
+                    ON  qs.query_type = os.query_type
+                    AND qs.database_id = os.database_id
+                    AND qs.object_id = os.object_id
+                  WHERE os.plan_handle = w.plan_handle
+                  AND   os.sql_handle = w.sql_handle
+              )
+        GROUP BY
+            w.database_id,
+            w.query_hash
+        HAVING
+            SUM(w.execution_count) < @minimum_execution_count
+    )
+    SELECT
+        @hidden_cpu_pct =
+            CASE
+                WHEN @total_cpu_ms > 0
+                AND  ISNULL(SUM(h.worker_time), 0) / 1000.0 >= @total_cpu_ms
+                THEN 100
+                WHEN @total_cpu_ms > 0
+                THEN ISNULL(SUM(h.worker_time), 0) / 1000.0 * 100.0 / @total_cpu_ms
+                ELSE 0
+            END
+    FROM hidden AS h
+    OPTION(RECOMPILE);
+
+    IF @hidden_cpu_pct >= 25.0
+    BEGIN
+        SELECT
+            @hidden_note =
+                CONVERT(nvarchar(10), CONVERT(integer, @hidden_cpu_pct)) +
+                N'% of the CPU is in queries that ran fewer than ' +
+                CONVERT(nvarchar(20), @minimum_execution_count) +
+                N' times: lower @minimum_execution_count to see them.';
+    END;
+
+    /*
+    The profile: reads and writes count from 10,000 pages, grants from 100 MB
+    */
+    SELECT
+        @profile_floor =
+            CASE
+                WHEN MAX(m.pct) >= 50.0
+                THEN 50.0
+                WHEN MAX(m.pct) >= 25.0
+                THEN 25.0
+                ELSE 0
+            END
+    FROM
+    (
+        VALUES
+            (@surfaced_cpu_pct),
+            (@surfaced_duration_pct),
+            (CASE WHEN @total_physical_reads >= 10000 THEN @surfaced_reads_pct END),
+            (CASE WHEN @total_logical_writes >= 10000 THEN @surfaced_writes_pct END),
+            (CASE WHEN @total_grant_mb >= 100 THEN @surfaced_grant_pct END)
+    ) AS m (pct)
+    OPTION(RECOMPILE);
+
+    IF @profile_floor > 0
+    BEGIN
+        SELECT
+            @profile_measures =
+                N' (' +
+                STUFF
+                (
+                    CASE WHEN @surfaced_cpu_pct >= @profile_floor THEN N', CPU' ELSE N'' END +
+                    CASE WHEN @surfaced_duration_pct >= @profile_floor THEN N', duration' ELSE N'' END +
+                    CASE WHEN @total_physical_reads >= 10000 AND @surfaced_reads_pct >= @profile_floor THEN N', reads' ELSE N'' END +
+                    CASE WHEN @total_logical_writes >= 10000 AND @surfaced_writes_pct >= @profile_floor THEN N', writes' ELSE N'' END +
+                    CASE WHEN @total_grant_mb >= 100 AND @surfaced_grant_pct >= @profile_floor THEN N', memory grants' ELSE N'' END,
+                    1,
+                    2,
+                    N''
+                ) +
+                N')';
     END;
 
     SELECT
@@ -4366,25 +5139,33 @@ OPTION(RECOMPILE, MAXDOP 1);';
         grant_captured_pct = @surfaced_grant_pct,
         workload_profile =
             CASE
-                WHEN @surfaced_cpu_pct >= 50.0
-                OR   @surfaced_reads_pct >= 50.0
-                THEN N'Concentrated — a few queries dominate resource usage'
-                WHEN @surfaced_cpu_pct >= 25.0
-                OR   @surfaced_reads_pct >= 25.0
-                THEN N'Moderate — some clear outliers but workload is spread'
+                WHEN @profile_floor = 50.0
+                THEN N'Concentrated — a few queries dominate resource usage' + @profile_measures
+                WHEN @profile_floor = 25.0
+                THEN N'Moderate — some clear outliers but workload is spread' + @profile_measures
+                WHEN @hidden_note <> N''
+                THEN N'Unclear — much of the CPU is in queries that ran fewer times than @minimum_execution_count'
                 ELSE N'Flat — resource usage is distributed across many queries'
             END,
         recommendation =
             CASE
                 WHEN @surfaced_count = 0
                 THEN N'No high-impact queries found. Try lowering @impact_threshold or @minimum_execution_count.'
-                WHEN @surfaced_cpu_pct >= 50.0
-                OR   @surfaced_reads_pct >= 50.0
+                WHEN @profile_floor = 50.0
                 THEN N'Concentrated workload. Tuning the surfaced queries will have outsized impact.'
-                WHEN @surfaced_cpu_pct >= 25.0
-                OR   @surfaced_reads_pct >= 25.0
+                WHEN @profile_floor = 25.0
                 THEN N'Moderate concentration. Focus on queries with the highest impact_score first.'
+                WHEN @hidden_note <> N''
+                THEN N''
                 ELSE N'Flat workload. Individual query tuning has limited ROI. Consider systemic improvements (indexing strategy, caching, architecture).'
+            END +
+            CASE
+                WHEN @hidden_note = N''
+                THEN N''
+                WHEN @surfaced_count > 0
+                AND  @profile_floor = 0
+                THEN @hidden_note
+                ELSE N' ' + @hidden_note
             END;
 
     /*
@@ -4572,7 +5353,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         ISNULL(s.sample_statement_start, 0),
         ISNULL(s.sample_statement_end, -1)
     ) AS qp
-    WHERE s.impact_score >= @impact_threshold
+    WHERE s.surfaced = 1
     ORDER BY
         s.impact_score DESC,
         CASE @sort_order
