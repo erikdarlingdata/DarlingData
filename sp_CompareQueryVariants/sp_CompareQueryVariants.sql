@@ -268,6 +268,8 @@ BEGIN
             ('missing_rows', 'distinct rows in the original that are not in the variant'),
             ('extra_rows', 'distinct rows in the variant that are not in the original'),
             ('counts_differ', 'distinct rows of the original that appear a different number of times in the variant, or not at all, which finds duplicates that EXCEPT cannot; a row that only the variant has is in extra_rows'),
+            ('difference_summary', 'when results_match is NO or order differs: how many rows are missing and extra, and, where it can be found, which columns you can ignore to make all rows match; the columns are not looked for when more than 100,000 rows differ or the result has more than 100 columns; NULL otherwise'),
+            ('difference_sample', 'with it, as JSON: at most three missing and three extra rows, or three rows with their number of copies, or the first row that is in another place; values are cut to 100 characters, and binary is shown as hex'),
             ('cpu_ms_avg', 'average CPU time of the timed runs, in whole milliseconds per run; from the plan cache or the session (see the introduction)'),
             ('cpu_ms_min', 'lowest CPU time of the timed runs'),
             ('cpu_ms_median', 'median CPU time of the timed runs'),
@@ -567,6 +569,7 @@ WITH
 (
     column_ordinal,
     is_hidden,
+    column_name,
     system_type_name,
     collation_name,
     error_message
@@ -574,6 +577,7 @@ WITH
 SELECT
     d.column_ordinal,
     d.is_hidden,
+    d.name,
     d.system_type_name,
     d.collation_name,
     d.error_message
@@ -584,6 +588,7 @@ CREATE TABLE
 (
     column_ordinal integer NULL,
     is_hidden bit NULL,
+    column_name sysname NULL,
     system_type_name nvarchar(256) NULL,
     collation_name sysname NULL,
     error_message nvarchar(4000) NULL
@@ -1582,7 +1587,8 @@ BEGIN
     SELECT
         @order_sql = N'
 SELECT
-    @order_differs = COUNT_BIG(*)
+    @order_differs = COUNT_BIG(*),
+    @order_first = MIN(x.cqv_arrival)
 FROM
 (
     SELECT
@@ -1648,9 +1654,94 @@ CREATE TABLE
     missing_rows bigint NULL,
     extra_rows bigint NULL,
     counts_differ bigint NULL,
+    difference_summary nvarchar(4000) NULL,
+    difference_sample nvarchar(max) NULL,
     order_matches varchar(11) NULL,
     error_message nvarchar(4000) NULL
 );
+
+/*
+What difference_summary and difference_sample are made from. #cqv_diff holds
+every distinct row that has another number of copies on the two sides, as the
+compared values (h1, h1_bytes, ...), so the search for the columns never reads
+the full results. Its columns are added for the first variant that needs them.
+*/
+DECLARE
+    @difference_summary nvarchar(4000) = NULL,
+    @difference_sample nvarchar(max) = NULL,
+    @difference_sql nvarchar(max) = N'',
+    @difference_source nvarchar(max) = N'',
+    @difference_columns nvarchar(max) = N'',
+    @difference_sort nvarchar(max) = N'',
+    @difference_names nvarchar(max) = NULL,
+    @difference_verdict varchar(15) = NULL,
+    @difference_found bit = NULL,
+    @difference_small bit = 0,
+    @difference_ordinal integer = 0,
+    @difference_pass integer = 1,
+    @difference_differs nvarchar(max) = NULL,
+    @difference_column_count integer = 0,
+    @difference_value_columns integer = 0,
+    @difference_rows bigint = 0,
+    @difference_copies bigint = 0,
+    @difference_row_limit bigint = 100000,
+    @difference_column_limit integer = 100,
+    @difference_work_limit bigint = 50000000,
+    @order_first bigint = NULL;
+
+CREATE TABLE
+    #cqv_diff
+(
+    original_copies bigint NOT NULL,
+    variant_copies bigint NOT NULL,
+    harness_placeholder bit NULL
+);
+
+CREATE TABLE
+    #cqv_diff_columns
+(
+    column_ordinal integer NOT NULL,
+    column_id integer NOT NULL,
+    display_name nvarchar(128) NOT NULL,
+    display_value nvarchar(max) NOT NULL,
+    values_differ bit NOT NULL,
+    can_ignore bit NOT NULL
+);
+
+CREATE TABLE
+    #cqv_diff_parts
+(
+    part_ordinal integer NOT NULL,
+    part_name sysname NOT NULL,
+    column_id integer NOT NULL,
+    part_type nvarchar(400) NOT NULL
+);
+
+CREATE TABLE
+    #cqv_original_names
+(
+    column_ordinal integer NOT NULL,
+    column_name sysname NULL
+);
+
+/*
+The original's own column names, before a variant is described over them
+*/
+INSERT INTO
+    #cqv_original_names
+WITH
+    (TABLOCK)
+(
+    column_ordinal,
+    column_name
+)
+SELECT
+    d.column_ordinal,
+    d.column_name
+FROM #cqv_described AS d
+WHERE d.is_hidden = 0
+AND   d.error_message IS NULL
+AND   d.column_ordinal IS NOT NULL;
 
 CREATE TABLE
     #cqv_timings
@@ -2206,8 +2297,9 @@ ORDER BY
 
                         EXECUTE sys.sp_executesql
                             @order_sql,
-                            N'@order_differs bigint OUTPUT',
-                            @order_differs OUTPUT;
+                            N'@order_differs bigint OUTPUT, @order_first bigint OUTPUT',
+                            @order_differs OUTPUT,
+                            @order_first OUTPUT;
 
                         EXECUTE sys.sp_executesql
                             @order_distinct_sql,
@@ -2445,8 +2537,9 @@ ORDER BY
             BEGIN
                 EXECUTE sys.sp_executesql
                     @order_sql,
-                    N'@order_differs bigint OUTPUT',
-                    @order_differs OUTPUT;
+                    N'@order_differs bigint OUTPUT, @order_first bigint OUTPUT',
+                    @order_differs OUTPUT,
+                    @order_first OUTPUT;
 
                 SET @order_matches =
                     CASE
@@ -2517,6 +2610,888 @@ ORDER BY
                 ELSE @order_matches
             END
         );
+
+        /*
+        What the difference is. Nothing in here can change the verdict,
+        which is in #cqv_results already.
+        */
+        SELECT
+            @difference_summary = NULL,
+            @difference_sample = NULL,
+            @difference_verdict = NULL;
+
+        SELECT
+            @difference_verdict = r.results_match
+        FROM #cqv_results AS r
+        WHERE r.variant_id = @variant_id
+        AND   r.results_match IN ('NO', 'order differs');
+
+        IF @difference_verdict IS NOT NULL
+        BEGIN
+            BEGIN TRY
+                /*
+                Rows that both sides have, with another number of copies
+                */
+                SELECT
+                    @difference_copies = @counts_differ - @missing_rows,
+                    @difference_summary =
+                        CASE
+                            WHEN @difference_verdict = 'order differs'
+                            THEN N'The same rows. The order differs from row ' +
+                                 CONVERT(nvarchar(20), @order_first) +
+                                 N' on.'
+                            WHEN @missing_rows = 0
+                            AND  @extra_rows = 0
+                            THEN N'The same distinct rows, but ' +
+                                 CONVERT(nvarchar(20), @counts_differ) +
+                                 CASE
+                                     WHEN @counts_differ = 1
+                                     THEN N' of them comes'
+                                     ELSE N' of them come'
+                                 END +
+                                 N' back a different number of times.'
+                            ELSE CASE
+                                     WHEN @missing_rows > 0
+                                     THEN CONVERT(nvarchar(20), @missing_rows) +
+                                          CASE
+                                              WHEN @missing_rows = 1
+                                              THEN N' row missing'
+                                              ELSE N' rows missing'
+                                          END
+                                     ELSE N''
+                                 END +
+                                 CASE
+                                     WHEN @missing_rows > 0
+                                     AND  @extra_rows > 0
+                                     THEN N', ' + CONVERT(nvarchar(20), @extra_rows) + N' extra'
+                                     WHEN @extra_rows > 0
+                                     THEN CONVERT(nvarchar(20), @extra_rows) +
+                                          CASE
+                                              WHEN @extra_rows = 1
+                                              THEN N' row extra'
+                                              ELSE N' rows extra'
+                                          END
+                                     ELSE N''
+                                 END +
+                                 N'.' +
+                                 CASE
+                                     WHEN @counts_differ = @missing_rows + 1
+                                     THEN N' 1 other row comes back a different number of times.'
+                                     WHEN @counts_differ > @missing_rows
+                                     THEN N' ' +
+                                          CONVERT(nvarchar(20), @counts_differ - @missing_rows) +
+                                          N' other rows come back a different number of times.'
+                                     ELSE N''
+                                 END
+                        END;
+
+                /*
+                The columns, their names for people, and how a value is shown.
+                A name that is there twice, or that the sample uses itself,
+                gets its position too.
+                */
+                IF COL_LENGTH(N'tempdb..#cqv_diff', N'harness_placeholder') IS NOT NULL
+                BEGIN
+                    TRUNCATE TABLE #cqv_diff_columns;
+                    TRUNCATE TABLE #cqv_diff_parts;
+
+                    INSERT INTO
+                        #cqv_diff_columns
+                    WITH
+                        (TABLOCK)
+                    (
+                        column_ordinal,
+                        column_id,
+                        display_name,
+                        display_value,
+                        values_differ,
+                        can_ignore
+                    )
+                    SELECT
+                        c.column_ordinal,
+                        c.column_id,
+                        display_name =
+                            COALESCE
+                            (
+                                NULLIF(n.column_name, N''),
+                                CASE
+                                    WHEN @list_passed = 1
+                                    AND  (@described_columns IS NULL OR @described_columns <> @result_columns)
+                                    THEN c.name
+                                END,
+                                N'column ' + CONVERT(nvarchar(10), c.column_ordinal)
+                            ),
+                        /*
+                        FOR JSON doesn't take every type. Text is cut to 100
+                        characters, and the numbers stay numbers. float and real
+                        (62, 59) show 17 digits, or a small difference is lost.
+                        */
+                        display_value =
+                            CASE
+                                WHEN c.user_type_id <> 255
+                                AND  c.system_type_id IN (36, 48, 52, 56, 60, 104, 106, 108, 122, 127)
+                                THEN v.part
+                                ELSE N'CASE WHEN DATALENGTH(' + s.shown + N') > 200 THEN LEFT(' + s.shown + N', 97) + N''...'' ELSE ' + s.shown + N' END'
+                            END,
+                        values_differ = 0,
+                        can_ignore = 0
+                    FROM
+                    (
+                        SELECT
+                            tc.column_id,
+                            tc.name,
+                            tc.system_type_id,
+                            tc.user_type_id,
+                            column_ordinal =
+                                CONVERT
+                                (
+                                    integer,
+                                    ROW_NUMBER() OVER
+                                    (
+                                        ORDER BY
+                                            tc.column_id
+                                    )
+                                )
+                        FROM tempdb.sys.columns AS tc
+                        WHERE tc.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+                        AND   tc.name <> N'cqv_arrival'
+                    ) AS c
+                    LEFT JOIN #cqv_original_names AS n
+                      ON n.column_ordinal = c.column_ordinal
+                    CROSS APPLY
+                    (
+                        SELECT
+                            part = N'x.h' + CONVERT(nvarchar(10), c.column_id)
+                    ) AS v
+                    CROSS APPLY
+                    (
+                        SELECT
+                            shown =
+                                CASE
+                                    WHEN c.user_type_id = 255
+                                    OR   c.system_type_id IN (167, 175, 231, 239, 241, 244)
+                                    THEN v.part
+                                    WHEN c.system_type_id = 98
+                                    THEN N'(CASE WHEN SQL_VARIANT_PROPERTY(' + v.part + N', ''BaseType'') IN (''binary'', ''varbinary'') THEN CONVERT(nvarchar(max), SUBSTRING(CONVERT(varbinary(8000), ' + v.part + N'), 1, 60), 1)' +
+                                         N' WHEN SQL_VARIANT_PROPERTY(' + v.part + N', ''BaseType'') IN (''float'', ''real'') THEN CONVERT(nvarchar(max), CONVERT(float, ' + v.part + N'), 3)' +
+                                         N' WHEN SQL_VARIANT_PROPERTY(' + v.part + N', ''BaseType'') IN (''date'', ''time'', ''datetime'', ''smalldatetime'', ''datetime2'', ''datetimeoffset'') THEN CONVERT(nvarchar(max), ' + v.part + N', 121)' +
+                                         N' ELSE CONVERT(nvarchar(max), ' + v.part + N') END + N'' ('' + CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(' + v.part + N', ''BaseType'')) + N'')'')'
+                                    WHEN c.user_type_id IN (128, 129, 130)
+                                    THEN N'CONVERT(nvarchar(max), CONVERT(' + TYPE_NAME(c.user_type_id) + N', ' + v.part + N'))'
+                                    WHEN c.system_type_id IN (165, 173, 240)
+                                    THEN N'CONVERT(nvarchar(max), SUBSTRING(' + v.part + N', 1, 60), 1)'
+                                    WHEN c.system_type_id IN (59, 62)
+                                    THEN N'CONVERT(nvarchar(max), ' + v.part + N', 3)'
+                                    WHEN c.system_type_id IN (40, 41, 42, 43, 58, 61)
+                                    THEN N'CONVERT(nvarchar(max), ' + v.part + N', 121)'
+                                    ELSE N'CONVERT(nvarchar(max), ' + v.part + N')'
+                                END
+                    ) AS s;
+
+                    UPDATE
+                        dc
+                    SET
+                        dc.display_name =
+                            LEFT(dc.display_name, 100) +
+                            N' (column ' +
+                            CONVERT(nvarchar(10), dc.column_ordinal) +
+                            N')'
+                    FROM #cqv_diff_columns AS dc
+                    WHERE dc.display_name IN (N'side', N'row', N'original_copies', N'variant_copies')
+                    OR EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM #cqv_diff_columns AS dc2
+                        WHERE dc2.display_name = dc.display_name
+                        AND   dc2.column_ordinal <> dc.column_ordinal
+                    );
+
+                    SELECT
+                        @difference_column_count = COUNT_BIG(*)
+                    FROM #cqv_diff_columns AS dc;
+
+                    /*
+                    The shape of #cqv_diff, only when the columns are looked for
+                    */
+                    IF @difference_column_count <= @difference_column_limit
+                    BEGIN
+                        INSERT INTO
+                            #cqv_diff_parts
+                        WITH
+                            (TABLOCK)
+                        (
+                            part_ordinal,
+                            part_name,
+                            column_id,
+                            part_type
+                        )
+                        SELECT
+                            d.column_ordinal,
+                            d.name,
+                            column_id = CONVERT(integer, SUBSTRING(d.name, 2, CHARINDEX(N'_', d.name + N'_') - 2)),
+                            part_type = d.system_type_name + ISNULL(N' COLLATE ' + d.collation_name, N'') + N' NULL'
+                        FROM sys.dm_exec_describe_first_result_set(N'SELECT ' + @compare_select + N' FROM #cqv_original_results AS ro', NULL, 0) AS d;
+
+                        SELECT
+                            @difference_sql =
+                                N'ALTER TABLE #cqv_diff ADD ' +
+                                STUFF
+                                (
+                                    (
+                                        SELECT
+                                            N', ' + dp.part_name + N' ' + dp.part_type
+                                        FROM #cqv_diff_parts AS dp
+                                        ORDER BY
+                                            dp.part_ordinal
+                                        FOR
+                                            XML
+                                            PATH(N''),
+                                            TYPE
+                                    ).value('(./text())[1]', 'nvarchar(max)'),
+                                    1,
+                                    2,
+                                    N''
+                                ) +
+                                N'; ALTER TABLE #cqv_diff DROP COLUMN harness_placeholder;';
+
+                        EXECUTE sys.sp_executesql
+                            @difference_sql;
+                    END;
+                END;
+
+                SELECT
+                    @difference_columns =
+                        (
+                            SELECT
+                                N',
+        ' + QUOTENAME(dc.display_name) + N' = ' + dc.display_value
+                            FROM #cqv_diff_columns AS dc
+                            ORDER BY
+                                dc.column_ordinal
+                            FOR
+                                XML
+                                PATH(N''),
+                                TYPE
+                        ).value('(./text())[1]', 'nvarchar(max)');
+
+                IF @difference_verdict = 'order differs'
+                BEGIN
+                    SET @difference_sql = N'
+SET @difference_sample =
+(
+    SELECT
+        x.side,
+        x.[row]' + @difference_columns + N'
+    FROM
+    (
+        SELECT
+            side = N''original'',
+            [row] = ro.cqv_arrival,
+            ' + @compare_select + N'
+        FROM #cqv_original_results AS ro
+        WHERE ro.cqv_arrival = @order_first
+
+        UNION ALL
+
+        SELECT
+            side = N''variant'',
+            [row] = rv.cqv_arrival,
+            ' + @compare_select + N'
+        FROM #cqv_variant_results AS rv
+        WHERE rv.cqv_arrival = @order_first
+    ) AS x
+    ORDER BY
+        x.side
+    FOR
+        JSON
+        AUTO,
+        INCLUDE_NULL_VALUES
+);';
+                END;
+                ELSE
+                BEGIN
+                    /*
+                    Grouping both sides together, with a count for each, treats
+                    NULLs as equal and keeps the copies, like the comparison.
+                    */
+                    SELECT
+                        @difference_sort = N'(SELECT NULL)',
+                        @difference_source = N'
+        SELECT
+            original_copies = SUM(b.in_original),
+            variant_copies = SUM(b.in_variant),
+            ' + @compare_names + N'
+        FROM
+        (
+            SELECT
+                in_original = CONVERT(bigint, 1),
+                in_variant = CONVERT(bigint, 0),
+                ' + @compare_select + N'
+            FROM #cqv_original_results AS ro
+
+            UNION ALL
+
+            SELECT
+                in_original = CONVERT(bigint, 0),
+                in_variant = CONVERT(bigint, 1),
+                ' + @compare_select + N'
+            FROM #cqv_variant_results AS rv
+        ) AS b
+        GROUP BY
+            ' + @compare_names + N'
+        HAVING
+            SUM(b.in_original) <> SUM(b.in_variant)',
+                        @difference_small =
+                            CASE
+                                WHEN @missing_rows <= @difference_row_limit
+                                AND  @extra_rows <= @difference_row_limit
+                                AND  @difference_copies <= @difference_row_limit
+                                AND  @difference_column_count <= @difference_column_limit
+                                THEN 1
+                                ELSE 0
+                            END;
+
+                    IF @difference_small = 1
+                    BEGIN
+                        SET @difference_sql = N'
+TRUNCATE TABLE #cqv_diff;
+
+INSERT INTO
+    #cqv_diff
+WITH
+    (TABLOCK)
+(
+    original_copies,
+    variant_copies,
+    ' + @compare_names + N'
+)' + @difference_source + N';
+
+SET @difference_rows = ROWCOUNT_BIG();';
+
+                        EXECUTE sys.sp_executesql
+                            @difference_sql,
+                            N'@difference_rows bigint OUTPUT',
+                            @difference_rows OUTPUT;
+
+                        SELECT
+                            @difference_source = N'
+        SELECT
+            cd.*
+        FROM #cqv_diff AS cd',
+                            @difference_sort = @compare_names;
+                    END;
+
+                    UPDATE
+                        dc
+                    SET
+                        dc.values_differ = 0,
+                        dc.can_ignore = 0
+                    FROM #cqv_diff_columns AS dc;
+
+                    /*
+                    With another number of rows, the rest can't be equal
+                    whichever columns are left out.
+                    */
+                    IF  @result_rows <> @original_rows
+                    AND @missing_rows > 0
+                    AND @extra_rows > 0
+                    BEGIN
+                        SET @difference_summary += N' The number of rows differs too, so I did not look for the columns.';
+                    END;
+
+                    IF  @result_rows = @original_rows
+                    AND @missing_rows + @extra_rows > 0
+                    AND @difference_column_count > 1
+                    BEGIN
+                        IF @difference_column_count > @difference_column_limit
+                        BEGIN
+                            SET @difference_summary += N' I did not look for the columns, because there are more than 100.';
+                        END;
+                        ELSE IF @difference_small = 0
+                        BEGIN
+                            SET @difference_summary += N' I did not look for the columns, because more than 100,000 rows differ.';
+                        END;
+                        ELSE
+                        BEGIN
+                            /*
+                            Which columns have other values. The first pass reads
+                            #cqv_diff once: when the checksums of a column don't add
+                            up to the same number, its values differ. Equal sums prove
+                            nothing, so if the rest is not equal without those
+                            columns, the second pass groups by every other column.
+                            float, real and sql_variant (62, 59, 98) are left to that
+                            pass, because equal values (0 and -0) can have another
+                            checksum.
+                            */
+                            SET @difference_pass = 1;
+
+                            WHILE @difference_pass <= 2
+                            BEGIN
+                                IF @difference_pass = 1
+                                BEGIN
+                                    SELECT
+                                        @difference_sql = N'
+SELECT
+    @difference_differs = N'',''' +
+                                            ISNULL
+                                            (
+                                                (
+                                                    SELECT
+                                                        N' +
+        CASE WHEN SUM(CONVERT(bigint, CHECKSUM(' +
+                                                        STUFF
+                                                        (
+                                                            (
+                                                                SELECT
+                                                                    N', cd.' + dp.part_name
+                                                                FROM #cqv_diff_parts AS dp
+                                                                WHERE dp.column_id = dc.column_id
+                                                                ORDER BY
+                                                                    dp.part_ordinal
+                                                                FOR
+                                                                    XML
+                                                                    PATH(N''),
+                                                                    TYPE
+                                                            ).value('(./text())[1]', 'nvarchar(max)'),
+                                                            1,
+                                                            2,
+                                                            N''
+                                                        ) +
+                                                        N')) * (cd.original_copies - cd.variant_copies)) <> 0 THEN N''' +
+                                                        CONVERT(nvarchar(10), dc.column_ordinal) +
+                                                        N','' ELSE N'''' END'
+                                                    FROM #cqv_diff_columns AS dc
+                                                    JOIN tempdb.sys.columns AS c
+                                                      ON c.column_id = dc.column_id
+                                                    WHERE c.object_id = OBJECT_ID(N'tempdb..#cqv_original_results')
+                                                    AND   c.system_type_id NOT IN (59, 62, 98)
+                                                    ORDER BY
+                                                        dc.column_ordinal
+                                                    FOR
+                                                        XML
+                                                        PATH(N''),
+                                                        TYPE
+                                                ).value('(./text())[1]', 'nvarchar(max)'),
+                                                N''
+                                            ) + N'
+FROM #cqv_diff AS cd;';
+
+                                    EXECUTE sys.sp_executesql
+                                        @difference_sql,
+                                        N'@difference_differs nvarchar(max) OUTPUT',
+                                        @difference_differs OUTPUT;
+
+                                    UPDATE
+                                        dc
+                                    SET
+                                        dc.values_differ = 1
+                                    FROM #cqv_diff_columns AS dc
+                                    WHERE CHARINDEX(N',' + CONVERT(nvarchar(10), dc.column_ordinal) + N',', @difference_differs) > 0;
+                                END;
+                                ELSE
+                                BEGIN
+                                    SELECT
+                                        @difference_ordinal = ISNULL(MIN(dc.column_ordinal), @difference_column_count + 1)
+                                    FROM #cqv_diff_columns AS dc
+                                    WHERE dc.values_differ = 0;
+
+                                    WHILE @difference_ordinal <= @difference_column_count
+                                    BEGIN
+                                        SELECT
+                                            @difference_sql = N'
+        SET @difference_found = 0;
+
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM #cqv_diff AS cd
+            GROUP BY
+                ' +
+                                                STUFF
+                                                (
+                                                    (
+                                                        SELECT
+                                                            N', cd.' + dp.part_name
+                                                        FROM #cqv_diff_parts AS dp
+                                                        JOIN #cqv_diff_columns AS dc
+                                                          ON dc.column_id = dp.column_id
+                                                        WHERE dc.column_ordinal = @difference_ordinal
+                                                        ORDER BY
+                                                            dp.part_ordinal
+                                                        FOR
+                                                            XML
+                                                            PATH(N''),
+                                                            TYPE
+                                                    ).value('(./text())[1]', 'nvarchar(max)'),
+                                                    1,
+                                                    2,
+                                                    N''
+                                                ) + N'
+            HAVING
+                SUM(cd.original_copies) <> SUM(cd.variant_copies)
+        )
+        BEGIN
+            SET @difference_found = 1;
+        END;';
+
+                                        EXECUTE sys.sp_executesql
+                                            @difference_sql,
+                                            N'@difference_found bit OUTPUT',
+                                            @difference_found OUTPUT;
+
+                                        UPDATE
+                                            dc
+                                        SET
+                                            dc.values_differ = @difference_found
+                                        FROM #cqv_diff_columns AS dc
+                                        WHERE dc.column_ordinal = @difference_ordinal;
+
+                                        SELECT
+                                            @difference_ordinal = ISNULL(MIN(dc.column_ordinal), @difference_column_count + 1)
+                                        FROM #cqv_diff_columns AS dc
+                                        WHERE dc.column_ordinal > @difference_ordinal
+                                        AND   dc.values_differ = 0;
+                                    END;
+                                END;
+
+                                SELECT
+                                    @difference_value_columns = COUNT_BIG(*)
+                                FROM #cqv_diff_columns AS dc
+                                WHERE dc.values_differ = 1;
+
+                                /*
+                                Leave out the columns with other values, all at once, or
+                                every column in turn when no column has other values:
+                                then values moved between rows.
+                                */
+                                SET @difference_ordinal =
+                                    CASE
+                                        WHEN @difference_value_columns = @difference_column_count
+                                        THEN @difference_column_count + 1
+                                        WHEN @difference_value_columns = 0
+                                        AND  @difference_pass = 1
+                                        THEN @difference_column_count + 1
+                                        WHEN @difference_value_columns = 0
+                                        AND  @difference_rows * @difference_column_count * @difference_column_count > @difference_work_limit
+                                        THEN @difference_column_count + 1
+                                        WHEN @difference_value_columns > 0
+                                        THEN @difference_column_count
+                                        ELSE 1
+                                    END;
+
+                                WHILE @difference_ordinal <= @difference_column_count
+                                BEGIN
+                                    SELECT
+                                        @difference_sql = N'
+    SET @difference_found = 1;
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #cqv_diff AS cd
+        GROUP BY
+            ' +
+                                            STUFF
+                                            (
+                                                (
+                                                    SELECT
+                                                        N', cd.' + dp.part_name
+                                                    FROM #cqv_diff_parts AS dp
+                                                    JOIN #cqv_diff_columns AS dc
+                                                      ON dc.column_id = dp.column_id
+                                                    WHERE dc.values_differ = 0
+                                                    AND
+                                                    (
+                                                         @difference_value_columns > 0
+                                                      OR dc.column_ordinal <> @difference_ordinal
+                                                    )
+                                                    ORDER BY
+                                                        dp.part_ordinal
+                                                    FOR
+                                                        XML
+                                                        PATH(N''),
+                                                        TYPE
+                                                ).value('(./text())[1]', 'nvarchar(max)'),
+                                                1,
+                                                2,
+                                                N''
+                                            ) + N'
+        HAVING
+            SUM(cd.original_copies) <> SUM(cd.variant_copies)
+    )
+    BEGIN
+        SET @difference_found = 0;
+    END;';
+
+                                    EXECUTE sys.sp_executesql
+                                        @difference_sql,
+                                        N'@difference_found bit OUTPUT',
+                                        @difference_found OUTPUT;
+
+                                    UPDATE
+                                        dc
+                                    SET
+                                        dc.can_ignore = 1
+                                    FROM #cqv_diff_columns AS dc
+                                    WHERE @difference_found = 1
+                                    AND
+                                    (
+                                         dc.values_differ = 1
+                                      OR
+                                      (
+                                          @difference_value_columns = 0
+                                          AND dc.column_ordinal = @difference_ordinal
+                                      )
+                                    );
+
+                                    SET @difference_ordinal += 1;
+                                END;
+
+                                SET @difference_pass =
+                                    CASE
+                                        WHEN @difference_value_columns = @difference_column_count
+                                        OR EXISTS
+                                        (
+                                            SELECT
+                                                1/0
+                                            FROM #cqv_diff_columns AS dc
+                                            WHERE dc.can_ignore = 1
+                                        )
+                                        THEN 3
+                                        ELSE @difference_pass + 1
+                                    END;
+                            END;
+
+                            /*
+                            The names, at most five: the columns that can be left
+                            out, or else the ones with other values.
+                            */
+                            SELECT
+                                @difference_found = ISNULL(MAX(CONVERT(integer, dc.can_ignore)), 0)
+                            FROM #cqv_diff_columns AS dc;
+
+                            SELECT
+                                @difference_ordinal = COUNT_BIG(*)
+                            FROM #cqv_diff_columns AS dc
+                            WHERE (@difference_found = 1 AND dc.can_ignore = 1)
+                            OR    (@difference_found = 0 AND dc.values_differ = 1);
+
+                            SELECT
+                                @difference_names =
+                                    STUFF
+                                    (
+                                        (
+                                            SELECT TOP (5)
+                                                CASE
+                                                    WHEN @difference_value_columns = 0
+                                                    THEN N' or '
+                                                    ELSE N', '
+                                                END +
+                                                dc.display_name
+                                            FROM #cqv_diff_columns AS dc
+                                            WHERE (@difference_found = 1 AND dc.can_ignore = 1)
+                                            OR    (@difference_found = 0 AND dc.values_differ = 1)
+                                            ORDER BY
+                                                dc.column_ordinal
+                                            FOR
+                                                XML
+                                                PATH(N''),
+                                                TYPE
+                                        ).value('(./text())[1]', 'nvarchar(max)'),
+                                        1,
+                                        CASE
+                                            WHEN @difference_value_columns = 0
+                                            THEN 4
+                                            ELSE 2
+                                        END,
+                                        N''
+                                    ) +
+                                    CASE
+                                        WHEN @difference_ordinal > 5
+                                        THEN CASE
+                                                 WHEN @difference_value_columns = 0
+                                                 THEN N' or one of '
+                                                 ELSE N' and '
+                                             END +
+                                             CONVERT(nvarchar(10), @difference_ordinal - 5) +
+                                             N' more'
+                                        ELSE N''
+                                    END;
+
+                            SET @difference_summary +=
+                                CASE
+                                    WHEN @difference_found = 1
+                                    THEN N' All rows match if you ignore ' + @difference_names + N'.'
+                                    WHEN @difference_value_columns = 0
+                                    AND  @difference_rows * @difference_column_count * @difference_column_count > @difference_work_limit
+                                    THEN N' Every column has the same values, but in other rows. There are too many to look for a column to ignore.'
+                                    WHEN @difference_value_columns = 0
+                                    THEN N' Every column has the same values, but in other rows.'
+                                    WHEN @difference_value_columns = @difference_column_count
+                                    THEN N' Several columns differ.'
+                                    WHEN @difference_value_columns = 1
+                                    THEN N' Several columns differ. Only ' + @difference_names + N' has other values, and values moved between rows too.'
+                                    ELSE N' Several columns differ: ' + @difference_names + N'.'
+                                END;
+
+                            /*
+                            Sorted by the other columns first, a missing row and its
+                            extra partner are at the same place in the sample.
+                            */
+                            IF @difference_found = 1
+                            BEGIN
+                                SELECT TOP (1)
+                                    @difference_ordinal = dc.column_ordinal
+                                FROM #cqv_diff_columns AS dc
+                                WHERE dc.can_ignore = 1
+                                ORDER BY
+                                    dc.column_ordinal;
+
+                                SELECT
+                                    @difference_sort =
+                                        STUFF
+                                        (
+                                            (
+                                                SELECT
+                                                    N', ' + dp.part_name
+                                                FROM #cqv_diff_parts AS dp
+                                                JOIN #cqv_diff_columns AS dc
+                                                  ON dc.column_id = dp.column_id
+                                                ORDER BY
+                                                    CASE
+                                                        WHEN dc.values_differ = 1
+                                                        OR
+                                                        (
+                                                            @difference_value_columns = 0
+                                                            AND dc.column_ordinal = @difference_ordinal
+                                                        )
+                                                        THEN 1
+                                                        ELSE 0
+                                                    END,
+                                                    dp.part_ordinal
+                                                FOR
+                                                    XML
+                                                    PATH(N''),
+                                                    TYPE
+                                            ).value('(./text())[1]', 'nvarchar(max)'),
+                                            1,
+                                            2,
+                                            N''
+                                        );
+                            END;
+                        END;
+                    END;
+
+                    SET @difference_sql = N'
+SET @difference_sample =
+(
+    SELECT
+        ' +
+                        CASE
+                            WHEN @missing_rows + @extra_rows > 0
+                            THEN N'x.side'
+                            ELSE N'x.original_copies,
+        x.variant_copies'
+                        END +
+                        @difference_columns + N'
+    FROM
+    (' +
+                        STUFF
+                        (
+                            (
+                                SELECT
+                                    N'
+
+        UNION ALL
+' + N'
+        SELECT
+            t.*
+        FROM
+        (
+            SELECT TOP (3)
+                side = N''' + s.side + N''',
+                side_order = ' + CONVERT(nvarchar(10), s.side_order) + N',
+                side_row = ROW_NUMBER() OVER (ORDER BY ' + @difference_sort + N'),
+                d.*
+            FROM
+            (' + @difference_source + N'
+            ) AS d
+            WHERE ' + s.side_filter + N'
+            ORDER BY
+                side_row
+        ) AS t'
+                                FROM
+                                (
+                                    VALUES
+                                        (1, N'missing', N'd.variant_copies = 0', @missing_rows),
+                                        (2, N'extra', N'd.original_copies = 0', @extra_rows),
+                                        (3, N'copies', N'd.original_copies > 0 AND d.variant_copies > 0', CASE WHEN @missing_rows + @extra_rows = 0 THEN @counts_differ ELSE 0 END)
+                                ) AS s (side_order, side, side_filter, side_rows)
+                                WHERE s.side_rows > 0
+                                ORDER BY
+                                    s.side_order
+                                FOR
+                                    XML
+                                    PATH(N''),
+                                    TYPE
+                            ).value('(./text())[1]', 'nvarchar(max)'),
+                            1,
+                            LEN(N'
+
+        UNION ALL'),
+                            N''
+                        ) + N'
+    ) AS x
+    ORDER BY
+        x.side_order,
+        x.side_row
+    FOR
+        JSON
+        AUTO,
+        INCLUDE_NULL_VALUES
+);';
+                END;
+
+                IF @debug = 1
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @print_sql,
+                        N'@text nvarchar(max)',
+                        @difference_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @difference_sql,
+                    N'@order_first bigint, @difference_sample nvarchar(max) OUTPUT',
+                    @order_first,
+                    @difference_sample OUTPUT;
+            END TRY
+            BEGIN CATCH
+                SELECT
+                    @difference_sample = NULL,
+                    @difference_summary =
+                        LEFT
+                        (
+                            ISNULL(@difference_summary + N' ', N'') +
+                            N'The difference could not be described: ' +
+                            ERROR_MESSAGE(),
+                            4000
+                        );
+            END CATCH;
+
+            UPDATE
+                r
+            SET
+                r.difference_summary = @difference_summary,
+                r.difference_sample = @difference_sample
+            FROM #cqv_results AS r
+            WHERE r.variant_id = @variant_id;
+
+            TRUNCATE TABLE #cqv_diff;
+        END;
     END TRY
     BEGIN CATCH
         IF @@TRANCOUNT > 0
@@ -3634,6 +4609,8 @@ SELECT
     r.missing_rows,
     r.extra_rows,
     r.counts_differ,
+    r.difference_summary,
+    r.difference_sample,
     r.order_matches,
     ts.cpu_ms_avg,
     ts.cpu_ms_min,
