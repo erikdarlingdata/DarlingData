@@ -21,7 +21,7 @@ While QuickieStore digs into Query Store data, QuickieCache uses the same Pareto
 
 When no query matches the filters, only the health findings return.
 
-A database is reported for duplicate plans when more than 5% of its own plans with execution stats belong to query hashes with more than 5 plans in that database, and as severe, priority 1, above 75%.
+A database is reported for duplicate plans when more than 5% of its own plans with execution stats belong to query hashes with more than 5 plans in that database, and as severe, priority 1, above 75%. Plans of different procedures, functions or triggers that share a statement are not duplicates. Priority 1 and the severe finding names also need at least 50 plans: recent plans are judged on the plans with execution stats, the other two findings on the single-use or duplicate plans.
 
 With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure returns only that list and skips the three result sets above. The lists are the largest single-use ad hoc and prepared plans by cached size, or query hashes with more than one cached plan per database. With both set to 1, it returns both lists, single-use plans first.
 
