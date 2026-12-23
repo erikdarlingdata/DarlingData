@@ -30,6 +30,8 @@ Typical result set will show you:
 * XML deadlock report
 * Query plans for queries involved in blocking and deadlocks (when available)
 
+Waits by count and waits by duration show SQL Server's non-preemptive top waits only, and leave out its preemptive list.
+
 ## Parameters
 
 |        parameter_name        |   data_type    |                             description                             |                             valid_inputs                              |    defaults     |

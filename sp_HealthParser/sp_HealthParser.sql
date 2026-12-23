@@ -1860,6 +1860,7 @@ AND   ca.utc_timestamp < @end_date';
         ('locking', 'xml_deadlock_report', '#xml_deadlock_report', 'xml_deadlock_report'),
         ('locking', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
         ('waits', 'wait_info', '#wait_info', 'wait_info'),
+        ('waits', 'wait_info_external', '#wait_info', 'wait_info'),
         ('waits', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
         ('system', 'scheduler_monitor_system_health_ring_buffer_recorded', '#scheduler_monitor', 'scheduler_monitor'),
         ('system', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
@@ -2211,6 +2212,7 @@ AND   ca.utc_timestamp < @end_date';
             SET
                 is_processed = 1
             WHERE temp_table = @temp_table
+            AND   object_name = @object_name
             AND   should_collect = 1;
 
             FETCH NEXT
@@ -2359,7 +2361,7 @@ AND   ca.utc_timestamp < @end_date';
             SELECT
                 rb.ring_buffer
             FROM #ring_buffer AS rb
-            WHERE rb.event_name = N'wait_info'
+            WHERE rb.event_name IN (N'wait_info', N'wait_info_external')
             OPTION(RECOMPILE);
         END;
         /*
@@ -2618,8 +2620,15 @@ AND   ca.utc_timestamp < @end_date';
         INTO #waits_queries
         FROM #wait_info AS wi
         CROSS APPLY wi.wait_info.nodes('//event') AS w(x)
-        WHERE w.x.exist('(action[@name="session_id"]/value/text())[.= 0]') = 0
-        AND   w.x.exist('(action[@name="sql_text"]/value/text())') = 1
+        WHERE
+        (
+            (
+                    w.x.exist('(action[@name="session_id"]/value/text())[.= 0]') = 0
+                AND w.x.exist('(action[@name="sql_text"]/value/text())') = 1
+            )
+            /* A request that waits for a worker has no session and no text yet */
+         OR w.x.exist('(data[@name="wait_type"]/text/text())[.= "SOS_WORKER"]') = 1
+        )
         /* Skip only statements that start with BACKUP, not any text that mentions it */
         AND   LTRIM
               (
@@ -2629,7 +2638,7 @@ AND   ca.utc_timestamp < @end_date';
                       (
                           REPLACE
                           (
-                              LEFT(w.x.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'), 200),
+                              LEFT(ISNULL(w.x.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'), N''), 200),
                               NCHAR(9),
                               N' '
                           ),
@@ -2762,14 +2771,18 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                 wq.wait_resource,
                 query_text =
-                    (
-                        SELECT
-                            [processing-instruction(query)] =
-                                wq.query_text
-                        FOR XML
-                            PATH(N''''),
-                            TYPE
-                    ),
+                    CASE
+                        WHEN wq.query_text IS NOT NULL
+                        THEN
+                            (
+                                SELECT
+                                    [processing-instruction(query)] =
+                                        wq.query_text
+                                FOR XML
+                                    PATH(N''''),
+                                    TYPE
+                            )
+                    END,
                 wq.session_id
             FROM #waits_queries AS wq';
 
@@ -2888,6 +2901,7 @@ AND   ca.utc_timestamp < @end_date';
                             wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
                         )
                 END,
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             wait_type = w2.x2.value('@waitType', 'nvarchar(60)'),
             waits = w2.x2.value('@waits', 'bigint'),
             average_wait_time_ms = CONVERT(bigint, w2.x2.value('@averageWaitTime', 'bigint')),
@@ -2925,59 +2939,58 @@ AND   ca.utc_timestamp < @end_date';
                 x.event_time DESC;
         END;
 
+        /*
+        Each system_health snapshot reports the waits, average and max
+        wait time since the server started, so they are not added up or
+        averaged over a bucket, and they start again after a restart.
+        Each bucket shows the values of its newest snapshot, one for
+        each wait type.
+        */
         SELECT
             finding = 'waits by count',
-            event_time_rounded =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        '19000101',
-                        tc.event_time
-                    ) / @wait_round_interval_minutes *
-                        @wait_round_interval_minutes,
-                    '19000101'
-                ),
-            tc.wait_type,
-            /*
-            Each system_health snapshot reports the waits, average and
-            max wait time since the server started, so the numbers only
-            grow from one snapshot to the next. Summing waits over a
-            bucket counted the same waits once per snapshot: about 12
-            times over with snapshots every 5 minutes and the default
-            60 minute buckets. MAX gives the count as of the last
-            snapshot in the bucket. The weighted average lands on the
-            since-startup average for the bucket, and MAX gives the
-            since-startup max. NULLIF keeps us safe if every
-            contributing row had waits = 0.
-            */
-            waits = MAX(CONVERT(bigint, tc.waits)),
-            average_wait_time_ms =
-                CONVERT
-                (
-                    bigint,
-                    SUM(CONVERT(decimal(38, 2), tc.average_wait_time_ms) * CONVERT(decimal(38, 2), tc.waits))
-                  / NULLIF(SUM(CONVERT(decimal(38, 2), tc.waits)), 0)
-                ),
-            max_wait_time_ms = CONVERT(bigint, MAX(tc.max_wait_time_ms))
+            x.event_time_rounded,
+            x.wait_type,
+            x.waits,
+            x.average_wait_time_ms,
+            x.max_wait_time_ms
         INTO #tc
-        FROM #topwaits_count AS tc
-        GROUP BY
-            tc.wait_type,
-            DATEADD
+        FROM
+        (
+            SELECT
+                r.event_time_rounded,
+                tc.wait_type,
+                tc.waits,
+                tc.average_wait_time_ms,
+                tc.max_wait_time_ms,
+                n =
+                    ROW_NUMBER() OVER
+                    (
+                        PARTITION BY
+                            tc.wait_type,
+                            r.event_time_rounded
+                        ORDER BY
+                            tc.event_time_utc DESC
+                    )
+            FROM #topwaits_count AS tc
+            CROSS APPLY
             (
-                MINUTE,
-                DATEDIFF
-                (
-                    MINUTE,
-                    '19000101',
-                    tc.event_time
-                ) / @wait_round_interval_minutes *
-                    @wait_round_interval_minutes,
-                '19000101'
-            )
+                SELECT
+                    event_time_rounded =
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                '19000101',
+                                tc.event_time
+                            ) / @wait_round_interval_minutes *
+                                @wait_round_interval_minutes,
+                            '19000101'
+                        )
+            ) AS r
+        ) AS x
+        WHERE x.n = 1
         OPTION(RECOMPILE, MAXDOP 1);
 
         /* Waits by count logging section */
@@ -3275,6 +3288,7 @@ AND   ca.utc_timestamp < @end_date';
                             wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
                         )
                 END,
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             wait_type = w2.x2.value('@waitType', 'nvarchar(60)'),
             waits = w2.x2.value('@waits', 'bigint'),
             average_wait_time_ms = CONVERT(bigint, w2.x2.value('@averageWaitTime', 'bigint')),
@@ -3289,7 +3303,6 @@ AND   ca.utc_timestamp < @end_date';
         FROM #sp_server_diagnostics_component_result AS wi
         CROSS APPLY wi.sp_server_diagnostics_component_result.nodes('/event/data/value/queryProcessing/topWaits/nonPreemptive/byDuration/wait') AS w2(x2)
         WHERE wi.component = 'QUERY_PROCESSING'
-        AND   w2.x2.exist('@averageWaitTime[.>= sql:variable("@wait_duration_ms")]') = 1
         /*
         Compare the wait type as a value: an exist() per ignored wait ran
         one XQuery for every wait row times every row in #ignore_waits.
@@ -3313,54 +3326,59 @@ AND   ca.utc_timestamp < @end_date';
                 x.event_time DESC;
         END;
 
+        /*
+        Each system_health snapshot reports the waits, average and max
+        wait time since the server started, so they are not added up or
+        averaged over a bucket, and they start again after a restart.
+        Each bucket shows the values of its newest snapshot, one for
+        each wait type.
+        */
         SELECT
             finding = 'waits by duration',
-            event_time_rounded =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        '19000101',
-                        td.event_time
-                    ) / @wait_round_interval_minutes *
-                        @wait_round_interval_minutes,
-                    '19000101'
-                ),
-            td.wait_type,
-            /*
-            Same as #tc: each snapshot reports values since the server
-            started, so waits takes MAX, the weighted average lands on
-            the since-startup average for the bucket, and max takes MAX.
-            One row per wait type per bucket. NULLIF keeps us safe if
-            every contributing row had waits = 0.
-            */
-            waits = MAX(CONVERT(bigint, td.waits)),
-            average_wait_time_ms =
-                CONVERT
-                (
-                    bigint,
-                    SUM(CONVERT(decimal(38, 2), td.average_wait_time_ms) * CONVERT(decimal(38, 2), td.waits))
-                  / NULLIF(SUM(CONVERT(decimal(38, 2), td.waits)), 0)
-                ),
-            max_wait_time_ms = CONVERT(bigint, MAX(td.max_wait_time_ms))
+            x.event_time_rounded,
+            x.wait_type,
+            x.waits,
+            x.average_wait_time_ms,
+            x.max_wait_time_ms
         INTO #td
-        FROM #topwaits_duration AS td
-        GROUP BY
-            td.wait_type,
-            DATEADD
+        FROM
+        (
+            SELECT
+                r.event_time_rounded,
+                td.wait_type,
+                td.waits,
+                td.average_wait_time_ms,
+                td.max_wait_time_ms,
+                n =
+                    ROW_NUMBER() OVER
+                    (
+                        PARTITION BY
+                            td.wait_type,
+                            r.event_time_rounded
+                        ORDER BY
+                            td.event_time_utc DESC
+                    )
+            FROM #topwaits_duration AS td
+            CROSS APPLY
             (
-                MINUTE,
-                DATEDIFF
-                (
-                    MINUTE,
-                    '19000101',
-                    td.event_time
-                ) / @wait_round_interval_minutes *
-                    @wait_round_interval_minutes,
-                '19000101'
-            )
+                SELECT
+                    event_time_rounded =
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                '19000101',
+                                td.event_time
+                            ) / @wait_round_interval_minutes *
+                                @wait_round_interval_minutes,
+                            '19000101'
+                        )
+            ) AS r
+        ) AS x
+        WHERE x.n = 1
+        AND   x.average_wait_time_ms >= @wait_duration_ms
         OPTION(RECOMPILE, MAXDOP 1);
 
         /* Waits by duration logging section */
@@ -3563,7 +3581,7 @@ AND   ca.utc_timestamp < @end_date';
             SET @dsql += N'
             ORDER BY
                 t.event_time_rounded DESC,
-                t.waits DESC
+                t.average_wait_time_ms DESC
             OPTION(RECOMPILE);
             ';
 
