@@ -4702,6 +4702,12 @@ def text_sort_expert_tests(server, password, R):
                  ("writes", "avg_logical_io_writes_mb"),
                  ("log", "avg_log_bytes_used_mb"),
                  ("total cpu", "total_cpu_time_ms"), ("rows", "avg_rowcount"))
+        out, _ = _sqlcmd(server, password, "SET NOCOUNT ON; SELECT 'TS|major|' + "
+                         "CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
+        major = re.search(r"TS\|major\|(\d+)", out)
+        if major and int(major.group(1)) < 14:
+            # Query Store has no log bytes before SQL Server 2017
+            sorts = tuple(x for x in sorts if x[0] != "log")
         batch = "SET NOCOUNT ON;\n"
         for sort_order, _column in sorts:
             for fo in (0, 1):
@@ -5157,6 +5163,25 @@ END;
 """
 
 
+# Query Store adds up executions in the background, so wait until it has them all.
+RD_WAIT_SQL = """
+SET NOCOUNT ON;
+DECLARE @stop datetime2 = DATEADD(SECOND, 30, SYSUTCDATETIME()), @n bigint = 0;
+WHILE @n < {total} AND SYSUTCDATETIME() < @stop
+BEGIN
+    SELECT @n = SUM(r.count_executions)
+    FROM sys.query_store_runtime_stats AS r
+    JOIN sys.query_store_plan AS p ON p.plan_id = r.plan_id
+    JOIN sys.query_store_query AS q ON q.query_id = p.query_id
+    JOIN sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+    WHERE t.query_sql_text LIKE N'SELECT /*rd[_]exec*/%';
+    SET @n = ISNULL(@n, 0);
+    IF @n < {total} WAITFOR DELAY '00:00:00.250';
+END;
+IF @n < {total} RAISERROR(N'Query Store has %I64d of {total} rd_exec executions', 16, 1, @n);
+"""
+
+
 def regression_date_tests(server, password, R):
     """Regression comparisons (executions, relative change from 0, overlapping
     periods, hash totals per period) and the dates (long intervals, a replaced
@@ -5189,6 +5214,7 @@ def regression_date_tests(server, password, R):
         begin = value(now)
         out, err = _sqlcmd(server, password,
                            RD_RUN_SQL.format(new=0, new2=0, grow=200, fall=1600, count=3)
+                           + RD_WAIT_SQL.format(total=3)
                            + "EXECUTE sys.sp_query_store_flush_db;", database=RD_DB)
         errs += find_sql_errors(out + "\n" + err)
         # Of the two changes from 0, the larger goes to the larger query_hash
@@ -5201,7 +5227,8 @@ def regression_date_tests(server, password, R):
         split = value("WAITFOR DELAY '00:00:00.100'; " + now)
         out, err = _sqlcmd(server, password,
                            "WAITFOR DELAY '00:00:00.100';"
-                           + RD_RUN_SQL.format(grow=400, fall=200, count=60, **sizes),
+                           + RD_RUN_SQL.format(grow=400, fall=200, count=60, **sizes)
+                           + RD_WAIT_SQL.format(total=63),
                            database=RD_DB)
         errs += find_sql_errors(out + "\n" + err)
         end = value("SELECT 'RD|' + CONVERT(varchar(40), DATEADD(MINUTE, 5, SYSDATETIMEOFFSET()), 121);")
