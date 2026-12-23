@@ -58,11 +58,13 @@ permissions:
   contents: read
 
 # A new push to a pull request cancels the run still going for the old commit.
-# Push runs do not wait on or cancel each other: each gets its own group (the
-# run id), because a shared group allows one running and one pending run, and a
-# newer push replaces a still-pending one, which then never runs.
+# Pushes to dev share one group and never cancel a run in progress: one runs,
+# the newest push waits, and it replaces an older one that is still waiting. So
+# a red run on dev can come from any merge since the last run that finished.
+# The matrix is 30 jobs and every repository of the account shares one limit on
+# jobs at once, so a run for each merge holds up the pull requests.
 concurrency:
-  group: sql-tests-${{ github.event.pull_request.number || github.run_id }}
+  group: sql-tests-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
