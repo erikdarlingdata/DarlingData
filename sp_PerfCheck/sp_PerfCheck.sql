@@ -387,7 +387,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @max_data_file_size decimal(18, 2),
         @size_difference_pct decimal(18, 2),
         @has_percent_growth bit,
-        @has_fixed_growth bit,
         /* Set threshold for "slow" autogrowth (in ms) */
         @slow_autogrow_ms integer = 1000,  /* 1 second */
         @trace_path nvarchar(260),
@@ -3002,7 +3001,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
         SELECT
-            database_name = DB_NAME(fs.database_id),
+            database_name = ISNULL(DB_NAME(fs.database_id), N''database id '' + CONVERT(nvarchar(10), fs.database_id)),
             database_id = fs.database_id,
             total_io_stall_ms = SUM(fs.io_stall),
             total_io_mb =
@@ -3031,7 +3030,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     THEN 0
                     ELSE CONVERT(decimal(18, 2), SUM(fs.io_stall_write_ms) * 1.0 / SUM(fs.num_of_writes))
                 END,
-            total_size_mb = CONVERT(decimal(18, 2), SUM(CONVERT(bigint, mf.size)) * 8.0 / 1024.0)
+            total_size_mb = ISNULL(CONVERT(decimal(18, 2), SUM(CONVERT(bigint, mf.size)) * 8.0 / 1024.0), 0)
         FROM sys.dm_io_virtual_file_stats
         (' +
         CASE
@@ -3046,13 +3045,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END + N',
             NULL
         ) AS fs
-        JOIN ' +
+        ' +
         CASE
             WHEN @azure_sql_db = 1
-            THEN N'sys.database_files AS mf
+            THEN N'JOIN sys.database_files AS mf
           ON  fs.file_id = mf.file_id
           AND fs.database_id = DB_ID()'
-            ELSE N'sys.master_files AS mf
+            /* Without VIEW ANY DEFINITION, sys.master_files hides files */
+            ELSE N'LEFT JOIN sys.master_files AS mf
           ON  fs.database_id = mf.database_id
           AND fs.file_id = mf.file_id'
         END + N'
@@ -3069,11 +3069,27 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END +
         N'
         ) /* User databases or tempdb, unless @database_name narrowed it to one */
+        AND
+        (
+             mf.file_id IS NOT NULL
+          OR (
+                  HAS_PERMS_BY_NAME(NULL, NULL, N''VIEW ANY DEFINITION'') = 0
+              AND HAS_PERMS_BY_NAME(NULL, NULL, N''ALTER ANY DATABASE'') = 0
+              AND HAS_PERMS_BY_NAME(NULL, NULL, N''CREATE ANY DATABASE'') = 0
+             )
+        )
         GROUP BY
             fs.database_id
         HAVING
-            /* Skip idle databases and system databases except tempdb */
-            (SUM(fs.num_of_reads + fs.num_of_writes) > 0);';
+            /* Slow, and over 1000 reads or writes on the slow side, as in checks 3001 and 3002 */
+            (
+                 SUM(fs.num_of_reads) > 1000
+             AND SUM(fs.io_stall_read_ms) >= @slow_read_ms * SUM(fs.num_of_reads)
+            )
+         OR (
+                 SUM(fs.num_of_writes) > 1000
+             AND SUM(fs.io_stall_write_ms) >= @slow_write_ms * SUM(fs.num_of_writes)
+            );';
 
         IF @debug = 1
         BEGIN
@@ -3099,8 +3115,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             )
             EXECUTE sys.sp_executesql
                 @io_sql,
-              N'@filter_database_id integer',
-                @filter_database_id;
+              N'@filter_database_id integer,
+                @slow_read_ms decimal(10, 2),
+                @slow_write_ms decimal(10, 2)',
+                @filter_database_id,
+                @slow_read_ms,
+                @slow_write_ms;
         END TRY
         BEGIN CATCH
             IF @debug = 1
@@ -3172,11 +3192,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ) +
                 N' ms)'
         FROM #io_stalls_by_db AS i
-        WHERE
-        (
-             i.avg_read_stall_ms >= @slow_read_ms
-          OR i.avg_write_stall_ms >= @slow_write_ms
-        )
         ORDER BY
             i.avg_io_stall_ms DESC;
 
@@ -3191,12 +3206,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         RAISERROR('Checking storage performance', 0, 1) WITH NOWAIT;
     END;
 
+    DECLARE
+        @hidden_files bigint = 0,
+        @mount_point_sql nvarchar(max) = N'';
+
     SET @file_io_sql = N'
     SELECT
-        database_name = DB_NAME(fs.database_id),
+        database_name = ISNULL(DB_NAME(fs.database_id), N''database id '' + CONVERT(nvarchar(10), fs.database_id)),
         fs.database_id,
-        file_name = mf.name,
-        mf.type_desc,
+        file_name = ISNULL(mf.name, N''file id '' + CONVERT(nvarchar(10), fs.file_id)),
+        type_desc = ISNULL(mf.type_desc, N''''), /* Empty: a file this login cannot see */
         io_stall_read_ms = fs.io_stall_read_ms,
         num_of_reads = fs.num_of_reads,
         avg_read_latency_ms =
@@ -3221,7 +3240,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 THEN 0
                 ELSE fs.io_stall * 1.0 / (fs.num_of_reads + fs.num_of_writes)
             END,
-        size_mb = mf.size * 8.0 / 1024,
+        size_mb = ISNULL(mf.size * 8.0 / 1024, 0),
         drive_location =
             CASE
                 WHEN mf.physical_name LIKE N''http%''
@@ -3234,7 +3253,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 THEN ISNULL(NULLIF(LEFT(mf.physical_name, LEN(mf.physical_name) - CHARINDEX(N''/'', REVERSE(mf.physical_name))), N''''), N''/'')
                 ELSE UPPER(LEFT(mf.physical_name, 2))
             END,
-        physical_name = mf.physical_name
+        physical_name = ISNULL(mf.physical_name, N''file id '' + CONVERT(nvarchar(10), fs.file_id))
     FROM sys.dm_io_virtual_file_stats
     (' +
     CASE
@@ -3249,13 +3268,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END + N',
         NULL
     ) AS fs
-    JOIN ' +
+    ' +
     CASE
         WHEN @azure_sql_db = 1
-        THEN N'sys.database_files AS mf
+        THEN N'JOIN sys.database_files AS mf
       ON  fs.file_id = mf.file_id
       AND fs.database_id = DB_ID()'
-        ELSE N'sys.master_files AS mf
+        /* Without VIEW ANY DEFINITION, sys.master_files hides files */
+        ELSE N'LEFT JOIN sys.master_files AS mf
       ON  fs.database_id = mf.database_id
       AND fs.file_id = mf.file_id'
     END + N'
@@ -3263,7 +3283,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     (
          fs.num_of_reads > 0
       OR fs.num_of_writes > 0
-    ); /* Only include files with some activity */';
+    ) /* Only include files with some activity */
+    AND
+    (
+         mf.file_id IS NOT NULL
+      OR (
+              HAS_PERMS_BY_NAME(NULL, NULL, N''VIEW ANY DEFINITION'') = 0
+          AND HAS_PERMS_BY_NAME(NULL, NULL, N''ALTER ANY DATABASE'') = 0
+          AND HAS_PERMS_BY_NAME(NULL, NULL, N''CREATE ANY DATABASE'') = 0
+         )
+    );';
 
     IF @debug = 1
     BEGIN
@@ -3323,6 +3352,102 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         );
     END CATCH;
 
+    /* Say what is missing for the files this login cannot see */
+    SELECT
+        @hidden_files = COUNT_BIG(*)
+    FROM #io_stats AS i
+    WHERE i.type_desc = N'';
+
+    IF @hidden_files > 0
+    BEGIN
+        INSERT INTO
+            #results
+        (
+            check_id,
+            priority,
+            category,
+            finding,
+            details
+        )
+        VALUES
+        (
+            9996,
+            50, /* Informational: missing permission */
+            N'Errors',
+            N'Error Collecting File IO Statistics',
+            N'This login cannot see the names and locations of ' +
+            CONVERT(nvarchar(20), @hidden_files) +
+            N' database files. Slow files are listed by file id, check 3003 (Multiple Slow Files on Storage Location) leaves them out, ' +
+            N'and the total database size is unknown. To see them, grant this login VIEW ANY DEFINITION.'
+        );
+    END;
+
+    /*
+    A volume can be mounted in a folder, so one drive letter can be several
+    volumes. dm_os_volume_stats is called per file, so only look when a drive
+    letter has more than one slow file.
+    */
+    IF  @azure_sql_db = 0
+    AND HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE') = 1
+    BEGIN
+        SET @mount_point_sql = N'
+        UPDATE
+            i
+        SET
+            i.drive_location =
+                LEFT(v.volume_mount_point, LEN(v.volume_mount_point) - 1)
+        FROM #io_stats AS i
+        JOIN sys.master_files AS mf
+          ON  mf.database_id = i.database_id
+          AND mf.physical_name COLLATE DATABASE_DEFAULT = i.physical_name COLLATE DATABASE_DEFAULT
+        CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS v
+        WHERE v.volume_mount_point LIKE N''_:\_%\''
+        AND   i.drive_location IN
+        (
+            SELECT
+                s.drive_location
+            FROM #io_stats AS s
+            WHERE s.drive_location LIKE N''[A-Z]:''
+            AND
+            (
+                 (
+                      s.avg_read_latency_ms > @slow_read_ms
+                  AND s.num_of_reads > 1000
+                 )
+              OR (
+                      s.avg_write_latency_ms > @slow_write_ms
+                  AND s.num_of_writes > 1000
+                 )
+            )
+            GROUP BY
+                s.drive_location
+            HAVING
+                COUNT_BIG(*) > 1
+        );';
+
+        IF @debug = 1
+        BEGIN
+            PRINT @mount_point_sql;
+        END;
+
+        BEGIN TRY
+            EXECUTE sys.sp_executesql
+                @mount_point_sql,
+              N'@slow_read_ms decimal(10, 2),
+                @slow_write_ms decimal(10, 2)',
+                @slow_read_ms,
+                @slow_write_ms;
+        END TRY
+        BEGIN CATCH
+            /* The drive letters stay */
+            IF @debug = 1
+            BEGIN
+                SET @error_message = N'Error collecting volume mount points: ' + ERROR_MESSAGE();
+                PRINT @error_message;
+            END;
+        END CATCH;
+    END;
+
     /* Add results for slow reads */
     INSERT INTO
         #results
@@ -3372,9 +3497,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ) - 1
                     )
             END +
-            N' (' +
-            i.type_desc +
-            N')',
+            ISNULL(N' (' + NULLIF(i.type_desc, N'') + N')', N''),
         details =
             N'Average read latency of ' +
             CONVERT(nvarchar(20), CONVERT(decimal(10, 2), i.avg_read_latency_ms)) +
@@ -3382,7 +3505,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             CONVERT(nvarchar(20), i.num_of_reads) +
             N' reads. ' +
             N'This is above the ' +
-            CONVERT(nvarchar(10), CONVERT(integer, @slow_read_ms)) +
+            CONVERT(nvarchar(20), @slow_read_ms) +
             N' ms threshold and may indicate storage performance issues.',
         url = N'https://erikdarling.com/sp_perfcheck/#StoragePerformance'
     FROM #io_stats AS i
@@ -3438,9 +3561,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ) - 1
                     )
             END +
-            N' (' +
-            i.type_desc +
-            N')',
+            ISNULL(N' (' + NULLIF(i.type_desc, N'') + N')', N''),
         details =
             N'Average write latency of ' +
             CONVERT(nvarchar(20), CONVERT(decimal(10, 2), i.avg_write_latency_ms)) +
@@ -3448,7 +3569,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             CONVERT(nvarchar(20), i.num_of_writes) +
             N' writes. ' +
             N'This is above the ' +
-            CONVERT(nvarchar(10), CONVERT(integer, @slow_write_ms)) +
+            CONVERT(nvarchar(20), @slow_write_ms) +
             N' ms threshold and may indicate storage performance issues.',
         url = N'https://erikdarling.com/sp_perfcheck/#StoragePerformance'
     FROM #io_stats AS i
@@ -3469,7 +3590,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     )
     SELECT
         check_id = 3003,
-        priority = 20, /* High: systemic storage problem */
+        priority =
+            CASE
+                WHEN SUM(i.io_stall_ms) * 1.0 / NULLIF(SUM(i.total_io), 0) >
+                     CASE
+                         WHEN @slow_read_ms < @slow_write_ms
+                         THEN @slow_read_ms
+                         ELSE @slow_write_ms
+                     END
+                THEN 20 /* High: the whole location is slow */
+                ELSE 30 /* Medium: some files are slow, the location as a whole is not */
+            END,
         category = N'Storage Performance',
         /*
         Stable label; the drive/volume that varies per row goes in object_name so
@@ -3478,35 +3609,37 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         finding = N'Multiple Slow Files on Storage Location',
         object_name = i.drive_location,
         details =
-            N'Storage location ' +
-            i.drive_location +
-            N' has ' +
+            CONVERT(nvarchar(10), SUM(s.is_slow)) +
+            N' of ' +
             CONVERT(nvarchar(10), COUNT_BIG(*)) +
-            N' database files with slow I/O. ' +
-            N'Average overall latency: ' +
+            N' database files have slow I/O. ' +
+            N'Average latency of all of them: ' +
             /* Total stall over total I/O for the location, not an average of per-file averages */
             CONVERT(nvarchar(40), CONVERT(decimal(38, 2), SUM(i.io_stall_ms) * 1.0 / NULLIF(SUM(i.total_io), 0))) +
             N' ms. ' +
             N'This may indicate an overloaded drive or underlying storage issue.',
         url = N'https://erikdarling.com/sp_perfcheck/#StoragePerformance'
     FROM #io_stats AS i
-    /* The same files 3001 and 3002 report: slow, and over 1000 reads or writes */
-    WHERE
+    CROSS APPLY
     (
-         (
-              i.avg_read_latency_ms > @slow_read_ms
-          AND i.num_of_reads > 1000
-         )
-      OR (
-              i.avg_write_latency_ms > @slow_write_ms
-          AND i.num_of_writes > 1000
-         )
-    )
-    AND  i.drive_location IS NOT NULL
+        SELECT
+            /* The same files 3001 and 3002 report: slow, and over 1000 reads or writes */
+            is_slow =
+                CASE
+                    WHEN i.avg_read_latency_ms > @slow_read_ms
+                    AND  i.num_of_reads > 1000
+                    THEN 1
+                    WHEN i.avg_write_latency_ms > @slow_write_ms
+                    AND  i.num_of_writes > 1000
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS s
+    WHERE i.drive_location IS NOT NULL
     GROUP BY
         i.drive_location
     HAVING
-        COUNT_BIG(*) > 1;
+        SUM(s.is_slow) > 1;
 
     /* Get database sizes - safely handles permissions */
     BEGIN TRY
@@ -3514,9 +3647,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             SET @db_size_sql = N'
             SELECT
                 N''Total Database Size'',
-                N''Allocated: '' +
-                CONVERT(nvarchar(20), CONVERT(decimal(10, 2), SUM(f.size * 8.0 / 1024.0 / 1024.0))) +
-                N'' GB''
+                CASE
+                    WHEN @hidden_files > 0
+                    OR   SUM(f.size * 8.0) IS NULL
+                    THEN N''Unable to determine (permission error)''
+                    ELSE
+                        N''Allocated: '' +
+                        CONVERT(nvarchar(20), CONVERT(decimal(10, 2), SUM(f.size * 8.0 / 1024.0 / 1024.0))) +
+                        N'' GB''
+                END
             FROM ' +
             CASE
                 WHEN @azure_sql_db = 1
@@ -3529,7 +3668,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 WHEN @filter_database_id IS NOT NULL
                 THEN N'
             AND f.database_id = @filter_database_id'
-                ELSE N''
+                WHEN @azure_sql_db = 1
+                THEN N''
+                /* A snapshot shows the full size of its source again */
+                ELSE N'
+            AND NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM sys.databases AS d
+                WHERE d.database_id = f.database_id
+                AND   d.source_database_id IS NOT NULL
+            )'
             END;
 
             IF @debug = 1
@@ -3546,8 +3696,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             )
             EXECUTE sys.sp_executesql
                 @db_size_sql,
-              N'@filter_database_id integer',
-                @filter_database_id;
+              N'@filter_database_id integer,
+                @hidden_files bigint',
+                @filter_database_id,
+                @hidden_files;
         END;
     END TRY
     BEGIN CATCH
@@ -3776,6 +3928,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             );
         END CATCH;
 
+        DECLARE
+            @has_log_percent_growth bit = 0,
+            @growth_setting_count bigint = 0,
+            @growth_settings nvarchar(max) = N'';
+
         /* Get file counts and size range */
         SELECT
             @tempdb_data_file_count =
@@ -3820,21 +3977,40 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     CASE
                         WHEN tf.type_desc = N'ROWS'
                         AND  tf.is_percent_growth = 1
+                        AND  tf.growth_mb > 0
                         THEN 1
                         ELSE 0
                     END
                 ),
-            @has_fixed_growth =
+            @has_log_percent_growth =
                 MAX
                 (
                     CASE
-                        WHEN tf.type_desc = N'ROWS'
-                        AND  tf.is_percent_growth = 0
+                        WHEN tf.type_desc = N'LOG'
+                        AND  tf.is_percent_growth = 1
+                        AND  tf.growth_mb > 0
                         THEN 1
                         ELSE 0
                     END
                 )
         FROM #tempdb_files AS tf;
+
+        /* Count the different growth settings of the data files */
+        SELECT
+            @growth_setting_count = COUNT_BIG(*)
+        FROM
+        (
+            SELECT DISTINCT
+                tf.growth_mb,
+                is_percent_growth =
+                    CASE
+                        WHEN tf.growth_mb = 0
+                        THEN 0
+                        ELSE tf.is_percent_growth
+                    END
+            FROM #tempdb_files AS tf
+            WHERE tf.type_desc = N'ROWS'
+        ) AS g;
 
         /* Calculate size difference percentage */
         IF  @max_data_file_size > 0
@@ -3853,7 +4029,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         /* Check for single data file */
         IF  @tempdb_data_file_count = 1
-        AND @processors IS NOT NULL
+        AND @processors > 1
         BEGIN
             INSERT INTO
                 #results
@@ -3883,6 +4059,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         /* Check for odd number of files compared to CPUs */
         IF  @tempdb_data_file_count % 2 <> 0
+        AND @tempdb_data_file_count > 1 /* Check 2001 reports a single file */
         AND @tempdb_data_file_count <> @processors
         AND @processors > 1
         BEGIN
@@ -3968,9 +4145,57 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END;
 
         /* Check for mixed autogrowth settings */
-        IF  @has_percent_growth = 1
-        AND @has_fixed_growth = 1
+        IF @growth_setting_count > 1
         BEGIN
+            SELECT
+                @growth_settings =
+                    STUFF
+                    (
+                        (
+                            SELECT
+                                N', ' +
+                                CONVERT(nvarchar(10), COUNT_BIG(*)) +
+                                CASE
+                                    WHEN COUNT_BIG(*) = 1
+                                    THEN N' file '
+                                    ELSE N' files '
+                                END +
+                                CASE
+                                    WHEN g.growth_mb = 0
+                                    THEN N'with growth off'
+                                    WHEN g.is_percent_growth = 1
+                                    THEN N'by ' + CONVERT(nvarchar(10), CONVERT(integer, g.growth_mb)) + N'%'
+                                    ELSE N'by ' + CONVERT(nvarchar(20), g.growth_mb) + N' MB'
+                                END
+                            FROM
+                            (
+                                SELECT
+                                    tf.growth_mb,
+                                    is_percent_growth =
+                                        CASE
+                                            WHEN tf.growth_mb = 0
+                                            THEN 0
+                                            ELSE tf.is_percent_growth
+                                        END
+                                FROM #tempdb_files AS tf
+                                WHERE tf.type_desc = N'ROWS'
+                            ) AS g
+                            GROUP BY
+                                g.growth_mb,
+                                g.is_percent_growth
+                            ORDER BY
+                                g.is_percent_growth,
+                                g.growth_mb
+                            FOR
+                                XML
+                                PATH(N''),
+                                TYPE
+                        ).value(N'./text()[1]', N'nvarchar(max)'),
+                        1,
+                        2,
+                        N''
+                    );
+
             INSERT INTO
                 #results
             (
@@ -3987,7 +4212,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 40, /* Low: inconsistent growth settings */
                 N'TempDB Configuration',
                 N'Mixed TempDB Autogrowth Settings',
-                N'TempDB data files have inconsistent autogrowth settings - some use percentage growth and others use fixed size growth. ' +
+                N'TempDB data files have different autogrowth settings: ' +
+                @growth_settings +
+                N'. ' +
                 N'This can lead to uneven file sizes over time. Use consistent settings for all files.',
                 N'https://erikdarling.com/sp_perfcheck/#TempDB'
             );
@@ -3995,6 +4222,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         /* Check for percentage growth in tempdb */
         IF @has_percent_growth = 1
+        OR @has_log_percent_growth = 1
         BEGIN
             INSERT INTO
                 #results
@@ -4012,7 +4240,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 40, /* Low: percent growth in tempdb */
                 N'TempDB Configuration',
                 N'Percentage Auto-Growth Setting in TempDB',
-                N'TempDB data files are using percentage growth settings. This can lead to increasingly larger growth events as files grow. ' +
+                CASE
+                    WHEN @has_log_percent_growth = 0
+                    THEN N'TempDB data files are'
+                    WHEN @has_percent_growth = 0
+                    THEN N'A TempDB log file is'
+                    ELSE N'TempDB data files and a log file are'
+                END +
+                N' using percentage growth settings. This can lead to increasingly larger growth events as files grow. ' +
                 N'TempDB is recreated on server restart, so using predictable fixed-size growth is recommended for better performance.',
                 N'https://erikdarling.com/sp_perfcheck/#TempDB'
             );
@@ -4052,11 +4287,19 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N') waiting on page latches, in all databases. Possible TempDB allocation contention: server-wide wait stats do not say which database. ' +
                 N'The resource of a current wait starts with 2: for tempdb. TempDB has ' +
                 CONVERT(nvarchar(10), @tempdb_data_file_count) +
-                N' data files. If the waits are in tempdb, consider adding files up to ' +
+                N' data files. If the waits are in tempdb, ' +
                 CASE
-                    WHEN @processors > 8 THEN N'8'
-                    ELSE CONVERT(nvarchar(10), @processors)
-                END + N' total.',
+                    /* Never 8 or more files here, so this is one file per processor */
+                    WHEN @tempdb_data_file_count = @processors
+                    THEN N'more files are not likely to help, because there is already one for each logical processor. ' +
+                         N'Look for queries that often create and drop temporary objects.'
+                    ELSE N'consider adding files up to ' +
+                         CASE
+                             WHEN @processors > 8 THEN N'8'
+                             ELSE CONVERT(nvarchar(10), @processors)
+                         END +
+                         N' total.'
+                END,
                 N'https://erikdarling.com/sp_perfcheck/#TempDB'
             );
         END;
