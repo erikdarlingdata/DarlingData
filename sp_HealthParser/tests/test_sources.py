@@ -41,6 +41,25 @@ def date_default_tests(T, R):
     R.check(G, "a start equal to the end is not an error", not find_sql_errors(out), out[-600:])
 
 
+def future_end_tests(T, R):
+    G = "Dates"
+    now = datetime.datetime.now(datetime.timezone.utc)
+    recent, old = [(now - datetime.timedelta(days=d)).strftime("%Y-%m-%dT%H:%M:%S") for d in (2, 20)]
+    T.events([diagnostics_event(recent, "IO_SUBSYSTEM", "WARNING", IO % "a"),
+              diagnostics_event(old, "IO_SUBSYSTEM", "WARNING", IO % "b")])
+    later = (now + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+    for end in (later, "9999-12-31"):
+        found, out = T.run("@what_to_check = 'disk', @end_date = '%s'" % end)
+        R.check(G, "@end_date %s alone shows the last seven days" % end,
+                len(found.get("potential io issues", [])) == 1 and not find_sql_errors(out),
+                (found, out[-600:]))
+    for end in ("0001-01-01", "0001-01-08"):
+        found, out = T.run("@what_to_check = 'disk', @end_date = '%s'" % end)
+        R.check(G, "@end_date %s alone is a clear error, not an overflow" % end,
+                "@end_date is too early" in out and "overflow" not in out.lower() and not found,
+                out[-600:])
+
+
 def message_date_tests(T, R):
     G = "Messages"
     T.events([diagnostics_event("2026-01-01T00:00:00", "SYSTEM", "CLEAN", "<system/>")])

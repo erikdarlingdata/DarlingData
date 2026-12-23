@@ -154,7 +154,7 @@ BEGIN
                 CASE
                     ap.name
                     WHEN N'@what_to_check' THEN N'all'
-                    WHEN N'@start_date' THEN N'seven days before @end_date'
+                    WHEN N'@start_date' THEN N'seven days before @end_date or now, whichever is earlier'
                     WHEN N'@end_date' THEN N'current date'
                     WHEN N'@warnings_only' THEN N'0'
                     WHEN N'@database_name' THEN N'NULL'
@@ -313,7 +313,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @start_date_local datetime2(7), /*The window in server local time, for messages*/
         @end_date_local datetime2(7),
         @file_pattern nvarchar(4000) = N'system_health*.xel',
+        @target_data nvarchar(max),
         @target_file nvarchar(4000),
+        @target_file_start bigint,
+        @errorlog_folder nvarchar(4000),
         @target_name sysname,
         @session_running bit = 0,
         @target_found bit = 0,
@@ -383,6 +386,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             SELECT
                 @server_time_zone = NULL;
         END;
+    END;
+
+    /*The window starts seven days before @end_date, which needs that much room*/
+    IF  @start_date IS NULL
+    AND @end_date < '00010109'
+    BEGIN
+        RAISERROR('@end_date is too early to start the window seven days before it. Pass @start_date too.', 16, 1) WITH NOWAIT;
+        RETURN;
     END;
 
     /*
@@ -584,12 +595,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END;
 ';
 
-    /*Without a start date, the window is the seven days before its end*/
+    /*Without a start date, the window is the seven days before its end, or before now if the end is later*/
     IF @start_date IS NULL
     BEGIN
         SELECT
             @start_date =
-                DATEADD(DAY, -7, @end_date);
+                DATEADD
+                (
+                    DAY,
+                    -7,
+                    CASE
+                        WHEN @end_date > SYSUTCDATETIME()
+                        THEN SYSUTCDATETIME()
+                        ELSE @end_date
+                    END
+                );
     END;
 
     SELECT
@@ -2051,10 +2071,10 @@ AND   ca.utc_timestamp < @end_date';
                     THEN 0
                     ELSE 1
                 END,
-            @target_file =
+            @target_data =
                 CASE
                     WHEN t.target_name = N'event_file'
-                    THEN TRY_CAST(t.target_data AS xml).value('(/EventFileTarget/File/@name)[1]', 'nvarchar(4000)')
+                    THEN t.target_data
                 END
         FROM sys.dm_xe_sessions AS s
         LEFT JOIN sys.dm_xe_session_targets AS t
@@ -2074,9 +2094,27 @@ AND   ca.utc_timestamp < @end_date';
     END CATCH;
 
     /*
+    The current file name, taken as text: target_data does not escape & in
+    a path, so it is not always valid XML.
+    */
+    SELECT
+        @target_file_start =
+            NULLIF(CHARINDEX(N'File name="', @target_data), 0) + LEN(N'File name="');
+
+    SELECT
+        @target_file =
+            SUBSTRING
+            (
+                @target_data,
+                @target_file_start,
+                NULLIF(CHARINDEX(N'"', @target_data, @target_file_start), 0) - @target_file_start
+            );
+
+    /*
     Read the files that the running session writes, wherever they are:
-    <folder and base name>_0_*.xel. A URL, or a name without _0_ in its
-    file part, keeps the default pattern. _0_ reads the same reversed.
+    <folder and base name>_0_*, with the extension of the current file.
+    A URL, or a name without _0_ in its file part, keeps the default
+    pattern. _0_ reads the same reversed.
     */
     IF  @target_file NOT LIKE N'http%'
     AND CHARINDEX(N'_0_', REVERSE(@target_file)) > 0
@@ -2088,7 +2126,31 @@ AND   ca.utc_timestamp < @end_date';
                 (
                     @target_file,
                     LEN(@target_file) - CHARINDEX(N'_0_', REVERSE(@target_file)) + 1
-                ) + N'*.xel';
+                ) + N'*' +
+                CASE
+                    WHEN CHARINDEX(N'.', REVERSE(@target_file)) BETWEEN 1 AND CHARINDEX(N'_0_', REVERSE(@target_file))
+                    THEN RIGHT(@target_file, CHARINDEX(N'.', REVERSE(@target_file)))
+                    ELSE N''
+                END;
+
+        /*Say so when the session does not write system_health files to the error log folder*/
+        SELECT
+            @errorlog_folder =
+                CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'));
+
+        SELECT
+            @errorlog_folder =
+                LEFT
+                (
+                    @errorlog_folder,
+                    LEN(@errorlog_folder) - PATINDEX(N'%[\/]%', REVERSE(@errorlog_folder)) + 1
+                );
+
+        IF LEFT(@target_file, LEN(@target_file) - CHARINDEX(N'_0_', REVERSE(@target_file)) + 1)
+             <> @errorlog_folder + N'system_health_0_' COLLATE Latin1_General_100_CI_AS
+        BEGIN
+            RAISERROR('The events are read from %s only, so events in older files elsewhere are not included.', 10, 1, @file_pattern) WITH NOWAIT;
+        END;
     END;
 
     IF @debug = 1
@@ -2679,6 +2741,11 @@ AND   ca.utc_timestamp < @end_date';
     ELSE IF @session_running = 0
     BEGIN
         RAISERROR('The system_health session is not running, so newer events are missing.', 10, 1) WITH NOWAIT;
+    END;
+    ELSE IF @target_found = 0
+    AND     @target_name = N'event_file'
+    BEGIN
+        RAISERROR('The system_health session has no event_file target, so newer events are missing.', 10, 1) WITH NOWAIT;
     END;
 
     /*
