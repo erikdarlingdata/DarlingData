@@ -3975,6 +3975,26 @@ SELECT c = COUNT_BIG(*) FROM sys.objects AS o;
 SELECT c = COUNT_BIG(*) FROM sys.columns AS c;
 SELECT c = COUNT_BIG(*) FROM sys.schemas AS s;
 GO
+/*Query Store can miss the first runs after it is turned on: wait until it keeps one*/
+DECLARE @i integer = 0;
+WHILE @i < 40
+AND   NOT EXISTS
+      (
+          SELECT 1/0
+          FROM sys.query_store_query_text AS t
+          JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+          JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+          JOIN sys.query_store_runtime_stats AS r ON r.plan_id = p.plan_id
+          WHERE t.query_sql_text LIKE N'%AS names[_]first%'
+      )
+BEGIN
+    EXECUTE(N'SELECT c = COUNT_BIG(*) FROM dbo.n_t AS names_first;');
+    EXECUTE sys.sp_query_store_flush_db;
+    WAITFOR DELAY '00:00:00.200';
+    SET @i += 1;
+END;
+IF @i = 40 RAISERROR('Query Store of qrb_names_db did not keep the query', 16, 1);
+GO
 EXECUTE dbo.usp_One @p = 1;
 EXECUTE dbo.[[qrb]]];
 EXECUTE dbo.usp_Gone;
