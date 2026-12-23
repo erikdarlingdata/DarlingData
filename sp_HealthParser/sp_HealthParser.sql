@@ -1855,6 +1855,11 @@ AND   ca.utc_timestamp < @end_date';
     */
     VALUES
         ('cpu', 'scheduler_monitor_system_health_ring_buffer_recorded', '#scheduler_monitor', 'scheduler_monitor'),
+        ('cpu', 'scheduler_monitor_deadlock_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
+        ('cpu', 'scheduler_monitor_non_yielding_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
+        ('cpu', 'scheduler_monitor_non_yielding_iocp_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
+        ('cpu', 'scheduler_monitor_non_yielding_rm_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
+        ('cpu', 'scheduler_monitor_stalled_dispatcher_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
         ('cpu', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
         ('disk', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
         ('locking', 'xml_deadlock_report', '#xml_deadlock_report', 'xml_deadlock_report'),
@@ -1862,6 +1867,11 @@ AND   ca.utc_timestamp < @end_date';
         ('waits', 'wait_info', '#wait_info', 'wait_info'),
         ('waits', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
         ('system', 'scheduler_monitor_system_health_ring_buffer_recorded', '#scheduler_monitor', 'scheduler_monitor'),
+        ('system', 'scheduler_monitor_deadlock_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
+        ('system', 'scheduler_monitor_non_yielding_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
+        ('system', 'scheduler_monitor_non_yielding_iocp_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
+        ('system', 'scheduler_monitor_non_yielding_rm_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
+        ('system', 'scheduler_monitor_stalled_dispatcher_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
         ('system', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
         ('system', 'error_reported', '#error_reported', 'error_reported'),
         ('memory', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
@@ -1960,6 +1970,12 @@ AND   ca.utc_timestamp < @end_date';
         #scheduler_monitor
     (
         scheduler_monitor xml NOT NULL
+    );
+
+    CREATE TABLE
+        #scheduler_problem
+    (
+        scheduler_problem xml NOT NULL
     );
 
     CREATE TABLE
@@ -2211,6 +2227,7 @@ AND   ca.utc_timestamp < @end_date';
             SET
                 is_processed = 1
             WHERE temp_table = @temp_table
+            AND   object_name = @object_name
             AND   should_collect = 1;
 
             FETCH NEXT
@@ -2438,6 +2455,30 @@ AND   ca.utc_timestamp < @end_date';
                 rb.ring_buffer
             FROM #ring_buffer AS rb
             WHERE rb.event_name = N'scheduler_monitor_system_health_ring_buffer_recorded'
+            OPTION(RECOMPILE);
+        END;
+
+        /* Deadlocked, non-yielding and stalled schedulers */
+        IF @what_to_check IN ('all', 'system', 'cpu')
+        BEGIN
+            INSERT
+                #scheduler_problem
+            WITH
+                (TABLOCKX)
+            (
+                scheduler_problem
+            )
+            SELECT
+                rb.ring_buffer
+            FROM #ring_buffer AS rb
+            WHERE rb.event_name IN
+            (
+                N'scheduler_monitor_deadlock_ring_buffer_recorded',
+                N'scheduler_monitor_non_yielding_ring_buffer_recorded',
+                N'scheduler_monitor_non_yielding_iocp_ring_buffer_recorded',
+                N'scheduler_monitor_non_yielding_rm_ring_buffer_recorded',
+                N'scheduler_monitor_stalled_dispatcher_ring_buffer_recorded'
+            )
             OPTION(RECOMPILE);
         END;
 
@@ -4033,12 +4074,16 @@ AND   ca.utc_timestamp < @end_date';
         INTO #scheduler_details
         FROM #sp_server_diagnostics_component_result AS wi
         WHERE wi.component = 'QUERY_PROCESSING'
-        AND  (wi.sp_server_diagnostics_component_result.exist('/event/data[@name="state"]/text[. = "WARNING" or . = "ERROR"]') = @warnings_only OR @warnings_only = 0)
-        /* Threshold is honored whether or not @warnings_only is set — the
-           parameter documents "minimum pending tasks to display" and the
-           previous `OR @warnings_only = 0` short-circuit silently ignored
-           the user-supplied value whenever warnings-only was off. */
-        AND   wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@pendingTasks)[1]', 'bigint') >= @pending_task_threshold
+        AND
+        (
+            (
+                 (@warnings_only = 0 OR wi.sp_server_diagnostics_component_result.exist('/event/data[@name="state"]/text[. = "WARNING" or . = "ERROR"]') = 1)
+             /* The threshold applies whether or not @warnings_only is set */
+             AND wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@pendingTasks)[1]', 'bigint') >= @pending_task_threshold
+            )
+            /* A deadlock flag is shown whatever the state and task count */
+         OR wi.sp_server_diagnostics_component_result.exist('/event/data/value/queryProcessing[@hasUnresolvableDeadlockOccurred = 1 or @hasDeadlockedSchedulersOccurred = 1]') = 1
+        )
         OPTION(RECOMPILE, MAXDOP 1);
 
         IF @debug = 1
@@ -4083,6 +4128,8 @@ AND   ca.utc_timestamp < @end_date';
                                  RTRIM(CONVERT(date, @end_date)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
+                                 ' and @pending_task_threshold set to ' +
+                                 RTRIM(@pending_task_threshold) +
                                  '.'
                             ELSE 'no cpu issues found!'
                         END;
@@ -4251,24 +4298,24 @@ AND   ca.utc_timestamp < @end_date';
             outOfMemoryExceptions = r.c.value('@outOfMemoryExceptions', 'bigint'),
             isAnyPoolOutOfMemory = r.c.value('@isAnyPoolOutOfMemory', 'bit'),
             processOutOfMemoryPeriod = r.c.value('@processOutOfMemoryPeriod', 'bigint'),
-            available_physical_memory_gb = CONVERT(bigint, mr.available_physical_memory / 1024 / 1024 / 1024),
-            available_virtual_memory_gb = CONVERT(bigint, mr.available_virtual_memory / 1024 / 1024 / 1024),
-            available_paging_file_gb = CONVERT(bigint, mr.available_paging_file / 1024 / 1024 / 1024),
-            working_set_gb = CONVERT(bigint, mr.working_set / 1024 / 1024 / 1024),
+            available_physical_memory_gb = CONVERT(decimal(19, 2), ROUND(mr.available_physical_memory / 1073741824.0, 2, 1)),
+            available_virtual_memory_gb = CONVERT(decimal(19, 2), ROUND(mr.available_virtual_memory / 1073741824.0, 2, 1)),
+            available_paging_file_gb = CONVERT(decimal(19, 2), ROUND(mr.available_paging_file / 1073741824.0, 2, 1)),
+            working_set_gb = CONVERT(decimal(19, 2), ROUND(mr.working_set / 1073741824.0, 2, 1)),
             percent_of_committed_memory_in_ws = mr.percent_of_committed_memory_in_ws,
             page_faults = mr.page_faults,
             system_physical_memory_high = mr.system_physical_memory_high,
             system_physical_memory_low = mr.system_physical_memory_low,
             process_physical_memory_low = mr.process_physical_memory_low,
             process_virtual_memory_low = mr.process_virtual_memory_low,
-            vm_reserved_gb = CONVERT(bigint, mr.vm_reserved / 1024 / 1024),
-            vm_committed_gb = CONVERT(bigint, mr.vm_committed / 1024 / 1024),
+            vm_reserved_gb = CONVERT(decimal(19, 2), ROUND(mr.vm_reserved / 1048576.0, 2, 1)),
+            vm_committed_gb = CONVERT(decimal(19, 2), ROUND(mr.vm_committed / 1048576.0, 2, 1)),
             locked_pages_allocated = mr.locked_pages_allocated,
             large_pages_allocated = mr.large_pages_allocated,
-            emergency_memory_gb = CONVERT(bigint, mr.emergency_memory / 1024 / 1024),
-            emergency_memory_in_use_gb = CONVERT(bigint, mr.emergency_memory_in_use / 1024 / 1024),
-            target_committed_gb = CONVERT(bigint, mr.target_committed / 1024 / 1024),
-            current_committed_gb = CONVERT(bigint, mr.current_committed / 1024 / 1024),
+            emergency_memory_gb = CONVERT(decimal(19, 2), ROUND(mr.emergency_memory / 1048576.0, 2, 1)),
+            emergency_memory_in_use_gb = CONVERT(decimal(19, 2), ROUND(mr.emergency_memory_in_use / 1048576.0, 2, 1)),
+            target_committed_gb = CONVERT(decimal(19, 2), ROUND(mr.target_committed / 1048576.0, 2, 1)),
+            current_committed_gb = CONVERT(decimal(19, 2), ROUND(mr.current_committed / 1048576.0, 2, 1)),
             pages_allocated = mr.pages_allocated,
             pages_reserved = mr.pages_reserved,
             pages_free = mr.pages_free,
@@ -4292,9 +4339,9 @@ AND   ca.utc_timestamp < @end_date';
             Each entry used to be its own //memoryReport/entry[@description]
             search of the whole event, 26 of them per row. Shred the
             entries once and PIVOT them by description instead.
-            Descriptions are unique within an event, so MAX returns the
-            same value the [1] did, and only the 26 values we read are
-            converted.
+            Memory node and clerk reports repeat these descriptions, so
+            only the two server-wide reports are read. Only the 26 values
+            we read are converted.
             */
             SELECT
                 available_physical_memory = CONVERT(bigint, p.[Available Physical Memory]),
@@ -4328,7 +4375,7 @@ AND   ca.utc_timestamp < @end_date';
                 SELECT
                     description = en.e.value('@description', 'nvarchar(128)'),
                     value = en.e.value('@value', 'nvarchar(30)')
-                FROM r.c.nodes('memoryReport/entry') AS en(e)
+                FROM r.c.nodes('memoryReport[@name = "Process/System Counts" or @name = "Memory Manager"]/entry') AS en(e)
             ) AS e
             PIVOT
             (
@@ -4372,6 +4419,9 @@ AND   ca.utc_timestamp < @end_date';
           OR r.c.exist('@outOfMemoryExceptions[. > 0]') = 1
           OR r.c.exist('@isAnyPoolOutOfMemory[. = 1]') = 1
           OR r.c.exist('@lastNotification[. = "RESOURCE_MEMPHYSICAL_LOW" or . = "RESOURCE_MEMVIRTUAL_LOW"]') = 1
+          OR mr.system_physical_memory_low = 1
+          OR mr.process_physical_memory_low = 1
+          OR mr.process_virtual_memory_low = 1
         )
         OPTION(RECOMPILE, MAXDOP 1);
 
@@ -4710,7 +4760,7 @@ AND   ca.utc_timestamp < @end_date';
                             CONVERT
                             (
                                 money,
-                                mbi.new_target / 1024.0 / 1024.0
+                                mbi.new_target * 8 / 1024.0 / 1024.0
                             ),
                             1
                         ),
@@ -4726,7 +4776,7 @@ AND   ca.utc_timestamp < @end_date';
                             CONVERT
                             (
                                 money,
-                                mbi.overall / 1024.0 / 1024.0
+                                mbi.overall * 8 / 1024.0 / 1024.0
                             ),
                             1
                         ),
@@ -4743,7 +4793,7 @@ AND   ca.utc_timestamp < @end_date';
                             CONVERT
                             (
                                 money,
-                                mbi.currently_predicated / 1024.0 / 1024.0
+                                mbi.currently_predicated * 8 / 1024.0 / 1024.0
                             ),
                             1
                         ),
@@ -4759,7 +4809,7 @@ AND   ca.utc_timestamp < @end_date';
                             CONVERT
                             (
                                 money,
-                                mbi.currently_allocated / 1024.0 / 1024.0
+                                mbi.currently_allocated * 8 / 1024.0 / 1024.0
                             ),
                             1
                         ),
@@ -4775,7 +4825,7 @@ AND   ca.utc_timestamp < @end_date';
                             CONVERT
                             (
                                 money,
-                                mbi.previously_allocated / 1024.0 / 1024.0
+                                mbi.previously_allocated * 8 / 1024.0 / 1024.0
                             ),
                             1
                         ),
@@ -5156,7 +5206,12 @@ AND   ca.utc_timestamp < @end_date';
                             CONVERT
                             (
                                 money,
-                                mnoi.shared_committed_kb / 1024.0 / 1024.0
+                                /* A small negative number is written as an unsigned one */
+                                CASE
+                                    WHEN mnoi.shared_committed_kb > 9223372036854775808
+                                    THEN mnoi.shared_committed_kb - 18446744073709551616
+                                    ELSE mnoi.shared_committed_kb
+                                END / 1024.0 / 1024.0
                             ),
                             1
                         ),
@@ -5689,6 +5744,13 @@ AND   ca.utc_timestamp < @end_date';
                             WHEN @what_to_check NOT IN ('all', 'system', 'cpu')
                             THEN 'scheduler monitoring skipped, @what_to_check set to ' +
                                  @what_to_check
+                            WHEN EXISTS
+                                 (
+                                     SELECT
+                                         1/0
+                                     FROM #scheduler_problem AS sp
+                                 )
+                            THEN 'no scheduler monitor samples to show, see the scheduler problems result'
                             WHEN @what_to_check IN ('all', 'system', 'cpu')
                             THEN 'no scheduler issues found between ' +
                                  RTRIM(CONVERT(date, @start_date)) +
@@ -5830,6 +5892,94 @@ AND   ca.utc_timestamp < @end_date';
             END;
         END;
 
+        /*
+        Deadlocked, non-yielding and stalled scheduler events. Each one is
+        a problem, so @warnings_only keeps them all. They are not logged.
+        */
+        IF  @log_to_table = 0
+        AND EXISTS
+        (
+            SELECT
+                1/0
+            FROM #scheduler_problem AS sp
+        )
+        BEGIN
+            SELECT
+                event_time =
+                    CASE
+                        WHEN @server_time_zone IS NULL
+                        THEN
+                            DATEADD
+                            (
+                                MINUTE,
+                                DATEDIFF
+                                (
+                                    MINUTE,
+                                    GETUTCDATE(),
+                                    SYSDATETIME()
+                                ),
+                                sp.scheduler_problem.value('(/event/@timestamp)[1]', 'datetime2')
+                            )
+                        ELSE
+                            CONVERT
+                            (
+                                datetime2(7),
+                                sp.scheduler_problem.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                            )
+                    END,
+                problem =
+                    CASE sp.scheduler_problem.value('(/event/@name)[1]', 'nvarchar(128)')
+                        WHEN N'scheduler_monitor_deadlock_ring_buffer_recorded'
+                        THEN N'deadlocked schedulers'
+                        WHEN N'scheduler_monitor_non_yielding_ring_buffer_recorded'
+                        THEN N'non-yielding scheduler'
+                        WHEN N'scheduler_monitor_non_yielding_iocp_ring_buffer_recorded'
+                        THEN N'non-yielding IOCP listener'
+                        WHEN N'scheduler_monitor_non_yielding_rm_ring_buffer_recorded'
+                        THEN N'non-yielding resource monitor'
+                        WHEN N'scheduler_monitor_stalled_dispatcher_ring_buffer_recorded'
+                        THEN N'stalled dispatcher'
+                    END,
+                opcode = sp.scheduler_problem.value('(/event/data[@name="opcode"]/text)[1]', 'nvarchar(10)'),
+                node_id = sp.scheduler_problem.value('(/event/data[@name="node_id"]/value)[1]', 'bigint'),
+                scheduler = sp.scheduler_problem.value('(/event/data[@name="scheduler"]/value)[1]', 'nvarchar(20)'),
+                sql_cpu_utilization = sp.scheduler_problem.value('(/event/data[@name="process_utilization"]/value)[1]', 'integer'),
+                system_idle = sp.scheduler_problem.value('(/event/data[@name="system_idle"]/value)[1]', 'integer'),
+                worker_utilization = sp.scheduler_problem.value('(/event/data[@name="worker_utilization"]/value)[1]', 'bigint'),
+                user_mode_time_ms = sp.scheduler_problem.value('(/event/data[@name="user_mode_time"]/value)[1]', 'bigint') / 10000,
+                kernel_mode_time_ms = sp.scheduler_problem.value('(/event/data[@name="kernel_mode_time"]/value)[1]', 'bigint') / 10000
+            INTO #scheduler_problem_info
+            FROM #scheduler_problem AS sp
+            OPTION(RECOMPILE, MAXDOP 1);
+
+            SET @dsql = N'
+            SELECT
+                finding = ''scheduler problems'',
+                spi.event_time,
+                spi.problem,
+                spi.opcode,
+                spi.node_id,
+                spi.scheduler,
+                spi.sql_cpu_utilization,
+                spi.system_idle,
+                spi.worker_utilization,
+                spi.user_mode_time_ms,
+                spi.kernel_mode_time_ms
+            FROM #scheduler_problem_info AS spi
+            ORDER BY
+                spi.event_time DESC
+            OPTION(RECOMPILE);
+            ';
+
+            IF @debug = 1
+            BEGIN
+                PRINT @dsql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @dsql;
+        END;
+
     END; /*End scheduler monitor analysis*/
 
     /*Parse error_reported data*/
@@ -5942,7 +6092,7 @@ AND   ca.utc_timestamp < @end_date';
                                  RTRIM(CONVERT(date, @end_date)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
-                                 '.'
+                                 '. Errors 17830 and 18056 are always left out.'
                             ELSE 'no severe errors found!'
                         END;
 
