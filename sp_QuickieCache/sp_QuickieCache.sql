@@ -1100,8 +1100,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @cached_plans_text nvarchar(200) = N'';
 
     /*
-    With optimize for ad hoc workloads the cache also holds stubs,
-    which have execution stats, so they are counted here.
+    With optimize for ad hoc workloads the cache also holds stubs.
+    Some of them have execution stats, so stubs are counted here.
     */
     SELECT
         @total_cached_plans = COUNT_BIG(*),
@@ -1496,7 +1496,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             CASE
                 WHEN x.other_count > 0
                 THEN N' ' + FORMAT(x.other_count, N'N0') +
-                     N' more hold no query of their own: SQL Server already parameterized them, or they only call a procedure.'
+                     N' more have no execution stats: most often SQL Server already parameterized them, or they only call a procedure.'
                 ELSE N''
             END
     FROM #single_use_databases AS x
@@ -1536,7 +1536,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         details =
             FORMAT(COUNT_BIG(*) OVER (), N'N0') +
             N' more databases are over the limit and not shown. The highest percentage among them is ' +
-            CONVERT(nvarchar(10), x.single_use_pct) + N'%, in ' + DB_NAME(x.database_id) +
+            CONVERT(nvarchar(10), x.single_use_pct) + N'%, in ' +
+            ISNULL(DB_NAME(x.database_id), N'database id ' + CONVERT(nvarchar(11), x.database_id)) +
             N'. Use @database_name to see one of them.'
     FROM
     (
@@ -1583,6 +1584,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
     database. Procedures, functions and triggers that share a statement
     are not duplicates. Their sql_handle starts with 0x03 and is the
     same for all plans of the object; all other plans are one group.
+    That includes Parameter Sensitive Plan variants, which have 0x02
+    handles even when they come from different procedures.
     */
     CREATE TABLE
         #duplicate_plans
@@ -1741,7 +1744,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         details =
             FORMAT(COUNT_BIG(*) OVER (), N'N0') +
             N' more databases are over the limit and not shown. The highest percentage among them is ' +
-            CONVERT(nvarchar(10), x.pct_duplicate) + N'%, in ' + DB_NAME(x.database_id) +
+            CONVERT(nvarchar(10), x.pct_duplicate) + N'%, in ' +
+            ISNULL(DB_NAME(x.database_id), N'database id ' + CONVERT(nvarchar(11), x.database_id)) +
             N'. Use @database_name to see one of them.'
     FROM
     (

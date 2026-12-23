@@ -753,8 +753,12 @@ def group_findings(server, password, R):
         """count single-use plans with no stats."""
         return [row(kind="plan", plan=first + i, db=db, usecounts=1) for i in range(count)]
 
-    def run(rows, stubs=None):
+    def run(rows, stubs=None, nameless=None):
         proc = T.workload(rows)
+        if nameless:
+            # A database id that DB_NAME has no name for.
+            T.sql("UPDATE dbo.made_attributes SET dbid = 32000 WHERE plan_handle IN (%s);"
+                  % ", ".join(handle("0600", n) for n in nameless))
         if stubs:
             T.sql("UPDATE dbo.made_cached_plans SET cacheobjtype = N'Compiled Plan Stub' "
                   "WHERE plan_handle IN (%s);" % ", ".join(handle("0600", n) for n in stubs))
@@ -774,10 +778,10 @@ def group_findings(server, password, R):
     got = part(out, "single-use")
     check("shells are not single-use plans", len(got) == 1 and got[0]["database_name"] == DATABASE
           and got[0]["details"].startswith("60 of 200 cached plans (30.00%)")
-          and got[0]["details"].endswith(" 100 more hold no query of their own: SQL Server already "
+          and got[0]["details"].endswith(" 100 more have no execution stats: most often SQL Server already "
                                          "parameterized them, or they only call a procedure."), got)
     got = part(run(plans(1, 40) + plans(100, 60, execs=1)), "single-use")
-    check("no sentence without shells", len(got) == 1 and "more hold no query" not in got[0]["details"], got)
+    check("no sentence without shells", len(got) == 1 and "more have no execution stats" not in got[0]["details"], got)
 
     # Statements that objects share are not duplicates.
     def copies(first, count, **more):
@@ -842,6 +846,11 @@ def group_findings(server, password, R):
                   and (more[0]["finding_group"], more[0]["finding"], more[0]["priority"]) == (group, finding, 254)
                   and more[0]["details"] == "2 more databases are over the limit and not shown. The highest "
                   "percentage among them is 50.00%%, in %s. Use @database_name to see one of them." % extra[2], more)
+        out = run(rows, nameless=[r["plan"] for r in rows if r["db"] == extra[2]])
+        for word in ("single-use", "duplicat"):
+            more = [f for f in part(out, word) if "More databases" in f["finding"]]
+            check(word + ": a database with no name is shown by its id", len(more) == 1
+                  and "50.00%, in database id 32000. " in (more[0]["details"] or ""), more)
         out = run([r for r in rows if r["db"] != extra[2] and r["db"] != extra[1]])
         check("5 databases have no extra row", [f for f in out.sets[-1] if "More databases" in f["finding"]] == [],
               [f["finding"] for f in out.sets[-1]])
