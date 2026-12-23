@@ -18,14 +18,15 @@ You put the original query and one or more rewrites in a temp table called `#var
 * a query with `OPTION(RECOMPILE)`, which leaves no row;
 * a query without a table;
 * a batch of several statements, or with `IF`, where SQL Server replaced values with parameters;
-* a query that shares its parameterized plan with another session that runs it at the same moment, because the numbers are then mixed;
+* a query that shares its parameterized plan, or its parameter sensitive plan, with another session that runs it at the same moment, because the numbers are then mixed;
+* a batch of more than one statement where one has a parameter sensitive plan;
 * a variant with a statement that has no row of its own, such as `WAITFOR` or `EXECUTE`;
 * a query with a plan guide of type `SQL` for its text: see "The tag";
 * everything, for a login that can't read the plan cache (`VIEW SERVER STATE`, or `VIEW SERVER PERFORMANCE STATE` on SQL Server 2022 and later).
 
 **The times include work on the rows.** From the plan cache, the time has the work of reading the rows and handing them over, but not all of the work of storing them in a temp table. From the clock it has all of it, and compile time too. That work is the same for every variant, so with a large result `duration_vs_original` is closer to 1 than it would be for the queries alone.
 
-**The tag.** To find a variant in the plan cache, the procedure adds a line with a comment such as `/*cqv <guid>*/` at the end of its text, after the last statement. The text of the statement in the plan stays the same. SQL Server can replace the values of a query with parameters (a simple lookup such as `WHERE t.id = 1`, or most queries in a database with `PARAMETERIZATION FORCED`). The procedure then follows the tagged text to the parameterized plan, and shows that plan. Text with a syntax error, or with a `SQL` plan guide, gets no tag, so its error message and the guide stay as they are. A login that can read the plan cache but can't see plan guides (they need `VIEW DEFINITION` in the database) gets a tag, and then the guide is not used.
+**The tag.** To find a variant in the plan cache, the procedure adds a line with a comment such as `/*cqv <guid>*/` at the end of its text, after the last statement. The text of the statement in the plan stays the same. SQL Server can replace the values of a query with parameters (a simple lookup such as `WHERE t.id = 1`, or most queries in a database with `PARAMETERIZATION FORCED`). The procedure then follows the tagged text to the parameterized plan, and shows that plan. It does the same for a parameter sensitive plan (SQL Server 2022 and later, compatibility level 160 and higher), where the tagged text only has a plan that picks one of a few others. Text with a syntax error, or with a `SQL` plan guide, gets no tag, so its error message and the guide stay as they are. A login that can read the plan cache but can't see plan guides (they need `VIEW DEFINITION` in the database) gets a tag, and then the guide is not used. A login that can't read the plan cache gets a tag only with `#parameters`, because the tag also gives every set its own plan.
 
 **Memory can change from run to run.** With memory grant feedback, SQL Server changes the grant of a plan after its first run, so one variant can have 50 MB in one run and 350 MB in the next. When its plan leaves the cache, it starts again. Look at the second result before you blame a variant for its grant.
 
@@ -161,7 +162,7 @@ VALUES
 ```
 
 * The variants get real parameters, through `sys.sp_executesql`, so the optimizer sees the values.
-* Every set is a complete test of its own: the untimed runs, the comparison, the check on the comparison, and the timed runs. Every variant gets a new plan for every set, so a plan that was compiled for one value is never used for another. That does not go for a stored procedure that a variant calls: it uses the plan that it has in the cache.
+* Every set is a complete test of its own: the untimed runs, the comparison, the check on the comparison, and the timed runs. Every variant gets a new plan for every set, so a plan that was compiled for one value is not used for another. There are two exceptions. A stored procedure that a variant calls uses the plan that it has in the cache. And with a parameter sensitive plan (SQL Server 2022 and later, compatibility level 160 and higher), SQL Server keeps one plan for each range of row counts, and values in the same range share it, as they do in production. A plan that was in the cache before the test is used too.
 * Values are text that converts to the data type. Write dates and times as `2026-12-31 23:59:59.123`, and binary as `0x01AB`. Text and binary that do not fit in the type are refused. A number with too many decimals is rounded, as SQL Server does.
 * An alias type of the calling database works. Table types, `OUTPUT` and cursor parameters are not supported.
 * A variant that fails for one set still runs for the others. If the original fails for a set, every variant has `error` for that set, and the other sets still run.

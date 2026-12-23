@@ -2529,6 +2529,7 @@ AND   REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(pg.scope_batch, pg.query_te
     @plan_type varchar(40) = NULL,
     @clock_id integer = NULL,
     @clock_reason nvarchar(200) = NULL,
+    @clock_set nvarchar(20) = N'',
     @shell_again bit = 0;
 
 /*
@@ -2638,6 +2639,8 @@ DECLARE
     @find_steps bigint = 0,
     @find_lost bigint = 0,
     @find_value nvarchar(max) = NULL,
+    @find_picked nvarchar(100) = N'',
+    @find_warning nvarchar(400) = NULL,
     @find_candidate integer = 0,
     @find_rows bigint = NULL,
     @find_handle varbinary(64) = NULL,
@@ -2981,7 +2984,7 @@ AND   s.has_filter = 1;',
                         WHEN f.declared_type IS NULL
                         THEN N'I don''t know the type ' + ISNULL(f.data_type, N'NULL') + N'.'
                         WHEN f.object_id IS NULL
-                        THEN N'there is no such table and column, or you may not see it.'
+                        THEN N'there is no such table or view with that column, or you may not see it. A synonym does not work here.'
                         WHEN ISNULL(f.can_read, 0) = 0
                         THEN N'you may not read that column.'
                         WHEN LEFT(f.column_type, CHARINDEX(N'(', f.column_type + N'(') - 1) NOT IN
@@ -3117,8 +3120,16 @@ SET @steps = ROWCOUNT_BIG();',
                 WHEN f.declared_type LIKE N'%char(%'
                 AND  f.column_type LIKE N'%char(%'
                 THEN N'CASE WHEN CONVERT(' + f.declared_type + N', <value>) = <value> THEN CONVERT(' + f.declared_type + N', <value>) END'
+                WHEN f.declared_type LIKE N'%char(max)'
+                AND  f.column_style = N'3'
+                THEN N'TRY_CONVERT(' + f.declared_type + N', CONVERT(nvarchar(60), <value>, 3))'
                 WHEN f.declared_type LIKE N'%char(%'
                 THEN N'TRY_CONVERT(' + f.declared_type + N', <value>, ' + f.column_style + N')'
+                /*Style 121 is not allowed from datetimeoffset to another date type*/
+                WHEN f.column_type LIKE N'datetimeoffset%'
+                AND  f.declared_type NOT LIKE N'datetimeoffset%'
+                AND  f.text_style = N'121'
+                THEN N'TRY_CONVERT(' + f.declared_type + N', <value>)'
                 ELSE N'TRY_CONVERT(' + f.declared_type + N', <value>, ' + f.text_style + N')'
             END +
             N', ' +
@@ -3140,6 +3151,8 @@ SET @steps = ROWCOUNT_BIG();',
 
     WHILE @@FETCH_STATUS = 0
     BEGIN
+        RAISERROR(N'Looking for values for %s in %s', 0, 1, @find_parameter, @find_in) WITH NOWAIT;
+
         /*
         The values stay in the column's own type and collation until they are
         picked, so that they compare the way that the column does.
@@ -3940,9 +3953,8 @@ OR    x.is_null = 1;',
     /*
     What the optimizer guesses for each value, and how many rows there are. The
     GUID gives each query a text and so a compile of its own, with the value
-    sniffed. The query returns the rows into a variable instead of counting
-    them, because then the estimate of the statement is that of the predicate.
-    It has no literal, so it can't be parameterized either.
+    sniffed. The first query never runs. It is compiled with the batch, and its
+    estimate is that of the predicate. The second one counts, and can go parallel.
     */
     SET @find_cursor =
         CURSOR
@@ -3953,6 +3965,19 @@ OR    x.is_null = 1;',
         fc.candidate_id,
         fc.parameter_name,
         fc.parameter_value,
+        fc.picked,
+        find_warning =
+            CASE
+                WHEN fc.parameter_value IS NULL
+                OR   fc.picked LIKE N'%not in the table'
+                THEN NULL
+                WHEN REPLACE(f.column_type, N' ', N'') <> REPLACE(f.declared_type, N' ', N'')
+                THEN N'A ' + f.column_type + N' can change when it is converted to ' + f.declared_type + N'. Give the parameter the type of the column.'
+                WHEN f.column_type LIKE N'%char(%'
+                OR   f.column_type LIKE N'%binary(%'
+                THEN N'Statistics keep only the first part of a long value.'
+                ELSE N'The rows may have changed since the statistics were updated.'
+            END,
         find_sql =
             @use_sql + N'
 DECLARE
@@ -3968,17 +3993,16 @@ EXECUTE sys.sp_executesql
 DECLARE
     @row bit;
 
-SELECT
-    @row = @row
-FROM ' + f.table_name + N' AS t
-WHERE t.' + QUOTENAME(f.column_name) +
-            CASE
-                WHEN fc.parameter_value IS NULL
-                THEN N' IS NULL'
-                ELSE N' = @p'
-            END + N';
+IF @rows = -1
+BEGIN
+    SELECT
+        @row = @row
+    FROM ' + w.from_where + N';
+END;
 
-SET @rows = ROWCOUNT_BIG();
+SELECT
+    @rows = COUNT_BIG(*)
+FROM ' + w.from_where + N';
 
 SELECT
     @handle = der.plan_handle
@@ -3987,6 +4011,18 @@ WHERE der.session_id = @@SPID;'
     FROM #cqv_find_candidates AS fc
     JOIN #cqv_find AS f
       ON f.parameter_name = fc.parameter_name
+    CROSS APPLY
+    (
+        SELECT
+            from_where =
+                f.table_name + N' AS t
+WHERE t.' + QUOTENAME(f.column_name) +
+                CASE
+                    WHEN fc.parameter_value IS NULL
+                    THEN N' IS NULL'
+                    ELSE N' = @p'
+                END
+    ) AS w
     ORDER BY
         fc.candidate_id;
 
@@ -3998,6 +4034,8 @@ WHERE der.session_id = @@SPID;'
         @find_candidate,
         @find_parameter,
         @find_value,
+        @find_picked,
+        @find_warning,
         @find_sql,
         @sql;
 
@@ -4007,6 +4045,8 @@ WHERE der.session_id = @@SPID;'
             @find_rows = NULL,
             @find_handle = NULL,
             @find_estimate = NULL;
+
+        RAISERROR(N'Counting the rows for %s: %s', 0, 1, @find_parameter, @find_picked) WITH NOWAIT;
 
         BEGIN TRY
             EXECUTE sys.sp_executesql
@@ -4056,6 +4096,15 @@ WHERE der.session_id = @@SPID;'
             END CATCH;
         END;
 
+        /*
+        A value from the table that has no rows there is not that value anymore
+        */
+        IF  @find_rows = 0
+        AND @find_warning IS NOT NULL
+        BEGIN
+            RAISERROR(N'The value for %s that is called "%s" has no rows in the table. %s', 0, 1, @find_parameter, @find_picked, @find_warning) WITH NOWAIT;
+        END;
+
         UPDATE
             fc
         SET
@@ -4070,6 +4119,8 @@ WHERE der.session_id = @@SPID;'
             @find_candidate,
             @find_parameter,
             @find_value,
+            @find_picked,
+            @find_warning,
             @find_sql,
             @sql;
     END;
@@ -4244,8 +4295,9 @@ BEGIN
     /*
     Text with a syntax error gets no tag, because its error message can quote
     the end of the text. It fails anyway. A plan guide for the text needs the
-    exact text of the batch, so that gets no tag either. And a tag has no use
-    when the plan cache can't be read: such a login often can't see plan guides.
+    exact text of the batch, so that gets no tag either. A tag has no use when
+    the plan cache can't be read, and such a login often can't see plan guides.
+    With parameters it does have one: it gives every set a plan of its own.
     */
     SELECT
         @syntax_error = 0,
@@ -4275,7 +4327,10 @@ BEGIN
         CASE
             WHEN @syntax_error > 0
             OR   @plan_guides > 0
-            OR   @cache_readable = 0
+            OR  (
+                      @cache_readable = 0
+                  AND @has_parameters = 0
+                )
             THEN @variant_sql
             ELSE @variant_sql + NCHAR(13) + NCHAR(10) + @tag
         END;
@@ -6175,6 +6230,11 @@ BEGIN
                             with the tag only has a shell that points to it. This reads the
                             text of every ad hoc plan, so it is done once for a variant. A
                             batch with more statements is left out: its sum can't be checked.
+
+                            A parameter sensitive plan (SQL Server 2022 and later) is much
+                            the same. The text with the tag has a plan that only picks one
+                            of a few others, and those have a text without the tag. The one
+                            that ran last is the one that this run used.
                             */
                             IF  @plan_handle IS NULL
                             AND @shell_searched = 0
@@ -6196,7 +6256,7 @@ BEGIN
                                     decp.plan_handle
                                 FROM sys.dm_exec_cached_plans AS decp
                                 CROSS APPLY sys.dm_exec_sql_text(decp.plan_handle) AS dest
-                                WHERE decp.objtype = N'Adhoc'
+                                WHERE decp.objtype IN (N'Adhoc', N'Prepared')
                                 AND   RIGHT(dest.text, LEN(@tag)) = @tag COLLATE Latin1_General_100_BIN2;
 
                                 WITH
@@ -6215,6 +6275,33 @@ BEGIN
                                 FROM #cqv_handles AS h
                                 CROSS APPLY sys.dm_exec_query_plan(h.plan_handle) AS deqp
                                 WHERE deqp.query_plan.value('count(//Statements/*)', 'integer') = 1;
+
+                                IF @plan_handle IS NULL
+                                BEGIN
+                                    WITH
+                                        XMLNAMESPACES
+                                    (
+                                        DEFAULT 'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+                                    )
+                                    SELECT TOP (1)
+                                        @plan_handle = deqs.plan_handle
+                                    FROM #cqv_handles AS h
+                                    CROSS APPLY sys.dm_exec_query_plan(h.plan_handle) AS deqp
+                                    JOIN sys.dm_exec_query_stats AS deqs
+                                      ON deqs.query_hash =
+                                         CONVERT
+                                         (
+                                             binary(8),
+                                             deqp.query_plan.value('(//StmtSimple[@StatementType="MULTIPLE PLAN"]/@QueryHash)[1]', 'varchar(20)'),
+                                             1
+                                         )
+                                    CROSS APPLY sys.dm_exec_sql_text(deqs.sql_handle) AS dest
+                                    WHERE deqp.query_plan.value('count(//Statements/*)', 'integer') = 1
+                                    AND   deqs.last_execution_time >= DATEADD(SECOND, -1, @searched_since)
+                                    AND   dest.text LIKE N'%PLAN PER VALUE%'
+                                    ORDER BY
+                                        deqs.last_execution_time DESC;
+                                END;
 
                                 IF @plan_handle IS NOT NULL
                                 BEGIN
@@ -6895,16 +6982,22 @@ IF @cache_readable = 1
 BEGIN
     SELECT TOP (1)
         @clock_id = t.variant_id,
+        @clock_set =
+            CASE
+                WHEN @has_parameters = 1
+                THEN N' in set ' + CONVERT(nvarchar(11), t.set_id)
+                ELSE N''
+            END,
         @clock_reason =
             CASE
                 WHEN t.is_partial = 1
-                THEN N'has a statement that the plan cache has no time for, such as a delay or a procedure call'
+                THEN N'has a statement that the plan cache has no time for, such as a delay, a procedure call or a parameter sensitive plan'
                 WHEN ct.has_plan_guide = 1
                 THEN N'has a plan guide, so I can''t mark its text to find it in the plan cache'
                 WHEN ct.is_recompile = 1
                 THEN N'is not in the plan cache, because of OPTION(RECOMPILE)'
                 WHEN ct.is_parameterized = 1
-                THEN N'shares its parameterized plan with other queries, or that plan was compiled again, and the numbers of one of its runs can''t be told apart'
+                THEN N'shares its plan with other queries, or that plan was compiled again, and the numbers of one of its runs can''t be told apart'
                 WHEN ct.shell_searched = 1
                 THEN N'is not in the plan cache. That is so for a query without a table, and for a batch where SQL Server replaced values with parameters'
                 ELSE N'is not in the plan cache'
@@ -6931,7 +7024,7 @@ BEGIN
     END;
     ELSE
     BEGIN
-        RAISERROR(N'CPU and duration come from the clock and the session for every variant, not from the plan cache: variant %i %s.', 0, 1, @clock_id, @clock_reason) WITH NOWAIT;
+        RAISERROR(N'CPU and duration come from the clock and the session for every variant, not from the plan cache: variant %i%s %s.', 0, 1, @clock_id, @clock_set, @clock_reason) WITH NOWAIT;
     END;
 END;
 
@@ -7333,14 +7426,14 @@ BEGIN
     END;
 
     SELECT
-        @compared_sets = COUNT_BIG(CASE WHEN sa.answer <> 'not compared' THEN 1 END),
-        @same_sets = COUNT_BIG(CASE WHEN sa.answer = 'same' THEN 1 END)
+        @compared_sets = SUM(CASE WHEN sa.answer <> 'not compared' THEN 1 ELSE 0 END),
+        @same_sets = SUM(CASE WHEN sa.answer = 'same' THEN 1 ELSE 0 END)
     FROM #cqv_set_answers AS sa
     WHERE sa.variant_id = @variant_id;
 
     SELECT
-        @type_sets = COUNT_BIG(CASE WHEN r.results_match = 'types differ' THEN 1 END),
-        @order_sets = COUNT_BIG(CASE WHEN r.results_match = 'order differs' THEN 1 END)
+        @type_sets = ISNULL(SUM(CASE WHEN r.results_match = 'types differ' THEN 1 ELSE 0 END), 0),
+        @order_sets = ISNULL(SUM(CASE WHEN r.results_match = 'order differs' THEN 1 ELSE 0 END), 0)
     FROM #cqv_results AS r
     WHERE r.variant_id = @variant_id;
 
@@ -7386,12 +7479,58 @@ BEGIN
         END +
         CASE
             WHEN @type_sets > 0
-            THEN N' The types differ, see type_differences.'
+            THEN N' The types differ, see type_differences. Sets: ' +
+                 LEFT
+                 (
+                     STUFF
+                     (
+                         (
+                             SELECT
+                                 N', ' + CONVERT(nvarchar(11), r.set_id)
+                             FROM #cqv_results AS r
+                             WHERE r.variant_id = @variant_id
+                             AND   r.results_match = 'types differ'
+                             ORDER BY
+                                 r.set_id
+                             FOR
+                                 XML
+                                 PATH(N'')
+                         ),
+                         1,
+                         2,
+                         N''
+                     ),
+                     200
+                 ) +
+                 N'.'
             ELSE N''
         END +
         CASE
             WHEN @order_sets > 0
-            THEN N' The order differs, see order_matches.'
+            THEN N' The order differs, see order_matches. Sets: ' +
+                 LEFT
+                 (
+                     STUFF
+                     (
+                         (
+                             SELECT
+                                 N', ' + CONVERT(nvarchar(11), r.set_id)
+                             FROM #cqv_results AS r
+                             WHERE r.variant_id = @variant_id
+                             AND   r.results_match = 'order differs'
+                             ORDER BY
+                                 r.set_id
+                             FOR
+                                 XML
+                                 PATH(N'')
+                         ),
+                         1,
+                         2,
+                         N''
+                     ),
+                     200
+                 ) +
+                 N'.'
             ELSE N''
         END +
         CASE

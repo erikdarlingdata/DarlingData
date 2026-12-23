@@ -1921,7 +1921,7 @@ CREATE SEQUENCE dbo.calls AS integer START WITH 1;
         finally:
             busy.wait(timeout=60)
         res.check("the mixed numbers are not used", many is False or (
-            cache in out and "shares its parameterized plan" in out), out[-900:])
+            cache in out and "shares its plan with other queries" in out), out[-900:])
 
         print("case: runs: a database with PARAMETERIZATION FORCED")
         run_sql(server, password, "ALTER DATABASE [{}] SET PARAMETERIZATION FORCED;".format(db))
@@ -2039,7 +2039,7 @@ CREATE SEQUENCE dbo.calls AS integer START WITH 1;
 
 def params_tests(server, password, res):
     """Sets of parameter values, from #parameters and #parameter_sets (#1194)."""
-    db = "cqv_test_params"
+    db, login = "cqv_test_params", "cqv_test_params_login"
     drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE [{0}] SET "
             "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}]; END;\n".format(db))
     columns = list(COLUMNS)
@@ -2255,8 +2255,9 @@ FROM
              (3, "order", "SELECT x.id FROM (SELECT TOP (5) s.id FROM dbo.skew AS s WHERE s.id > @i ORDER BY s.id) AS x ORDER BY x.id DESC")],
             [("@i", "integer")], [(1, "@i", "0"), (2, "@i", "50")], params="@check_order = 1")
         res.check("the messages say so",
-                  "Variant 2 returned the same rows for all 2 sets. The types differ, see type_differences." in out
-                  and "Variant 3 returned the same rows for all 2 sets. The order differs, see order_matches." in out, out[-900:])
+                  "Variant 2 returned the same rows for all 2 sets. The types differ, see type_differences. Sets: 1, 2." in out
+                  and "Variant 3 returned the same rows for all 2 sets. The order differs, see order_matches. Sets: 1, 2." in out, out[-900:])
+        res.check("no warning about NULL in an aggregate", "eliminated by an aggregate" not in out, out[-900:])
 
         print("case: params: input errors")
         one = [(1, "original", "SELECT a = @a")]
@@ -2307,6 +2308,53 @@ FROM
                             "INSERT #parameters VALUES (N'@a', N'integer');\n")
         res.check("find_values_in can be left out", len(rows) == 1, out[-600:])
 
+        print("case: params: a login that can't read the plan cache gets a plan for every set")
+        run_file(server, password, PROC_FILE, db)
+        run_sql(server, password, "CREATE LOGIN [{0}] WITH PASSWORD = '{1}', CHECK_POLICY = OFF;\n"
+                "CREATE USER [{0}] FOR LOGIN [{0}];\nGRANT SELECT ON dbo.skew TO [{0}];\n"
+                "GRANT EXECUTE ON dbo.sp_CompareQueryVariants TO [{0}];".format(login, "Cqv!" + os.urandom(12).hex()),
+                "params_login.sql", db)
+        mark = "low" + uuid.uuid4().hex
+        out, rows, _ = call([(1, "original", "SELECT s.id AS {} FROM dbo.skew AS s WHERE s.k = @k".format(mark))],
+                            [("@k", "integer")], [(1, "@k", "1"), (2, "@k", "2")],
+                            before="EXECUTE AS LOGIN = N'{}';\n".format(login), after="""REVERT;
+SELECT N'lowplans=' + CONVERT(nvarchar(11), COUNT_BIG(*)) FROM sys.dm_exec_query_stats AS s
+CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t
+WHERE t.text LIKE N'(@k integer)%{0}%' AND t.dbid IS NULL;""".format(mark))
+        res.check("two sets, two plans", len(rows) == 2 and "lowplans=2" in out.split(), out[-900:])
+
+        version = int([l for l in run_sql(server, password, "SET NOCOUNT ON; SELECT v = N'v=' + CONVERT(nvarchar(10), "
+                       "SERVERPROPERTY(N'ProductMajorVersion'));", "params_version.sql").splitlines()
+                       if l.strip().startswith("v=")][0].strip()[2:])
+        for level in ([160] if version == 16 else [160, 170] if version >= 17 else []):
+            print("case: params: parameter sensitive plans at compatibility level {}".format(level))
+            run_sql(server, password, "ALTER DATABASE [{}] SET COMPATIBILITY_LEVEL = {};".format(db, level), "params_level.sql")
+            run_sql(server, password, """DROP TABLE IF EXISTS dbo.big;
+CREATE TABLE dbo.big (g integer NOT NULL, x integer NOT NULL);
+INSERT dbo.big WITH (TABLOCK) SELECT TOP (150000) 1, 1 FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b CROSS JOIN sys.all_columns AS c;
+INSERT dbo.big VALUES (2, 1), (3, 1), (3, 1), (4, 1);
+CREATE INDEX g ON dbo.big (g);
+""", "params_big.sql", db)
+            where = "b.g = @g" if level == 160 else "(b.g = @g OR @g IS NULL)"
+            query = "SELECT n = COUNT_BIG(*), x = SUM(b.x){} FROM dbo.big AS b WHERE " + where
+            out, rows, runs = call(
+                [(1, "original", query.format("")), (2, "right", query.format(" + 0")),
+                 (3, "wrong for 3", query.format("") + " AND (b.g <> 3 OR b.x > 1)")],
+                [("@g", "integer", "dbo.big.g")], [(1, "@g", "1"), (2, "@g", "3")], params="@runs = 2",
+                after="""SELECT N'variantplans=' + CONVERT(nvarchar(11), COUNT_BIG(*)) FROM sys.dm_exec_query_stats AS s
+CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t WHERE t.text LIKE N'%dbo.big AS b%PLAN PER VALUE%' AND t.text NOT LIKE N'%N''%';""")
+            res.check("the server does use them here", "variantplans=" in out and "variantplans=0" not in out, out[-900:])
+            res.check("the plan and the estimate are there for every variant and set", len(rows) >= 6 and
+                      all(r["plan_type"] in ("actual", "estimated") and number(r["estimated_rows"]) is not None
+                          for r in rows.values()), repr(rows) + out[-900:])
+            res.check("the times come from the plan cache", "CPU and duration come from the clock" not in out, out[-900:])
+            res.check("the verdicts are right", set(answers(rows, 2)) == {"yes"}
+                      and rows.get((3, 1), {}).get("results_match") == "yes"
+                      and rows.get((3, 2), {}).get("results_match") == "NO", repr(rows))
+            found = [r for r in parse_result(out, FOUND_COLUMNS) if r["picked"] == "most common"]
+            res.check("the found value has an estimate", len(found) == 1 and found[0]["actual_rows"] == "150000"
+                      and (number(found[0]["estimated_rows"]) or 0) > 100000, repr(found))
+
         print("case: params: without #parameters the columns are the old ones")
         path = os.path.join(WORKDIR, "params_columns.sql")
         for label, parameters, sets, sql, wanted in [
@@ -2323,7 +2371,8 @@ FROM
             if parameters is None:
                 res.check("and no message about sets", " set" not in out and "Set " not in out, out[-600:])
     finally:
-        run_sql(server, password, "USE master;\n" + drop, "params_drop.sql")
+        run_sql(server, password, "USE master;\n" + drop
+                + "IF SUSER_ID(N'{0}') IS NOT NULL DROP LOGIN [{0}];".format(login), "params_drop.sql")
 
 
 FOUND_COLUMNS = [
@@ -2439,6 +2488,7 @@ INSERT #variants VALUES {};
 CREATE TABLE dbo.pair (a integer NOT NULL, b varchar(10) NULL, c integer NOT NULL, x xml NULL, small tinyint NOT NULL);
 INSERT dbo.pair (a, b, c, small) SELECT TOP (300) 10, 'ten', 1, 255 FROM sys.all_columns;
 INSERT dbo.pair (a, b, c, small) SELECT TOP (100) 20, 'twenty', 2, 254 FROM sys.all_columns;
+CREATE SYNONYM dbo.pair_synonym FOR dbo.pair;
 CREATE STATISTICS a ON dbo.pair (a) WITH FULLSCAN, NORECOMPUTE;
 CREATE STATISTICS b ON dbo.pair (b) WITH FULLSCAN, NORECOMPUTE;
 CREATE STATISTICS small ON dbo.pair (small) WITH FULLSCAN, NORECOMPUTE;
@@ -2615,9 +2665,37 @@ INSERT dbo.negative SELECT TOP (20) -1.5, -1.5 FROM sys.all_columns;
                       and common.get("actual_rows") == "50" and number(common.get("last_histogram_step")) == -9.25
                       and "50" in [r["result_rows"] for r in ran(out)], repr(found) + out[-900:])
 
+        for column in ("f", "r"):
+            out, found, _, _ = call([("@p", "nvarchar(max)", "dbo.negative." + column)])
+            top = found.get(("@p", above), {})
+            res.check(column + " as nvarchar(max): the values are right", number(top.get("parameter_value")) == -1.5
+                      and top.get("actual_rows") == "20", repr(found) + out[-900:])
+
+        print("case: find: a value that changes in the type of the parameter")
+        run_sql(server, password, """SET NOCOUNT ON;
+CREATE TABLE dbo.moments (d datetime NOT NULL, o datetimeoffset(3) NOT NULL);
+INSERT dbo.moments SELECT TOP (50) '2020-01-01T10:00:00.003', '2020-01-01T10:00:00.003+00:00' FROM sys.all_columns;
+INSERT dbo.moments VALUES ('2020-01-02', '2020-01-02');
+CREATE STATISTICS d ON dbo.moments (d) WITH FULLSCAN, NORECOMPUTE;
+CREATE STATISTICS o ON dbo.moments (o) WITH FULLSCAN, NORECOMPUTE;
+""", "find_moments.sql", db)
+        gone = 'The value for @p that is called "most common" has no rows in the table. A datetime can change when it is converted to '
+        out, found, _, _ = call([("@p", "date", "dbo.moments.d")])
+        res.check("datetime as date: a message", found.get(("@p", "most common"), {}).get("actual_rows") == "0"
+                  and gone + "date." in out and out.count("has no rows in the table") == 1, repr(found) + out[-900:])
+        out, found, _, _ = call([("@p", "datetime", "dbo.moments.d")])
+        res.check("datetime as datetime: the rows, and no message",
+                  found.get(("@p", "most common"), {}).get("actual_rows") == "50"
+                  and "has no rows in the table" not in out, repr(found) + out[-900:])
+        out, found, _, _ = call([("@p", "datetime2(7)", "dbo.moments.o")])
+        res.check("datetimeoffset as datetime2: the values are there",
+                  found.get(("@p", "most common"), {}).get("actual_rows") == "50"
+                  and "I left out" not in out, repr(found) + out[-900:])
+
         print("case: find: names and types that do not work")
         for value, data_type, message in (
-                ("dbo.pair.nope", "integer", "there is no such table and column"),
+                ("dbo.pair.nope", "integer", "there is no such table or view with that column"),
+                ("dbo.pair_synonym.a", "integer", "A synonym does not work here"),
                 ("nope.dbo.pair.a", "integer", "I can't find values for @p in nope.dbo.pair.a"),
                 ("a", "integer", "has to name a table and a column"),
                 ("dbo.pair.x", "integer", "I can't look for values in a column of type xml"),
@@ -2634,6 +2712,10 @@ INSERT dbo.negative SELECT TOP (20) -1.5, -1.5 FROM sys.all_columns;
                   repr(found) + out[-900:])
         out = call([("@p", "integer", "dbo.later.c_int")])[0]
         res.check("no message when they were not", "changed during the test" not in out, out[-900:])
+
+        print("case: find: every step has a message")
+        res.check("the parameter, and each value that is counted", "Looking for values for @p in dbo.later.c_int" in out
+                  and "Counting the rows for @p: most common" in out, out[-900:])
 
         print("case: find: a login that may not read everything")
         run_file(server, password, PROC_FILE, db)
