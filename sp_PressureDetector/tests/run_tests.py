@@ -25,6 +25,7 @@ import argparse
 import atexit
 import base64
 import contextlib
+import datetime
 import json
 import os
 import re
@@ -33,6 +34,8 @@ import sys
 import threading
 import time
 import traceback
+import uuid
+from xml.etree import ElementTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.join(os.path.dirname(HERE), "sp_PressureDetector.sql")
@@ -329,6 +332,227 @@ def group_sample(server, password, R):
               [s[:2] for s in sets] or [s.columns[:3] for s in out.sets])
 
 
+def group_waits_disk_perfmon(server, password, R):
+    T, check = begin(server, password, R, "waits_disk_perfmon")
+    # Made-up tables, so that the numbers do not depend on the server.
+    # dbo.between_samples runs in the copy between the two samples.
+    T.sql("""
+DROP TABLE IF EXISTS dbo.wdp_waits, dbo.wdp_perf, dbo.wdp_io, dbo.wdp_files;
+DROP FUNCTION IF EXISTS dbo.wdp_file_stats;
+DROP TABLE IF EXISTS dbo.wdp_log_FileMetrics;
+SELECT * INTO dbo.wdp_waits FROM sys.dm_os_wait_stats;
+DELETE dbo.wdp_waits WHERE wait_type IN
+(N'HTBUILD_AGG', N'HTBUILD_JOIN', N'HTDELETE_AGG', N'HTDELETE_JOIN', N'LATCH_EX', N'LATCH_SH', N'LCK_M_S', N'LCK_M_X');
+INSERT dbo.wdp_waits (wait_type, waiting_tasks_count, wait_time_ms, max_wait_time_ms, signal_wait_time_ms)
+SELECT v.wait_type, 100, 7200000, 500, 100
+FROM (VALUES (N'HTBUILD_AGG'), (N'HTBUILD_JOIN'), (N'HTDELETE_AGG'), (N'HTDELETE_JOIN'),
+             (N'LATCH_EX'), (N'LATCH_SH'), (N'LCK_M_S'), (N'LCK_M_X')) AS v (wait_type);
+SELECT * INTO dbo.wdp_perf FROM sys.dm_os_performance_counters;
+CREATE TABLE dbo.wdp_io
+(
+    database_id integer, file_id integer,
+    num_of_reads bigint, num_of_bytes_read bigint, io_stall_read_ms bigint,
+    num_of_writes bigint, num_of_bytes_written bigint, io_stall_write_ms bigint,
+    size_on_disk_bytes bigint
+);
+SELECT * INTO dbo.wdp_files FROM sys.master_files;
+SELECT * INTO #f FROM sys.master_files WHERE database_id = 1 AND file_id = 1;
+UPDATE #f SET database_id = DB_ID(), file_id = 998, name = N'wdp_old';
+INSERT dbo.wdp_files SELECT * FROM #f;
+UPDATE #f SET file_id = 999, name = N'wdp_new';
+INSERT dbo.wdp_files SELECT * FROM #f;
+GO
+CREATE FUNCTION dbo.wdp_file_stats (@database_id integer, @file_id integer)
+RETURNS table AS RETURN SELECT w.* FROM dbo.wdp_io AS w;
+GO
+CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS RETURN;
+""")
+    waits = T.install("wdp_waits_copy", {
+        "sys.dm_os_wait_stats": "dbo.wdp_waits",
+        "sys.dm_os_performance_counters": "dbo.wdp_perf",
+        "sys.dm_io_virtual_file_stats": "dbo.wdp_file_stats",
+        "sys.master_files": "dbo.wdp_files",
+        "WAITFOR DELAY @waitfor": "EXECUTE dbo.wdp_between_samples; WAITFOR DELAY @waitfor"})
+    skip = "@skip_queries = 1, @skip_plan_xml = 1"
+
+    def between(body):
+        T.sql("CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS %s" % body)
+
+    def wait_rows(out):
+        return {r["wait_type"]: r for s in out.with_columns("wait_type", "description") for r in s}
+
+    # The list of waits
+    out = T.run_proc(skip, waits)
+    found = wait_rows(out)
+    batch = "Potential batch mode performance issues"
+    latch = "Non-page latches: parallel scans, file and heap growth"
+    expected = {"HTBUILD_AGG": batch, "HTBUILD_JOIN": batch, "HTDELETE_AGG": batch,
+                "HTDELETE_JOIN": batch, "LATCH_EX": latch, "LATCH_SH": latch}
+    got = {w: found.get(w, {}).get("description") for w in expected}
+    check("batch mode hash and latch waits are listed", not out.errors and got == expected,
+          (out.errors[:3], got))
+
+    # Wait statistics that are cleared during a sample
+    def cleared(out):
+        return [m for m in out.messages if "cleared during the sample" in m["text"]]
+
+    between("UPDATE dbo.wdp_waits SET waiting_tasks_count = waiting_tasks_count + 1, "
+            "wait_time_ms = wait_time_ms + 2000 WHERE wait_type = N'LCK_M_X';")
+    out = T.run_proc(skip + ", @sample_seconds = 1", waits)
+    found = wait_rows(out)
+    check("no clear gives no message",
+          not out.errors and not cleared(out) and list(found) == ["LCK_M_X"],
+          (out.errors[:3], cleared(out), list(found)))
+    between("UPDATE dbo.wdp_waits SET waiting_tasks_count = 3, wait_time_ms = 4500, "
+            "max_wait_time_ms = 4000, signal_wait_time_ms = 9 WHERE wait_type = N'LCK_M_S';")
+    out = T.run_proc(skip + ", @sample_seconds = 1", waits)
+    row = wait_rows(out).get("LCK_M_S", {})
+    check("waits since a clear are shown",
+          not out.errors and (row.get("wait_time_seconds"), row.get("waiting_tasks_count"),
+                              row.get("max_wait_time_ms"), row.get("percent_signal_waits"))
+          == (4.5, "3", "4,000", 0.2), (out.errors[:3], row))
+    check("a clear gives one message", len(cleared(out)) == 1, out.messages)
+
+    # A clear resets every wait, also one that is higher than before the clear
+    T.sql("UPDATE dbo.wdp_waits SET waiting_tasks_count = 2, wait_time_ms = 1000, "
+          "signal_wait_time_ms = 9 WHERE wait_type = N'LCK_M_S';\n"
+          "UPDATE dbo.wdp_waits SET waiting_tasks_count = 100, wait_time_ms = 7200000 "
+          "WHERE wait_type = N'LCK_M_X';")
+    between("BEGIN UPDATE dbo.wdp_waits SET waiting_tasks_count = 5, wait_time_ms = 6000, "
+            "signal_wait_time_ms = 6 WHERE wait_type = N'LCK_M_S'; "
+            "UPDATE dbo.wdp_waits SET waiting_tasks_count = 1, wait_time_ms = 10 "
+            "WHERE wait_type = N'LCK_M_X'; END;")
+    out = T.run_proc(skip + ", @sample_seconds = 1", waits)
+    row = wait_rows(out).get("LCK_M_S", {})
+    check("a wait that went up over a clear counts from zero",
+          not out.errors and (row.get("wait_time_seconds"), row.get("waiting_tasks_count"),
+                              row.get("percent_signal_waits")) == (6, "5", 0.1),
+          (out.errors[:3], row))
+
+    # The rate in a sample is over the real milliseconds
+    difference = 1000000000
+    between("BEGIN UPDATE dbo.wdp_perf SET cntr_value = cntr_value + %d "
+            "WHERE counter_name = N'Batch Requests/sec'; WAITFOR DELAY '00:00:00.500'; END;"
+            % difference)
+    out = T.run_proc(skip + ", @sample_seconds = 1, @debug = 1", waits)
+    shown = [r for s in out.with_columns("total_difference_per_second") for r in s
+             if r["counter_name"].strip() == "Batch Requests/sec"]
+    times = sorted(datetime.datetime.fromisoformat(r["sample_time"])
+                   for s in out.with_columns("table_name", "cntr_value") for r in s
+                   if r["table_name"] == "@dm_os_performance_counters"
+                   and r["counter_name"].strip() == "Batch Requests/sec")
+    ms = (times[-1] - times[0]).total_seconds() * 1000 if times else 0
+    rate = int(shown[0]["total_difference_per_second"].replace(",", "")) if shown else 0
+    # datetime is exact to about 3 ms only
+    check("the rate is over the real milliseconds",
+          not out.errors and ms > 0
+          and difference * 1000 / (ms + 5) - 1 <= rate <= difference * 1000 / (ms - 5),
+          (out.errors[:3], ms, rate))
+
+    # A file that is new in a sample
+    T.sql("INSERT dbo.wdp_io VALUES (DB_ID(), 998, 10, 81920, 100, 10, 81920, 100, 1073741824);")
+    between("BEGIN UPDATE dbo.wdp_io SET num_of_reads += 5, io_stall_read_ms += 50; "
+            "INSERT dbo.wdp_io VALUES (DB_ID(), 999, 4, 32768, 800, 2, 16384, 100, 2147483648); END;")
+    out = T.run_proc(skip + ", @sample_seconds = 1, @minimum_disk_latency_ms = -1", waits)
+    files = {r["database_file_details"].split()[0]: r
+             for s in out.with_columns("drive", "sample_seconds") for r in s}
+    old, new = files.get("wdp_old", {}), files.get("wdp_new", {})
+    check("an old file has the change in the sample",
+          not out.errors and (old.get("total_read_count"), old.get("total_write_count"),
+                              old.get("avg_read_stall_ms")) == ("5", "0", 10), (out.errors[:3], old))
+    check("a file that is new in the sample is listed from zero",
+          (new.get("total_read_count"), new.get("total_write_count"), new.get("avg_read_stall_ms"),
+           new.get("avg_write_stall_ms"), new.get("file_size_gb"))
+          == ("4", "2", 200, 50, 2) and new.get("sample_seconds", 0) >= 1, (files.keys(), new))
+
+    # A login without VIEW ANY DEFINITION sees no row in sys.master_files.
+    # Database 32000 is one that was just dropped.
+    login = "pd_test_limited_" + DATABASE
+    files_copy = T.install("wdp_files_copy", {"sys.dm_io_virtual_file_stats": "dbo.wdp_file_stats"})
+    drop_login = "IF SUSER_ID(N'%s') IS NOT NULL DROP LOGIN %s;" % (login, login)
+    try:
+        T.sql("%s CREATE LOGIN %s WITH PASSWORD = N'Aa1!%s'; GRANT VIEW SERVER STATE TO %s;"
+              % (drop_login, login, uuid.uuid4(), login), "master")
+        T.sql("CREATE USER {0} FOR LOGIN {0};\nALTER ROLE db_owner ADD MEMBER {0};".format(login))
+        T.sql("DELETE dbo.wdp_io;\n"
+              "INSERT dbo.wdp_io VALUES (DB_ID(), 1, 10, 81920, 5000, 10, 81920, 5000, 1073741824), "
+              "(DB_ID(), 2, 10, 81920, 10, 10, 81920, 10, 1073741824), "
+              "(32000, 1, 10, 81920, 5000, 10, 81920, 5000, 1073741824);")
+        as_login = "EXECUTE AS LOGIN = N'%s';" % login
+
+        def file_rows(parameters):
+            out = T.run_proc(skip + parameters + "; REVERT", files_copy, before=as_login)
+            return out, [r for s in out.with_columns("drive", "database_file_details") for r in s]
+
+        def told(out):
+            return [m for m in out.messages if "VIEW ANY DEFINITION" in m["text"]]
+
+        details = "file id %d (file names and sizes need VIEW ANY DEFINITION)"
+        for label, parameters in (("", ""), (" in a sample", ", @sample_seconds = 1")):
+            if parameters:
+                T.sql("CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS "
+                      "UPDATE dbo.wdp_io SET num_of_reads += 10, io_stall_read_ms += 5000 "
+                      "WHERE file_id = 1;")
+                files_copy = T.install("wdp_files_copy", {
+                    "sys.dm_io_virtual_file_stats": "dbo.wdp_file_stats",
+                    "WAITFOR DELAY @waitfor":
+                        "EXECUTE dbo.wdp_between_samples; WAITFOR DELAY @waitfor"})
+            out, rows = file_rows(parameters)
+            check("without the permission a slow file is listed" + label,
+                  not out.errors and [(r["drive"], r["database_name"], r["database_file_details"],
+                                       r["file_size_gb"]) for r in rows]
+                  == [("Unknown", DATABASE, details % 1, None)], (out.errors[:3], rows))
+            check("one message names the permission" + label, len(told(out)) == 1, out.messages)
+
+        out = T.run_proc("@log_to_table = 1, @log_database_name = N'%s', "
+                         "@log_table_name_prefix = N'wdp_log'; REVERT" % DATABASE, files_copy, before=as_login)
+        # The CPU sections log what runs on the server, so their errors do not count.
+        logged = T.rows("SELECT l.drive, l.database_file_details FROM dbo.wdp_log_FileMetrics AS l "
+                        "ORDER BY l.database_file_details;")
+        check("without the permission the files are logged",
+              [(r["drive"], r["database_file_details"]) for r in logged]
+              == [("Unknown", details % 1), ("Unknown", details % 2)], (out.errors[:3], logged))
+        # Two databases whose names differ only in case, as on a case-sensitive server
+        T.sql("CREATE OR ALTER FUNCTION dbo.wdp_db_name (@database_id integer) "
+              "RETURNS sysname AS BEGIN RETURN CASE @database_id WHEN 1 THEN N'wdp_case' "
+              "ELSE N'WDP_CASE' END; END;")
+        T.sql("DELETE dbo.wdp_io;\n"
+              "INSERT dbo.wdp_io VALUES (1, 1, 10, 81920, 100, 10, 81920, 100, 1073741824), "
+              "(2, 1, 4010, 81920, 100, 10, 81920, 100, 1073741824);")
+        T.sql("CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS "
+              "UPDATE dbo.wdp_io SET num_of_reads += 10;")
+        case_copy = T.install("wdp_case_copy", {
+            # The names are compared in the collation of the database of the procedure.
+            "database_name nvarchar(128)":
+                "database_name nvarchar(128) COLLATE Latin1_General_100_CI_AS",
+            "sys.dm_io_virtual_file_stats": "dbo.wdp_file_stats",
+            "DB_NAME(vfs.database_id)": "dbo.wdp_db_name(vfs.database_id)",
+            "WAITFOR DELAY @waitfor": "EXECUTE dbo.wdp_between_samples; WAITFOR DELAY @waitfor"})
+        out = T.run_proc(skip + ", @sample_seconds = 1, @minimum_disk_latency_ms = -1; REVERT",
+                         case_copy, before=as_login)
+        rows = [r for s in out.with_columns("drive", "database_file_details") for r in s]
+        check("names that differ only in case are not paired",
+              not out.errors and sorted((r["database_name"], r["total_read_count"]) for r in rows)
+              == [("WDP_CASE", "10"), ("wdp_case", "10")], (out.errors[:3], rows))
+
+        # ALTER ANY DATABASE shows sys.master_files. File 997 has no row in it.
+        T.sql("DELETE dbo.wdp_io;\n"
+              "INSERT dbo.wdp_io VALUES (DB_ID(), 1, 10, 81920, 100, 10, 81920, 100, 1073741824), "
+              "(DB_ID(), 997, 10, 81920, 100, 10, 81920, 100, 1073741824);")
+        T.sql("GRANT ALTER ANY DATABASE TO %s;" % login, "master")
+        out, rows = file_rows(", @minimum_disk_latency_ms = -1")
+        check("a login that sees sys.master_files gets no nameless file and no message",
+              not out.errors and not told(out) and len(rows) == 1 and rows[0]["drive"] != "Unknown"
+              and "file id" not in rows[0]["database_file_details"], (out.errors[:3], told(out), rows))
+
+        out = T.run_proc(skip, files_copy)
+        check("with the permission there is no message", not out.errors and not told(out),
+              (out.errors[:3], told(out)))
+    finally:
+        T.sql("DROP USER IF EXISTS %s;" % login)
+        T.sql(drop_login, "master")
+
+
 def group_blocking(server, password, R):
     T, check = begin(server, password, R, "blocking")
     T.sql("DROP TABLE IF EXISTS dbo.block_me;\n"
@@ -396,11 +620,443 @@ def group_logging(server, password, R):
           (first, second))
 
 
+def group_memory(server, password, R):
+    """Memory results, read from made-up tables in the place of the system views."""
+    T, check = begin(server, password, R, "memory")
+    snapshot = DATABASE + "_snapshot"
+    drop_snapshot = "IF DB_ID(N'%s') IS NOT NULL DROP DATABASE %s;" % (snapshot, snapshot)
+    T.sql(drop_snapshot, "master")
+    T.sql("""
+DROP TABLE IF EXISTS dbo.mem_caches, dbo.mem_semaphores, dbo.mem_health,
+    dbo.mem_files, dbo.mem_clerks, dbo.mem_groups;
+CREATE TABLE dbo.mem_caches (name nvarchar(256), pages_kb bigint, pages_in_use_kb bigint,
+    entries_count bigint, entries_in_use_count bigint);
+INSERT dbo.mem_caches VALUES (N'TokenAndPermUserStore', 2097152, NULL, 1, 0),
+    (N'Bound Trees', 1048576, 0, 1, 0), (N'Empty Cache', 0, 0, 0, 0),
+    (N'Tiny Cache', 4000, 4000, 1, 1), (N'Small A', 10486, 0, 1, 0), (N'Small B', 12000, 0, 1, 0);
+CREATE TABLE dbo.mem_semaphores (resource_semaphore_id smallint, target_memory_kb bigint,
+    max_target_memory_kb bigint, total_memory_kb bigint, available_memory_kb bigint,
+    granted_memory_kb bigint, used_memory_kb bigint, grantee_count int, waiter_count int,
+    timeout_error_count bigint, forced_grant_count bigint, pool_id int);
+INSERT dbo.mem_semaphores (resource_semaphore_id, max_target_memory_kb, grantee_count,
+    waiter_count, timeout_error_count, pool_id)
+VALUES (0, 1024, 0, 0, 0, 1), (1, NULL, 0, 0, 0, 1), (0, 1024, 0, 0, 0, 2), (1, NULL, 1, 0, 0, 2),
+    (1, NULL, 0, 1, 0, 3), (1, NULL, 0, 0, 1, 4);
+CREATE TABLE dbo.mem_health (snapshot_time datetime, severity_level int,
+    allocation_potential_memory_mb bigint, reclaimable_cache_memory_mb bigint,
+    top_memory_clerks nvarchar(max));
+CREATE TABLE dbo.mem_clerks (type nvarchar(60), memory_node_id smallint, pages_kb bigint,
+    virtual_memory_committed_kb bigint, awe_allocated_kb bigint,
+    shared_memory_committed_kb bigint);
+INSERT dbo.mem_clerks VALUES (N'MEMORYCLERK_SQLBUFFERPOOL', 0, 2097152, 1048576, 1048576, 1048576);
+CREATE TABLE dbo.mem_groups (name sysname, request_max_memory_grant_percent int,
+    request_max_memory_grant_percent_numeric float, total_reduced_memgrant_count bigint,
+    pool_id int, total_cpu_usage_ms bigint, active_request_count int, queued_request_count int,
+    blocked_task_count int, active_parallel_thread_count bigint);
+INSERT dbo.mem_groups (name, request_max_memory_grant_percent,
+    request_max_memory_grant_percent_numeric, pool_id)
+VALUES (N'whole', 25, 25, 1), (N'half', 0, 0.5, 2);
+CREATE TABLE dbo.mem_files (database_id int, size int);
+GO
+DECLARE @sql nvarchar(max) = N'CREATE DATABASE {1} ON ';
+SELECT @sql += N'(NAME = ' + QUOTENAME(df.name) + N', FILENAME = N''' +
+    REPLACE(df.physical_name, N'''', N'''''') + N'.ss''),'
+FROM sys.database_files AS df
+WHERE df.type = 0;
+SET @sql = LEFT(@sql, LEN(@sql) - 1) + N' AS SNAPSHOT OF {0};';
+EXECUTE (@sql);
+GO
+INSERT dbo.mem_files VALUES (DB_ID(N'{0}'), 131072), (DB_ID(N'{1}'), 131072);
+""".format(DATABASE, snapshot))
+
+    copy = {"sys.dm_os_memory_cache_counters": "dbo.mem_caches",
+            "sys.dm_exec_query_resource_semaphores": "dbo.mem_semaphores",
+            "sys.dm_os_memory_health_history": "dbo.mem_health",
+            "sys.master_files": "dbo.mem_files",
+            "sys.dm_os_memory_clerks": "dbo.mem_clerks",
+            "sys.dm_resource_governor_workload_groups": "dbo.mem_groups",
+            "CONVERT(bigint, c.value_in_use)": "CONVERT(bigint, 6656)"}
+    def run(parameters="@what_to_check = 'memory'", procedure="dbo.sp_pd_memory"):
+        out = T.run_proc(parameters, procedure)
+        check("%s runs without an error" % parameters[:40], not out.errors, out.errors[:3])
+        return out
+
+    def column(out, wanted):
+        """One column of the first result set that has it, as a list."""
+        sets = out.with_columns(wanted)
+        return [r[wanted] for r in sets[0]] if sets else []
+
+    try:
+        name = T.install("sp_pd_memory", copy)
+        out = run()
+        caches = "".join(column(out, "cache_memory"))
+        check("a cache with pages but none in use is listed",
+              "UserStore" in caches and "Bound Trees" in caches and "Empty Cache" not in caches,
+              caches)
+        check("a cache that rounds to 0.00 GB is left out", "Tiny Cache" not in caches, caches)
+        check("caches are ordered by their unrounded size",
+              -1 < caches.find("Small B") < caches.find("Small A"), caches)
+        rows = [(r["pool_id"], r["resource_semaphore_id"]) for s in
+                out.with_columns("resource_semaphore_id") for r in s]
+        check("semaphore 1 is shown only with a grantee, waiter or timeout",
+              rows == [(1, 0), (2, 0), (2, 1), (3, 1), (4, 1)], rows)
+        size = column(out, "total_database_size_gb")
+        check("a database snapshot is not counted", size[:1] == ["1.00"], size[:1])
+        pool = [r["memory_consumed_gb"] for s in out.with_columns("memory_source") for r in s
+                if r["memory_source"] == "Buffer Pool Memory"]
+        check("buffer pool is pages only", pool == [2.0], pool)
+        cap = "".join(column(out, "max_memory_grant_cap")[:1])
+        check("a grant cap keeps its fraction, a whole one stays whole",
+              ">25<" in cap and ">0.5<" in cap, cap)
+
+        history = "".join(column(out, "memory_health_history"))
+        check("an empty history", "No memory health history available" in history, history)
+        T.sql("INSERT dbo.mem_health VALUES (GETDATE(), 1, 1, 1, N'[]');")
+        history = "".join(column(run(), "memory_health_history"))
+        check("a healthy history",
+              "No medium or high severity memory health history" in history, history)
+
+        log = "@log_to_table = 1, @log_database_name = N'%s', @log_table_name_prefix = N'MemLog'" % DATABASE
+        logged = ("SELECT type_name = TYPE_NAME(c.system_type_id), c.scale, "
+                  "gb = (SELECT TOP (1) m.max_server_memory_gb FROM dbo.MemLog_Memory AS m "
+                  "ORDER BY m.id DESC) FROM sys.columns AS c WHERE c.object_id = "
+                  "OBJECT_ID(N'dbo.MemLog_Memory') AND c.name = N'max_server_memory_gb';")
+        T.sql("DROP TABLE IF EXISTS dbo.MemLog_Memory;")
+        # Logging reads more of these views than the copy's tables hold.
+        log_copy = T.install("sp_pd_memory_log",
+                             {"CONVERT(bigint, c.value_in_use)": "CONVERT(bigint, 6656)"})
+        run(log, log_copy)
+        row = T.rows(logged)[0]
+        check("a new log table keeps the decimals",
+              (row["type_name"], row["scale"], row["gb"]) == ("decimal", 2, 6.5), row)
+        T.sql("ALTER TABLE dbo.MemLog_Memory ALTER COLUMN max_server_memory_gb bigint NULL;")
+        run(log, log_copy)
+        row = T.rows(logged)[0]
+        check("a bigint column is changed to decimal",
+              (row["type_name"], row["scale"], row["gb"]) == ("decimal", 2, 6.5), row)
+
+        # The real view: a grant for the statement that reads it would be counted.
+        plans = T.install("sp_pd_memory_plan", {"SET STATISTICS XML OFF;": "SET STATISTICS XML ON;"})
+        out = run(procedure=plans)
+        showplan = "{http://schemas.microsoft.com/sqlserver/2004/07/showplan}"
+        grants = [[g.get("GrantedMemory", "0") for g in statement.iter(showplan + "MemoryGrantInfo")]
+                  for s in out.sets for r in s for v in r.values()
+                  if isinstance(v, str) and v.startswith("<ShowPlanXML")
+                  for statement in ElementTree.fromstring(v).iter(showplan + "StmtSimple")
+                  if "dm_exec_query_resource_semaphores" in statement.get("StatementText", "")]
+        check("the semaphores are read with no memory grant",
+              len(grants) == 1 and set(grants[0]) <= {"0"}, grants)
+
+        # A log table from before the column was decimal, where it cannot be changed.
+        note = "max_server_memory_gb is still bigint"
+        bigint = ("DELETE dbo.MemLog_Memory; "
+                  "ALTER TABLE dbo.MemLog_Memory ALTER COLUMN max_server_memory_gb bigint NULL;")
+
+        def kept(case, out):
+            row = T.rows(logged)[0]
+            notes = [m for m in out.messages if note in m["text"]]
+            check("%s: logs into the bigint column and says so once" % case,
+                  not out.errors and (row["type_name"], row["gb"]) == ("bigint", 6)
+                  and len(notes) == 1 and notes[0]["severity"] <= 10,
+                  (out.errors[:3], row, notes))
+
+        T.sql(bigint + " CREATE INDEX i_max ON dbo.MemLog_Memory (max_server_memory_gb);")
+        kept("an index on the column", T.run_proc(log, log_copy))
+        T.sql("DROP INDEX i_max ON dbo.MemLog_Memory; " + bigint)
+        kept("in a transaction",
+             T.sql("BEGIN TRANSACTION;\nEXECUTE %s %s;\nCOMMIT;" % (log_copy, log), check=False))
+
+        writer = DATABASE + "_writer"
+        drop_writer = "IF SUSER_ID(N'%s') IS NOT NULL DROP LOGIN %s;" % (writer, writer)
+        T.sql(bigint)
+        T.sql(drop_writer, "master")
+        try:
+            T.sql("CREATE LOGIN %s WITH PASSWORD = N'Pd!%s', CHECK_POLICY = OFF;\n"
+                  "GRANT VIEW SERVER STATE TO %s;" % (writer, os.urandom(12).hex(), writer), "master")
+            T.sql("CREATE USER %s FOR LOGIN %s;\nGRANT EXECUTE ON %s TO %s;\n"
+                  "GRANT INSERT, SELECT ON SCHEMA::dbo TO %s;" % (writer, writer, log_copy, writer, writer))
+            kept("a login that can only insert", T.sql(
+                "EXECUTE AS LOGIN = N'%s';\n"
+                "BEGIN TRY EXECUTE %s %s, @log_retention_days = 0; END TRY\n"
+                "BEGIN CATCH REVERT; THROW; END CATCH;\nREVERT;"
+                % (writer, log_copy, log), check=False))
+        finally:
+            T.sql("DROP USER IF EXISTS %s;" % writer)
+            T.sql(drop_writer, "master")
+
+        # Names as long as they can be: a create string over 4,000 characters is cut.
+        long_database = (DATABASE + "_" + "d" * 123)[:123]
+        drop_long = ("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH "
+                     "ROLLBACK IMMEDIATE; DROP DATABASE %s; END;" % ((long_database,) * 3))
+        T.sql(drop_long, "master")
+        try:
+            T.sql("CREATE DATABASE %s;" % long_database, "master")
+            prefix = "p" * 112
+            long_log = ("@log_to_table = 1, @what_to_check = 'memory', @log_database_name = N'%s', "
+                        "@log_table_name_prefix = N'%s'" % (long_database, prefix))
+            run(long_log, log_copy)
+            T.sql("ALTER TABLE dbo.%s_Memory ALTER COLUMN max_server_memory_gb bigint NULL;" % prefix,
+                  long_database)
+            run(long_log, log_copy)
+            row = T.rows("SELECT type_name = TYPE_NAME(system_type_id) FROM sys.columns WHERE "
+                         "object_id = OBJECT_ID(N'dbo.%s_Memory') AND name = N'max_server_memory_gb';"
+                         % prefix, long_database)
+            check("long names, another database: made, then changed",
+                  row and row[0]["type_name"] == "decimal", row)
+        finally:
+            T.sql(drop_long, "master")
+
+        T.sql("ALTER TABLE dbo.mem_groups DROP COLUMN request_max_memory_grant_percent_numeric;")
+        cap = "".join(column(run(), "max_memory_grant_cap")[:1])
+        check("without the _numeric column the integer one is read",
+              ">25<" in cap and ">0<" in cap, cap)
+
+        copy["sys.dm_os_memory_health_history"] = "dbo.mem_no_view"
+        T.install("sp_pd_memory", copy)
+        history = "".join(column(run(), "memory_health_history"))
+        check("no history view", "No memory health history available" in history, history)
+    finally:
+        T.sql(drop_snapshot, "master")
+
+
+def group_queries(server, password, R):
+    """The two lists of running queries and the thread counts.
+
+    A copy of the procedure reads made-up tables in place of the request, memory
+    grant and task views, so the rows are known on a busy server too.
+    """
+    T, check = begin(server, password, R, "queries")
+    rcsi = DATABASE + "_rcsi"
+    drop_rcsi = ("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH "
+                 "ROLLBACK IMMEDIATE; DROP DATABASE %s; END;" % ((rcsi,) * 3))
+    T.sql(drop_rcsi, "master")
+    T.sql("CREATE DATABASE %s;\nGO\nALTER DATABASE %s SET READ_COMMITTED_SNAPSHOT ON;\nGO\n"
+          "ALTER DATABASE %s SET ALLOW_SNAPSHOT_ISOLATION ON;" % (rcsi, rcsi, DATABASE), "master")
+    T.sql("DROP TABLE IF EXISTS dbo.pd_q_write, dbo.pd_requests, dbo.pd_grants, dbo.pd_tasks, "
+          "dbo.pd_q_CPUQueries, dbo.pd_q_MemoryQueries;\n"
+          "CREATE TABLE dbo.pd_q_write (x integer NOT NULL);\n"
+          "INSERT dbo.pd_q_write (x) VALUES (0);\n"
+          "SELECT TOP (0) r.* INTO dbo.pd_requests FROM sys.dm_exec_requests AS r;\n"
+          "SELECT TOP (0) g.* INTO dbo.pd_grants FROM sys.dm_exec_query_memory_grants AS g;\n"
+          "CREATE TABLE dbo.pd_tasks (task_address varbinary(8) NULL, request_id integer NULL, "
+          "session_id smallint NULL, worker_address varbinary(8) NULL);")
+    copy = T.install("pd_queries_copy", {
+        "sys.dm_exec_requests": "dbo.pd_requests",
+        "sys.dm_exec_query_memory_grants": "dbo.pd_grants",
+        "sys.dm_os_tasks": "dbo.pd_tasks",
+    })
+    # NULs, a half of each kind, and a whole pair, in the batch of a real request.
+    batch = ("N'/*z' + NCHAR(0) + N'y' + NCHAR(0) + NCHAR(0) + N' h:' + NCHAR(55357) + N' l:' "
+             "+ NCHAR(56832) + N' e:' + NCHAR(55357) + NCHAR(56832) + N' x*/ "
+             "WAITFOR DELAY ''00:02:00'';'")
+    spid = ("SELECT r.session_id FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s "
+            "ON s.session_id = r.session_id WHERE s.program_name = N'{app}' "
+            "AND r.wait_type = N'WAITFOR'")
+
+    def rows_of(out, column):
+        return {r["session_id"]: r for s in out.with_columns("query_text", column) for r in s}
+
+    def text_of(row):
+        found = re.match(r"<\?query (.*)\?>$", row.get("query_text") or "", re.S)
+        return found.group(1) if found else row.get("query_text")
+
+    # A plain write in a database that allows snapshot isolation, for the isolation level.
+    # It is a session of its own: the text above must not reach the list of snapshot
+    # transactions, which reads the text of each session that has one.
+    idle = ("SELECT s.session_id FROM sys.dm_exec_sessions AS s WHERE s.program_name = N'{app}' "
+            "AND s.status = N'sleeping' AND s.open_transaction_count > 0")
+    with T.background("writer", "BEGIN TRANSACTION; UPDATE dbo.pd_q_write SET x = 1;",
+                      idle) as holder, \
+         T.background("text", "DECLARE @q nvarchar(max) = %s; EXECUTE sys.sp_executesql @q;"
+                      % batch, spid) as app:
+        real = T.rows(idle.replace("{app}", holder))[0]["session_id"]
+        running = T.rows(spid.replace("{app}", app))[0]["session_id"]
+        # One made-up request for each case, all with the text of the real one.
+        T.sql("""
+SELECT r.* INTO #r FROM sys.dm_exec_requests AS r WHERE r.session_id = %d;
+
+DECLARE
+    @text nvarchar(max), @w integer, @semi integer, @e integer;
+
+SELECT
+    @text = t.text COLLATE Latin1_General_BIN2
+FROM #r AS r
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t;
+
+SELECT
+    @w = CHARINDEX(N'WAITFOR', @text),
+    @semi = DATALENGTH(@text) / 2,
+    @e = CHARINDEX(N' e:', @text) + 3;
+
+DECLARE
+    @cases table
+    (
+        id integer, s integer, f integer, level integer,
+        db integer, age_seconds integer
+    );
+
+INSERT @cases VALUES
+    (30001, 0, -1, 2, DB_ID(), 10),
+    (30002, (@w - 1) * 2, (@semi - 1) * 2, 2, DB_ID(N'%s'), -3600),
+    (30003, @e * 2, -1, 4, DB_ID(), 2520000),
+    (30004, 0, (@e - 1) * 2, 4, DB_ID(), 10),
+    (%d, (@w - 1) * 2, -1, 2, DB_ID(), 10);
+
+DECLARE @id integer, @s integer, @f integer, @level integer, @db integer, @age integer;
+DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT * FROM @cases;
+OPEN c;
+FETCH NEXT FROM c INTO @id, @s, @f, @level, @db, @age;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    UPDATE #r SET session_id = @id, statement_start_offset = @s, statement_end_offset = @f,
+        transaction_isolation_level = @level, database_id = @db,
+        start_time = DATEADD(SECOND, -@age, SYSDATETIME());
+    INSERT dbo.pd_requests SELECT * FROM #r;
+    INSERT dbo.pd_grants (session_id, request_id, sql_handle, plan_handle, requested_memory_kb)
+    SELECT r.session_id, r.request_id, r.sql_handle, r.plan_handle, 1024 FROM #r AS r;
+    FETCH NEXT FROM c INTO @id, @s, @f, @level, @db, @age;
+END;
+""" % (running, rcsi, real))
+        positions = T.rows("SELECT w = CHARINDEX(N'WAITFOR', t.text COLLATE Latin1_General_BIN2), "
+                           "n = DATALENGTH(t.text) / 2 FROM dbo.pd_requests AS r "
+                           "CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t "
+                           "WHERE r.session_id = 30001;")[0]
+        out = T.run_proc("@what_to_check = 'all'", procedure=copy)
+        logged = T.run_proc("@log_to_table = 1, @log_database_name = N'%s', "
+                            "@log_table_name_prefix = N'pd_q'" % DATABASE, procedure=copy)
+
+        cpu = rows_of(out, "statement_start_offset")
+        memory = rows_of(out, "requested_memory_gb")
+        ids = {30001, 30002, 30003, 30004, real}
+        check("both lists have the made-up requests",
+              not out.errors and set(cpu) == ids and set(memory) == ids,
+              (out.errors[:3], sorted(cpu), sorted(memory), [m["text"] for m in out.messages][:3]))
+
+        whole = "/*z?y?? h:? l:? e:\U0001F600 x*/ WAITFOR DELAY '00:02:00';"
+        statement = "WAITFOR DELAY '00:02:00';"
+        for name, rows in (("cpu", cpu), ("memory", memory)):
+            text = {i: text_of(r) for i, r in rows.items()}
+            check(name + ": NUL and half of a pair show as ?, a whole pair stays",
+                  text.get(30001) == whole, repr(text.get(30001)))
+            check(name + ": the statement is cut right after NULs",
+                  text.get(30002) == statement and text.get(real) == statement,
+                  (text.get(30002), text.get(real)))
+            check(name + ": a statement that starts or ends with half of a pair",
+                  text.get(30003) == "? x*/ " + statement
+                  and text.get(30004) == whole[:whole.index(" e:")] + " e:?",
+                  (repr(text.get(30003)), repr(text.get(30004))))
+            elapsed = {i: r["dd hh:mm:ss.mss"] for i, r in rows.items()}
+            check(name + ": a request that started after the statement shows 0",
+                  re.match(r"00 +00:00:00\.000$", elapsed.get(30002, "")), elapsed.get(30002))
+            check(name + ": elapsed time, short and older than 576 hours",
+                  re.match(r"00 +00:00:\d\d\.\d{3}$", elapsed.get(30001, ""))
+                  and re.match(r"29 +04:0\d:\d\d\.000$", elapsed.get(30003, "")),
+                  (elapsed.get(30001), elapsed.get(30003)))
+
+        level = {i: r["transaction_isolation_level"] for i, r in cpu.items()}
+        check("RCSI only when the database of the request has it on",
+              (level.get(30002), level.get(real), level.get(30001))
+              == ("Read Committed Snapshot Isolation", "Read Committed", "Read Committed"), level)
+        ends = {i: (r["statement_start_offset"], r["statement_end_offset"]) for i, r in cpu.items()}
+        want = {30001: (1, positions["n"]), 30002: (positions["w"], positions["n"])}
+        check("statement_end_offset is the end position in characters",
+              all(ends.get(i) == v for i, v in want.items()), (ends, want))
+        log = T.sql("SELECT q.session_id, q.statement_end_offset, "
+                    "sql_text = CONVERT(nvarchar(max), q.sql_text) "
+                    "FROM dbo.pd_q_CPUQueries AS q WHERE q.session_id = 30001;", check=False)
+        row = log.sets[0][0] if log.sets and log.sets[0] else {}
+        check("the log table has the same end position and text",
+              not logged.errors and row.get("statement_end_offset") == positions["n"]
+              and "? l:?" in (row.get("sql_text") or ""), (logged.errors[:3], log.errors[:3], row))
+
+    # Threads: 2 tasks of a user session with a worker, 1 without, 5 of a system session.
+    threads = lambda: T.run_proc("@what_to_check = 'cpu', @skip_queries = 1", procedure=copy)
+    add = ("INSERT dbo.pd_tasks (session_id, worker_address) "
+           "SELECT TOP (%s) %s, %s FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;")
+    with T.background("user", "WAITFOR DELAY '00:02:00';", spid) as app:
+        user = T.rows(spid.replace("{app}", app))[0]["session_id"]
+        T.sql("\n".join((add % (2, user, "0x01"), add % (1, user, "NULL"), add % (5, 1, "0x02"))))
+        few = threads()
+        T.sql(add % (40000, user, "0x01"))
+        many = threads()
+    for name, out, used in (("2", few, 2), ("40002", many, 40002)):
+        row = (out.with_columns("used_threads") or [[{}]])[0][0]
+        check("%s user tasks with a worker are the used threads" % name,
+              not out.errors and row.get("used_threads") == used
+              and row.get("available_threads") == max(row.get("total_threads", 0) - used, 0),
+              (out.errors[:3], row))
+
+    # A statement at the end of a batch of 5 million characters.
+    T.sql("DELETE dbo.pd_requests; DELETE dbo.pd_grants;")
+
+    def seconds(size):
+        """The time of the list of CPU queries for 6 requests of a batch of this size."""
+        big = ("DECLARE @q nvarchar(max) = N'/*' + REPLICATE(CONVERT(nvarchar(max), N'a'), %d) "
+               "+ N'*/ WAITFOR DELAY ''00:02:00'';'; EXECUTE sys.sp_executesql @q;" % size)
+        with T.background("big%d" % size, big, spid) as app:
+            T.sql("DELETE dbo.pd_requests;\n"
+                  "SELECT r.* INTO #r FROM sys.dm_exec_requests AS r WHERE r.session_id = %d;\n"
+                  "UPDATE #r SET session_id = 30001, statement_start_offset = %d;\n"
+                  "INSERT dbo.pd_requests SELECT r.* FROM #r AS r CROSS JOIN "
+                  "(VALUES (1), (2), (3), (4), (5), (6)) AS v (x);"
+                  % (T.rows(spid.replace("{app}", app))[0]["session_id"], (size + 5) * 2))
+            times = []
+            for _ in range(3):
+                started = time.monotonic()
+                out = T.run_proc("@what_to_check = 'cpu'", procedure=copy)
+                times.append(time.monotonic() - started)
+            return min(times), out
+
+    small, _ = seconds(10)
+    large, out = seconds(5000000)
+    texts = [text_of(r) for s in out.with_columns("query_text", "statement_start_offset") for r in s]
+    check("a batch of 5 million characters costs nothing",
+          texts == ["WAITFOR DELAY '00:02:00';"] * 6 and large - small < 4,
+          (round(small, 2), round(large, 2), texts[:1]))
+
+    def listed(case, comment):
+        """Each list's text and time for a whole batch that has this in a comment."""
+        sql = ("DECLARE @q nvarchar(max) = N'/*' + %s + N'*/ WAITFOR DELAY ''00:02:00'';'; "
+               "EXECUTE sys.sp_executesql @q;" % comment)
+        found = {}
+        with T.background(case, sql, spid) as app:
+            T.sql("DELETE dbo.pd_requests; DELETE dbo.pd_grants;\n"
+                  "SELECT r.* INTO #r FROM sys.dm_exec_requests AS r WHERE r.session_id = %d;\n"
+                  "UPDATE #r SET session_id = 30001, statement_start_offset = 0, "
+                  "statement_end_offset = -1;\n"
+                  "INSERT dbo.pd_requests SELECT * FROM #r;\n"
+                  "INSERT dbo.pd_grants (session_id, request_id, sql_handle, plan_handle, requested_memory_kb) "
+                  "SELECT r.session_id, r.request_id, r.sql_handle, r.plan_handle, 1024 FROM #r AS r;"
+                  % T.rows(spid.replace("{app}", app))[0]["session_id"])
+            for what in ("cpu", "memory"):
+                started = time.monotonic()
+                out = T.run_proc("@what_to_check = '%s', @skip_plan_xml = 1" % what, procedure=copy)
+                seconds = time.monotonic() - started
+                texts = [text_of(r) for s in out.sets if "query_text" in s.columns for r in s]
+                found[what] = (texts, seconds, out.errors[:1])
+        return found
+
+    tail = "*/ WAITFOR DELAY '00:02:00';"
+    long = "/*" + "a" * 16000
+    for what, (texts, seconds, errors) in listed(
+            "half", "REPLICATE(CONVERT(nvarchar(max), N'a'), 16000) + NCHAR(55357)").items():
+        check(what + ": half of a pair in a long statement is listed within 20 seconds",
+              not errors and texts == [long + "?" + tail] and seconds < 20,
+              (errors, round(seconds, 1), [t[-40:] for t in texts]))
+    for what, (texts, seconds, errors) in listed("fffe", "NCHAR(65534) + N'b' + NCHAR(65535)").items():
+        check(what + ": U+FFFE and U+FFFF show as ?",
+              not errors and texts == ["/*?b?" + tail], (errors, texts))
+    T.sql(drop_rcsi, "master")
+
+
 GROUPS = [
     group_basic,
     group_sample,
+    group_waits_disk_perfmon,
     group_blocking,
     group_logging,
+    group_memory,
+    group_queries,
 ]
 
 
