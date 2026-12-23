@@ -1128,9 +1128,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             check_id = 4101,
             priority =
                 CASE
-                    WHEN MAX(ders.forced_grant_count) >= @memory_grant_critical
+                    WHEN SUM(ders.forced_grant_count) >= @memory_grant_critical
                     THEN 20 /* High: heavy, sustained memory pressure */
-                    WHEN MAX(ders.forced_grant_count) >= @memory_grant_warning
+                    WHEN SUM(ders.forced_grant_count) >= @memory_grant_warning
                     THEN 30 /* Medium */
                     ELSE 40 /* Low: a handful since startup, likely transient */
                 END,
@@ -1138,14 +1138,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             finding = N'Memory-Starved Queries: Forced Grants',
             details =
                 N'dm_exec_query_resource_semaphores reports ' +
-                CONVERT(nvarchar(10), MAX(ders.forced_grant_count)) +
+                CONVERT(nvarchar(20), SUM(ders.forced_grant_count)) +
                 N' forced memory grants since startup. Queries ran with less memory than they asked for and spilled to tempdb. ' +
                 N'Review oversized grants (large sorts and hashes), query tuning, and max server memory.',
             url = N'https://erikdarling.com/sp_perfcheck/#MemoryStarved'
         FROM sys.dm_exec_query_resource_semaphores AS ders
         WHERE ders.forced_grant_count > 0
         HAVING
-            MAX(ders.forced_grant_count) > 0; /* Only if there are actually forced grants */
+            SUM(ders.forced_grant_count) > 0; /* Only if there are actually forced grants */
 
         /* Check for memory grant timeouts */
         INSERT INTO
@@ -1162,9 +1162,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             check_id = 4103,
             priority =
                 CASE
-                    WHEN MAX(ders.timeout_error_count) > @memory_grant_timeout_critical
+                    WHEN SUM(ders.timeout_error_count) > @memory_grant_timeout_critical
                     THEN 20 /* High: queries repeatedly failing to get memory */
-                    WHEN MAX(ders.timeout_error_count) > @memory_grant_timeout_warning
+                    WHEN SUM(ders.timeout_error_count) > @memory_grant_timeout_warning
                     THEN 30 /* Medium */
                     ELSE 40 /* Low: a few since startup, likely transient */
                 END,
@@ -1172,14 +1172,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             finding = N'Memory-Starved Queries: Grant Timeouts',
             details =
                 N'dm_exec_query_resource_semaphores reports ' +
-                CONVERT(nvarchar(10), MAX(ders.timeout_error_count)) +
+                CONVERT(nvarchar(20), SUM(ders.timeout_error_count)) +
                 N' memory grant timeouts since startup. Queries waited a long time for a memory grant and gave up (error 8645). ' +
                 N'Review oversized grants, RESOURCE_SEMAPHORE waits, and max server memory.',
             url = N'https://erikdarling.com/sp_perfcheck/#MemoryStarved'
         FROM sys.dm_exec_query_resource_semaphores AS ders
         WHERE ders.timeout_error_count > 0
         HAVING
-            MAX(ders.timeout_error_count) > 0; /* Only if there are actually forced grants */
+            SUM(ders.timeout_error_count) > 0; /* Only if there are actually forced grants */
     END;
 
     /* Check for SQL Server memory dumps (on-prem only) */
@@ -1200,24 +1200,73 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 details,
                 url
             )
-            SELECT
+            /*
+            A creation_time before 1990 means that SQL Server does not know
+            the date (Linux can give 1601-01-01). Those dumps sort last, so the
+            one row kept is the newest dump that has a date, if there is one.
+            */
+            SELECT TOP (1)
                 check_id = 4102,
-                priority = 10, /* Critical: server crashing */
+                priority =
+                    CASE
+                        WHEN d.recent_dumps > 0
+                        THEN 10 /* Critical: server crashing */
+                        ELSE 30 /* Medium: dumps exist, but their age is not known */
+                    END,
                 category = N'Server Stability',
                 finding = N'Memory Dumps Detected In Last 90 Days',
                 details =
-                    CONVERT(nvarchar(10), COUNT_BIG(*)) +
-                    N' memory dump(s) found. Most recent: ' +
-                    CONVERT(nvarchar(30), MAX(dsmd.creation_time), 120) +
-                    N', ' +
-                    N' at ' +
-                    MAX(dsmd.filename) +
-                    N'. Check the SQL Server error log and Windows event logs.',
+                    CASE
+                        WHEN d.recent_dumps > 0
+                        THEN CONVERT(nvarchar(20), d.recent_dumps) +
+                             N' memory dump(s) found. Most recent: ' +
+                             CONVERT(nvarchar(30), d.creation_time, 120) +
+                             N' at ' +
+                             d.filename +
+                             CASE
+                                 WHEN d.undated_dumps > 0
+                                 THEN N'. SQL Server gives no date for another ' +
+                                      CONVERT(nvarchar(20), d.undated_dumps) +
+                                      N' dump(s), which may be old'
+                                 ELSE N''
+                             END +
+                             N'. Check the SQL Server error log and Windows event logs.'
+                        ELSE CONVERT(nvarchar(20), d.undated_dumps) +
+                             N' memory dump(s) found, but SQL Server gives no date for them, so they may be old. One of them: ' +
+                             d.filename +
+                             N'. Check the dates of the files and the SQL Server error log.'
+                    END,
                 url = N'https://erikdarling.com/sp_perfcheck/#MemoryDumps'
-            FROM sys.dm_server_memory_dumps AS dsmd
-            WHERE dsmd.creation_time >= DATEADD(DAY, -90, SYSDATETIME())
-            HAVING
-                COUNT_BIG(*) > 0; /* Only if there are memory dumps */
+            FROM
+            (
+                SELECT
+                    dsmd.filename,
+                    dsmd.creation_time,
+                    recent_dumps =
+                        SUM
+                        (
+                            CASE
+                                WHEN dsmd.creation_time >= '19900101'
+                                THEN 1
+                                ELSE 0
+                            END
+                        ) OVER (),
+                    undated_dumps =
+                        SUM
+                        (
+                            CASE
+                                WHEN dsmd.creation_time < '19900101'
+                                THEN 1
+                                ELSE 0
+                            END
+                        ) OVER ()
+                FROM sys.dm_server_memory_dumps AS dsmd
+                WHERE dsmd.creation_time >= DATEADD(DAY, -90, SYSDATETIME())
+                OR    dsmd.creation_time < '19900101'
+            ) AS d
+            ORDER BY
+                d.creation_time DESC,
+                d.filename DESC;
         END;
     END;
 
@@ -1383,12 +1432,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
        Only on-prem can change LPIM. Azure Managed Instance and AWS RDS
        both run SQL Server on platforms that don't expose the
        LockPagesInMemory user right, so flagging them is unactionable
-       noise. Matches the IFI check gate below for consistency. */
+       noise. Matches the IFI check gate below for consistency.
+       The finding is also left out on Linux, which has no such right. */
     IF  @azure_sql_db = 0
     AND @azure_managed_instance = 0
     AND @aws_rds = 0
     AND @has_view_server_state = 1
     BEGIN
+        /* The host platform: sys.dm_os_host_info is new in SQL Server 2017, and 2016 is Windows only */
+        DECLARE
+            @host_platform nvarchar(256) = N'Windows';
+
+        IF OBJECT_ID(N'sys.dm_os_host_info') IS NOT NULL
+        BEGIN
+            EXECUTE sys.sp_executesql
+                N'
+                SELECT
+                    @host_platform = dohi.host_platform
+                FROM sys.dm_os_host_info AS dohi;',
+                N'@host_platform nvarchar(256) OUTPUT',
+                  @host_platform OUTPUT;
+        END;
+
         INSERT INTO
             #results
         (
@@ -1411,7 +1476,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             url = N'https://erikdarling.com/sp_perfcheck/#LPIM'
         FROM sys.dm_os_sys_info AS osi
         WHERE osi.sql_memory_model_desc = N'CONVENTIONAL' /* Conventional means not using LPIM */
-        AND   @physical_memory_gb >= 32 /* Only recommend for servers with >=32GB RAM */;
+        AND   @physical_memory_gb >= 31.5 /* Servers sold as 32GB often report a little less */
+        AND   @host_platform <> N'Linux';
 
         INSERT
             #server_info
@@ -1439,14 +1505,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
         SELECT
             N'Instant File Initialization',
-            CASE
-                WHEN dss.instant_file_initialization_enabled = N'Y'
-                THEN N'Enabled'
-                ELSE N'Disabled'
-            END
+            /* The aggregate gives a row even when the engine is not listed, as on Linux before 2025 */
+            COALESCE
+            (
+                MAX
+                (
+                    CASE
+                        WHEN dss.instant_file_initialization_enabled = N'Y'
+                        THEN N'Enabled'
+                        ELSE N'Disabled'
+                    END
+                ),
+                N'Not reported by this platform'
+            )
         FROM sys.dm_server_services AS dss
-        WHERE dss.filename LIKE N'%sqlservr.exe%'
-        AND   dss.servicename LIKE N'SQL Server%';
+        WHERE dss.filename LIKE N'%sqlservr.exe%';
 
         INSERT INTO
             #results
@@ -1470,7 +1543,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             url = N'https://erikdarling.com/sp_perfcheck/#IFI'
         FROM sys.dm_server_services AS dss
         WHERE dss.filename LIKE N'%sqlservr.exe%'
-        AND   dss.servicename LIKE N'SQL Server%'
         AND   dss.instant_file_initialization_enabled = N'N';
     END;
 
@@ -4130,8 +4202,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         burning CPU and worker threads on work that runs faster single-threaded.
         Flag anything under 50 (a sane starting point), escalating when it is
         still at or near the terrible default.
+
+        Not raised when MAXDOP is 1. A database scoped MAXDOP, a hint, or a
+        workload group can still allow parallel plans there; that is left out
+        on purpose.
         */
-        IF @cost_threshold < 50
+        IF  @cost_threshold < 50
+        AND @max_dop <> 1
         BEGIN
             INSERT INTO
                 #results
@@ -4335,7 +4412,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             details =
                 N'The configuration option "' +
                 c.name +
-                N'" has been changed but requires a reconfigure to take effect. ' +
+                CASE
+                    WHEN c.is_dynamic = 1
+                    THEN N'" has been changed but requires a reconfigure to take effect. '
+                    ELSE N'" has been changed but requires a restart of SQL Server to take effect ' +
+                         N'(after a reconfigure, if that was not run yet). '
+                END +
                 N'Current value: ' +
                 CONVERT(nvarchar(50), c.value_in_use) +
                 N', ' +
@@ -4347,6 +4429,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND NOT
         (
               c.name = N'min server memory (MB)'
+          AND c.value = 0
           AND c.value_in_use = 16
         );
     END;
