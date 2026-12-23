@@ -1139,6 +1139,9 @@ def group_text(server, password, R):
             % nchars(55357, 56832), "SELECT /*%sa??b*/ 1;" % emoji),
         6: ("N'SELECT /*' + %s + N' <a> & ]]> */ 1;'" % nchars(55357, 56832),
             "SELECT /*%s <a> & ]]> */ 1;" % emoji),
+        # The mark that ends an XML processing instruction, in the text and made by the repair.
+        8: ("N'SELECT ''<?x --a?>'' + ''<'' /*' + NCHAR(1) + N'>*/;'", "SELECT '<?x --a??' + '<' /*??*/;"),
+        9: ("N'SELECT ''a?>'' /*' + NCHAR(65534) + N'>*/;'", "SELECT 'a??' /*??*/;"),
         # The statement starts in the middle of the batch.
         7: ("N'SELECT 1; SELECT /*c' + NCHAR(65534) + N'd*/ 2;'", "SELECT /*c?d*/ 2;"),
     }
