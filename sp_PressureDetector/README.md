@@ -46,7 +46,7 @@ Add your own login options, such as -E for Windows authentication. The -C option
 | @log_schema_name           | sysname   | schema to store logging tables                                                 | valid schema name                                    | NULL (dbo)   |
 | @log_table_name_prefix     | sysname   | prefix for all logging tables                                                  | any valid identifier, 112 characters or fewer        | 'PressureDetector' |
 | @log_retention_days        | integer   | Number of days to keep logs, 0 = keep indefinitely                             | integer                                              | 30           |
-| @troubleshoot_blocking       | bit       | show blocking chains instead of pressure analysis                              | 0 or 1                                               | 0            |
+| @troubleshoot_blocking       | bit       | show blocking chains instead of pressure analysis; @log_to_table, @sample_seconds and @what_to_check are ignored                | 0 or 1                                               | 0            |
 | @help                      | bit       | how you got here                                                               | 0 or 1                                               | 0            |
 | @debug                     | bit       | prints dynamic sql, displays parameter and variable values, and table contents | 0 or 1                                               | 0            |
 | @version                   | varchar   | OUTPUT; for support                                                            | none                                                 | none; OUTPUT |
