@@ -54,8 +54,7 @@ SIDE EFFECT: this harness writes a handful of lines to the SQL Server
 error log (the markers). That cannot be undone without cycling the log, which
 would be far more disruptive than the two lines, so the harness does not try.
 Most marker text is fixed, so repeated runs do not accumulate distinct junk. The
-Read group uses a new marker for each run, and writes one severity 20 error,
-which ends only its own connection. Nothing else on the instance is touched: no databases, no
+Read group uses a new marker for each run. Nothing else on the instance is touched: no databases, no
 configuration, no sessions.
 
 Usage:
@@ -696,14 +695,15 @@ def read_tests(server, password, R):
     tag = "DarlingDataLogHunterRead" + uuid.uuid4().hex
 
     # ---- real lines ------------------------------------------------------
-    # None of the words of the severity 20 text is a search text.
-    _sqlcmd(server, password, "RAISERROR(N'%s twenty', 20, 1) WITH LOG;" % tag)
+    # None of the words of the severity 19 text is a search text. Not severity
+    # 20: that ends the connection, and sqlcmd can then wait for ever.
+    _sqlcmd(server, password, "RAISERROR(N'%s nineteen', 19, 1) WITH LOG;" % tag)
     _sqlcmd(server, password, "RAISERROR(N'%s sixteen corrupt', 16, 1) WITH LOG;" % tag)
     write_marker(server, password, tag + " [@@@] Stra\u00dfe")
 
     out, err = run_loghunter(server, password)
     rows = clean_run(R, grp, "default run", out, err)
-    for word, severity in (("twenty", 20), ("sixteen corrupt", 16)):
+    for word, severity in (("nineteen", 19), ("sixteen corrupt", 16)):
         at = [i for i, r in enumerate(rows) if r[-1] == "%s %s" % (tag, word)]
         below = rows[at[0] + 1] if at and at[0] + 1 < len(rows) else None
         R.check(grp, "real error of severity %d: text, and its Error line under it" % severity,
