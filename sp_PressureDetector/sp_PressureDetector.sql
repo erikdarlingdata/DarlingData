@@ -928,7 +928,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @log_table_name_prefix,
             @debug;
 
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -981,8 +981,72 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 AND   c.system_type_id = 127 /*bigint*/
             )
             BEGIN
-                ALTER TABLE ' + @log_table_memory + N' ALTER COLUMN max_server_memory_gb decimal(19,2) NULL;
-                IF @debug = 1 BEGIN RAISERROR(''Changed max_server_memory_gb to decimal in %s for memory logging.'', 0, 1, ''' + REPLACE(@log_table_memory, N'''', N'''''') + N''') WITH NOWAIT; END;
+                /*A failed ALTER would doom a caller''s transaction, so none is tried in one*/
+                IF  @@TRANCOUNT = 0
+                AND HAS_PERMS_BY_NAME(N''' + REPLACE(@log_table_memory, N'''', N'''''') + N''', N''OBJECT'', N''ALTER'') = 1
+                AND NOT EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM ' + QUOTENAME(@log_database_name) + N'.sys.index_columns AS ic
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                          ON  c.object_id = ic.object_id
+                          AND c.column_id = ic.column_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                          ON c.object_id = t.object_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                          ON t.schema_id = s.schema_id
+                        WHERE t.name = @table_name + N''_Memory''
+                        AND   s.name = @schema_name
+                        AND   c.name = N''max_server_memory_gb''
+                    )
+                AND NOT EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM ' + QUOTENAME(@log_database_name) + N'.sys.stats_columns AS sc
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.stats AS st
+                          ON  st.object_id = sc.object_id
+                          AND st.stats_id = sc.stats_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                          ON  c.object_id = sc.object_id
+                          AND c.column_id = sc.column_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                          ON c.object_id = t.object_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                          ON t.schema_id = s.schema_id
+                        WHERE t.name = @table_name + N''_Memory''
+                        AND   s.name = @schema_name
+                        AND   c.name = N''max_server_memory_gb''
+                        AND   st.user_created = 1
+                    )
+                BEGIN
+                    BEGIN TRY
+                        EXECUTE sys.sp_executesql
+                            N''ALTER TABLE ' + REPLACE(@log_table_memory, N'''', N'''''') + N' ALTER COLUMN max_server_memory_gb decimal(19,2) NULL;'';
+                        IF @debug = 1 BEGIN RAISERROR(''Changed max_server_memory_gb to decimal in %s for memory logging.'', 0, 1, ''' + REPLACE(@log_table_memory, N'''', N'''''') + N''') WITH NOWAIT; END;
+                    END TRY
+                    BEGIN CATCH
+                        /*The message below says it*/
+                    END CATCH;
+                END;
+            END;
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Memory''
+                AND   s.name = @schema_name
+                AND   c.name = N''max_server_memory_gb''
+                AND   c.system_type_id = 127 /*bigint*/
+            )
+            BEGIN
+                RAISERROR(''max_server_memory_gb is still bigint in %s and is logged in whole GB: it needs ALTER on the table, no index or statistics on the column, and no open transaction.'', 10, 1, ''' + REPLACE(@log_table_memory, N'''', N'''''') + N''') WITH NOWAIT;
             END;';
 
         EXECUTE sys.sp_executesql
@@ -3784,7 +3848,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
         END;
 
         DECLARE
-            @memory_grant_cap_sql nvarchar(max);
+            @memory_grant_cap_sql nvarchar(max),
+            @semaphore_read_sql nvarchar(max),
+            @semaphore_sql nvarchar(max);
 
         SELECT
             @cache_sql += N'
@@ -3876,9 +3942,20 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     domcc.single_pages_kb +
                     domcc.multi_pages_kb'
                     END + N'
-                ) / 1024. / 1024. > 0
+                ) / 1024. / 1024. >= 0.005
             ORDER BY
-                pages_gb DESC
+                SUM
+                (' +
+                    CASE
+                        @pages_kb
+                        WHEN 1
+                        THEN N'
+                    domcc.pages_kb'
+                        ELSE N'
+                    domcc.single_pages_kb +
+                    domcc.multi_pages_kb'
+                    END + N'
+                ) DESC
             FOR XML
                 PATH(''cache''),
                 TYPE
@@ -4164,6 +4241,62 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 );
         END;
 
+        /*
+        Read first, with no sort or hash: a grant of its own would be counted
+        */
+        SET @semaphore_read_sql = N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+        DECLARE
+            @semaphores table
+        (
+            resource_semaphore_id smallint,
+            target_memory_kb bigint,
+            max_target_memory_kb bigint,
+            total_memory_kb bigint,
+            available_memory_kb bigint,
+            granted_memory_kb bigint,
+            used_memory_kb bigint,
+            grantee_count integer,
+            waiter_count integer,
+            timeout_error_count bigint,
+            forced_grant_count bigint,
+            pool_id integer
+        );
+
+        INSERT
+            @semaphores
+        (
+            resource_semaphore_id,
+            target_memory_kb,
+            max_target_memory_kb,
+            total_memory_kb,
+            available_memory_kb,
+            granted_memory_kb,
+            used_memory_kb,
+            grantee_count,
+            waiter_count,
+            timeout_error_count,
+            forced_grant_count,
+            pool_id
+        )
+        SELECT
+            deqrs.resource_semaphore_id,
+            deqrs.target_memory_kb,
+            deqrs.max_target_memory_kb,
+            deqrs.total_memory_kb,
+            deqrs.available_memory_kb,
+            deqrs.granted_memory_kb,
+            deqrs.used_memory_kb,
+            deqrs.grantee_count,
+            deqrs.waiter_count,
+            deqrs.timeout_error_count,
+            deqrs.forced_grant_count,
+            deqrs.pool_id
+        FROM sys.dm_exec_query_resource_semaphores AS deqrs
+        OPTION(MAXDOP 1, RECOMPILE);
+        ';
+
         SELECT
             @resource_semaphores += N'
         SELECT
@@ -4232,7 +4365,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             deqrs.forced_grant_count,
             wg.total_reduced_memory_grant_count,
             deqrs.pool_id
-        FROM sys.dm_exec_query_resource_semaphores AS deqrs
+        FROM @semaphores AS deqrs
         CROSS APPLY
         (
             SELECT
@@ -4259,8 +4392,10 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
         IF @log_to_table = 0
         BEGIN
+            SET @semaphore_sql = @semaphore_read_sql + @resource_semaphores;
+
             EXECUTE sys.sp_executesql
-                @resource_semaphores,
+                @semaphore_sql,
               N'@database_size_out_gb nvarchar(10),
                 @total_physical_memory_gb bigint,
                 @memory_grant_cap xml',
@@ -4271,8 +4406,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
         IF @log_to_table = 1
         BEGIN
-            SET @insert_sql = N'
-                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+            SET @insert_sql = @semaphore_read_sql + N'
                 INSERT INTO ' + @log_table_memory + N'
                 (
                     resource_semaphore_id,

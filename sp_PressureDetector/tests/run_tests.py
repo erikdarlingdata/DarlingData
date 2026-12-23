@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 import traceback
+from xml.etree import ElementTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.join(os.path.dirname(HERE), "sp_PressureDetector.sql")
@@ -560,7 +561,8 @@ DROP TABLE IF EXISTS dbo.mem_caches, dbo.mem_semaphores, dbo.mem_health,
 CREATE TABLE dbo.mem_caches (name nvarchar(256), pages_kb bigint, pages_in_use_kb bigint,
     entries_count bigint, entries_in_use_count bigint);
 INSERT dbo.mem_caches VALUES (N'TokenAndPermUserStore', 2097152, NULL, 1, 0),
-    (N'Bound Trees', 1048576, 0, 1, 0), (N'Empty Cache', 0, 0, 0, 0);
+    (N'Bound Trees', 1048576, 0, 1, 0), (N'Empty Cache', 0, 0, 0, 0),
+    (N'Tiny Cache', 4000, 4000, 1, 1), (N'Small A', 10486, 0, 1, 0), (N'Small B', 12000, 0, 1, 0);
 CREATE TABLE dbo.mem_semaphores (resource_semaphore_id smallint, target_memory_kb bigint,
     max_target_memory_kb bigint, total_memory_kb bigint, available_memory_kb bigint,
     granted_memory_kb bigint, used_memory_kb bigint, grantee_count int, waiter_count int,
@@ -620,6 +622,9 @@ INSERT dbo.mem_files VALUES (DB_ID(N'{0}'), 131072), (DB_ID(N'{1}'), 131072);
         check("a cache with pages but none in use is listed",
               "UserStore" in caches and "Bound Trees" in caches and "Empty Cache" not in caches,
               caches)
+        check("a cache that rounds to 0.00 GB is left out", "Tiny Cache" not in caches, caches)
+        check("caches are ordered by their unrounded size",
+              -1 < caches.find("Small B") < caches.find("Small A"), caches)
         rows = [(r["pool_id"], r["resource_semaphore_id"]) for s in
                 out.with_columns("resource_semaphore_id") for r in s]
         check("semaphore 1 is shown only with a grantee, waiter or timeout",
@@ -658,6 +663,77 @@ INSERT dbo.mem_files VALUES (DB_ID(N'{0}'), 131072), (DB_ID(N'{1}'), 131072);
         row = T.rows(logged)[0]
         check("a bigint column is changed to decimal",
               (row["type_name"], row["scale"], row["gb"]) == ("decimal", 2, 6.5), row)
+
+        # The real view: a grant for the statement that reads it would be counted.
+        plans = T.install("sp_pd_memory_plan", {"SET STATISTICS XML OFF;": "SET STATISTICS XML ON;"})
+        out = run(procedure=plans)
+        showplan = "{http://schemas.microsoft.com/sqlserver/2004/07/showplan}"
+        grants = [[g.get("GrantedMemory", "0") for g in statement.iter(showplan + "MemoryGrantInfo")]
+                  for s in out.sets for r in s for v in r.values()
+                  if isinstance(v, str) and v.startswith("<ShowPlanXML")
+                  for statement in ElementTree.fromstring(v).iter(showplan + "StmtSimple")
+                  if "dm_exec_query_resource_semaphores" in statement.get("StatementText", "")]
+        check("the semaphores are read with no memory grant",
+              len(grants) == 1 and set(grants[0]) <= {"0"}, grants)
+
+        # A log table from before the column was decimal, where it cannot be changed.
+        note = "max_server_memory_gb is still bigint"
+        bigint = ("DELETE dbo.MemLog_Memory; "
+                  "ALTER TABLE dbo.MemLog_Memory ALTER COLUMN max_server_memory_gb bigint NULL;")
+
+        def kept(case, out):
+            row = T.rows(logged)[0]
+            notes = [m for m in out.messages if note in m["text"]]
+            check("%s: logs into the bigint column and says so once" % case,
+                  not out.errors and (row["type_name"], row["gb"]) == ("bigint", 6)
+                  and len(notes) == 1 and notes[0]["severity"] <= 10,
+                  (out.errors[:3], row, notes))
+
+        T.sql(bigint + " CREATE INDEX i_max ON dbo.MemLog_Memory (max_server_memory_gb);")
+        kept("an index on the column", T.run_proc(log, log_copy))
+        T.sql("DROP INDEX i_max ON dbo.MemLog_Memory; " + bigint)
+        kept("in a transaction",
+             T.sql("BEGIN TRANSACTION;\nEXECUTE %s %s;\nCOMMIT;" % (log_copy, log), check=False))
+
+        writer = DATABASE + "_writer"
+        drop_writer = "IF SUSER_ID(N'%s') IS NOT NULL DROP LOGIN %s;" % (writer, writer)
+        T.sql(bigint)
+        T.sql(drop_writer, "master")
+        try:
+            T.sql("CREATE LOGIN %s WITH PASSWORD = N'Pd!%s', CHECK_POLICY = OFF;\n"
+                  "GRANT VIEW SERVER STATE TO %s;" % (writer, os.urandom(12).hex(), writer), "master")
+            T.sql("CREATE USER %s FOR LOGIN %s;\nGRANT EXECUTE ON %s TO %s;\n"
+                  "GRANT INSERT, SELECT ON SCHEMA::dbo TO %s;" % (writer, writer, log_copy, writer, writer))
+            kept("a login that can only insert", T.sql(
+                "EXECUTE AS LOGIN = N'%s';\n"
+                "BEGIN TRY EXECUTE %s %s, @log_retention_days = 0; END TRY\n"
+                "BEGIN CATCH REVERT; THROW; END CATCH;\nREVERT;"
+                % (writer, log_copy, log), check=False))
+        finally:
+            T.sql("DROP USER IF EXISTS %s;" % writer)
+            T.sql(drop_writer, "master")
+
+        # Names as long as they can be: a create string over 4,000 characters is cut.
+        long_database = (DATABASE + "_" + "d" * 123)[:123]
+        drop_long = ("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH "
+                     "ROLLBACK IMMEDIATE; DROP DATABASE %s; END;" % ((long_database,) * 3))
+        T.sql(drop_long, "master")
+        try:
+            T.sql("CREATE DATABASE %s;" % long_database, "master")
+            prefix = "p" * 112
+            long_log = ("@log_to_table = 1, @what_to_check = 'memory', @log_database_name = N'%s', "
+                        "@log_table_name_prefix = N'%s'" % (long_database, prefix))
+            run(long_log, log_copy)
+            T.sql("ALTER TABLE dbo.%s_Memory ALTER COLUMN max_server_memory_gb bigint NULL;" % prefix,
+                  long_database)
+            run(long_log, log_copy)
+            row = T.rows("SELECT type_name = TYPE_NAME(system_type_id) FROM sys.columns WHERE "
+                         "object_id = OBJECT_ID(N'dbo.%s_Memory') AND name = N'max_server_memory_gb';"
+                         % prefix, long_database)
+            check("long names, another database: made, then changed",
+                  row and row[0]["type_name"] == "decimal", row)
+        finally:
+            T.sql(drop_long, "master")
 
         T.sql("ALTER TABLE dbo.mem_groups DROP COLUMN request_max_memory_grant_percent_numeric;")
         cap = "".join(column(run(), "max_memory_grant_cap")[:1])
