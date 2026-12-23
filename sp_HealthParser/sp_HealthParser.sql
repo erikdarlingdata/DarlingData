@@ -109,7 +109,7 @@ BEGIN
                     WHEN N'@start_date' THEN N'earliest date to show data for; a value without an offset (or with +00:00) is server local time, like the output; converted to UTC internally'
                     WHEN N'@end_date' THEN N'latest date to show data for; a value without an offset (or with +00:00) is server local time, like the output; converted to UTC internally'
                     WHEN N'@warnings_only' THEN N'only show rows where a warning or error was reported (the blocked process report is not filtered); memory broker rows count as a warning only when the notification is SHRINK'
-                    WHEN N'@database_name' THEN N'database name to show blocking events for'
+                    WHEN N'@database_name' THEN N'database name to show blocking events, deadlocks and their plans for'
                     WHEN N'@wait_duration_ms' THEN N'minimum wait duration'
                     WHEN N'@wait_round_interval_minutes' THEN N'interval to round minutes to for wait stats'
                     WHEN N'@skip_locks' THEN N'skip the blocking and deadlocking section'
@@ -1902,9 +1902,9 @@ AND   ca.utc_timestamp < @end_date';
     Every area an output section reads under must have a row here for
     every event that section consumes, or that section silently returns
     nothing for that @what_to_check value — the readers do not collect
-    for themselves. Multiple rows may share a temp_table safely: the
-    collection cursor marks the whole table collected after its first
-    pass, so it is still read exactly once.
+    for themselves. The collection cursor reads each object_name once,
+    also when more areas name it, and several event types can fill one
+    temp_table.
 
     The scheduler event's real name is
     scheduler_monitor_system_health_ring_buffer_recorded — the short
@@ -1927,6 +1927,7 @@ AND   ca.utc_timestamp < @end_date';
         ('locking', 'xml_deadlock_report', '#xml_deadlock_report', 'xml_deadlock_report'),
         ('locking', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
         ('waits', 'wait_info', '#wait_info', 'wait_info'),
+        ('waits', 'wait_info_external', '#wait_info', 'wait_info'),
         ('waits', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
         ('system', 'scheduler_monitor_system_health_ring_buffer_recorded', '#scheduler_monitor', 'scheduler_monitor'),
         ('system', 'scheduler_monitor_deadlock_ring_buffer_recorded', '#scheduler_problem', 'scheduler_problem'),
@@ -2574,7 +2575,7 @@ AND   ca.utc_timestamp < @end_date';
             SELECT
                 rb.ring_buffer
             FROM #ring_buffer AS rb
-            WHERE rb.event_name = N'wait_info'
+            WHERE rb.event_name IN (N'wait_info', N'wait_info_external')
             OPTION(RECOMPILE);
         END;
         /*
@@ -2895,8 +2896,15 @@ AND   ca.utc_timestamp < @end_date';
         INTO #waits_queries
         FROM #wait_info AS wi
         CROSS APPLY wi.wait_info.nodes('//event') AS w(x)
-        WHERE w.x.exist('(action[@name="session_id"]/value/text())[.= 0]') = 0
-        AND   w.x.exist('(action[@name="sql_text"]/value/text())') = 1
+        WHERE
+        (
+            (
+                    w.x.exist('(action[@name="session_id"]/value/text())[.= 0]') = 0
+                AND w.x.exist('(action[@name="sql_text"]/value/text())') = 1
+            )
+            /* A request that waits for a worker has no session and no text yet */
+         OR w.x.exist('(data[@name="wait_type"]/text/text())[.= "SOS_WORKER"]') = 1
+        )
         /* Skip only statements that start with BACKUP, not any text that mentions it */
         AND   LTRIM
               (
@@ -2906,7 +2914,7 @@ AND   ca.utc_timestamp < @end_date';
                       (
                           REPLACE
                           (
-                              LEFT(w.x.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'), 200),
+                              LEFT(ISNULL(w.x.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'), N''), 200),
                               NCHAR(9),
                               N' '
                           ),
@@ -3039,14 +3047,18 @@ AND   ca.utc_timestamp < @end_date';
                     ),
                 wq.wait_resource,
                 query_text =
-                    (
-                        SELECT
-                            [processing-instruction(query)] =
-                                wq.query_text
-                        FOR XML
-                            PATH(N''''),
-                            TYPE
-                    ),
+                    CASE
+                        WHEN wq.query_text IS NOT NULL
+                        THEN
+                            (
+                                SELECT
+                                    [processing-instruction(query)] =
+                                        wq.query_text
+                                FOR XML
+                                    PATH(N''''),
+                                    TYPE
+                            )
+                    END,
                 wq.session_id
             FROM #waits_queries AS wq';
 
@@ -3165,6 +3177,7 @@ AND   ca.utc_timestamp < @end_date';
                             wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
                         )
                 END,
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             wait_type = w2.x2.value('@waitType', 'nvarchar(60)'),
             waits = w2.x2.value('@waits', 'bigint'),
             average_wait_time_ms = CONVERT(bigint, w2.x2.value('@averageWaitTime', 'bigint')),
@@ -3202,59 +3215,58 @@ AND   ca.utc_timestamp < @end_date';
                 x.event_time DESC;
         END;
 
+        /*
+        Each system_health snapshot reports the waits, average and max
+        wait time since the server started, so they are not added up or
+        averaged over a bucket, and they start again after a restart.
+        Each bucket shows the values of its newest snapshot, one for
+        each wait type.
+        */
         SELECT
             finding = 'waits by count',
-            event_time_rounded =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        '19000101',
-                        tc.event_time
-                    ) / @wait_round_interval_minutes *
-                        @wait_round_interval_minutes,
-                    '19000101'
-                ),
-            tc.wait_type,
-            /*
-            Each system_health snapshot reports the waits, average and
-            max wait time since the server started, so the numbers only
-            grow from one snapshot to the next. Summing waits over a
-            bucket counted the same waits once per snapshot: about 12
-            times over with snapshots every 5 minutes and the default
-            60 minute buckets. MAX gives the count as of the last
-            snapshot in the bucket. The weighted average lands on the
-            since-startup average for the bucket, and MAX gives the
-            since-startup max. NULLIF keeps us safe if every
-            contributing row had waits = 0.
-            */
-            waits = MAX(CONVERT(bigint, tc.waits)),
-            average_wait_time_ms =
-                CONVERT
-                (
-                    bigint,
-                    SUM(CONVERT(decimal(38, 2), tc.average_wait_time_ms) * CONVERT(decimal(38, 2), tc.waits))
-                  / NULLIF(SUM(CONVERT(decimal(38, 2), tc.waits)), 0)
-                ),
-            max_wait_time_ms = CONVERT(bigint, MAX(tc.max_wait_time_ms))
+            x.event_time_rounded,
+            x.wait_type,
+            x.waits,
+            x.average_wait_time_ms,
+            x.max_wait_time_ms
         INTO #tc
-        FROM #topwaits_count AS tc
-        GROUP BY
-            tc.wait_type,
-            DATEADD
+        FROM
+        (
+            SELECT
+                r.event_time_rounded,
+                tc.wait_type,
+                tc.waits,
+                tc.average_wait_time_ms,
+                tc.max_wait_time_ms,
+                n =
+                    ROW_NUMBER() OVER
+                    (
+                        PARTITION BY
+                            tc.wait_type,
+                            r.event_time_rounded
+                        ORDER BY
+                            tc.event_time_utc DESC
+                    )
+            FROM #topwaits_count AS tc
+            CROSS APPLY
             (
-                MINUTE,
-                DATEDIFF
-                (
-                    MINUTE,
-                    '19000101',
-                    tc.event_time
-                ) / @wait_round_interval_minutes *
-                    @wait_round_interval_minutes,
-                '19000101'
-            )
+                SELECT
+                    event_time_rounded =
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                '19000101',
+                                tc.event_time
+                            ) / @wait_round_interval_minutes *
+                                @wait_round_interval_minutes,
+                            '19000101'
+                        )
+            ) AS r
+        ) AS x
+        WHERE x.n = 1
         OPTION(RECOMPILE, MAXDOP 1);
 
         /* Waits by count logging section */
@@ -3552,6 +3564,7 @@ AND   ca.utc_timestamp < @end_date';
                             wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2') AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
                         )
                 END,
+            event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
             wait_type = w2.x2.value('@waitType', 'nvarchar(60)'),
             waits = w2.x2.value('@waits', 'bigint'),
             average_wait_time_ms = CONVERT(bigint, w2.x2.value('@averageWaitTime', 'bigint')),
@@ -3566,7 +3579,6 @@ AND   ca.utc_timestamp < @end_date';
         FROM #sp_server_diagnostics_component_result AS wi
         CROSS APPLY wi.sp_server_diagnostics_component_result.nodes('/event/data/value/queryProcessing/topWaits/nonPreemptive/byDuration/wait') AS w2(x2)
         WHERE wi.component = 'QUERY_PROCESSING'
-        AND   w2.x2.exist('@averageWaitTime[.>= sql:variable("@wait_duration_ms")]') = 1
         /*
         Compare the wait type as a value: an exist() per ignored wait ran
         one XQuery for every wait row times every row in #ignore_waits.
@@ -3590,54 +3602,59 @@ AND   ca.utc_timestamp < @end_date';
                 x.event_time DESC;
         END;
 
+        /*
+        Each system_health snapshot reports the waits, average and max
+        wait time since the server started, so they are not added up or
+        averaged over a bucket, and they start again after a restart.
+        Each bucket shows the values of its newest snapshot, one for
+        each wait type.
+        */
         SELECT
             finding = 'waits by duration',
-            event_time_rounded =
-                DATEADD
-                (
-                    MINUTE,
-                    DATEDIFF
-                    (
-                        MINUTE,
-                        '19000101',
-                        td.event_time
-                    ) / @wait_round_interval_minutes *
-                        @wait_round_interval_minutes,
-                    '19000101'
-                ),
-            td.wait_type,
-            /*
-            Same as #tc: each snapshot reports values since the server
-            started, so waits takes MAX, the weighted average lands on
-            the since-startup average for the bucket, and max takes MAX.
-            One row per wait type per bucket. NULLIF keeps us safe if
-            every contributing row had waits = 0.
-            */
-            waits = MAX(CONVERT(bigint, td.waits)),
-            average_wait_time_ms =
-                CONVERT
-                (
-                    bigint,
-                    SUM(CONVERT(decimal(38, 2), td.average_wait_time_ms) * CONVERT(decimal(38, 2), td.waits))
-                  / NULLIF(SUM(CONVERT(decimal(38, 2), td.waits)), 0)
-                ),
-            max_wait_time_ms = CONVERT(bigint, MAX(td.max_wait_time_ms))
+            x.event_time_rounded,
+            x.wait_type,
+            x.waits,
+            x.average_wait_time_ms,
+            x.max_wait_time_ms
         INTO #td
-        FROM #topwaits_duration AS td
-        GROUP BY
-            td.wait_type,
-            DATEADD
+        FROM
+        (
+            SELECT
+                r.event_time_rounded,
+                td.wait_type,
+                td.waits,
+                td.average_wait_time_ms,
+                td.max_wait_time_ms,
+                n =
+                    ROW_NUMBER() OVER
+                    (
+                        PARTITION BY
+                            td.wait_type,
+                            r.event_time_rounded
+                        ORDER BY
+                            td.event_time_utc DESC
+                    )
+            FROM #topwaits_duration AS td
+            CROSS APPLY
             (
-                MINUTE,
-                DATEDIFF
-                (
-                    MINUTE,
-                    '19000101',
-                    td.event_time
-                ) / @wait_round_interval_minutes *
-                    @wait_round_interval_minutes,
-                '19000101'
-            )
+                SELECT
+                    event_time_rounded =
+                        DATEADD
+                        (
+                            MINUTE,
+                            DATEDIFF
+                            (
+                                MINUTE,
+                                '19000101',
+                                td.event_time
+                            ) / @wait_round_interval_minutes *
+                                @wait_round_interval_minutes,
+                            '19000101'
+                        )
+            ) AS r
+        ) AS x
+        WHERE x.n = 1
+        AND   x.average_wait_time_ms >= @wait_duration_ms
         OPTION(RECOMPILE, MAXDOP 1);
 
         /* Waits by duration logging section */
@@ -3840,7 +3857,7 @@ AND   ca.utc_timestamp < @end_date';
             SET @dsql += N'
             ORDER BY
                 t.event_time_rounded DESC,
-                t.waits DESC
+                t.average_wait_time_ms DESC
             OPTION(RECOMPILE);
             ';
 
@@ -6609,7 +6626,36 @@ AND   ca.utc_timestamp < @end_date';
                         )
                 END,
             event_time_utc = wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2'),
-            human_events_xml = wi.sp_server_diagnostics_component_result.query('/event/data/value/queryProcessing/blockingTasks/blocked-process-report')
+            /*
+            sp_server_diagnostics also writes a report for a task that
+            waits on nobody. Keep a report when another spid is the blocker,
+            or when the blocker is empty and the wait is for a lock (a
+            sleeping blocker gives that).
+            */
+            human_events_xml =
+                wi.sp_server_diagnostics_component_result.query
+                ('
+                    for $r in /event/data/value/queryProcessing/blockingTasks/blocked-process-report
+                    let $w := string(($r/blocked-process/process/@waitresource)[1])
+                    where
+                    (
+                        $r/blocking-process/process/@spid != $r/blocked-process/process/@spid
+                    )
+                    or
+                    (
+                        empty($r/blocking-process/process/@spid)
+                    and
+                    (
+                        substring($w, 1, 4) = ("KEY:", "RID:", "OIB:") or
+                        substring($w, 1, 5) = ("PAGE:", "FILE:", "XACT:", "HOBT:") or
+                        substring($w, 1, 7) = ("OBJECT:", "EXTENT:") or
+                        substring($w, 1, 9) = ("DATABASE:", "METADATA:", "ROWGROUP:") or
+                        substring($w, 1, 10) = ("ROW_GROUP:") or
+                        substring($w, 1, 12) = ("APPLICATION:") or
+                        substring($w, 1, 16) = ("ALLOCATION_UNIT:")
+                    ))
+                    return $r
+                ')
         FROM #sp_server_diagnostics_component_result AS wi
         WHERE wi.component = 'QUERY_PROCESSING'
         AND   wi.sp_server_diagnostics_component_result.exist('/event/data/value/queryProcessing/blockingTasks/blocked-process-report') = 1
@@ -6643,6 +6689,7 @@ AND   ca.utc_timestamp < @end_date';
             currentdbname = pa.currentdbname,
             spid = pa.spid,
             ecid = pa.ecid,
+            blocking_spid = br.br.value('(blocking-process/process/@spid)[1]', 'integer'),
             query_text_pre = bd.value('(process/inputbuf/text())[1]', 'nvarchar(max)'),
             wait_time = pa.wait_time,
             lastbatchstarted = pa.lastbatchstarted,
@@ -6677,7 +6724,8 @@ AND   ca.utc_timestamp < @end_date';
             blocked_process_report = bd.query('.')
         INTO #blocked
         FROM #blocking_xml AS bx
-        OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report/blocked-process') AS bd(bd)
+        OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report') AS br(br)
+        OUTER APPLY br.br.nodes('blocked-process') AS bd(bd)
         OUTER APPLY
         (
             /*
@@ -6768,7 +6816,8 @@ AND   ca.utc_timestamp < @end_date';
             ) AS p
         ) AS pa
         WHERE bd.exist('process/@spid') = 1
-        AND   (bd.exist('process[@currentdbname = sql:variable("@database_name")]') = 1 OR @database_name IS NULL)
+        AND   (@database_name IS NULL
+               OR br.br.exist('*/process[@currentdbname = sql:variable("@database_name") or @currentdb = sql:variable("@dbid")]') = 1)
         OPTION(RECOMPILE, MAXDOP 1);
 
         IF @debug = 1
@@ -6809,10 +6858,11 @@ AND   ca.utc_timestamp < @end_date';
             currentdbname = pa.currentdbname,
             spid = pa.spid,
             ecid = pa.ecid,
+            blocking_spid = CONVERT(integer, NULL),
             query_text_pre = bg.value('(process/inputbuf/text())[1]', 'nvarchar(max)'),
             wait_time = pa.wait_time,
-            last_transaction_started = pa.last_transaction_started,
-            last_transaction_completed = pa.last_transaction_completed,
+            last_batch_started = pa.last_batch_started,
+            last_batch_completed = pa.last_batch_completed,
             wait_resource = pa.wait_resource,
             status = pa.status,
             priority = pa.priority,
@@ -6843,7 +6893,8 @@ AND   ca.utc_timestamp < @end_date';
             blocked_process_report = bg.query('.')
         INTO #blocking
         FROM #blocking_xml AS bx
-        OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report/blocking-process') AS bg(bg)
+        OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report') AS br(br)
+        OUTER APPLY br.br.nodes('blocking-process') AS bg(bg)
         OUTER APPLY
         (
             /*
@@ -6858,8 +6909,8 @@ AND   ca.utc_timestamp < @end_date';
                 spid = CONVERT(integer, p.spid),
                 ecid = CONVERT(integer, p.ecid),
                 wait_time = CONVERT(bigint, p.waittime),
-                last_transaction_started = CONVERT(datetime2, p.lastbatchstarted),
-                last_transaction_completed = CONVERT(datetime2, p.lastbatchcompleted),
+                last_batch_started = CONVERT(datetime2, p.lastbatchstarted),
+                last_batch_completed = CONVERT(datetime2, p.lastbatchcompleted),
                 wait_resource = CONVERT(nvarchar(1024), p.waitresource),
                 status = CONVERT(nvarchar(10), p.status),
                 priority = CONVERT(integer, p.priority),
@@ -6934,7 +6985,8 @@ AND   ca.utc_timestamp < @end_date';
             ) AS p
         ) AS pa
         WHERE bg.exist('process/@spid') = 1
-        AND   (bg.exist('process[@currentdbname = sql:variable("@database_name")]') = 1 OR @database_name IS NULL)
+        AND   (@database_name IS NULL
+               OR br.br.exist('*/process[@currentdbname = sql:variable("@database_name") or @currentdb = sql:variable("@dbid")]') = 1)
         OPTION(RECOMPILE, MAXDOP 1);
 
         IF @debug = 1
@@ -6976,6 +7028,7 @@ AND   ca.utc_timestamp < @end_date';
             kheb.activity,
             kheb.spid,
             kheb.ecid,
+            kheb.blocking_spid,
             query_text =
                 CASE
                     WHEN kheb.query_text
@@ -7053,8 +7106,8 @@ AND   ca.utc_timestamp < @end_date';
             kheb.status,
             kheb.isolation_level,
             kheb.transaction_count,
-            kheb.last_transaction_started,
-            kheb.last_transaction_completed,
+            kheb.last_batch_started,
+            kheb.last_batch_completed,
             client_option_1 =
                 SUBSTRING
                 (
@@ -7109,16 +7162,12 @@ AND   ca.utc_timestamp < @end_date';
             SELECT
                 bg.*
             FROM #blocking AS bg
-            WHERE (bg.currentdbname = @database_name
-                   OR @database_name IS NULL)
 
             UNION ALL
 
             SELECT
                 bd.*
             FROM #blocked AS bd
-            WHERE (bd.currentdbname = @database_name
-                   OR @database_name IS NULL)
         ) AS kheb
         OPTION(RECOMPILE, MAXDOP 1);
 
@@ -7158,13 +7207,18 @@ AND   ca.utc_timestamp < @end_date';
                     b.activity,
                     b.spid,
                     b.ecid,
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N''
+                            ELSE N'b.blocking_spid,'
+                        END + N'
                     b.query_text,
                     b.wait_time_ms,
                     b.status,
                     b.isolation_level,
                     b.transaction_count,
-                    b.last_transaction_started,
-                    b.last_transaction_completed,
+                    b.last_batch_started,
+                    b.last_batch_completed,
                     b.client_option_1,
                     b.client_option_2,
                     b.wait_resource,
@@ -7353,6 +7407,7 @@ AND   ca.utc_timestamp < @end_date';
                 finding =
                     'available plans for blocking',
                 b.currentdbname,
+                b.currentdb,
                 query_text =
                     b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
                 sql_handle =
@@ -7363,8 +7418,6 @@ AND   ca.utc_timestamp < @end_date';
                     ISNULL(n.c.value('@stmtend', 'integer'), -1)
             FROM #blocks AS b
             CROSS APPLY b.blocked_process_report.nodes('/blocked-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]') AS n(c)
-            WHERE (b.currentdbname = @database_name
-                    OR @database_name IS NULL)
 
             UNION ALL
 
@@ -7372,6 +7425,7 @@ AND   ca.utc_timestamp < @end_date';
                 finding =
                     CONVERT(varchar(30), 'available plans for blocking'),
                 b.currentdbname,
+                b.currentdb,
                 query_text =
                     b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
                 sql_handle =
@@ -7382,8 +7436,6 @@ AND   ca.utc_timestamp < @end_date';
                     ISNULL(n.c.value('@stmtend', 'integer'), -1)
             FROM #blocks AS b
             CROSS APPLY b.blocked_process_report.nodes('/blocking-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]') AS n(c)
-            WHERE (b.currentdbname = @database_name
-                    OR @database_name IS NULL)
         ) AS b
         OPTION(RECOMPILE, MAXDOP 1);
 
@@ -7435,6 +7487,7 @@ AND   ca.utc_timestamp < @end_date';
                     N'UNKNOWN'
                 ),
             x.current_database_name,
+            x.database_id,
             x.query_text_pre,
             x.priority,
             x.log_used,
@@ -7534,18 +7587,10 @@ AND   ca.utc_timestamp < @end_date';
                 deadlock_resources = d.xml_deadlock_report.query('//deadlock/resource-list')
             FROM #deadlocks AS d
             CROSS APPLY d.xml_deadlock_report.nodes('//deadlock/process-list/process') AS e(x)
+            /* One process in the database keeps every process of the deadlock */
+            WHERE @database_name IS NULL
+            OR    d.deadlock_graph.exist('/deadlock/process-list/process[@currentdbname = sql:variable("@database_name") or @currentdb = sql:variable("@dbid")]') = 1
         ) AS x
-        /* Standard "filter if supplied, pass-through if NULL" predicate
-           pairs must be combined with AND between the groups — OR let
-           rows through whenever either parameter was NULL, which makes
-           the @database_name/@dbid filter loose whenever only one side
-           was supplied. Currently masked because the validation block
-           above aborts when the two disagree, but the shape was
-           wrong and would break if that validation ever relaxed. */
-        WHERE (x.database_id = @dbid
-               OR @dbid IS NULL)
-        AND   (x.current_database_name = @database_name
-               OR @database_name IS NULL)
         OPTION(RECOMPILE, MAXDOP 1);
 
         IF @debug = 1
@@ -7563,6 +7608,66 @@ AND   ca.utc_timestamp < @end_date';
            NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
            NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'?')
         PERSISTED;
+
+        /* The deadlock result and the deadlock plans show the same text */
+        ALTER TABLE #deadlocks_parsed
+        ADD query_text_resolved nvarchar(max) NULL;
+
+        UPDATE
+            dp
+        SET
+            dp.query_text_resolved =
+                CASE
+                    WHEN dp.query_text
+                         LIKE CONVERT(nvarchar(1), 0x0a00, 0) + N'Proc |[Database Id = %' ESCAPE N'|'
+                    THEN
+                        /*
+                        Either metadata function returns NULL for a dropped
+                        or offline database or object. Keep the raw text then.
+                        COALESCE, not ISNULL: ISNULL would cut it to 257
+                        characters.
+                        */
+                        COALESCE
+                        (
+                            OBJECT_SCHEMA_NAME
+                            (
+                                    SUBSTRING
+                                    (
+                                        dp.query_text,
+                                        CHARINDEX(N'Object Id = ', dp.query_text) + 12,
+                                        LEN(dp.query_text) - (CHARINDEX(N'Object Id = ', dp.query_text) + 12)
+                                    )
+                                    ,
+                                    SUBSTRING
+                                    (
+                                        dp.query_text,
+                                        CHARINDEX(N'Database Id = ', dp.query_text) + 14,
+                                        CHARINDEX(N'Object Id', dp.query_text) - (CHARINDEX(N'Database Id = ', dp.query_text) + 14)
+                                    )
+                            ) +
+                            N'.' +
+                            OBJECT_NAME
+                            (
+                                 SUBSTRING
+                                 (
+                                     dp.query_text,
+                                     CHARINDEX(N'Object Id = ', dp.query_text) + 12,
+                                     LEN(dp.query_text) - (CHARINDEX(N'Object Id = ', dp.query_text) + 12)
+                                 )
+                                 ,
+                                 SUBSTRING
+                                 (
+                                     dp.query_text,
+                                     CHARINDEX(N'Database Id = ', dp.query_text) + 14,
+                                     CHARINDEX(N'Object Id', dp.query_text) - (CHARINDEX(N'Database Id = ', dp.query_text) + 14)
+                                 )
+                            ),
+                            dp.query_text
+                        )
+                    ELSE dp.query_text
+                END
+        FROM #deadlocks_parsed AS dp
+        OPTION(RECOMPILE);
 
         IF @debug = 1
         BEGIN
@@ -7608,75 +7713,14 @@ AND   ca.utc_timestamp < @end_date';
                     dp.database_name,
                     dp.current_database_name,
                     query_text =
-                        CASE
-                            WHEN dp.query_text
-                                 LIKE CONVERT(nvarchar(1), 0x0a00, 0) + N''Proc |[Database Id = %'' ESCAPE N''|''
-                            THEN
-                                (
-                                    SELECT
-                                        /*
-                                        Same ISNULL guard as the blocking
-                                        twin above: a dropped or offline
-                                        database/object NULLs the metadata
-                                        functions, and the concatenation
-                                        with them — falling back to the
-                                        raw text keeps the ids visible.
-                                        COALESCE, not ISNULL: ISNULL types
-                                        the result as its first argument and
-                                        cuts the fallback to 257 characters.
-                                        */
-                                        [processing-instruction(query)] =
-                                            COALESCE
-                                            (
-                                                OBJECT_SCHEMA_NAME
-                                                (
-                                                        SUBSTRING
-                                                        (
-                                                            dp.query_text,
-                                                            CHARINDEX(N''Object Id = '', dp.query_text) + 12,
-                                                            LEN(dp.query_text) - (CHARINDEX(N''Object Id = '', dp.query_text) + 12)
-                                                        )
-                                                        ,
-                                                        SUBSTRING
-                                                        (
-                                                            dp.query_text,
-                                                            CHARINDEX(N''Database Id = '', dp.query_text) + 14,
-                                                            CHARINDEX(N''Object Id'', dp.query_text) - (CHARINDEX(N''Database Id = '', dp.query_text) + 14)
-                                                        )
-                                                ) +
-                                                N''.'' +
-                                                OBJECT_NAME
-                                                (
-                                                     SUBSTRING
-                                                     (
-                                                         dp.query_text,
-                                                         CHARINDEX(N''Object Id = '', dp.query_text) + 12,
-                                                         LEN(dp.query_text) - (CHARINDEX(N''Object Id = '', dp.query_text) + 12)
-                                                     )
-                                                     ,
-                                                     SUBSTRING
-                                                     (
-                                                         dp.query_text,
-                                                         CHARINDEX(N''Database Id = '', dp.query_text) + 14,
-                                                         CHARINDEX(N''Object Id'', dp.query_text) - (CHARINDEX(N''Database Id = '', dp.query_text) + 14)
-                                                     )
-                                                ),
-                                                dp.query_text
-                                            )
-                                    FOR XML
-                                        PATH(N''''),
-                                        TYPE
-                                )
-                            ELSE
-                                (
-                                    SELECT
-                                        [processing-instruction(query)] =
-                                            dp.query_text
-                                    FOR XML
-                                        PATH(N''''),
-                                        TYPE
-                                )
-                        END,
+                        (
+                            SELECT
+                                [processing-instruction(query)] =
+                                    dp.query_text_resolved
+                            FOR XML
+                                PATH(N''''),
+                                TYPE
+                        ),
                     dp.deadlock_resources,
                     dp.isolation_level,
                     dp.lock_mode,
@@ -7834,6 +7878,7 @@ AND   ca.utc_timestamp < @end_date';
         (
             finding,
             currentdbname,
+            currentdb,
             query_text,
             sql_handle,
             stmtstart,
@@ -7847,7 +7892,8 @@ AND   ca.utc_timestamp < @end_date';
             finding =
                 'available plans for deadlocks',
             dp.database_name,
-            dp.query_text,
+            dp.database_id,
+            dp.query_text_resolved,
             sql_handle =
                 CONVERT(varbinary(64), e.x.value('@sqlhandle', 'varchar(130)'), 1),
             /*
@@ -7931,7 +7977,19 @@ AND   ca.utc_timestamp < @end_date';
             deqs.max_reserved_threads,
             deqs.min_used_threads,
             deqs.max_used_threads,
-            deqs.total_rows
+            deqs.total_rows,
+            /*
+            The sql_handle of an ad hoc or prepared statement (0x02) is a hash
+            of its text, so every database that runs it has the same one.
+            */
+            database_id =
+            (
+                SELECT
+                    CONVERT(integer, depa.value)
+                FROM sys.dm_exec_plan_attributes(deqs.plan_handle) AS depa
+                WHERE SUBSTRING(deqs.sql_handle, 1, 1) = 0x02
+                AND   depa.attribute = N'dbid'
+            )
         INTO #dm_exec_query_stats_sh
         FROM sys.dm_exec_query_stats AS deqs
         WHERE EXISTS
@@ -7964,6 +8022,9 @@ AND   ca.utc_timestamp < @end_date';
         SELECT
             ap.finding,
             ap.currentdbname,
+            /* Only ad hoc and prepared plans carry a database_id */
+            plan_database_name =
+                DB_NAME(ap.database_id),
             query_text =
                 (
                     SELECT
@@ -8024,24 +8085,51 @@ AND   ca.utc_timestamp < @end_date';
                 c.min_used_threads,
                 c.max_used_threads,
                 c.total_rows,
+                c.database_id,
                 c.query_plan
             FROM #available_plans AS ap
             OUTER APPLY
             (
                 SELECT
                     deqs.*,
+                    /* A plan nested more than 128 levels deep does not convert */
                     query_plan =
-                        TRY_CAST(deps.query_plan AS xml)
-                FROM #dm_exec_query_stats_sh AS deqs
+                        CASE
+                            WHEN deps.query_plan IS NOT NULL
+                            THEN
+                                ISNULL
+                                (
+                                    TRY_CAST(deps.query_plan AS xml),
+                                    CONVERT(xml, N'<?query_plan the plan cannot be shown as XML, read it with sys.dm_exec_text_query_plan ?>')
+                                )
+                        END
+                FROM
+                (
+                    /*
+                    The plans of the process's database, or every plan when
+                    that database has none. An ad hoc plan's database is where
+                    the batch was compiled, not always where it ran.
+                    */
+                    SELECT TOP (1) WITH TIES
+                        deqs.*
+                    FROM #dm_exec_query_stats_sh AS deqs
+                    WHERE deqs.sql_handle = ap.sql_handle
+                    AND   deqs.statement_start_offset = ap.stmtstart
+                    AND   deqs.statement_end_offset = ap.stmtend
+                    ORDER BY
+                        CASE
+                            WHEN deqs.database_id IS NULL
+                            OR   deqs.database_id = ap.currentdb
+                            THEN 0
+                            ELSE 1
+                        END
+                ) AS deqs
                 OUTER APPLY sys.dm_exec_text_query_plan
                 (
                     deqs.plan_handle,
                     deqs.statement_start_offset,
                     deqs.statement_end_offset
                 ) AS deps
-                WHERE deqs.sql_handle = ap.sql_handle
-                AND   deqs.statement_start_offset = ap.stmtstart
-                AND   deqs.statement_end_offset = ap.stmtend
             ) AS c
         ) AS ap
         WHERE ap.query_plan IS NOT NULL
@@ -8084,7 +8172,7 @@ AND   ca.utc_timestamp < @end_date';
                 )
                 BEGIN
                     SELECT
-                        finding = 'no cached plans found for blocking queries';
+                        finding = 'no cached plans with execution statistics found for blocking queries';
                 END;
             END;
 
@@ -8115,7 +8203,7 @@ AND   ca.utc_timestamp < @end_date';
                 )
                 BEGIN
                     SELECT
-                        finding = 'no cached plans found for deadlock queries';
+                        finding = 'no cached plans with execution statistics found for deadlock queries';
                 END;
             END;
         END;
