@@ -495,7 +495,7 @@ BEGIN
                 THEN 0
                 ELSE 1
             END
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);
     ';
 
     EXECUTE sys.sp_executesql
@@ -605,7 +605,8 @@ BEGIN
         N'
         SELECT
             @server_time_zone =
-                CURRENT_TIMEZONE_ID();
+                CURRENT_TIMEZONE_ID()
+        OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);
         ',
         N'@server_time_zone sysname OUTPUT',
         @server_time_zone OUTPUT;
@@ -735,6 +736,10 @@ SELECT
 /*
 Validate date range
 */
+DECLARE
+    @replaced_start_date nvarchar(19),
+    @replaced_end_date nvarchar(19);
+
 IF @start_date >= @end_date
 BEGIN
     /*No days are added where seven would pass the end of the range*/
@@ -758,6 +763,12 @@ BEGIN
                 CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date_original
             );
+
+    SELECT
+        @replaced_start_date = CONVERT(nvarchar(19), @start_date, 121),
+        @replaced_end_date = CONVERT(nvarchar(19), @end_date, 121);
+
+    RAISERROR('@end_date is at or before @start_date (%s UTC). The end date used is %s UTC.', 10, 1, @replaced_start_date, @replaced_end_date) WITH NOWAIT;
 END;
 
 /*
@@ -1041,7 +1052,7 @@ JOIN ' + @database_name_quoted + N'.sys.schemas AS s
 WHERE s.name = @procedure_schema
 AND   p.name LIKE @procedure_name
 AND   p.type IN (N''P'', N''FN'', N''TF'', N''IF'', N''TR'', N''PC'', N''FS'', N''FT'')
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -1100,7 +1111,7 @@ FROM
                 ELSE 0
             END
 ) AS x
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -1142,7 +1153,7 @@ SELECT
             THEN 1
             ELSE 0
         END
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2263,7 +2274,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.plan_id IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2325,7 +2336,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.query_id IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2368,7 +2379,7 @@ BEGIN
         qsp.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     WHERE ' + @match + N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2400,7 +2411,7 @@ BEGIN
               WHERE qsp.plan_id = ipi.plan_id
               AND   ' + @match + N'
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2472,7 +2483,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.query_hash_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2519,7 +2530,7 @@ BEGIN
         qsp.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     WHERE ' + @match + N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2551,7 +2562,7 @@ BEGIN
               WHERE qsp.plan_id = ipi.plan_id
               AND   ' + @match + N'
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2623,7 +2634,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.plan_hash_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2663,7 +2674,7 @@ BEGIN
         qsp.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     WHERE ' + @match + N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2695,7 +2706,7 @@ BEGIN
               WHERE qsp.plan_id = ipi.plan_id
               AND   ' + @match + N'
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2767,7 +2778,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.sql_handle_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2821,7 +2832,7 @@ BEGIN
         qsp.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     WHERE ' + @match + N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2853,7 +2864,7 @@ BEGIN
               WHERE qsp.plan_id = ipi.plan_id
               AND   ' + @match + N'
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2917,7 +2928,7 @@ BEGIN
         CROSS APPLY a.x.nodes(''x'') AS b (x)
     ) AS x
     WHERE x.plan_id IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2980,7 +2991,7 @@ BEGIN
         CROSS APPLY a.x.nodes(''x'') AS b (x)
     ) AS x
     WHERE x.query_id IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3016,7 +3027,7 @@ BEGIN
               FROM #ignore_query_ids AS iqi
               WHERE iqi.query_id = qsp.query_id
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3090,7 +3101,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.query_hash_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3133,7 +3144,7 @@ BEGIN
                         WHERE iqh.query_hash = qsq.query_hash
                     )
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3201,7 +3212,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.plan_hash_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3237,7 +3248,7 @@ BEGIN
               FROM #ignore_plan_hashes AS iph
               WHERE iph.plan_hash = qsp.query_plan_hash
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3305,7 +3316,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.sql_handle_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3355,7 +3366,7 @@ BEGIN
                               )
                     )
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3528,7 +3539,7 @@ BEGIN
 
     SELECT
         @sql += N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3675,7 +3686,7 @@ BEGIN
 
     SELECT
         @sql += N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3704,6 +3715,10 @@ The patterns are matched under a binary collation on upper-cased text. The
 ones that only look at the start of the text test the first 40 characters,
 which is not a max type; only the two that can match past the start look
 at the whole text.
+
+The procedure's own statements are left out here too: the dynamic SQL carries
+a comment in its OPTION clause, which Query Store keeps in the text, and the
+static statements belong to the procedure when it is in this database.
 */
 IF
 (
@@ -3761,11 +3776,20 @@ LEFT JOIN
       AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''(@SAMPLEPERCENT %)CREATE%INDEX%''
     )
     OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
+    OR    CHARINDEX(N''/*sp_QueryReproBuilder own statement*/'', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
 ) AS maintenance_texts
   ON maintenance_texts.query_text_id = qsq.query_text_id
 WHERE qsp.is_online_index_plan = 1
 OR    maintenance_texts.query_text_id IS NOT NULL
-OPTION(RECOMPILE);' + @nc10;
+OR    EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.objects AS o
+          WHERE o.object_id = qsq.object_id
+          AND   o.name = N''sp_QueryReproBuilder''
+      )
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3782,6 +3806,26 @@ OPTION(RECOMPILE);' + @nc10;
     )
     EXECUTE sys.sp_executesql
         @sql;
+
+    /*
+    Run from inside the database, the statement above is stored there too,
+    and it cannot list its own plan the first time, so list them again.
+    */
+    IF DB_ID() = @database_id
+    BEGIN
+        TRUNCATE TABLE
+            #maintenance_plans;
+
+        INSERT
+            #maintenance_plans
+        WITH
+            (TABLOCK)
+        (
+            plan_id
+        )
+        EXECUTE sys.sp_executesql
+            @sql;
+    END;
 END;
 
 /*
@@ -4143,7 +4187,7 @@ BEGIN
     SELECT
         @sql += N'
     AND   qsrs.last_execution_time >= @start_date
-    AND   qsrs.last_execution_time < @end_date';
+    AND   qsrs.first_execution_time < @end_date';
 END;
 
 /*Leave out maintenance plans, before the TOP, when no @include_ list or @procedure_name is given and @include_maintenance is 0*/
@@ -4301,7 +4345,7 @@ GROUP BY
     qsrs_with_lasts.plan_id
 ORDER BY
     MAX(qsrs_with_lasts.partitioned_last_execution_time) DESC
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4565,7 +4609,7 @@ SELECT
     @sql += N'
 ORDER BY
     qsp.last_execution_time DESC
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4608,7 +4652,7 @@ WHERE EXISTS
           FROM #query_store_plan AS qsp2
           WHERE qsp2.query_id = qsp.query_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4749,7 +4793,7 @@ LEFT JOIN
         ELSE N''
     END + N'
 WHERE qsq.n = 1
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4810,7 +4854,7 @@ CROSS APPLY
     FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
     WHERE qsqt.query_text_id = qsq.query_text_id
 ) AS qsqt
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4908,7 +4952,7 @@ WHERE EXISTS
           FROM #query_store_query AS qsq
           WHERE qsq.context_settings_id = qcs.context_settings_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -5161,7 +5205,7 @@ FROM
         SELECT
             @sql += N'
                   AND   qsrs.last_execution_time >= @start_date
-                  AND   qsrs.last_execution_time < @end_date';
+                  AND   qsrs.first_execution_time < @end_date';
     END;
 
     SELECT
@@ -5173,7 +5217,7 @@ FROM
 GROUP BY
     qsws_with_lasts.plan_id,
     qsws_with_lasts.wait_category_desc
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -5236,7 +5280,7 @@ WHERE EXISTS
           FROM #query_store_plan AS qsp
           WHERE qspf.plan_id = qsp.plan_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -5285,7 +5329,7 @@ WHERE EXISTS
           FROM #query_store_plan AS qsp
           WHERE qsqv.query_variant_query_id = qsp.query_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -5343,7 +5387,7 @@ WHERE EXISTS
           FROM #include_plan_ids AS ipi
           WHERE ipi.plan_id = qsqv.dispatcher_plan_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -5448,7 +5492,7 @@ WHERE EXISTS
           FROM #query_store_plan AS qsp
           WHERE qsqh.query_id = qsp.query_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -7809,7 +7853,22 @@ SELECT
     qsrs.min_num_physical_io_reads,
     qsrs.max_num_physical_io_reads,
     qsrs.total_num_physical_io_reads,
-    qsrs.last_num_physical_io_reads
+    qsrs.last_num_physical_io_reads,
+    qsrs.avg_logical_io_reads_mb,
+    qsrs.min_logical_io_reads_mb,
+    qsrs.max_logical_io_reads_mb,
+    qsrs.total_logical_io_reads_mb,
+    qsrs.last_logical_io_reads_mb,
+    qsrs.avg_logical_io_writes_mb,
+    qsrs.min_logical_io_writes_mb,
+    qsrs.max_logical_io_writes_mb,
+    qsrs.total_logical_io_writes_mb,
+    qsrs.last_logical_io_writes_mb,
+    qsrs.avg_physical_io_reads_mb,
+    qsrs.min_physical_io_reads_mb,
+    qsrs.max_physical_io_reads_mb,
+    qsrs.total_physical_io_reads_mb,
+    qsrs.last_physical_io_reads_mb
 FROM
 (
     /*
