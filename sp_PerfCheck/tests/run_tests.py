@@ -1169,12 +1169,14 @@ def rights_tests(server, password, R):
                 not errors and len(rows) == 1, str(errors) + str(rows))
 
         # SET options of the caller.
-        plain = len(run(proc)[2])
+        # A quiet server can have two findings, so count the lines of the whole output:
+        # the server information has many more rows than the limit on every server.
+        plain = len(run(proc)[0].splitlines())
         out, errors, rows = run("SET ROWCOUNT 2; " + proc +
                                 "SELECT 'cut' FROM sys.all_objects AS o;")
         R.check(grp, "SET ROWCOUNT does not cut the results",
-                not errors and SERVER_INFO_MARKER in out and plain > 2 and len(rows) > 2,
-                "%s %d of %d rows" % (errors, len(rows), plain))
+                not errors and SERVER_INFO_MARKER in out and len(out.splitlines()) >= plain - 3,
+                "%s %d of %d lines" % (errors, len(out.splitlines()), plain))
         R.check(grp, "SET ROWCOUNT of the caller is back after the run",
                 len(re.findall(r"^cut\s*$", out, re.M)) == 2, out[-200:])
         out, errors, _ = run("SET NUMERIC_ROUNDABORT ON; " + proc +
