@@ -23,7 +23,7 @@ When no query matches the filters, only the health findings return.
 
 A database is reported for duplicate plans when more than 5% of its own plans with execution stats belong to query hashes with more than 5 plans in that database, and as severe, priority 1, above 75%.
 
-With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure returns only that list and skips the three result sets above. The lists are the largest single-use ad hoc and prepared plans by cached size, or query hashes with more than one cached plan per database. With both set to 1, it returns both lists, single-use plans first.
+With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure returns only that list and skips the three result sets above. The lists are the largest single-use ad hoc and prepared plans by cached size, or query hashes with more than one cached plan per database. With both set to 1, it returns both lists, single-use plans first. In the duplicate list, plans of different procedures, functions or triggers that share a statement are not duplicates of each other.
 
 A single-use plan with no query stats, such as a batch that only calls a procedure, is listed with no times or hashes. @start_date and @end_date leave those plans out, because their compile time is unknown.
 
@@ -53,7 +53,7 @@ A single-use plan with no query stats, such as a batch that only calls a procedu
 | @database_name | sysname | filter to a specific database | NULL |
 | @start_date | datetime | only include plans created or cached on or after this date | NULL |
 | @end_date | datetime | only include plans created or cached before this date | NULL |
-| @minimum_execution_count | bigint | minimum execution count to include a query | 2 |
+| @minimum_execution_count | bigint | minimum execution count to include a query, or a query hash in the duplicate plans list | 2 |
 | @ignore_system_databases | bit | exclude system databases (master, model, msdb, tempdb), unless @database_name names one | 1 |
 | @impact_threshold | decimal(3,2) | minimum impact_score to surface | 0.50 |
 | @find_single_use_plans | bit | show single-use plans consuming the most memory (with @find_duplicate_plans = 1 as well, both lists return) | 0 |

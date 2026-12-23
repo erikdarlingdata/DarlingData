@@ -784,6 +784,8 @@ def group_lists(server, password, R):
         check("single-use " + parameters, got == want, "got %s, expected %s" % (got, want))
 
     def dup(number, plan_number, cpu, **more):
+        # One handle per hash: plans of one object, not of several.
+        more.setdefault("sql", number)
         return row(hash=number, plan=plan_number, execs=2, cpu=cpu, dur=cpu * 2, reads=7,
                    writes=3, rows=4, size=524288, **more)
 
@@ -822,11 +824,114 @@ def group_lists(server, password, R):
         check("duplicates " + parameters, found == want, "got %s, expected %s" % (found, want))
 
 
+def set_text(T, number, text):
+    """Give one made-up sql handle (and its plan) a text written in T-SQL."""
+    T.sql("UPDATE dbo.made_texts SET text = %s WHERE CONVERT(integer, SUBSTRING(handle, 17, 4)) = %d;"
+          % (text, number))
+
+
+def group_text(server, password, R):
+    T, check = made(server, password, R, "text")
+
+    def nchars(*codes):
+        return " + ".join("NCHAR(%d)" % c for c in codes)
+
+    # The text in T-SQL, and what every list and result must show.
+    emoji = "\U0001F600"
+    cases = {
+        1: ("N'SELECT /*a' + NCHAR(65534) + N'b*/ 1;'", "SELECT /*a?b*/ 1;"),
+        2: ("N'SELECT /*a' + NCHAR(65535) + N'b*/ 1;'", "SELECT /*a?b*/ 1;"),
+        3: ("N'SELECT /*a' + NCHAR(55357) + N'b*/ 1;'", "SELECT /*a?b*/ 1;"),
+        4: ("N'SELECT /*a' + NCHAR(56832) + N'b*/ 1;' + NCHAR(55357)", "SELECT /*a?b*/ 1;?"),
+        5: ("N'SELECT /*' + %s + N'a' + NCHAR(1) + NCHAR(0) + NCHAR(65534) + N'b*/ 1;'"
+            % nchars(55357, 56832), "SELECT /*%sa??b*/ 1;" % emoji),
+        6: ("N'SELECT /*' + %s + N' <a> & ]]> */ 1;'" % nchars(55357, 56832),
+            "SELECT /*%s <a> & ]]> */ 1;" % emoji),
+        # The statement starts in the middle of the batch.
+        7: ("N'SELECT 1; SELECT /*c' + NCHAR(65534) + N'd*/ 2;'", "SELECT /*c?d*/ 2;"),
+    }
+    long_text = ("REPLICATE(CONVERT(nvarchar(max), N'x'), 50000) + NCHAR(55357) + "
+                 "REPLICATE(CONVERT(nvarchar(max), N'y'), 50000)")
+    long_want = "x" * 50000 + "?" + "y" * 50000
+
+    modes = (("results", "@impact_threshold = 0, @top = 100", "query_text"),
+             ("single-use list", "@find_single_use_plans = 1, @top = 100", "query_text"),
+             ("duplicate list", "@find_duplicate_plans = 1, @top = 100", "sample_query_text"))
+
+    def texts(mode, rows, sets):
+        parameters, column = mode[1], mode[2]
+        proc = T.workload(rows)
+        for number, text in sets.items():
+            set_text(T, number, text)
+        start = time.monotonic()
+        out = T.run_proc(parameters, proc)
+        seconds = time.monotonic() - start
+        check("%s: no error from the text" % mode[0], not out.errors, out.errors[:2])
+        return [r[column] for s in out.sets if column in s.columns for r in s], seconds
+
+    for mode in modes:
+        def rows_of(numbers):
+            if mode[0] == "duplicate list":
+                return [row(hash=n, plan=n * 100 + i, sql=n, start=20 if n == 7 else 0, cpu=10)
+                        for n in numbers for i in range(2)]
+            execs = 1 if mode[0] == "single-use list" else 10
+            return [row(hash=n, execs=execs, start=20 if n == 7 else 0, cpu=10) for n in numbers]
+
+        # The single-use list shows the whole batch of a plan, not one statement.
+        wanted = {n: w for n, (_, w) in cases.items() if n != 7 or mode[0] != "single-use list"}
+        got = texts(mode, rows_of(wanted), {n: cases[n][0] for n in wanted})[0]
+        shown = sorted(got)
+        expected_text = sorted("<?query %s?>" % w for w in wanted.values())
+        check("%s: bad characters become ?, the rest is unchanged" % mode[0],
+              shown == expected_text, "got %r, expected %r" % (shown, expected_text))
+
+        got, seconds = texts(mode, rows_of([1]), {1: long_text})
+        check("%s: 100,000 characters with half a pair" % mode[0],
+              got == ["<?query %s?>" % long_want] and seconds < 60,
+              "%.1fs, lengths %s" % (seconds, [len(g) for g in got]))
+
+    # The caller's SET options: no effect on the answer, and they come back.
+    proc = T.workload([row(hash=n, plan=n * 10 + i, sql=n, execs=1 if n > 3 else 10, cpu=100,
+                           dur=100) for n in range(1, 6) for i in range(2 if n < 4 else 1)])
+    options = "SET ROWCOUNT 1; SET NUMERIC_ROUNDABORT ON;"
+    for name, parameters in (("results", ""), ("single-use list", "@find_single_use_plans = 1"),
+                             ("duplicate list", "@find_duplicate_plans = 1")):
+        plain = T.run_proc(parameters, proc)
+        limited = T.run_proc(parameters, proc, before=options)
+        want, got = [len(s) for s in plain.sets], [len(s) for s in limited.sets]
+        check("SET options of the caller: %s" % name,
+              not limited.errors and got == want and max(want) > 1,
+              "errors %s; rows %s, expected %s" % (limited.errors[:2], got, want))
+    out = T.sql("%s\nEXECUTE %s;\nSELECT v.x FROM (VALUES (1), (2)) AS v (x);\n"
+                "SELECT r = SESSIONPROPERTY('NUMERIC_ROUNDABORT');" % (options, proc), check=False)
+    check("SET options of the caller come back",
+          len(out.sets[-2]) == 1 and out.sets[-1][0]["r"] == 1, out.sets[-2:])
+    check("@top still limits the rows", len(T.run_proc(
+        "@find_single_use_plans = 1, @top = 1", proc).sets[0]) == 1)
+
+    # Duplicates: by object, and by @minimum_execution_count.
+    rows = [row(hash=1, plan=10 + i, execs=2) for i in range(6)]  # six procedures
+    rows += [row(hash=2, plan=20 + i, sql=2, execs=2) for i in range(2)]  # one procedure
+    rows += [row(hash=3, plan=30 + i, execs=3) for i in range(2)]  # ad hoc
+    proc = T.workload(rows)
+    # An ad hoc handle starts with 0x02.
+    T.sql("UPDATE dbo.made_texts SET handle = 0x0200 + SUBSTRING(handle, 3, 18) WHERE handle IN "
+          "(SELECT qs.sql_handle FROM dbo.made_query_stats AS qs WHERE qs.query_hash = 0x%016X);\n"
+          "UPDATE dbo.made_query_stats SET sql_handle = 0x0200 + SUBSTRING(sql_handle, 3, 18) "
+          "WHERE query_hash = 0x%016X;" % (3, 3))
+    for minimum, want in ((2, {2: "2", 3: "2"}), (4, {2: "2", 3: "2"}), (5, {3: "2"}), (7, {})):
+        out = T.run_proc("@find_duplicate_plans = 1, @minimum_execution_count = %d" % minimum, proc)
+        got = {int(r["query_hash"], 16): r["plan_count"] for s in out.sets for r in s}
+        check("duplicates by object, @minimum_execution_count = %d" % minimum,
+              not out.errors and got == want, "got %s, expected %s" % (got, want))
+
+
 GROUPS = [
     group_basic,
     group_shares,
     group_health,
     group_lists,
+    group_text,
 ]
 
 
