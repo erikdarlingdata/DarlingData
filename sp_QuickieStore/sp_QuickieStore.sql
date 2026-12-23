@@ -449,6 +449,8 @@ BEGIN
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'primary_window: when this query runs most. Business (during @work_start to @work_end on weekdays),' UNION ALL
     SELECT '    Off-hours (weekday nights), Weekend, or Spread (no single window > 50%). Percentage shown.' UNION ALL
+    SELECT '    The hours are in server local time, and @timezone does not move them. A NULL hour is 8 hours' UNION ALL
+    SELECT '    from the other one, or 09:00 to 17:00 when both are NULL. Equal hours mean all day.' UNION ALL
     SELECT '    Unknown: a Query Store interval longer than 60 minutes (the 1440 minute setting) can cross a' UNION ALL
     SELECT '    window boundary, so the window cannot be told. @primary_window leaves these queries out.' UNION ALL
     SELECT '    Use @primary_window = ''business'' / ''off-hours'' / ''weekend'' to filter to queries whose majority activity falls in that window.' UNION ALL
@@ -464,7 +466,10 @@ BEGIN
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'impact_score: 0.00 to 1.00. The average PERCENT_RANK across all active resource dimensions.' UNION ALL
     SELECT '    0.90 means this query outranks 90% of all queries in the database on the metrics where it registers.' UNION ALL
-    SELECT '    Only queries scoring >= 0.50 are shown. A dimension is "active" when the query accounts for >= 0.1% of the total.' UNION ALL
+    SELECT '    A query is shown with a score of 0.50 or more, or 10% of any total. For the 10% rule the query''s own' UNION ALL
+    SELECT '    total must be at least 1,000 ms (cpu, duration), 100 MB (reads, writes, memory, tempdb),' UNION ALL
+    SELECT '    1,000 executions or 100,000 rows.' UNION ALL
+    SELECT '    A dimension is "active" when the query accounts for >= 0.1% of the total.' UNION ALL
     SELECT '    A metric with a total of 0 does not count. tempdb is NULL before SQL Server 2017, which does not record it.' UNION ALL
     SELECT 'high_signals: which dimensions scored above the 80th percentile (e.g. "cpu, duration, physical reads")' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
@@ -483,9 +488,11 @@ BEGIN
     SELECT '        (blocking, resource contention, I/O). The multiplier shows how much worse duration is vs CPU.' UNION ALL
     SELECT '    param sensitive (1 plan, cpu Nx) - single plan but wildly varying CPU times across executions.' UNION ALL
     SELECT '        Classic parameter sniffing: one plan shape that works for some parameter values but not others.' UNION ALL
-    SELECT '    plan instability (N plans) - multiple plans with fewer than 5 executions per plan, excluding RECOMPILE hints.' UNION ALL
+    SELECT '    plan instability (N plans) - N different plan shapes (query_plan_hash), more than one, with fewer than' UNION ALL
+    SELECT '        5 executions per shape. Texts with the word RECOMPILE are left out.' UNION ALL
     SELECT '        The optimizer keeps recompiling frequently, which usually means inconsistent performance.' UNION ALL
-    SELECT '    spills/spools (N MB/exec) - at least 1 MB/exec of writes on a SELECT-like query (no INSERT/UPDATE/DELETE/MERGE).' UNION ALL
+    SELECT '    spills/spools (N MB/exec) - at least 1 MB/exec of writes, or of tempdb space (2017+), on a query without' UNION ALL
+    SELECT '        the words INSERT, UPDATE, DELETE, MERGE or INTO. N is the larger of the two.' UNION ALL
     SELECT '        This typically means tempdb spills from underestimated memory grants, or worktable spools.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'volatile_metrics: flags metrics with extreme variance: (max - min) / avg > 10x.' UNION ALL
@@ -494,13 +501,14 @@ BEGIN
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'WORKLOAD CONCENTRATION SUMMARY (separate result set, returned before the query details):' UNION ALL
     SELECT 'total_query_hashes: how many distinct query_hashes had executions in the time window' UNION ALL
-    SELECT 'surfaced_query_hashes: how many are in the detail result set, after top-N, the score filter and @primary_window' UNION ALL
+    SELECT 'surfaced_query_hashes: how many are in the detail result set, after top-N, the score or share filter and @primary_window' UNION ALL
     SELECT 'top_n_cpu_pct, top_n_duration_pct, top_n_reads_pct, top_n_writes_pct, top_n_memory_pct, top_n_executions_pct,' UNION ALL
     SELECT 'top_n_tempdb_pct, top_n_rows_pct:' UNION ALL
     SELECT '    what percentage of the server''s total for each metric the queries in the detail result account for.' UNION ALL
     SELECT '    If top_n_cpu_pct = 88.2, the surfaced queries are 88.2% of all CPU in the time window.' UNION ALL
     SELECT 'workload_profile: Concentrated (>= 50%), Moderate (25-49%), Flat (< 25%), or No results (no detail rows).' UNION ALL
-    SELECT '    Based on the highest concentration across all eight metrics.' UNION ALL
+    SELECT '    Based on the highest concentration across the metrics where the surfaced queries together reach' UNION ALL
+    SELECT '    the minimum amounts for a large share (1,000 ms, 100 MB, 1,000 executions, 100,000 rows).' UNION ALL
     SELECT '    Concentrated: a few queries dominate. Tuning them individually will have the most impact.' UNION ALL
     SELECT '    Moderate: some outliers, but a long tail of smaller queries also matters.' UNION ALL
     SELECT '    Flat: no dominant queries. Individual query tuning has limited value.' UNION ALL
@@ -550,12 +558,12 @@ BEGIN
     SELECT '    ratios cap at 9999+, and "rows flat" means the shape never returned a row):' UNION ALL
     SELECT '    parameter sensitive (cpu Nx, rows Nx) - big cpu swings while rows barely move. The plan does wildly' UNION ALL
     SELECT '        different amounts of work for similar-sized results: the strongest sniffing signal.' UNION ALL
-    SELECT '    row driven (cpu Nx, rows Nx) - cpu swings track row count swings. Work scales with honest data volume,' UNION ALL
-    SELECT '        so this is probably not a parameter sensitivity problem.' UNION ALL
+    SELECT '    row driven (cpu Nx, rows Nx) - cpu swings of 20x or more that track row count swings. Work scales with' UNION ALL
+    SELECT '        honest data volume, so this is probably not a parameter sensitivity problem. Needs a max cpu of 10 ms.' UNION ALL
     SELECT '    mixed swings (cpu Nx, rows Nx) - cpu moves more than the row count swings alone explain, but not' UNION ALL
     SELECT '        decisively; look for parameter sensitivity layered on top of honest data-volume variance.' UNION ALL
     SELECT '    intermittent waits (duration Nx, cpu Nx) - duration swings without cpu swings: blocking, grants, or I/O,' UNION ALL
-    SELECT '        not parameter sensitivity. Check top_waits.' UNION ALL
+    SELECT '        not parameter sensitivity. Check top_waits. A max cpu under 10 ms shows as "cpu flat".' UNION ALL
     SELECT '    memory grant swings (Nx) / tempdb swings (Nx) - grant or spill behavior varies between executions.' UNION ALL
     SELECT '    timed out or cancelled N times / errored N times - aborted (client timeout/cancel) and exception executions.' UNION ALL
     SELECT '        Timeouts on a volatile shape are often the bad-parameter executions themselves.' UNION ALL
@@ -6877,6 +6885,7 @@ BEGIN
             PRIMARY KEY CLUSTERED,
         query_count bigint NOT NULL,
         plan_count bigint NOT NULL,
+        plan_hash_count bigint NOT NULL,
         total_executions bigint NOT NULL,
         total_cpu_ms decimal(38, 6) NOT NULL,
         avg_cpu_ms decimal(38, 6) NULL,
@@ -7234,7 +7243,7 @@ SELECT
         CONVERT(decimal(38, 6), 0),'
     END + N'
     total_rows =
-        SUM(CONVERT(bigint, qsrs.avg_rowcount * qsrs.count_executions))
+        SUM(CONVERT(bigint, ROUND(qsrs.avg_rowcount * qsrs.count_executions, 0)))
 FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
 WHERE EXISTS
 (
@@ -7322,6 +7331,8 @@ SELECT
         COUNT(DISTINCT qsp.query_id),
     plan_count =
         COUNT(DISTINCT ps.plan_id),
+    plan_hash_count =
+        COUNT(DISTINCT qsp.query_plan_hash),
     total_executions =
         SUM(ps.total_executions),
     total_cpu_ms =
@@ -7402,6 +7413,7 @@ OPTION(RECOMPILE);' + @nc10;
         query_hash,
         query_count,
         plan_count,
+        plan_hash_count,
         total_executions,
         total_cpu_ms,
         avg_cpu_ms,
@@ -7691,7 +7703,21 @@ OPTION(RECOMPILE);' + @nc10;
                 decimal(5, 1),
                 100.0 * qs.total_rows /
                 NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0)
-            )
+            ),
+        /*10% of a total counts only when the query's own total is worth a look*/
+        has_large_share =
+            CASE
+                WHEN (qs.total_cpu_ms >= 1000 AND qs.total_cpu_ms >= NULLIF(SUM(qs.total_cpu_ms) OVER (), 0) * 0.10)
+                  OR (qs.total_duration_ms >= 1000 AND qs.total_duration_ms >= NULLIF(SUM(qs.total_duration_ms) OVER (), 0) * 0.10)
+                  OR (qs.total_physical_reads_mb >= 100 AND qs.total_physical_reads_mb >= NULLIF(SUM(qs.total_physical_reads_mb) OVER (), 0) * 0.10)
+                  OR (qs.total_writes_mb >= 100 AND qs.total_writes_mb >= NULLIF(SUM(qs.total_writes_mb) OVER (), 0) * 0.10)
+                  OR (qs.total_memory_mb >= 100 AND qs.total_memory_mb >= NULLIF(SUM(qs.total_memory_mb) OVER (), 0) * 0.10)
+                  OR (qs.total_executions >= 1000 AND qs.total_executions >= NULLIF(SUM(CONVERT(float, qs.total_executions)) OVER (), 0) * 0.10)
+                  OR (qs.total_tempdb_mb >= 100 AND qs.total_tempdb_mb >= NULLIF(SUM(qs.total_tempdb_mb) OVER (), 0) * 0.10)
+                  OR (qs.total_rows >= 100000 AND qs.total_rows >= NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0) * 0.10)
+                THEN 1
+                ELSE 0
+            END
     INTO #hi_scored
     FROM #hi_query_stats AS qs;
 
@@ -7869,7 +7895,12 @@ OPTION(RECOMPILE, HASH JOIN);' + @nc10;
 
     /*Step 4: Time bucketing (starts from staged query_ids, skips query_store_query)*/
     DECLARE
-        @hi_utc_to_local smallint = -@utc_minutes_difference;
+        @hi_utc_to_local smallint = -@utc_minutes_difference,
+        /*A NULL hour is 8 hours from the other one, or 09:00 to 17:00 for both*/
+        @hi_work_start time(0) =
+            ISNULL(@work_start, ISNULL(DATEADD(HOUR, -8, @work_end), '09:00')),
+        @hi_work_end time(0) =
+            ISNULL(@work_end, ISNULL(DATEADD(HOUR, 8, @work_start), '17:00'));
 
     SELECT
         @current_table = 'inserting #hi_time_buckets',
@@ -7896,6 +7927,8 @@ OPTION(RECOMPILE, HASH JOIN);' + @nc10;
     An interval longer than 60 minutes (the 1440 minute setting) can cross
     a window boundary, so its bucket is Unknown unless it starts and ends
     on a weekend. Shorter intervals are bucketed by their start time.
+
+    Equal work hours mean all day.
 
     The hash join reads sys.query_store_plan once. With a small @top or
     a short window, nested loops read its in-memory part again for every
@@ -7933,7 +7966,7 @@ SELECT
                 THEN N''Weekend''
             WHEN
             (
-                @work_start <= @work_end
+                @work_start < @work_end
             AND
                 CONVERT
                 (
@@ -7949,7 +7982,7 @@ SELECT
             )
             OR
             (
-                @work_start > @work_end
+                @work_start >= @work_end
             AND
                 (
                     CONVERT
@@ -8011,7 +8044,7 @@ AND   qsrsi.start_time <  @end_date' + @nc10;
             THEN N''Weekend''
         WHEN
         (
-            @work_start <= @work_end
+            @work_start < @work_end
         AND
             CONVERT
             (
@@ -8027,7 +8060,7 @@ AND   qsrsi.start_time <  @end_date' + @nc10;
         )
         OR
         (
-            @work_start > @work_end
+            @work_start >= @work_end
         AND
             (
                 CONVERT
@@ -8089,8 +8122,8 @@ OPTION(RECOMPILE, HASH JOIN);' + @nc10;
         @start_date,
         @end_date,
         @hi_utc_to_local,
-        @work_start,
-        @work_end;
+        @hi_work_start,
+        @hi_work_end;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -8635,11 +8668,11 @@ OPTION(RECOMPILE);' + @nc10;
                 (
                     N' | ' +
                     CASE
-                        WHEN s.plan_count > 1
-                         AND s.total_executions / NULLIF(s.plan_count, 0) < 5
-                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%RECOMPILE%'
+                        WHEN s.plan_hash_count > 1
+                         AND s.total_executions / NULLIF(s.plan_hash_count, 0) < 5
+                         AND tx.padded_text NOT LIKE N'%[^a-z0-9_@#$]RECOMPILE[^a-z0-9_@#$]%'
                         THEN N'plan instability (' +
-                             CONVERT(nvarchar(10), s.plan_count) +
+                             CONVERT(nvarchar(10), s.plan_hash_count) +
                              N' plans)'
                     END,
                     N''
@@ -8653,17 +8686,13 @@ OPTION(RECOMPILE);' + @nc10;
                         "spills/spools (0.0 MB/exec)" when a huge execution
                         count carries a few stray KB of writes.
                         */
-                        WHEN s.total_writes_mb / NULLIF(s.total_executions, 0) >= 1
-                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%INSERT%'
-                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%UPDATE%'
-                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%DELETE%'
-                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%MERGE%'
-                         AND rt.query_sql_text COLLATE Latin1_General_CI_AS NOT LIKE N'%INTO%'
+                        WHEN sp.spill_mb >= 1
+                         AND dml.has_dml = 0
                         THEN N'spills/spools (' +
                              CONVERT
                              (
                                  nvarchar(20),
-                                 CONVERT(decimal(10, 1), s.total_writes_mb / NULLIF(s.total_executions, 0))
+                                 CONVERT(decimal(10, 1), sp.spill_mb)
                              ) +
                              N' MB/exec)'
                     END,
@@ -8711,8 +8740,12 @@ OPTION(RECOMPILE);' + @nc10;
                         WHEN (s.max_duration_ms - s.min_duration_ms) /
                              NULLIF(s.avg_duration_ms, 0) > 10
                          AND s.max_duration_ms > 1000
-                         AND (s.max_cpu_ms - s.min_cpu_ms) /
-                             NULLIF(s.avg_cpu_ms, 0) < 3
+                         AND
+                         (
+                              s.max_cpu_ms < 10
+                           OR (s.max_cpu_ms - s.min_cpu_ms) /
+                              NULLIF(s.avg_cpu_ms, 0) < 3
+                         )
                         THEN N'intermittent waits (duration ' +
                              CONVERT
                              (
@@ -8720,12 +8753,17 @@ OPTION(RECOMPILE);' + @nc10;
                                  CONVERT(integer, (s.max_duration_ms - s.min_duration_ms) / NULLIF(s.avg_duration_ms, 0))
                              ) +
                              N'x, cpu ' +
-                             CONVERT
-                             (
-                                 nvarchar(20),
-                                 CONVERT(decimal(5, 1), (s.max_cpu_ms - s.min_cpu_ms) / NULLIF(s.avg_cpu_ms, 0))
-                             ) +
-                             N'x)'
+                             CASE
+                                 WHEN s.max_cpu_ms < 10
+                                 THEN N'flat'
+                                 ELSE CONVERT
+                                      (
+                                          nvarchar(20),
+                                          CONVERT(decimal(5, 1), (s.max_cpu_ms - s.min_cpu_ms) / NULLIF(s.avg_cpu_ms, 0))
+                                      ) +
+                                      N'x'
+                             END +
+                             N')'
                     END,
                     N''
                 ) +
@@ -8767,12 +8805,12 @@ OPTION(RECOMPILE);' + @nc10;
                 (
                     N' | ' +
                     CASE
-                        WHEN s.avg_physical_reads_mb > 50
+                        WHEN sc.scan_mb > 50
                         THEN N'scan heavy (' +
                              CONVERT
                              (
                                  nvarchar(20),
-                                 CONVERT(decimal(10, 1), s.avg_physical_reads_mb)
+                                 CONVERT(decimal(10, 1), sc.scan_mb)
                              ) +
                              N' MB/exec)'
                     END,
@@ -8929,7 +8967,63 @@ OPTION(RECOMPILE);' + @nc10;
         ON s.query_hash = pw.query_hash
     LEFT JOIN #hi_query_waits AS qw
         ON s.query_hash = qw.query_hash
+    CROSS APPLY
+    (
+        /*
+        A word counts only as a whole word. Brackets are replaced by a
+        letter, so a bracketed name is not one.
+        */
+        SELECT
+            padded_text =
+                N' ' +
+                REPLACE(REPLACE(rt.query_sql_text, N'[', N'a'), N']', N'a') COLLATE Latin1_General_CI_AS +
+                N' '
+    ) AS tx
+    CROSS APPLY
+    (
+        /*
+        tempdb space counts the pages of a #temp table that the statement
+        fills, so it says nothing about spills when the text has a DML word.
+        */
+        SELECT
+            has_dml =
+                CASE
+                    WHEN tx.padded_text NOT LIKE N'%[^a-z0-9_@#$]INSERT[^a-z0-9_@#$]%'
+                     AND tx.padded_text NOT LIKE N'%[^a-z0-9_@#$]UPDATE[^a-z0-9_@#$]%'
+                     AND tx.padded_text NOT LIKE N'%[^a-z0-9_@#$]DELETE[^a-z0-9_@#$]%'
+                     AND tx.padded_text NOT LIKE N'%[^a-z0-9_@#$]MERGE[^a-z0-9_@#$]%'
+                     AND tx.padded_text NOT LIKE N'%[^a-z0-9_@#$]INTO[^a-z0-9_@#$]%'
+                    THEN 0
+                    ELSE 1
+                END
+    ) AS dml
+    CROSS APPLY
+    (
+        /*Physical reads that are not reads of spilled data*/
+        SELECT
+            scan_mb =
+                s.avg_physical_reads_mb -
+                CASE
+                    WHEN dml.has_dml = 0
+                    THEN ISNULL(s.avg_tempdb_mb, 0)
+                    ELSE 0
+                END
+    ) AS sc
+    CROSS APPLY
+    (
+        /*The larger of logical writes and tempdb space, per execution*/
+        SELECT
+            spill_mb =
+                MAX(m.mb)
+        FROM
+        (
+            VALUES
+                (s.total_writes_mb / NULLIF(s.total_executions, 0)),
+                (s.avg_tempdb_mb)
+        ) AS m (mb)
+    ) AS sp
     WHERE
+    (
         (
             ISNULL(s.cpu_pctl, 0) +
             ISNULL(s.duration_pctl, 0) +
@@ -8952,19 +9046,39 @@ OPTION(RECOMPILE);' + @nc10;
             CASE WHEN s.rows_pctl       IS NOT NULL THEN 1 ELSE 0 END,
             0
         ) >= 0.50
-    AND
-    (
-        @primary_window IS NULL
-     OR pw.primary_window LIKE
-            CASE
-                WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'b%'
-                THEN N'Business%'
-                WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'o%'
-                THEN N'Off-hours%'
-                WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'w%'
-                THEN N'Weekend%'
-            END
+     OR s.has_large_share = 1
     );
+
+    /*@primary_window: remove the rows outside it, and note whether there were any*/
+    DECLARE
+        @hi_window_removed bit = 0;
+
+    IF @primary_window IS NOT NULL
+    BEGIN
+        DELETE
+            o
+        FROM #hi_output AS o
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            WHERE o.primary_window LIKE
+                CASE
+                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'b%'
+                    THEN N'Business%'
+                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'o%'
+                    THEN N'Off-hours%'
+                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'w%'
+                    THEN N'Weekend%'
+                END
+        );
+
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            SELECT
+                @hi_window_removed = 1;
+        END;
+    END;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -8991,34 +9105,113 @@ OPTION(RECOMPILE);' + @nc10;
         @hi_executions_pct decimal(5, 1),
         @hi_tempdb_pct decimal(5, 1),
         @hi_rows_pct decimal(5, 1),
-        @hi_max_pct decimal(5, 1);
+        @hi_max_pct decimal(5, 1),
+        @hi_left_out bit = 0,
+        @hi_basis nvarchar(200) = N'';
 
+    /*Add up the unrounded numbers of the rows shown, then round once*/
     SELECT
         @hi_surfaced = COUNT_BIG(*),
-        @hi_cpu_pct = ISNULL(SUM(o.cpu_share), 0),
-        @hi_duration_pct = ISNULL(SUM(o.duration_share), 0),
-        @hi_reads_pct = ISNULL(SUM(o.physical_reads_share), 0),
-        @hi_writes_pct = ISNULL(SUM(o.writes_share), 0),
-        @hi_memory_pct = ISNULL(SUM(o.memory_share), 0),
-        @hi_executions_pct = ISNULL(SUM(o.executions_share), 0),
-        @hi_tempdb_pct = ISNULL(SUM(o.tempdb_share), 0),
-        @hi_rows_pct = ISNULL(SUM(o.rows_share), 0)
-    FROM #hi_output AS o;
+        @hi_cpu_pct =
+            ISNULL(100.0 * SUM(o.total_cpu_ms) / NULLIF(MAX(t.total_cpu_ms), 0), 0),
+        @hi_duration_pct =
+            ISNULL(100.0 * SUM(o.total_duration_ms) / NULLIF(MAX(t.total_duration_ms), 0), 0),
+        @hi_reads_pct =
+            ISNULL(100.0 * SUM(o.total_physical_reads_mb) / NULLIF(MAX(t.total_physical_reads_mb), 0), 0),
+        @hi_writes_pct =
+            ISNULL(100.0 * SUM(o.total_writes_mb) / NULLIF(MAX(t.total_writes_mb), 0), 0),
+        @hi_memory_pct =
+            ISNULL(100.0 * SUM(o.total_memory_mb) / NULLIF(MAX(t.total_memory_mb), 0), 0),
+        @hi_executions_pct =
+            ISNULL(100.0 * SUM(CONVERT(float, o.total_executions)) / NULLIF(MAX(t.total_executions), 0), 0),
+        @hi_tempdb_pct =
+            ISNULL(100.0 * SUM(o.total_tempdb_mb) / NULLIF(MAX(t.total_tempdb_mb), 0), 0),
+        @hi_rows_pct =
+            ISNULL(100.0 * SUM(CONVERT(float, o.total_rows)) / NULLIF(MAX(t.total_rows), 0), 0)
+    FROM #hi_output AS o
+    CROSS JOIN
+    (
+        SELECT
+            total_cpu_ms =
+                SUM(qs.total_cpu_ms),
+            total_duration_ms =
+                SUM(qs.total_duration_ms),
+            total_physical_reads_mb =
+                SUM(qs.total_physical_reads_mb),
+            total_writes_mb =
+                SUM(qs.total_writes_mb),
+            total_memory_mb =
+                SUM(qs.total_memory_mb),
+            total_executions =
+                SUM(CONVERT(float, qs.total_executions)),
+            total_tempdb_mb =
+                SUM(qs.total_tempdb_mb),
+            total_rows =
+                SUM(CONVERT(float, qs.total_rows))
+        FROM #hi_query_stats AS qs
+    ) AS t;
 
+    /*Did @primary_window or a hash list leave query hashes out?*/
+    IF  @hi_window_removed = 1
+    OR  EXISTS
+    (
+        SELECT
+            1/0
+        FROM #hi_query_stats AS qs
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+    )
+    BEGIN
+        SELECT
+            @hi_left_out = 1,
+            @hi_basis = N' This is based only on the rows shown: @primary_window or a query hash list left other query hashes out.';
+    END;
+
+    /*
+    The verdict uses the same minimum amounts as the share filter, so one small
+    INSERT in a read only workload does not make it Concentrated
+    */
     SELECT
-        @hi_max_pct = MAX(v.pct)
+        @hi_max_pct = ISNULL(MAX(v.pct), 0)
     FROM
     (
+        SELECT
+            total_cpu_ms =
+                SUM(CONVERT(float, o.total_cpu_ms)),
+            total_duration_ms =
+                SUM(CONVERT(float, o.total_duration_ms)),
+            total_physical_reads_mb =
+                SUM(CONVERT(float, o.total_physical_reads_mb)),
+            total_writes_mb =
+                SUM(CONVERT(float, o.total_writes_mb)),
+            total_memory_mb =
+                SUM(CONVERT(float, o.total_memory_mb)),
+            total_executions =
+                SUM(CONVERT(float, o.total_executions)),
+            total_tempdb_mb =
+                SUM(CONVERT(float, o.total_tempdb_mb)),
+            total_rows =
+                SUM(CONVERT(float, o.total_rows))
+        FROM #hi_output AS o
+    ) AS o
+    CROSS APPLY
+    (
         VALUES
-            (@hi_cpu_pct),
-            (@hi_duration_pct),
-            (@hi_reads_pct),
-            (@hi_writes_pct),
-            (@hi_memory_pct),
-            (@hi_executions_pct),
-            (@hi_tempdb_pct),
-            (@hi_rows_pct)
-    ) AS v (pct);
+            (@hi_cpu_pct, o.total_cpu_ms, 1000),
+            (@hi_duration_pct, o.total_duration_ms, 1000),
+            (@hi_reads_pct, o.total_physical_reads_mb, 100),
+            (@hi_writes_pct, o.total_writes_mb, 100),
+            (@hi_memory_pct, o.total_memory_mb, 100),
+            (@hi_executions_pct, o.total_executions, 1000),
+            (@hi_tempdb_pct, o.total_tempdb_mb, 100),
+            (@hi_rows_pct, o.total_rows, 100000)
+    ) AS v (pct, amount, minimum_amount)
+    WHERE v.amount >= v.minimum_amount;
 
     SELECT
         total_query_hashes =
@@ -9056,14 +9249,16 @@ OPTION(RECOMPILE);' + @nc10;
                      )
                 THEN N'No Query Store runtime stats in the time window.'
                 WHEN @hi_surfaced = 0
-                 AND @primary_window IS NOT NULL
-                THEN N'No detail rows: no query_hash with an impact score of 0.50 or more is in the requested @primary_window. Run without @primary_window to see the others.'
+                 AND @hi_window_removed = 1
+                THEN N'No detail rows: no query_hash with an impact score of 0.50 or more, or a large share of a total, is in the requested @primary_window. Run without @primary_window to see the others.'
                 WHEN @hi_surfaced = 0
-                THEN N'No detail rows: no eligible query_hash has an impact score of 0.50 or more.'
+                THEN N'No detail rows: no eligible query_hash has an impact score of 0.50 or more, or a large share of a total.'
                 WHEN @hi_max_pct >= 50
-                THEN N'Tune the surfaced queries for the most impact.'
+                THEN N'Tune the surfaced queries for the most impact.' + @hi_basis
                 WHEN @hi_max_pct >= 25
-                THEN N'Some outliers, but a significant long tail. Tune surfaced queries, then investigate hash sprawl from missing schema prefixes, RECOMPILE hints, or temp table patterns.'
+                THEN N'Some outliers, but a significant long tail. Tune surfaced queries, then investigate hash sprawl from missing schema prefixes, RECOMPILE hints, or temp table patterns.' + @hi_basis
+                WHEN @hi_left_out = 1
+                THEN N'No dominant queries among the rows shown.' + @hi_basis
                 ELSE N'No dominant queries. Look for forced parameterization opportunities, missing schema prefixes (dbo.Proc vs Proc), temp table patterns causing recompilation, or RECOMPILE hints generating unique plans.'
             END;
 
@@ -10484,7 +10679,11 @@ OPTION(RECOMPILE);' + @nc10;
             @current_table;
     END;
 
-    /*Step 4c: Object ids per shape, for module name resolution*/
+    /*
+    Step 4c: Object ids per shape, for module name resolution.
+    Parameter Sensitive Plan variants have object_id 0, so they take
+    the object of their parent query instead of Adhoc.
+    */
     SELECT
         @sql = @isolation_level;
 
@@ -10497,7 +10696,23 @@ SELECT DISTINCT
 FROM #ps_id_staging AS s
 JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
     ON qsq.query_id = s.query_id
-WHERE qsq.object_id > 0
+WHERE qsq.object_id > 0' +
+    CASE
+        WHEN @sql_2022_views = 1
+        THEN N'
+UNION
+SELECT
+    s.query_hash,
+    s.query_plan_hash,
+    qsq_parent.object_id
+FROM #ps_id_staging AS s
+JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+    ON qsqv.query_variant_query_id = s.query_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq_parent
+    ON qsq_parent.query_id = qsqv.parent_query_id
+WHERE qsq_parent.object_id > 0'
+        ELSE N''
+    END + N'
 OPTION(RECOMPILE);' + @nc10;
 
     IF @debug = 1
@@ -10911,6 +11126,8 @@ OPTION(RECOMPILE);' + @nc10;
                     N' | ' +
                     CASE
                         WHEN sw.rows_ratio >= 20
+                         AND sw.cpu_ratio >= 20
+                         AND ps.max_cpu_ms >= 10
                          AND sw.cpu_ratio <= sw.rows_ratio * 2
                         THEN N'row driven (cpu ' +
                              CASE
@@ -10962,7 +11179,11 @@ OPTION(RECOMPILE);' + @nc10;
                     CASE
                         WHEN sw.duration_ratio >= 20
                          AND ps.max_duration_ms >= 1000
-                         AND sw.cpu_ratio < 3
+                         AND
+                         (
+                              ps.max_cpu_ms < 10
+                           OR sw.cpu_ratio < 3
+                         )
                         THEN N'intermittent waits (duration ' +
                              CASE
                                  WHEN sw.duration_ratio > 9999.
@@ -10970,8 +11191,12 @@ OPTION(RECOMPILE);' + @nc10;
                                  ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.duration_ratio))
                              END +
                              N'x, cpu ' +
-                             CONVERT(nvarchar(20), CONVERT(decimal(5, 1), sw.cpu_ratio)) +
-                             N'x)'
+                             CASE
+                                 WHEN ps.max_cpu_ms < 10
+                                 THEN N'flat'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(decimal(5, 1), sw.cpu_ratio)) + N'x'
+                             END +
+                             N')'
                     END,
                     N''
                 ) +

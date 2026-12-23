@@ -189,6 +189,12 @@ EXECUTE dbo.sp_QuickieStore
     @regression_baseline_end_date = '2025-01-08';
 
 -- Find the vital few queries consuming disproportionate resources
+-- A query hash is shown with a score of 0.50 or more, or 10% of any total.
+-- For the 10% rule the query's own total must be at least 1,000 ms (cpu, duration),
+-- 100 MB (reads, writes, memory, tempdb), 1,000 executions or 100,000 rows.
+-- primary_window uses @work_start and @work_end in server local time, and
+-- @timezone does not move them. A NULL hour is 8 hours from the other one,
+-- or 09:00 to 17:00 when both are NULL. Equal hours mean all day
 -- The summary counts the rows in the detail result. A metric with a total of 0
 -- does not count in the score (tempdb is NULL before SQL Server 2017).
 -- primary_window is Unknown when a 1440 minute Query Store interval can cross
