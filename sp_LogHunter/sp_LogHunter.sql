@@ -175,6 +175,21 @@ BEGIN
         RETURN;
     END;
 
+    /*Check if we're unfortunate*/
+    IF
+    (
+        SELECT
+            CONVERT
+            (
+                integer,
+                SERVERPROPERTY('EngineEdition')
+            )
+    ) = 5
+    BEGIN
+       RAISERROR(N'This will not run on Azure SQL DB because it''s horrible.', 11, 1) WITH NOWAIT;
+       RETURN;
+    END;
+
     /*
     Don't test for sysadmin here. An account can hold EXECUTE on
     xp_readerrorlog without being one, and IS_SRVROLEMEMBER answers
@@ -199,21 +214,6 @@ BEGIN
     AND OBJECT_ID(N'rdsadmin.dbo.rds_read_error_log', N'P') IS NULL
     BEGIN
        RAISERROR(N'Current user does not have EXECUTE permission on xp_readerrorlog, so we can''t read the error log', 11, 1) WITH NOWAIT;
-       RETURN;
-    END;
-
-    /*Check if we're unfortunate*/
-    IF
-    (
-        SELECT
-            CONVERT
-            (
-                integer,
-                SERVERPROPERTY('EngineEdition')
-            )
-    ) = 5
-    BEGIN
-       RAISERROR(N'This will not run on Azure SQL DB because it''s horrible.', 11, 1) WITH NOWAIT;
        RETURN;
     END;
 
@@ -306,6 +306,12 @@ BEGIN
     BEGIN
         SELECT
              @end_date = SYSDATETIME();
+
+        IF @start_date > @end_date
+        BEGIN
+            RAISERROR(N'@start_date is in the future.', 11, 1) WITH NOWAIT;
+            RETURN;
+        END;
     END;
 
     /*Fix @start_date*/
@@ -506,10 +512,11 @@ BEGIN
     END TRY
     BEGIN CATCH
         /*
-        27219: sp_enumerrorlogs needs securityadmin, which EXECUTE on
-        xp_readerrorlog does not imply, and no GRANT substitutes for
-        (it checks the role itself). Read the current log rather than
-        failing outright, since xp_readerrorlog can do that much.
+        27219: sp_enumerrorlogs needs VIEW SERVER STATE or membership in
+        securityadmin, which EXECUTE on xp_readerrorlog does not imply.
+        SQL Server 2022 and later also accept VIEW ANY ERROR LOG, which
+        grants less. Read the current log rather than failing outright,
+        since xp_readerrorlog can do that much.
         */
         IF ERROR_NUMBER() = 27219
         BEGIN
@@ -527,7 +534,22 @@ BEGIN
                 0
             );
 
-            RAISERROR(N'Not a member of securityadmin, so archived error logs cannot be enumerated. Reading the current log only.', 0, 1) WITH NOWAIT;
+            DECLARE
+                @log_permission nvarchar(60) = N'VIEW SERVER STATE' /*smallest permission that lists the archives*/;
+
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM sys.fn_builtin_permissions(N'SERVER') AS p
+                WHERE p.permission_name = N'VIEW ANY ERROR LOG'
+            )
+            BEGIN
+                SELECT
+                    @log_permission = N'VIEW ANY ERROR LOG';
+            END;
+
+            RAISERROR(N'Archived error logs need the %s permission. Reading the current log only.', 0, 1, @log_permission) WITH NOWAIT;
         END
         ELSE
         BEGIN
@@ -686,7 +708,11 @@ BEGIN
             ('SQL Server should be restarted'), ('Server name is'), ('Could not connect'), ('yielding'), ('worker thread'), ('A new connection was rejected'),
             ('A significant part of sql server process memory has been paged out'), ('Dispatcher'), ('I/O requests taking longer than'), ('killed'),
             ('SQL Server could not start'), ('SQL Server cannot start'), ('System Manufacturer:'), ('columnstore'), ('timed out'), ('inconsistent'),
-            ('flushcache'), ('Recovery for availability database')
+            ('flushcache'), ('Recovery for availability database'),
+            ('log shipping'), ('user-specified certificate'), ('has expired'), ('has been suspended'), ('timeout has occurred'), ('out of memory'),
+            ('Could not load the DLL'), ('minimal configuration'), ('is unavailable because'), ('deferred transactions'), ('connection has been lost'),
+            ('safe boot mode'), ('BEGIN TRANSACTION'), ('Long Sync IO'), ('shutdown has been initiated'), ('SQL Server shutdown due to'),
+            ('Deadlock encountered'), ('deadlock-list'), ('deadlock victim')
     ) AS v (search_string)
     WHERE @custom_message_only = 0
     OPTION(RECOMPILE);
@@ -980,7 +1006,30 @@ BEGIN
         OR    el.text LIKE N'[[]CFabricCommonUtils::GetFabricPropertyInternalWithRef]%'
         OR    el.text LIKE N'CHECKDB for database % finished without errors%'
         OR    el.text LIKE N'Parallel redo is shutdown for database%'
-        OR    el.text LIKE N'%This is an informational message only. No user action is required.%'
+        /*SQL Server puts this sentence on some lines about real trouble too, so keep those*/
+        OR
+        (
+                  el.text LIKE N'%This is an informational message only. No user action is required.%'
+            AND   el.text NOT LIKE N'%SQL Server is terminating%'
+            AND   el.text NOT LIKE N'%SQL Server shutdown due to%'
+            AND   el.text NOT LIKE N'%is changing roles from%'
+            AND   el.text NOT LIKE N'%Windows Server Failover Clustering service has become unavailable%'
+            AND   el.text NOT LIKE N'%Windows Server Failover Clustering node is no longer online%'
+            AND   el.text NOT LIKE N'%service was started using /forcequorum%'
+            AND   el.text NOT LIKE N'%The local replica of availability group%is going offline%'
+            AND   el.text NOT LIKE N'%failed to read the persisted configuration%'
+            AND   el.text NOT LIKE N'%failed to validate the integrity of the availability group configuration%'
+            AND   el.text NOT LIKE N'%The resource state is not consistent with the availability group state%'
+            AND   el.text NOT LIKE N'%Availability Groups connection with%database terminated for%'
+            AND   el.text NOT LIKE N'%has detected a missing log block%'
+            AND   el.text NOT LIKE N'%checkpoint thread%encountered an unrecoverable error%'
+            AND   el.text NOT LIKE N'%The connection has been lost with Microsoft Distributed Transaction Coordinator%'
+            AND   el.text NOT LIKE N'%for inconsistencies failed due to exception%'
+        )
+        OR    el.text LIKE N'Using dynamic lock allocation.%This is an informational message only.  No user action is required.%'
+        OR    el.text LIKE N'Using ''xpstar.dll''%'
+        /*Bare lines of the 1222 deadlock output, found by the search for "stack". The last line of a log can end in a line break*/
+        OR    LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(el.text, NCHAR(9), N' '), NCHAR(13), N' '), NCHAR(10), N' '))) IN (N'executionStack', N'stackFrames')
         OR    el.text LIKE N'%Service Principal Name (SPN)%'
         OR    el.text LIKE N'Service Broker manager has started.%'
         OR    el.text LIKE N'Parallel redo is started for database%'

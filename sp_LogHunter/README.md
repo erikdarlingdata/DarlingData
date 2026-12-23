@@ -14,7 +14,11 @@ It helps you give you a fuller, better picture of any bad stuff happening.
 
 ## Requirements
 
-sp_LogHunter needs EXECUTE permission on `master.dbo.xp_readerrorlog`, or `rdsadmin.dbo.rds_read_error_log` if that procedure exists. It does not need sysadmin. To read archived error logs, the login must be a member of the securityadmin fixed server role. Without it, sp_LogHunter reads only the current error log and prints a message. It does not run on Azure SQL Database.
+sp_LogHunter needs EXECUTE permission on `master.dbo.xp_readerrorlog`, or `rdsadmin.dbo.rds_read_error_log` if that procedure exists. It does not need sysadmin. To read archived error logs, the login needs `VIEW SERVER STATE`, or membership in the securityadmin fixed server role. On SQL Server 2022 and later, `VIEW ANY ERROR LOG` is enough. Without one of these, sp_LogHunter reads only the current error log and prints a message. It does not run on Azure SQL Database.
+
+## Deadlocks
+
+If trace flag 1204 or 1222 writes deadlocks to the error log, sp_LogHunter returns only the lines that show that a deadlock happened, so search for the details with `@custom_message`.
 
 ## Parameters
 
