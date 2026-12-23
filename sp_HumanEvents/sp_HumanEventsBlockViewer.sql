@@ -1254,6 +1254,8 @@ CREATE TABLE
 CREATE TABLE
     #blocking_xml
 (
+    /* pairs the blocked row of a report with its blocking row */
+    event_id integer IDENTITY NOT NULL,
     human_events_xml xml
 );
 
@@ -2747,6 +2749,11 @@ BEGIN
 END;
 
 SELECT
+    /* ISNULL so that SELECT INTO does not carry the IDENTITY along */
+    event_id = ISNULL(bx.event_id, 0),
+    wait_id = CONVERT(bigint, NULL),
+    victim_key = CONVERT(bigint, NULL),
+    loop_time_utc = CONVERT(datetime2(7), NULL),
     event_time =
         CASE
             WHEN @server_time_zone IS NOT NULL
@@ -2797,7 +2804,7 @@ SELECT
     transaction_id = pd.transaction_id,
     resource_owner_type = pd.resource_owner_type,
     /* ISNULL: a BPR with no monitorLoop attribute otherwise NULLs this,
-       which fails the NOT NULL #session_leads inserts and turns every
+       which fails the NOT NULL #chain_edges inserts and turns every
        monitor_loop equality UNKNOWN, silently dropping the Top Lead
        Blocker rollup. Real loop counters are large positive numbers,
        so 0 cannot collide. */
@@ -2990,6 +2997,170 @@ ADD blocking_desc AS
         CONVERT(varchar(10), blocked_ecid) +
         ')' PERSISTED;
 
+/*
+monitorLoop starts again at a restart, and one table can hold the reports of
+several servers, so reports of one loop more than 60 seconds apart get
+different numbers. wait_id is one number per wait: the same victim,
+transaction and wait_resource, and the same start of the wait (event time
+minus waittime) within 4 seconds of the report before: a report can be written
+late, and the next wait on the same resource starts 5 seconds later or more,
+because only waits of 5 seconds and more are reported.
+*/
+SELECT
+    w.event_id,
+    monitor_loop =
+        CONVERT
+        (
+            integer,
+            SUM(w.new_loop) OVER
+            (
+                ORDER BY
+                    w.monitor_loop,
+                    w.event_time_utc,
+                    w.event_id
+                ROWS UNBOUNDED PRECEDING
+            )
+        ),
+    wait_id =
+        SUM(w.new_wait) OVER
+        (
+            ORDER BY
+                w.blocked_spid,
+                w.blocked_ecid,
+                w.transaction_id,
+                w.wait_resource,
+                w.event_time_utc,
+                w.event_id
+            ROWS UNBOUNDED PRECEDING
+        )
+INTO #report_keys
+FROM
+(
+    SELECT
+        b.event_id,
+        b.monitor_loop,
+        b.event_time_utc,
+        b.blocked_spid,
+        b.blocked_ecid,
+        b.transaction_id,
+        b.wait_resource,
+        new_loop =
+            CASE
+                WHEN b.event_time_utc <=
+                     DATEADD
+                     (
+                         SECOND,
+                         60,
+                         LAG(b.event_time_utc) OVER
+                         (
+                             PARTITION BY
+                                 b.monitor_loop
+                             ORDER BY
+                                 b.event_time_utc,
+                                 b.event_id
+                         )
+                     )
+                THEN 0
+                ELSE 1
+            END,
+        new_wait =
+            CASE
+                WHEN ws.wait_start BETWEEN
+                         DATEADD
+                         (
+                             SECOND,
+                             -4,
+                             LAG(ws.wait_start) OVER
+                             (
+                                 PARTITION BY
+                                     b.blocked_spid,
+                                     b.blocked_ecid,
+                                     b.transaction_id,
+                                     b.wait_resource
+                                 ORDER BY
+                                     b.event_time_utc,
+                                     b.event_id
+                             )
+                         )
+                     AND DATEADD
+                         (
+                             SECOND,
+                             4,
+                             LAG(ws.wait_start) OVER
+                             (
+                                 PARTITION BY
+                                     b.blocked_spid,
+                                     b.blocked_ecid,
+                                     b.transaction_id,
+                                     b.wait_resource
+                                 ORDER BY
+                                     b.event_time_utc,
+                                     b.event_id
+                             )
+                         )
+                THEN CONVERT(bigint, 0)
+                ELSE CONVERT(bigint, 1)
+            END
+    FROM #blocked AS b
+    CROSS APPLY
+    (
+        SELECT
+            wait_start =
+                DATEADD
+                (
+                    MILLISECOND,
+                    -CONVERT(integer, ISNULL(b.wait_time, 0) % 1000),
+                    DATEADD
+                    (
+                        SECOND,
+                        -CONVERT(integer, ISNULL(b.wait_time, 0) / 1000),
+                        b.event_time_utc
+                    )
+                )
+    ) AS ws
+) AS w
+OPTION(RECOMPILE);
+
+/*
+victim_key is what the findings count: the victim's transaction, or, when
+that is 0 (a session-owned application lock), a negative number made of the
+wait and the spid.
+*/
+UPDATE
+    b
+SET
+    b.monitor_loop = rk.monitor_loop,
+    b.wait_id = rk.wait_id,
+    b.victim_key =
+        CASE
+            WHEN b.transaction_id <> 0
+            THEN b.transaction_id
+            ELSE -(rk.wait_id * 100000 + ISNULL(b.blocked_spid, 0))
+        END
+FROM #blocked AS b
+JOIN #report_keys AS rk
+  ON rk.event_id = b.event_id
+OPTION(RECOMPILE);
+
+/* the first time of each loop, for the order of the list */
+UPDATE
+    x
+SET
+    x.loop_time_utc = x.first_time_utc
+FROM
+(
+    SELECT
+        b.loop_time_utc,
+        first_time_utc =
+            MIN(b.event_time_utc) OVER
+            (
+                PARTITION BY
+                    b.monitor_loop
+            )
+    FROM #blocked AS b
+) AS x
+OPTION(RECOMPILE);
+
 IF @debug = 1
 BEGIN
     RAISERROR('Adding indexes to to #blocked', 0, 1) WITH NOWAIT;
@@ -3017,6 +3188,10 @@ BEGIN
 END;
 
 SELECT
+    event_id = ISNULL(bx.event_id, 0),
+    wait_id = CONVERT(bigint, NULL),
+    victim_key = CONVERT(bigint, NULL),
+    loop_time_utc = CONVERT(datetime2(7), NULL),
     event_time =
         CASE
             WHEN @server_time_zone IS NOT NULL
@@ -3067,7 +3242,7 @@ SELECT
     transaction_id = pd.transaction_id,
     resource_owner_type = pd.resource_owner_type,
     /* ISNULL: a BPR with no monitorLoop attribute otherwise NULLs this,
-       which fails the NOT NULL #session_leads inserts and turns every
+       which fails the NOT NULL #chain_edges inserts and turns every
        monitor_loop equality UNKNOWN, silently dropping the Top Lead
        Blocker rollup. Real loop counters are large positive numbers,
        so 0 cannot collide. */
@@ -3260,6 +3435,19 @@ ADD blocking_desc AS
         CONVERT(varchar(10), blocked_ecid) +
         ')' PERSISTED;
 
+/* the blocking row of a report takes the keys of its blocked row */
+UPDATE
+    bg
+SET
+    bg.monitor_loop = bd.monitor_loop,
+    bg.wait_id = bd.wait_id,
+    bg.victim_key = bd.victim_key,
+    bg.loop_time_utc = bd.loop_time_utc
+FROM #blocking AS bg
+JOIN #blocked AS bd
+  ON bd.event_id = bg.event_id
+OPTION(RECOMPILE);
+
 IF @debug = 1
 BEGIN
     RAISERROR('Creating indexes on #blocking', 0, 1) WITH NOWAIT;
@@ -3286,84 +3474,267 @@ BEGIN
     RAISERROR('Updating #blocked', 0, 1) WITH NOWAIT;
 END;
 
-WITH
-    hierarchy AS
+/*
+The blocking chains, walked one level at a time, on session and not on
+session and worker: a session can wait in one worker and block in another.
+A session gets one lead, level and path, the first time it is reached.
+spid -1 is a blocker with no spid (unresolved process).
+*/
+CREATE TABLE
+    #chain_edges
+(
+    monitor_loop integer NOT NULL,
+    blocker_spid integer NOT NULL,
+    victim_spid integer NOT NULL,
+    PRIMARY KEY CLUSTERED (monitor_loop, blocker_spid, victim_spid)
+);
+
+CREATE TABLE
+    #chain_sessions
+(
+    step integer NOT NULL,
+    monitor_loop integer NOT NULL,
+    spid integer NOT NULL,
+    lead_spid integer NOT NULL,
+    blocking_level integer NOT NULL,
+    chain_path varchar(max) NOT NULL,
+    PRIMARY KEY CLUSTERED (step, monitor_loop, spid),
+    UNIQUE (monitor_loop, spid)
+);
+
+INSERT
+    #chain_edges
+(
+    monitor_loop,
+    blocker_spid,
+    victim_spid
+)
+SELECT DISTINCT
+    b.monitor_loop,
+    ISNULL(b.blocking_spid, -1),
+    b.blocked_spid
+FROM #blocking AS b
+WHERE b.blocked_spid IS NOT NULL
+AND   ISNULL(b.blocking_spid, -1) <> b.blocked_spid
+OPTION(RECOMPILE);
+
+/* the leads: sessions that block and are not blocked */
+INSERT
+    #chain_sessions
+(
+    step,
+    monitor_loop,
+    spid,
+    lead_spid,
+    blocking_level,
+    chain_path
+)
+SELECT DISTINCT
+    0,
+    e.monitor_loop,
+    e.blocker_spid,
+    e.blocker_spid,
+    0,
+    CONVERT(varchar(11), 100000 + e.blocker_spid)
+FROM #chain_edges AS e
+WHERE NOT EXISTS
 (
     SELECT
-        b.monitor_loop,
-        blocking_desc,
-        blocked_desc,
-        level = 0,
-        sort_order =
-            CONVERT
-            (
-                varchar(400),
-                blocking_desc +
-                ' </* ' +
-                blocked_desc
-            )
-    FROM #blocking AS b
-    /* a report of a session blocking itself neither starts nor breaks a chain */
-    WHERE b.blocking_desc <> b.blocked_desc
-    AND   NOT EXISTS
+        1/0
+    FROM #chain_edges AS v
+    WHERE v.monitor_loop = e.monitor_loop
+    AND   v.victim_spid = e.blocker_spid
+)
+OPTION(RECOMPILE);
+
+DECLARE
+    @chain_step integer = 0;
+
+WHILE 1 = 1
+BEGIN
+    SET @chain_step += 1;
+
+    INSERT
+        #chain_sessions
+    (
+        step,
+        monitor_loop,
+        spid,
+        lead_spid,
+        blocking_level,
+        chain_path
+    )
+    SELECT
+        @chain_step,
+        c.monitor_loop,
+        c.victim_spid,
+        c.lead_spid,
+        c.blocking_level,
+        c.chain_path
+    FROM
+    (
+        SELECT
+            e.monitor_loop,
+            e.victim_spid,
+            s.lead_spid,
+            blocking_level = s.blocking_level + 1,
+            chain_path = s.chain_path + '.' + CONVERT(varchar(11), 100000 + e.victim_spid),
+            n =
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        e.monitor_loop,
+                        e.victim_spid
+                    ORDER BY
+                        s.chain_path
+                )
+        FROM #chain_sessions AS s
+        JOIN #chain_edges AS e
+          ON  e.monitor_loop = s.monitor_loop
+          AND e.blocker_spid = s.spid
+        WHERE s.step = @chain_step - 1
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #chain_sessions AS r
+            WHERE r.monitor_loop = e.monitor_loop
+            AND   r.spid = e.victim_spid
+        )
+    ) AS c
+    WHERE c.n = 1
+    OPTION(RECOMPILE);
+
+    IF ROWCOUNT_BIG() > 0
+    BEGIN
+        CONTINUE;
+    END;
+
+    /* what no lead reaches is a cycle: its lowest blocking session leads it */
+    INSERT
+        #chain_sessions
+    (
+        step,
+        monitor_loop,
+        spid,
+        lead_spid,
+        blocking_level,
+        chain_path
+    )
+    SELECT
+        @chain_step,
+        e.monitor_loop,
+        MIN(e.blocker_spid),
+        MIN(e.blocker_spid),
+        0,
+        CONVERT(varchar(11), 100000 + MIN(e.blocker_spid))
+    FROM #chain_edges AS e
+    WHERE NOT EXISTS
     (
         SELECT
             1/0
-        FROM #blocking AS b2
-        WHERE b2.monitor_loop = b.monitor_loop
-        AND   b2.blocked_desc = b.blocking_desc
-        AND   b2.blocking_desc <> b2.blocked_desc
+        FROM #chain_sessions AS r
+        WHERE r.monitor_loop = e.monitor_loop
+        AND   r.spid = e.blocker_spid
     )
+    GROUP BY
+        e.monitor_loop
+    OPTION(RECOMPILE);
 
-    UNION ALL
+    IF ROWCOUNT_BIG() = 0
+    BEGIN
+        BREAK;
+    END;
+END;
 
+/* a session that only blocks its own workers is its own lead */
+INSERT
+    #chain_sessions
+(
+    step,
+    monitor_loop,
+    spid,
+    lead_spid,
+    blocking_level,
+    chain_path
+)
+SELECT DISTINCT
+    @chain_step,
+    b.monitor_loop,
+    ISNULL(b.blocking_spid, -1),
+    ISNULL(b.blocking_spid, -1),
+    0,
+    CONVERT(varchar(11), 100000 + ISNULL(b.blocking_spid, -1))
+FROM #blocking AS b
+WHERE b.blocking_desc <> b.blocked_desc
+AND   NOT EXISTS
+(
     SELECT
-        bg.monitor_loop,
-        bg.blocking_desc,
-        bg.blocked_desc,
-        h.level + 1,
-        sort_order =
+        1/0
+    FROM #chain_sessions AS r
+    WHERE r.monitor_loop = b.monitor_loop
+    AND   r.spid = ISNULL(b.blocking_spid, -1)
+)
+OPTION(RECOMPILE);
+
+/*
+A row takes its blocker's level, and its place in the tree from the blocker's
+path and then the victim. A report of a session blocking itself has no place.
+*/
+SELECT
+    p.monitor_loop,
+    p.blocking_desc,
+    p.blocked_desc,
+    p.blocking_level,
+    sort_order =
+        RIGHT
+        (
+            '000000000' +
             CONVERT
             (
-                varchar(400),
-                h.sort_order +
-                ' ' +
-                bg.blocking_desc +
-                ' </* ' +
-                bg.blocked_desc
-            )
-    FROM hierarchy AS h
-    JOIN #blocking AS bg
-      ON  bg.monitor_loop = h.monitor_loop
-      AND bg.blocking_desc = h.blocked_desc
-    /*
-    Cycle guard: skip a row whose blocked_desc already appears in the
-    accumulated sort_order. Two sessions can briefly appear to block each
-    other in the same monitor_loop (before the deadlock monitor fires),
-    and without a guard the recursion has no exit. The sort_order string
-    contains every (SPID:ECID) we've visited on this branch; checking for
-    the candidate blocked_desc before we follow it prevents the cycle.
-    */
-    WHERE h.sort_order NOT LIKE '%' + bg.blocked_desc + '%'
-    AND   bg.blocking_desc <> bg.blocked_desc
-)
+                varchar(20),
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        p.monitor_loop
+                    ORDER BY
+                        p.chain_path,
+                        p.blocked_ecid,
+                        p.blocking_ecid
+                )
+            ),
+            10
+        )
+INTO #chain_places
+FROM
+(
+    SELECT DISTINCT
+        b.monitor_loop,
+        b.blocking_desc,
+        b.blocked_desc,
+        b.blocking_ecid,
+        b.blocked_ecid,
+        s.blocking_level,
+        chain_path = s.chain_path + '.' + CONVERT(varchar(11), 100000 + b.blocked_spid)
+    FROM #blocking AS b
+    JOIN #chain_sessions AS s
+      ON  s.monitor_loop = b.monitor_loop
+      AND s.spid = ISNULL(b.blocking_spid, -1)
+    WHERE b.blocking_desc <> b.blocked_desc
+) AS p
+OPTION(RECOMPILE);
+
 UPDATE
-    #blocked
+    b
 SET
-    blocking_level = h.level,
-    sort_order = h.sort_order
+    b.blocking_level = cp.blocking_level,
+    b.sort_order = cp.sort_order
 FROM #blocked AS b
-JOIN hierarchy AS h
-  ON  h.monitor_loop = b.monitor_loop
-  AND h.blocking_desc = b.blocking_desc
-  AND h.blocked_desc = b.blocked_desc
-/*
-MAXRECURSION 100 (the default) is plenty for real blocking chains and
-still acts as a backstop if the cycle guard above is ever bypassed by
-a blocked_desc that doesn't format the same way as expected. Reverted
-from MAXRECURSION 0 which gave the runaway case no ceiling at all.
-*/
-OPTION(RECOMPILE, MAXRECURSION 100);
+JOIN #chain_places AS cp
+  ON  cp.monitor_loop = b.monitor_loop
+  AND cp.blocking_desc = b.blocking_desc
+  AND cp.blocked_desc = b.blocked_desc
+OPTION(RECOMPILE);
 
 IF @debug = 1
 BEGIN
@@ -3371,15 +3742,15 @@ BEGIN
 END;
 
 UPDATE
-    #blocking
+    b
 SET
-    blocking_level = bd.blocking_level,
-    sort_order = bd.sort_order
-FROM #blocking AS bg
-JOIN #blocked AS bd
-  ON  bd.monitor_loop = bg.monitor_loop
-  AND bd.blocking_desc = bg.blocking_desc
-  AND bd.blocked_desc = bg.blocked_desc
+    b.blocking_level = cp.blocking_level,
+    b.sort_order = cp.sort_order
+FROM #blocking AS b
+JOIN #chain_places AS cp
+  ON  cp.monitor_loop = b.monitor_loop
+  AND cp.blocking_desc = b.blocking_desc
+  AND cp.blocked_desc = b.blocked_desc
 OPTION(RECOMPILE);
 
 IF @debug = 1
@@ -3477,32 +3848,45 @@ SELECT
     /* chain identity keys - the contentious-object inheritance UPDATE self-joins #blocks on these */
     kheb.monitor_loop,
     kheb.blocking_desc,
-    kheb.blocked_desc
+    kheb.blocked_desc,
+    kheb.event_id,
+    kheb.wait_id,
+    kheb.victim_key,
+    kheb.loop_time_utc
 INTO #blocks
 FROM
 (
     SELECT
         bg.*
     FROM #blocking AS bg
-    WHERE
-    (
-         @database_name IS NULL
-      OR bg.database_name = @database_name
-      OR bg.currentdbname = @database_name
-    )
 
     UNION ALL
 
     SELECT
         bd.*
     FROM #blocked AS bd
-    WHERE
-    (
-         @database_name IS NULL
-      OR bd.database_name = @database_name
-      OR bd.currentdbname = @database_name
-    )
 ) AS kheb
+/* both rows of a report, when either of them matches */
+WHERE
+(
+     @database_name IS NULL
+  OR kheb.event_id IN
+     (
+         SELECT
+             bg.event_id
+         FROM #blocking AS bg
+         WHERE bg.database_name = @database_name
+         OR    bg.currentdbname = @database_name
+
+         UNION ALL
+
+         SELECT
+             bd.event_id
+         FROM #blocked AS bd
+         WHERE bd.database_name = @database_name
+         OR    bd.currentdbname = @database_name
+     )
+)
 OPTION(RECOMPILE);
 
 IF @debug = 1
@@ -4048,9 +4432,11 @@ FROM
                     b.spid,
                     b.ecid,
                     b.activity,
-                    b.contentious_object
+                    b.contentious_object,
+                    b.wait_id
                 ORDER BY
-                    b.event_time_utc DESC
+                    b.event_time_utc DESC,
+                    b.event_id DESC
             )
     FROM #blocks AS b
 ) AS b
@@ -4107,7 +4493,8 @@ END;
 /* Add the ORDER BY clause */
 SET @dsql += N'
 ORDER BY
-    b.event_time_utc,
+    b.loop_time_utc,
+    b.monitor_loop,
     b.sort_order,
     CASE
         WHEN b.activity = ''blocking''
@@ -4116,7 +4503,8 @@ ORDER BY
     END,
     b.spid,
     b.ecid,
-    b.transaction_id /*with n = 1 above, unique per row*/
+    b.transaction_id,
+    b.wait_id /*with n = 1 above, unique per row*/
 OPTION(RECOMPILE);';
 
 /* Handle table logging */
@@ -4676,18 +5064,16 @@ BEGIN
             N'The database ' +
             ISNULL(b.database_name, N'unknown') +
             N' has been involved in ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.victim_key)) +
             N' blocking sessions.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.victim_key) DESC)
     FROM #blocks AS b
     /* Genuine lock contention only. Non-lock and self-referential reports are
        counted separately in check_id 10; IS NULL keeps unknown-type rows here
        so nothing is silently dropped. */
     WHERE (b.resource_owner_type = N'LOCK'
            OR b.resource_owner_type IS NULL)
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -4728,18 +5114,16 @@ BEGIN
                      b.database_name
             END +
             N' has been involved in ' +
-            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.transaction_id)) +
+            CONVERT(nvarchar(20), COUNT_BIG(DISTINCT b.victim_key)) +
             N' blocking sessions.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.victim_key) DESC)
     FROM #blocks AS b
     /* Genuine lock contention only. Non-lock and self-referential reports are
        counted separately in check_id 10; IS NULL keeps unknown-type rows here
        so nothing is silently dropped. */
     WHERE (b.resource_owner_type = N'LOCK'
            OR b.resource_owner_type IS NULL)
-    AND   (b.database_name = @database_name
-           OR @database_name IS NULL)
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -5251,7 +5635,7 @@ BEGIN
             CONVERT
             (
                 nvarchar(20),
-                COUNT_BIG(DISTINCT b.transaction_id)
+                COUNT_BIG(DISTINCT b.victim_key)
             ) +
             N' instances of blocking involving the login ' +
             ISNULL
@@ -5273,11 +5657,9 @@ BEGIN
             ) +
             N'.',
        sort_order =
-           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.transaction_id) DESC)
+           ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.victim_key) DESC)
     FROM #blocks AS b
-    WHERE (b.database_name = @database_name
-           OR @database_name IS NULL)
-    AND   (b.contentious_object = @object_name
+    WHERE (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
         b.database_name,
@@ -5290,128 +5672,6 @@ BEGIN
     BEGIN
         RAISERROR('Inserting #block_findings, check_id 9', 0, 1) WITH NOWAIT;
     END;
-
-    /*
-    Build a session-to-lead-blocker map per monitor_loop.
-    A "lead blocker" is a session at the top of a blocking chain that
-    isn't itself being blocked by anyone else in that monitor_loop.
-    Every other (session_desc) in the chain is mapped to that lead so
-    their victim wait time cascades up to the true root cause rather
-    than being misattributed to an intermediate blocker that was just
-    stuck behind someone.
-    */
-    /*
-    No COLLATE here, on purpose: these are compared with blocking_desc and
-    blocked_desc, computed columns that have tempdb's collation.
-    */
-    CREATE TABLE
-        #session_leads
-    (
-        monitor_loop integer NOT NULL,
-        lead_desc varchar(22) NOT NULL,
-        session_desc varchar(22) NOT NULL
-    );
-
-    CREATE CLUSTERED INDEX
-        cx_session_leads
-    ON #session_leads
-        (monitor_loop, session_desc);
-
-    WITH
-        walk
-    AS
-    (
-        /*
-        Anchor: a lead blocker never appears as a blocked_desc in the
-        same monitor_loop (nobody is blocking them).
-        */
-        SELECT
-            monitor_loop =
-                b.monitor_loop,
-            lead_desc =
-                b.blocking_desc,
-            session_desc =
-                b.blocking_desc,
-            lead_path =
-                CONVERT(varchar(400), b.blocking_desc)
-        FROM #blocking AS b
-        WHERE b.blocking_desc <> b.blocked_desc
-        AND   NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #blocking AS b2
-            WHERE b2.monitor_loop = b.monitor_loop
-            AND   b2.blocked_desc = b.blocking_desc
-            AND   b2.blocking_desc <> b2.blocked_desc
-        )
-
-        UNION ALL
-
-        /*
-        Recursive step: whoever the current session blocks inherits
-        the same lead. Cycle guard mirrors the existing hierarchy CTE
-        pattern (line ~2219) — skip a blocked_desc already on this path.
-        */
-        SELECT
-            w.monitor_loop,
-            w.lead_desc,
-            next_hop.blocked_desc,
-            CONVERT
-            (
-                varchar(400),
-                w.lead_path + ' ' + next_hop.blocked_desc
-            )
-        FROM walk AS w
-        JOIN #blocking AS next_hop
-          ON  next_hop.monitor_loop = w.monitor_loop
-          AND next_hop.blocking_desc = w.session_desc
-        WHERE w.lead_path NOT LIKE '%' + next_hop.blocked_desc + '%'
-        AND   next_hop.blocking_desc <> next_hop.blocked_desc
-    )
-    INSERT
-        #session_leads WITH (TABLOCK)
-    (
-        monitor_loop,
-        lead_desc,
-        session_desc
-    )
-    SELECT DISTINCT
-        w.monitor_loop,
-        w.lead_desc,
-        w.session_desc
-    FROM walk AS w
-    OPTION(RECOMPILE, MAXRECURSION 100);
-
-    /*
-    Cycle fallback: if every session in a monitor_loop is blocked by
-    someone else (true cycle, pre-deadlock-detection), the anchor
-    produces no rows and those blocking_descs don't land in the map.
-    Treat any unmapped blocking_desc as its own lead so their waits
-    aren't dropped from the rollup.
-    */
-    INSERT
-        #session_leads WITH (TABLOCK)
-    (
-        monitor_loop,
-        lead_desc,
-        session_desc
-    )
-    SELECT DISTINCT
-        b.monitor_loop,
-        b.blocking_desc,
-        b.blocking_desc
-    FROM #blocking AS b
-    WHERE b.blocking_desc <> b.blocked_desc
-    AND   NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM #session_leads AS sl
-        WHERE sl.monitor_loop = b.monitor_loop
-        AND   sl.session_desc = b.blocking_desc
-    )
-    OPTION(RECOMPILE);
 
     /*
     Resolve the lead blockers' stored procedure names here, once per
@@ -5443,10 +5703,32 @@ BEGIN
     (
         SELECT
             1/0
-        FROM #session_leads AS sl
-        WHERE sl.monitor_loop = b.monitor_loop
-        AND   sl.lead_desc = b.blocking_desc
+        FROM #chain_sessions AS cs
+        WHERE cs.monitor_loop = b.monitor_loop
+        AND   cs.lead_spid = ISNULL(b.blocking_spid, -1)
     )
+    /* another database can have this id by now: the report has the name it had */
+    AND   CASE
+              WHEN b.query_text_pre LIKE @inputbuf_bom + N'Proc |[Database Id = %' ESCAPE N'|'
+              THEN
+                  CASE
+                      TRY_CONVERT
+                      (
+                          integer,
+                          SUBSTRING
+                          (
+                              b.query_text_pre,
+                              CHARINDEX(N'Database Id = ', b.query_text_pre) + 14,
+                              CHARINDEX(N'Object Id', b.query_text_pre) - (CHARINDEX(N'Database Id = ', b.query_text_pre) + 14)
+                          )
+                      )
+                      WHEN b.database_id
+                      THEN CASE WHEN ISNULL(DB_NAME(b.database_id), N'') <> b.database_name THEN 0 ELSE 1 END
+                      WHEN b.currentdbid
+                      THEN CASE WHEN ISNULL(DB_NAME(b.currentdbid), N'') <> b.currentdbname THEN 0 ELSE 1 END
+                      ELSE 1
+                  END
+          END = 1
     OPTION(RECOMPILE);
 
     IF @@LOCK_TIMEOUT = -1
@@ -5510,220 +5792,166 @@ BEGIN
     IF @debug = 1
     BEGIN
         SELECT
-            '#session_leads' AS table_name,
-            sl.*
-        FROM #session_leads AS sl
+            '#chain_sessions' AS table_name,
+            cs.*
+        FROM #chain_sessions AS cs
         OPTION(RECOMPILE);
     END;
 
-    WITH
-        bpr_with_lead AS
+    /*
+    The statement of each lead, read from the XML once into narrow columns, so
+    that the memory grant of what follows stays small.
+    */
+    SELECT
+        b.event_id,
+        b.monitor_loop,
+        lead_spid = cs.spid,
+        sql_handle =
+            b.blocked_process_report.value
+            (
+                '(/event/data/value/blocked-process-report/blocking-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]/@sqlhandle)[1]',
+                'varchar(130)'
+            ),
+        stmtstart =
+            b.blocked_process_report.value
+            (
+                '(/event/data/value/blocked-process-report/blocking-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]/@stmtstart)[1]',
+                'integer'
+            ),
+        stmtend =
+            b.blocked_process_report.value
+            (
+                '(/event/data/value/blocked-process-report/blocking-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]/@stmtend)[1]',
+                'integer'
+            )
+    INTO #lead_frames
+    FROM #blocking AS b
+    JOIN #chain_sessions AS cs
+      ON  cs.monitor_loop = b.monitor_loop
+      AND cs.spid = ISNULL(b.blocking_spid, -1)
+      AND cs.lead_spid = cs.spid
+    OPTION(RECOMPILE);
+
+    /*
+    lead_key is the identity of a lead: its statement, or its inputbuf text
+    when it has none. A sleeping lead (open transaction, nothing running) has
+    an empty execution stack. Those leads are the classic culprit, so they
+    stay, and different sleeping leads in one database do not merge.
+    lead_object_name is what the detail output shows: for an inputbuf of the
+    form "Proc [Database Id = N Object Id = M]", the schema.procedure name
+    resolved above, else the raw text.
+    */
+    SELECT
+        l.monitor_loop,
+        l.lead_spid,
+        lead_object_name =
+            ISNULL
+            (
+                lon.lead_object_name,
+                l.query_text_pre
+            ),
+        lead_key =
+            DENSE_RANK() OVER
+            (
+                ORDER BY
+                    l.sql_handle,
+                    l.stmtstart,
+                    l.stmtend,
+                    CASE
+                        WHEN l.sql_handle IS NULL
+                        THEN l.query_text_pre
+                    END
+            )
+    INTO #lead_sql
+    FROM
     (
-        /*
-        Each BPR's victim wait, attributed to the blocker's chain lead.
-        The @database_name and @object_name filters apply to the BPR
-        (where the blocking actually happened); the chain walk itself
-        was done against the full monitor_loop so we can correctly
-        trace waits that cascade across objects.
-        */
         SELECT
-            sl.lead_desc,
-            b.monitor_loop,
-            b.database_name,
-            b.blocked_desc,
-            b.transaction_id,
-            victim_wait_time_ms =
-                ISNULL
+            lf.monitor_loop,
+            lf.lead_spid,
+            sql_handle = CONVERT(varbinary(64), MAX(lf.sql_handle), 1),
+            stmtstart = ISNULL(MAX(lf.stmtstart), 0),
+            stmtend = ISNULL(MAX(lf.stmtend), -1),
+            query_text_pre = MAX(b.query_text_pre)
+        FROM #lead_frames AS lf
+        JOIN #blocking AS b
+          ON b.event_id = lf.event_id
+        GROUP BY
+            lf.monitor_loop,
+            lf.lead_spid
+    ) AS l
+    LEFT JOIN #lead_object_names AS lon
+      ON lon.query_text_pre = l.query_text_pre
+    OPTION(RECOMPILE);
+
+    /*
+    Each report adds its victim's waittime, less that of the report before it
+    of the same wait, to the lead of the report. A wait is then counted once,
+    whatever the lead runs and whoever leads. The object filter reads the
+    blocked row in #blocks, which is filtered by @database_name already. Lock
+    waits only, as in checks 1 and 2, and a session's wait on itself is not
+    the wait of a victim.
+    */
+    SELECT
+        w.database_name,
+        w.lead_key,
+        w.victim_key,
+        lead_object_name = MAX(w.lead_object_name),
+        wait_time_ms = SUM(w.wait_time_ms)
+    INTO #lead_waits
+    FROM
+    (
+        SELECT
+            bl.database_name,
+            ls.lead_key,
+            ls.lead_object_name,
+            bl.victim_key,
+            wait_time_ms =
+                ISNULL(bl.wait_time_ms, 0) -
+                LAG(ISNULL(bl.wait_time_ms, 0), 1, 0) OVER
                 (
-                    b.blocked_process_report.value
-                    (
-                        '(/event/data/value/blocked-process-report/blocked-process/process/@waittime)[1]',
-                        'bigint'
-                    ),
-                    0
+                    PARTITION BY
+                        bl.wait_id
+                    ORDER BY
+                        bl.wait_time_ms,
+                        bl.event_time_utc,
+                        bl.event_id
                 )
         FROM #blocking AS b
-        JOIN #session_leads AS sl
-          ON  sl.monitor_loop = b.monitor_loop
-          AND sl.session_desc = b.blocking_desc
-        /*
-        Genuine lock contention only, the same filter as checks 1 and 2:
-        a non-lock report (memory grant, exchange) is not lock wait time
-        and is counted in check_id 10 instead. A session's wait on itself
-        is not the wait of a victim.
-        */
+        JOIN #blocks AS bl
+          ON  bl.event_id = b.event_id
+          AND bl.activity = 'blocked'
+        JOIN #chain_sessions AS cs
+          ON  cs.monitor_loop = b.monitor_loop
+          AND cs.spid = ISNULL(b.blocking_spid, -1)
+        JOIN #lead_sql AS ls
+          ON  ls.monitor_loop = cs.monitor_loop
+          AND ls.lead_spid = cs.lead_spid
         WHERE
         (
-            b.resource_owner_type = N'LOCK'
-         OR b.resource_owner_type IS NULL
+            bl.resource_owner_type = N'LOCK'
+         OR bl.resource_owner_type IS NULL
         )
         AND   b.blocking_desc <> b.blocked_desc
         AND
         (
-            b.database_name = @database_name
-         OR @database_name IS NULL
+            bl.contentious_object = @object_name
+         OR @object_name IS NULL
         )
-        /*
-        The object filter reads the wait_resource-decoded
-        contentious_object from #blocks — the SAME resolution every
-        other check filters on — via EXISTS so repeat BPR fires for one
-        victim cannot fan this row out. It used to re-derive the name
-        from the event-level object_id, which is unreliable for
-        KEY/RID/PAGE locks (the resolution comment on #blocks says as
-        much), so OBJECT_NAME returned NULL, the name collapsed to '',
-        and any real @object_name filtered the Top Lead Blocker finding
-        out of existence while every other check still showed the
-        object.
-        */
-        AND
-        (
-            @object_name IS NULL
-         OR EXISTS
-            (
-                SELECT
-                    1/0
-                FROM #blocks AS bck
-                WHERE bck.monitor_loop = b.monitor_loop
-                AND   bck.blocked_desc = b.blocked_desc
-                AND   bck.activity = 'blocked'
-                AND   bck.contentious_object = @object_name
-            )
-        )
-    ),
-        lead_sql AS
-    (
-        /*
-        Representative sql_handle / stmtstart / stmtend for each
-        (monitor_loop, lead_desc). Pulled from any #blocking row where
-        the lead appears as the blocking-process. MAX is deterministic
-        across repeat BPR fires within the same monitor_loop.
-        */
-        SELECT
-            b.monitor_loop,
-            lead_desc =
-                b.blocking_desc,
-            sql_handle =
-                CONVERT
-                (
-                    varbinary(64),
-                    MAX
-                    (
-                        b.blocked_process_report.value
-                        (
-                            '(/event/data/value/blocked-process-report/blocking-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]/@sqlhandle)[1]',
-                            'varchar(130)'
-                        )
-                    ),
-                    1
-                ),
-            stmtstart =
-                ISNULL
-                (
-                    MAX
-                    (
-                        b.blocked_process_report.value
-                        (
-                            '(/event/data/value/blocked-process-report/blocking-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]/@stmtstart)[1]',
-                            'integer'
-                        )
-                    ),
-                    0
-                ),
-            stmtend =
-                ISNULL
-                (
-                    MAX
-                    (
-                        b.blocked_process_report.value
-                        (
-                            '(/event/data/value/blocked-process-report/blocking-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]/@stmtend)[1]',
-                            'integer'
-                        )
-                    ),
-                    -1
-                ),
-            query_text_pre =
-                MAX(b.query_text_pre)
-        FROM #blocking AS b
-        WHERE EXISTS
-        (
-            SELECT
-                1/0
-            FROM #session_leads AS sl
-            WHERE sl.monitor_loop = b.monitor_loop
-            AND   sl.lead_desc = b.blocking_desc
-        )
-        GROUP BY
-            b.monitor_loop,
-            b.blocking_desc
-    ),
-        per_victim AS
-    (
-        /*
-        Dedup: one row per (lead_query_identity, victim_tx) with peak
-        wait, matching the existing pattern (MAX across monitor_loops
-        for the same victim rather than summing repeat BPR fires).
-        */
-        SELECT
-            bl.database_name,
-            ls.sql_handle,
-            ls.stmtstart,
-            ls.stmtend,
-            lead_text =
-                CASE
-                    WHEN ls.sql_handle IS NULL
-                    THEN ls.query_text_pre
-                END,
-            bl.transaction_id,
-            wait_time_ms =
-                MAX(bl.victim_wait_time_ms),
-            query_text_pre =
-                MAX(ls.query_text_pre)
-        FROM bpr_with_lead AS bl
-        JOIN lead_sql AS ls
-          ON  ls.monitor_loop = bl.monitor_loop
-          AND ls.lead_desc = bl.lead_desc
-        /*
-        No WHERE on sql_handle: a sleeping lead (open transaction, no
-        running statement) has an empty execution stack and so no
-        handle. Those leads are the classic culprit, so they stay, and
-        are told apart by their inputbuf text (lead_text) so that
-        different sleeping leads in one database do not merge.
-        */
-        GROUP BY
-            bl.database_name,
-            ls.sql_handle,
-            ls.stmtstart,
-            ls.stmtend,
-            CASE
-                WHEN ls.sql_handle IS NULL
-                THEN ls.query_text_pre
-            END,
-            bl.transaction_id
-    ),
-        per_victim_named AS
-    (
-        /*
-        The lead blocker's identity, the same way the detail output
-        shows it: when the captured inputbuf is a stored procedure call
-        of the form "Proc [Database Id = N Object Id = M]", the
-        schema.procedure name resolved above in #lead_object_names.
-        Falls back to the raw inputbuf text for ad hoc statements, or
-        when the object can't be resolved (procedure dropped, different
-        database context, name lookup timed out, etc.).
-        */
-        SELECT
-            pv.*,
-            lead_object_name =
-                ISNULL
-                (
-                    lon.lead_object_name,
-                    pv.query_text_pre
-                )
-        FROM per_victim AS pv
-        LEFT JOIN #lead_object_names AS lon
-          ON lon.query_text_pre = pv.query_text_pre
-    )
+    ) AS w
+    GROUP BY
+        w.database_name,
+        w.lead_key,
+        w.victim_key
+    OPTION(RECOMPILE);
+
+    DECLARE
+        @lead_wait_total_ms bigint;
+
+    SELECT
+        @lead_wait_total_ms = SUM(lw.wait_time_ms)
+    FROM #lead_waits AS lw
+    OPTION(RECOMPILE);
+
     INSERT
         #block_findings
     (
@@ -5747,7 +5975,7 @@ BEGIN
                     (
                         ISNULL
                         (
-                            MAX(pv.lead_object_name),
+                            pv.lead_object_name,
                             N'[Unknown]'
                         ),
                         NCHAR(13),
@@ -5765,16 +5993,7 @@ BEGIN
             CONVERT
             (
                 nvarchar(30),
-                (
-                    SUM
-                    (
-                        CONVERT
-                        (
-                            bigint,
-                            pv.wait_time_ms
-                        )
-                    ) / 1000 / 86400
-                )
+                pv.wait_time_ms / 1000 / 86400
             ) +
             N' ' +
             CONVERT
@@ -5783,16 +6002,7 @@ BEGIN
                 DATEADD
                 (
                     SECOND,
-                    (
-                        SUM
-                        (
-                            CONVERT
-                            (
-                                bigint,
-                                pv.wait_time_ms
-                            )
-                        ) / 1000 % 86400
-                    ),
+                    pv.wait_time_ms / 1000 % 86400,
                     '19000101'
                 ),
                 14
@@ -5807,32 +6017,8 @@ BEGIN
                     (
                         decimal(5, 1),
                         100.0 *
-                        SUM
-                        (
-                            CONVERT
-                            (
-                                bigint,
-                                pv.wait_time_ms
-                            )
-                        ) /
-                        /*
-                        The denominator is a correlated subquery over
-                        the whole per_victim set — the same grand total
-                        the HAVING threshold uses — because a windowed
-                        SUM() OVER () here is computed AFTER the HAVING
-                        filter, so the "% of total" was a share of only
-                        the surviving groups and overstated every
-                        percentage.
-                        */
-                        NULLIF
-                        (
-                            (
-                                SELECT
-                                    SUM(CONVERT(bigint, pv2.wait_time_ms))
-                                FROM per_victim AS pv2
-                            ),
-                            0
-                        )
+                        pv.wait_time_ms /
+                        NULLIF(@lead_wait_total_ms, 0)
                     )
                 ),
                 N'0.0'
@@ -5841,36 +6027,35 @@ BEGIN
             CONVERT
             (
                 nvarchar(20),
-                COUNT_BIG(DISTINCT pv.transaction_id)
+                pv.victims
             ) +
             N' blocked sessions in its chain.',
        sort_order =
            ROW_NUMBER() OVER
            (
                ORDER BY
-                   SUM
-                   (
-                       CONVERT
-                       (
-                           bigint,
-                           pv.wait_time_ms
-                       )
-                   ) DESC
+                   pv.wait_time_ms DESC
            )
-    FROM per_victim_named AS pv
-    GROUP BY
-        pv.database_name,
-        pv.sql_handle,
-        pv.stmtstart,
-        pv.stmtend,
-        pv.lead_text
-    HAVING
-        SUM(CONVERT(bigint, pv.wait_time_ms)) * 10 >=
-        (
-            SELECT
-                SUM(CONVERT(bigint, pv2.wait_time_ms))
-            FROM per_victim AS pv2
-        )
+    FROM
+    (
+        /*
+        The share is of all lead wait time, not only of the leads that pass
+        the 10 percent bar. One statement text can run in several databases,
+        so the name comes from the waits of this database.
+        */
+        SELECT
+            lw.database_name,
+            lw.lead_key,
+            lead_object_name = MAX(lw.lead_object_name),
+            wait_time_ms = SUM(lw.wait_time_ms),
+            victims = COUNT_BIG(DISTINCT lw.victim_key)
+        FROM #lead_waits AS lw
+        GROUP BY
+            lw.database_name,
+            lw.lead_key
+        HAVING
+            SUM(lw.wait_time_ms) * 10 >= @lead_wait_total_ms
+    ) AS pv
     OPTION(RECOMPILE);
 
     IF @debug = 1
@@ -5940,28 +6125,26 @@ BEGIN
     (
         SELECT
             b.database_name,
-            b.transaction_id,
+            b.wait_id,
             wait_time_ms =
                 MAX(b.wait_time_ms)
         FROM #blocks AS b
         /* Genuine lock waits only, same as checks 1 and 2 */
         WHERE (b.resource_owner_type = N'LOCK'
                OR b.resource_owner_type IS NULL)
-        AND   (b.database_name = @database_name
-               OR @database_name IS NULL)
         AND   (b.contentious_object = @object_name
                OR @object_name IS NULL)
         /*
         Victim rows only: blocking-activity rows carry the blocker's
         OWN wait (a WAITFOR, an I/O, being blocked elsewhere), which is
         not lock wait on this resource — and both activities share the
-        event's transaction_id, so without this the MAX could pick the
+        event's wait_id, so without this the MAX could pick the
         blocker's unrelated wait and report it as lock wait time.
         */
         AND   b.activity = 'blocked'
         GROUP BY
             b.database_name,
-            b.transaction_id
+            b.wait_id
     )
     INSERT
         #block_findings
@@ -6022,8 +6205,6 @@ BEGIN
        sort_order =
            ROW_NUMBER() OVER (ORDER BY SUM(CONVERT(bigint, b.wait_time_ms)) DESC)
     FROM b AS b
-    WHERE (b.database_name = @database_name
-           OR @database_name IS NULL)
     GROUP BY
         b.database_name
     OPTION(RECOMPILE);
@@ -6038,7 +6219,7 @@ BEGIN
     (
         SELECT
             b.database_name,
-            b.transaction_id,
+            b.wait_id,
             b.contentious_object,
             wait_time_ms =
                 MAX(b.wait_time_ms)
@@ -6046,8 +6227,6 @@ BEGIN
         /* Genuine lock waits only, same as check_id 1000 above */
         WHERE (b.resource_owner_type = N'LOCK'
                OR b.resource_owner_type IS NULL)
-        AND   (b.database_name = @database_name
-               OR @database_name IS NULL)
         AND   (b.contentious_object = @object_name
                OR @object_name IS NULL)
         /* Victim rows only — same reasoning as check_id 1000 above. */
@@ -6055,7 +6234,7 @@ BEGIN
         GROUP BY
             b.database_name,
             b.contentious_object,
-            b.transaction_id
+            b.wait_id
     )
     INSERT
         #block_findings
@@ -6117,9 +6296,7 @@ BEGIN
        sort_order =
            ROW_NUMBER() OVER (ORDER BY SUM(CONVERT(bigint, b.wait_time_ms)) DESC)
     FROM b AS b
-    WHERE (b.database_name = @database_name
-           OR @database_name IS NULL)
-    AND   (b.contentious_object = @object_name
+    WHERE (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
         b.database_name,
