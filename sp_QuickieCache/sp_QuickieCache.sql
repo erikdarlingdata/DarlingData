@@ -78,6 +78,14 @@ BEGIN
     SET NOCOUNT ON;
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
+    /*
+    Settings of the caller that change the answer: ROWCOUNT cuts off the
+    collection statements, and NUMERIC_ROUNDABORT fails the decimal
+    conversions. Both go back to the caller's value when the procedure ends.
+    */
+    SET ROWCOUNT 0;
+    SET NUMERIC_ROUNDABORT OFF;
+
     SELECT
         @version = '2.0',
         @version_date = '20270101';
@@ -122,7 +130,7 @@ BEGIN
                     WHEN N'@end_date'
                     THEN N'only include plans created before this date'
                     WHEN N'@minimum_execution_count'
-                    THEN N'minimum execution count to include a query'
+                    THEN N'minimum execution count to include a query, or a query hash in the duplicate plans list'
                     WHEN N'@ignore_system_databases'
                     THEN N'exclude system databases (master, model, msdb, tempdb), unless @database_name names one'
                     WHEN N'@impact_threshold'
@@ -375,6 +383,27 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END;
 
     /*
+    Query text that FOR XML refuses with error 6841: U+FFFE, U+FFFF, and
+    half of a surrogate pair (half an emoji). Used with a binary collation
+    by both lists and by the query results.
+    */
+    DECLARE
+        @nonchar_any nvarchar(10) =
+            N'%[' + CONVERT(nchar(1), 0xFEFF) + CONVERT(nchar(1), 0xFFFF) + N']%',
+        @surrogate_any nvarchar(10) =
+            N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+        @surrogate_high_unpaired nvarchar(20) =
+            N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+            N'[^' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+        @surrogate_low_unpaired nvarchar(20) =
+            N'%[^' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+            N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+        @surrogate_high_at_end nvarchar(10) =
+            N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']',
+        @surrogate_low_at_start nvarchar(10) =
+            N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%';
+
+    /*
     ╔══════════════════════════════════════════════════╗
     ║  Single-use plans mode                           ║
     ╚══════════════════════════════════════════════════╝
@@ -539,13 +568,100 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     SELECT
                         [processing-instruction(query)] =
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                st.text COLLATE Latin1_General_BIN2,
-                            NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                            NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                            NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
+                            /* A query text with the mark that ends the instruction would break the XML */
+                            REPLACE
+                            (
+                                CASE
+                                    /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
+                                    WHEN CASE
+                                            WHEN PATINDEX(@nonchar_any, v.t) > 0
+                                            THEN 1
+                                            WHEN PATINDEX(@surrogate_any, v.t) = 0
+                                            THEN 0
+                                            WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
+                                            OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
+                                            OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
+                                            OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
+                                            THEN 1
+                                            ELSE 0
+                                        END = 1
+                                    THEN CONVERT
+                                        (
+                                            nvarchar(max),
+                                            CONVERT
+                                            (
+                                                varbinary(max),
+                                                (
+                                                    SELECT
+                                                        CASE
+                                                            WHEN u.this_unit = 0
+                                                            THEN ''
+                                                            /* control characters, U+FFFE and U+FFFF */
+                                                            WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
+                                                                22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
+                                                            THEN '3F00'
+                                                            /* a high half with no low half after it */
+                                                            WHEN u.this_unit BETWEEN 55296 AND 56319
+                                                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                                            THEN '3F00'
+                                                            /* a low half with no high half before it */
+                                                            WHEN u.this_unit BETWEEN 56320 AND 57343
+                                                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                                            THEN '3F00'
+                                                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
+                                                        END
+                                                    FROM
+                                                    (
+                                                        SELECT TOP (DATALENGTH(v.t) / 2)
+                                                            n =
+                                                                ROW_NUMBER() OVER
+                                                                    (
+                                                                        ORDER BY
+                                                                            1/0
+                                                                    )
+                                                        /* up to 16 million characters, with no catalog views in the plan */
+                                                        FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                                                    ) AS n
+                                                    CROSS APPLY
+                                                    (
+                                                        SELECT
+                                                            previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
+                                                            this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n, 1)),
+                                                            next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, n.n + 1, 1))
+                                                    ) AS u
+                                                    ORDER BY
+                                                        n.n
+                                                    FOR
+                                                        XML
+                                                        PATH('')
+                                                ),
+                                                2
+                                            )
+                                        )
+                                    ELSE
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                            v.t,
+                                        NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+                                        NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+                                        NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
+                                END,
+                                N'?>',
+                                N'??'
+                            )
+                    FROM
+                    (
+                        VALUES
+                        (
+                            st.text COLLATE Latin1_General_BIN2
+                        )
+                    ) AS v (t)
                     FOR
                         XML
                         PATH(N''),
@@ -635,10 +751,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     Shows query hashes that have been compiled into
     multiple cached plans, sorted by plan count descending.
 
-    Grouped by (query_hash, database) rather than query_hash alone.
-    The same query text can hash identically across unrelated databases;
-    without the database in the grouping key, their plan counts and
-    resource totals would blend into one misleadingly-labeled row.
+    Grouped by database, query_hash and object rather than query_hash alone.
+    The same query text can hash identically across unrelated databases,
+    and procedures, functions and triggers can share a statement. Their
+    plans are not duplicates of each other. An sql_handle that starts with
+    0x03 belongs to an object and is the same for all of its plans; ad hoc
+    and prepared handles count as one group.
     */
     IF @find_duplicate_plans = 1
     BEGIN
@@ -662,13 +780,100 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (
                     SELECT
                         [processing-instruction(query)] =
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                d.sample_query_text COLLATE Latin1_General_BIN2,
-                            NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                            NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                            NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
+                            /* A query text with the mark that ends the instruction would break the XML */
+                            REPLACE
+                            (
+                                CASE
+                                    /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
+                                    WHEN CASE
+                                            WHEN PATINDEX(@nonchar_any, v.t) > 0
+                                            THEN 1
+                                            WHEN PATINDEX(@surrogate_any, v.t) = 0
+                                            THEN 0
+                                            WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
+                                            OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
+                                            OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
+                                            OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
+                                            THEN 1
+                                            ELSE 0
+                                        END = 1
+                                    THEN CONVERT
+                                        (
+                                            nvarchar(max),
+                                            CONVERT
+                                            (
+                                                varbinary(max),
+                                                (
+                                                    SELECT
+                                                        CASE
+                                                            WHEN u.this_unit = 0
+                                                            THEN ''
+                                                            /* control characters, U+FFFE and U+FFFF */
+                                                            WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
+                                                                22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
+                                                            THEN '3F00'
+                                                            /* a high half with no low half after it */
+                                                            WHEN u.this_unit BETWEEN 55296 AND 56319
+                                                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                                            THEN '3F00'
+                                                            /* a low half with no high half before it */
+                                                            WHEN u.this_unit BETWEEN 56320 AND 57343
+                                                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                                            THEN '3F00'
+                                                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
+                                                        END
+                                                    FROM
+                                                    (
+                                                        SELECT TOP (DATALENGTH(v.t) / 2)
+                                                            n =
+                                                                ROW_NUMBER() OVER
+                                                                    (
+                                                                        ORDER BY
+                                                                            1/0
+                                                                    )
+                                                        /* up to 16 million characters, with no catalog views in the plan */
+                                                        FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                                        CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                                                    ) AS n
+                                                    CROSS APPLY
+                                                    (
+                                                        SELECT
+                                                            previous_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
+                                                            this_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n, 1)),
+                                                            next_unit = UNICODE(SUBSTRING(d.sample_query_text COLLATE Latin1_General_BIN2, n.n + 1, 1))
+                                                    ) AS u
+                                                    ORDER BY
+                                                        n.n
+                                                    FOR
+                                                        XML
+                                                        PATH('')
+                                                ),
+                                                2
+                                            )
+                                        )
+                                    ELSE
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                            v.t,
+                                        NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+                                        NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+                                        NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
+                                END,
+                                N'?>',
+                                N'??'
+                            )
+                    FROM
+                    (
+                        VALUES
+                        (
+                            d.sample_query_text COLLATE Latin1_General_BIN2
+                        )
+                    ) AS v (t)
                     FOR
                         XML
                         PATH(N''),
@@ -806,9 +1011,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
             GROUP BY
                 qs.query_hash,
-                pa.value
+                pa.value,
+                CASE
+                    WHEN SUBSTRING(qs.sql_handle, 1, 1) = 0x03
+                    THEN qs.sql_handle
+                END
             HAVING
                 COUNT_BIG(DISTINCT qs.plan_handle) > 1
+            AND SUM(qs.execution_count) >= @minimum_execution_count
             ORDER BY
                 COUNT_BIG(DISTINCT qs.plan_handle) DESC,
                 SUM(qs.total_worker_time) DESC
@@ -1095,10 +1305,29 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @pct_24h decimal(5, 2) = 0,
         @pct_4h decimal(5, 2) = 0,
         @pct_1h decimal(5, 2) = 0,
-        @oldest_plan_date datetime = NULL;
+        @oldest_plan_date datetime = NULL,
+        @total_stubs bigint = 0,
+        @cached_plans_text nvarchar(200) = N'';
 
+    /*
+    With optimize for ad hoc workloads the cache also holds stubs.
+    Some of them have execution stats, so stubs are counted here.
+    */
     SELECT
-        @total_cached_plans = COUNT_BIG(*)
+        @total_cached_plans = COUNT_BIG(*),
+        @total_stubs =
+            ISNULL
+            (
+                SUM
+                (
+                    CASE
+                        WHEN cp.cacheobjtype = N'Compiled Plan Stub'
+                        THEN 1
+                        ELSE 0
+                    END
+                ),
+                0
+            )
     FROM sys.dm_exec_cached_plans AS cp
     CROSS APPLY
     (
@@ -1107,11 +1336,51 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM sys.dm_exec_plan_attributes(cp.plan_handle) AS pa
         WHERE pa.attribute = N'dbid'
     ) AS pa
-    WHERE cp.cacheobjtype = N'Compiled Plan'
+    WHERE cp.cacheobjtype IN (N'Compiled Plan', N'Compiled Plan Stub')
     AND   pa.value IS NOT NULL
     AND   (@ignore_system_databases = 0 OR CONVERT(integer, pa.value) NOT IN (1, 2, 3, 4))
     AND   CONVERT(integer, pa.value) < 32761
     AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
+    OPTION(RECOMPILE);
+
+    SELECT
+        @cached_plans_text =
+            FORMAT(@total_cached_plans, N'N0') +
+            N' cached compiled plans' +
+            CASE
+                WHEN @total_stubs > 0
+                THEN N' (' + FORMAT(@total_stubs, N'N0') + N' of them stubs)'
+                ELSE N''
+            END;
+
+    /*
+    One row per plan with execution stats, for the plan age
+    and for the single-use plans.
+    */
+    CREATE TABLE
+        #health_plans
+    (
+        plan_handle varbinary(64) NULL,
+        newest_compile datetime NULL,
+        oldest_compile datetime NULL
+    );
+
+    INSERT
+        #health_plans
+    WITH
+        (TABLOCK)
+    (
+        plan_handle,
+        newest_compile,
+        oldest_compile
+    )
+    SELECT
+        s.plan_handle,
+        newest_compile = MAX(s.creation_time),
+        oldest_compile = MIN(s.creation_time)
+    FROM #dm_exec_query_stats AS s
+    GROUP BY
+        s.plan_handle
     OPTION(RECOMPILE);
 
     /*
@@ -1145,7 +1414,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     letting a cache that churns through statement-level recompiles —
     exactly what this check exists to catch — report as healthy.
 
-    @oldest_plan_date still wants the true minimum, so the derived table
+    @oldest_plan_date still wants the true minimum, so #health_plans
     carries both ends.
     */
     /*
@@ -1196,16 +1465,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 0
             ),
         @oldest_plan_date = MIN(p.oldest_compile)
-    FROM
-    (
-        SELECT
-            s.plan_handle,
-            newest_compile = MAX(s.creation_time),
-            oldest_compile = MIN(s.creation_time)
-        FROM #dm_exec_query_stats AS s
-        GROUP BY
-            s.plan_handle
-    ) AS p
+    FROM #health_plans AS p
     OPTION(RECOMPILE);
 
     IF @total_plans > 0
@@ -1230,15 +1490,24 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (
             N'Plan Cache Instability',
             N'Most plans are recent',
-            1,
-            N'Of ' + FORMAT(@total_cached_plans, N'N0') +
-            N' cached compiled plans, ' + FORMAT(@total_plans, N'N0') +
+            CASE
+                WHEN @total_plans >= 50
+                THEN 1
+                ELSE 254
+            END,
+            N'Of ' + @cached_plans_text +
+            N', ' + FORMAT(@total_plans, N'N0') +
             N' have execution stats; of those, ' +
             CONVERT(nvarchar(10), @pct_24h) + N'% were compiled in the last 24 hours, ' +
             CONVERT(nvarchar(10), @pct_4h) + N'% in the last 4 hours, ' +
             CONVERT(nvarchar(10), @pct_1h) + N'% in the last 1 hour. ' +
             N'This may indicate memory pressure, frequent recompiles, or plan cache flushes. ' +
-            N'Oldest cached plan: ' + CONVERT(nvarchar(30), @oldest_plan_date, 120) + N'.'
+            N'Oldest cached plan: ' + CONVERT(nvarchar(30), @oldest_plan_date, 120) + N'.' +
+            CASE
+                WHEN @total_plans < 50
+                THEN N' Only ' + FORMAT(@total_plans, N'N0') + N' plans, so this says little.'
+                ELSE N''
+            END
         );
     END;
     /*
@@ -1261,8 +1530,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             N'Plan Cache Stability',
             N'No cached plans with execution stats to measure',
             254,
-            N'Of ' + FORMAT(@total_cached_plans, N'N0') +
-            N' cached compiled plans, none have execution stats, so there is no plan age to report.'
+            N'Of ' + @cached_plans_text +
+            N', none have execution stats, so there is no plan age to report.'
         );
     END;
     ELSE
@@ -1280,8 +1549,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             N'Plan Cache Stability',
             N'Plan age distribution looks healthy',
             254,
-            N'Of ' + FORMAT(@total_cached_plans, N'N0') +
-            N' cached compiled plans, ' + FORMAT(@total_plans, N'N0') +
+            N'Of ' + @cached_plans_text +
+            N', ' + FORMAT(@total_plans, N'N0') +
             N' have execution stats; of those, ' +
             CONVERT(nvarchar(10), @pct_24h) + N'% were compiled in the last 24 hours, ' +
             CONVERT(nvarchar(10), @pct_4h) + N'% in the last 4 hours, ' +
@@ -1307,6 +1576,97 @@ OPTION(RECOMPILE, MAXDOP 1);';
     canonical single-use plan signal. total_count is every cached
     compiled plan for the database (the denominator the user counts),
     so the percentage reconciles with what they observe.
+
+    A single-use plan counts only when it has execution stats. With
+    parameterization, each query text leaves a small Adhoc plan that
+    only points to the parameterized plan, and it has none. Stubs are
+    left out: optimize for ad hoc workloads is already the answer.
+    */
+    CREATE TABLE
+        #single_use_databases
+    (
+        database_id integer NOT NULL,
+        total_count bigint NOT NULL,
+        single_use_count bigint NOT NULL,
+        other_count bigint NOT NULL,
+        single_use_pct decimal(5, 2) NOT NULL
+    );
+
+    INSERT
+        #single_use_databases
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        total_count,
+        single_use_count,
+        other_count,
+        single_use_pct
+    )
+    SELECT
+        database_id =
+            CONVERT(integer, pa.value),
+        total_count =
+            COUNT_BIG(*),
+        single_use_count =
+            SUM
+            (
+                CASE
+                    WHEN cp.usecounts = 1
+                    AND  cp.objtype IN (N'Adhoc', N'Prepared')
+                    AND  hp.plan_handle IS NOT NULL
+                    THEN 1
+                    ELSE 0
+                END
+            ),
+        other_count =
+            SUM
+            (
+                CASE
+                    WHEN cp.usecounts = 1
+                    AND  cp.objtype IN (N'Adhoc', N'Prepared')
+                    AND  hp.plan_handle IS NULL
+                    THEN 1
+                    ELSE 0
+                END
+            ),
+        single_use_pct =
+            CONVERT
+            (
+                decimal(5, 2),
+                SUM
+                (
+                    CASE
+                        WHEN cp.usecounts = 1
+                        AND  cp.objtype IN (N'Adhoc', N'Prepared')
+                        AND  hp.plan_handle IS NOT NULL
+                        THEN 1
+                        ELSE 0
+                    END
+                ) * 100.0 / COUNT_BIG(*)
+            )
+    FROM sys.dm_exec_cached_plans AS cp
+    CROSS APPLY
+    (
+        SELECT TOP (1)
+            value = pa.value
+        FROM sys.dm_exec_plan_attributes(cp.plan_handle) AS pa
+        WHERE pa.attribute = N'dbid'
+    ) AS pa
+    LEFT JOIN #health_plans AS hp
+      ON hp.plan_handle = cp.plan_handle
+    WHERE cp.cacheobjtype = N'Compiled Plan'
+    AND   pa.value IS NOT NULL
+    AND   (@ignore_system_databases = 0 OR CONVERT(integer, pa.value) NOT IN (1, 2, 3, 4))
+    AND   CONVERT(integer, pa.value) < 32761
+    AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
+    GROUP BY
+        pa.value
+    OPTION(RECOMPILE);
+
+    /*
+    The five worst databases, severe first. Severe needs at least 50
+    single-use plans.
     */
     INSERT
         #plan_cache_health
@@ -1320,20 +1680,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
     SELECT TOP (5)
         finding_group =
             CASE
-                WHEN x.single_use_pct > 75
+                WHEN v.is_severe = 1
                 THEN N'Single-Use Plan Bloat'
                 ELSE N'Single-Use Plans'
             END,
         finding =
             CASE
-                WHEN x.single_use_pct > 75
+                WHEN v.is_severe = 1
                 THEN N'Excessive single-use plans in cache'
                 ELSE N'Notable single-use plan percentage'
             END,
-        x.database_name,
+        database_name = DB_NAME(x.database_id),
         priority =
             CASE
-                WHEN x.single_use_pct > 75
+                WHEN v.is_severe = 1
                 THEN 1
                 ELSE 254
             END,
@@ -1342,57 +1702,77 @@ OPTION(RECOMPILE, MAXDOP 1);';
             N' of ' + FORMAT(x.total_count, N'N0') +
             N' cached plans (' +
             CONVERT(nvarchar(10), x.single_use_pct) +
-            N'%) are single-use adhoc or prepared plans. Consider Forced Parameterization if these are unparameterized ad hoc queries.'
+            N'%) are single-use adhoc or prepared plans. Consider Forced Parameterization if these are unparameterized ad hoc queries.' +
+            CASE
+                WHEN x.other_count > 0
+                THEN N' ' + FORMAT(x.other_count, N'N0') +
+                     N' more have no execution stats: most often SQL Server already parameterized them, or they only call a procedure.'
+                ELSE N''
+            END
+    FROM #single_use_databases AS x
+    CROSS APPLY
+    (
+        SELECT
+            is_severe =
+                CASE
+                    WHEN x.single_use_pct > 75
+                    AND  x.single_use_count >= 50
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS v
+    WHERE x.single_use_pct > 10
+    ORDER BY
+        v.is_severe DESC,
+        x.single_use_count DESC,
+        x.database_id
+    OPTION(RECOMPILE);
+
+    /*
+    One row for the databases over the limit that are not shown.
+    */
+    INSERT
+        #plan_cache_health
+    (
+        finding_group,
+        finding,
+        priority,
+        details
+    )
+    SELECT TOP (1)
+        finding_group = N'Single-Use Plans',
+        finding = N'More databases with single-use plans',
+        priority = 254,
+        details =
+            FORMAT(COUNT_BIG(*) OVER (), N'N0') +
+            N' more databases are over the limit and not shown. The highest percentage among them is ' +
+            CONVERT(nvarchar(10), x.single_use_pct) + N'%, in ' +
+            ISNULL(DB_NAME(x.database_id), N'database id ' + CONVERT(nvarchar(11), x.database_id)) +
+            N'. Use @database_name to see one of them.'
     FROM
     (
         SELECT
-            database_name =
-                DB_NAME(CONVERT(integer, pa.value)),
-            total_count =
-                COUNT_BIG(*),
-            single_use_count =
-                SUM
+            s.database_id,
+            s.single_use_pct,
+            n =
+                ROW_NUMBER() OVER
                 (
-                    CASE
-                        WHEN cp.usecounts = 1
-                        AND  cp.objtype IN (N'Adhoc', N'Prepared')
-                        THEN 1
-                        ELSE 0
-                    END
-                ),
-            single_use_pct =
-                CONVERT
-                (
-                    decimal(5, 2),
-                    SUM
-                    (
+                    ORDER BY
                         CASE
-                            WHEN cp.usecounts = 1
-                            AND  cp.objtype IN (N'Adhoc', N'Prepared')
+                            WHEN s.single_use_pct > 75
+                            AND  s.single_use_count >= 50
                             THEN 1
                             ELSE 0
-                        END
-                    ) * 100.0 / COUNT_BIG(*)
+                        END DESC,
+                        s.single_use_count DESC,
+                        s.database_id
                 )
-        FROM sys.dm_exec_cached_plans AS cp
-        CROSS APPLY
-        (
-            SELECT TOP (1)
-                value = pa.value
-            FROM sys.dm_exec_plan_attributes(cp.plan_handle) AS pa
-            WHERE pa.attribute = N'dbid'
-        ) AS pa
-        WHERE cp.cacheobjtype = N'Compiled Plan'
-        AND   pa.value IS NOT NULL
-        AND   (@ignore_system_databases = 0 OR CONVERT(integer, pa.value) NOT IN (1, 2, 3, 4))
-        AND   CONVERT(integer, pa.value) < 32761
-        AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
-        GROUP BY
-            pa.value
+        FROM #single_use_databases AS s
+        WHERE s.single_use_pct > 10
     ) AS x
-    WHERE x.single_use_pct > 10
+    WHERE x.n > 5
     ORDER BY
-        x.single_use_count DESC
+        x.single_use_pct DESC
     OPTION(RECOMPILE);
 
     /*
@@ -1410,8 +1790,12 @@ OPTION(RECOMPILE, MAXDOP 1);';
     adding up the plan count of every hash counted a batch of 120
     statements 120 times.
 
-    A hash qualifies when it has more than 5 plans in one database, the
-    same (database, query_hash) grain as @find_duplicate_plans.
+    A hash qualifies when it has more than 5 plans of one object in one
+    database. Procedures, functions and triggers that share a statement
+    are not duplicates. Their sql_handle starts with 0x03 and is the
+    same for all plans of the object; all other plans are one group.
+    That includes Parameter Sensitive Plan variants, which have 0x02
+    handles even when they come from different procedures.
     */
     CREATE TABLE
         #duplicate_plans
@@ -1448,18 +1832,36 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (
             SELECT
                 s.database_id,
-                s.query_hash
+                s.query_hash,
+                o.object_handle
             FROM #dm_exec_query_stats AS s
+            CROSS APPLY
+            (
+                SELECT
+                    object_handle =
+                        CASE
+                            WHEN SUBSTRING(s.sql_handle, 1, 1) = 0x03
+                            THEN s.sql_handle
+                            ELSE 0x00
+                        END
+            ) AS o
             WHERE s.query_hash <> 0x0000000000000000
             GROUP BY
                 s.database_id,
-                s.query_hash
+                s.query_hash,
+                o.object_handle
             HAVING
                 COUNT_BIG(DISTINCT s.plan_handle) > 5
         ) AS x
         JOIN #dm_exec_query_stats AS s
           ON  s.database_id = x.database_id
           AND s.query_hash = x.query_hash
+          AND x.object_handle =
+                  CASE
+                      WHEN SUBSTRING(s.sql_handle, 1, 1) = 0x03
+                      THEN s.sql_handle
+                      ELSE 0x00
+                  END
         GROUP BY
             s.database_id
     ) AS d
@@ -1475,6 +1877,10 @@ OPTION(RECOMPILE, MAXDOP 1);';
       ON p.database_id = d.database_id
     OPTION(RECOMPILE);
 
+    /*
+    The five worst databases, severe first. Severe needs at least 50
+    duplicate plans.
+    */
     INSERT
         #plan_cache_health
     (
@@ -1487,20 +1893,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
     SELECT TOP (5)
         finding_group =
             CASE
-                WHEN dp.pct_duplicate > 75
+                WHEN v.is_severe = 1
                 THEN N'Severe Plan Duplication'
                 ELSE N'Plan Duplication'
             END,
         finding =
             CASE
-                WHEN dp.pct_duplicate > 75
+                WHEN v.is_severe = 1
                 THEN N'Massive duplicate plan compilation'
                 ELSE N'Notable duplicate plan compilation'
             END,
         database_name = DB_NAME(dp.database_id),
         priority =
             CASE
-                WHEN dp.pct_duplicate > 75
+                WHEN v.is_severe = 1
                 THEN 1
                 ELSE 254
             END,
@@ -1512,9 +1918,69 @@ OPTION(RECOMPILE, MAXDOP 1);';
             N'% of its plans with execution stats). ' +
             N'Most likely unparameterized queries. SET option differences between sessions can also cause this. Consider Forced Parameterization.'
     FROM #duplicate_plans AS dp
+    CROSS APPLY
+    (
+        SELECT
+            is_severe =
+                CASE
+                    WHEN dp.pct_duplicate > 75
+                    AND  dp.duplicate_plans >= 50
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS v
     WHERE dp.pct_duplicate > 5
     ORDER BY
-        dp.duplicate_plans DESC
+        v.is_severe DESC,
+        dp.duplicate_plans DESC,
+        dp.database_id
+    OPTION(RECOMPILE);
+
+    /*
+    One row for the databases over the limit that are not shown.
+    */
+    INSERT
+        #plan_cache_health
+    (
+        finding_group,
+        finding,
+        priority,
+        details
+    )
+    SELECT TOP (1)
+        finding_group = N'Plan Duplication',
+        finding = N'More databases with duplicate plans',
+        priority = 254,
+        details =
+            FORMAT(COUNT_BIG(*) OVER (), N'N0') +
+            N' more databases are over the limit and not shown. The highest percentage among them is ' +
+            CONVERT(nvarchar(10), x.pct_duplicate) + N'%, in ' +
+            ISNULL(DB_NAME(x.database_id), N'database id ' + CONVERT(nvarchar(11), x.database_id)) +
+            N'. Use @database_name to see one of them.'
+    FROM
+    (
+        SELECT
+            dp.database_id,
+            dp.pct_duplicate,
+            n =
+                ROW_NUMBER() OVER
+                (
+                    ORDER BY
+                        CASE
+                            WHEN dp.pct_duplicate > 75
+                            AND  dp.duplicate_plans >= 50
+                            THEN 1
+                            ELSE 0
+                        END DESC,
+                        dp.duplicate_plans DESC,
+                        dp.database_id
+                )
+        FROM #duplicate_plans AS dp
+        WHERE dp.pct_duplicate > 5
+    ) AS x
+    WHERE x.n > 5
+    ORDER BY
+        x.pct_duplicate DESC
     OPTION(RECOMPILE);
 
     /*
@@ -1587,7 +2053,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         SELECT
             @debug_msg =
                 N'Plan cache health: ' + CONVERT(nvarchar(20), @total_cached_plans) +
-                N' cached compiled plans, ' + CONVERT(nvarchar(20), @total_plans) +
+                N' cached compiled plans (' + CONVERT(nvarchar(20), @total_stubs) +
+                N' stubs), ' + CONVERT(nvarchar(20), @total_plans) +
                 N' with stats, ' + CONVERT(nvarchar(10), @pct_24h) +
                 N'% < 24h, ' + CONVERT(nvarchar(10), @pct_4h) +
                 N'% < 4h, ' + CONVERT(nvarchar(10), @pct_1h) + N'% < 1h';
@@ -3933,28 +4400,126 @@ OPTION(RECOMPILE, MAXDOP 1);';
             (
                 SELECT
                     [processing-instruction(query)] =
-                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        /* A query text with the mark that ends the instruction would break the XML */
+                        REPLACE
+                        (
                             CASE
-                                WHEN s.query_type = 'Statement'
-                                THEN SUBSTRING
+                                /* Text that FOR XML refuses is rebuilt from the hex of its characters. No TYPE: .value() raises the estimated cost */
+                                WHEN CASE
+                                        WHEN PATINDEX(@nonchar_any, v.t) > 0
+                                        THEN 1
+                                        WHEN PATINDEX(@surrogate_any, v.t) = 0
+                                        THEN 0
+                                        WHEN PATINDEX(@surrogate_high_unpaired, v.t) > 0
+                                        OR   PATINDEX(@surrogate_low_unpaired, v.t) > 0
+                                        OR   PATINDEX(@surrogate_high_at_end, v.t) > 0
+                                        OR   PATINDEX(@surrogate_low_at_start, v.t) > 0
+                                        THEN 1
+                                        ELSE 0
+                                    END = 1
+                                THEN CONVERT
+                                    (
+                                        nvarchar(max),
+                                        CONVERT
+                                        (
+                                            varbinary(max),
+                                            (
+                                                SELECT
+                                                    CASE
+                                                        WHEN u.this_unit = 0
+                                                        THEN ''
+                                                        /* control characters, U+FFFE and U+FFFF */
+                                                        WHEN u.this_unit IN (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21,
+                                                            22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535)
+                                                        THEN '3F00'
+                                                        /* a high half with no low half after it */
+                                                        WHEN u.this_unit BETWEEN 55296 AND 56319
+                                                        AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                                                        THEN '3F00'
+                                                        /* a low half with no high half before it */
+                                                        WHEN u.this_unit BETWEEN 56320 AND 57343
+                                                        AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                                                        THEN '3F00'
+                                                        ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)), 2)
+                                                    END
+                                                FROM
+                                                (
+                                                    SELECT TOP (DATALENGTH(v.t) / 2)
+                                                        n =
+                                                            ROW_NUMBER() OVER
+                                                                (
+                                                                    ORDER BY
+                                                                        1/0
+                                                                )
+                                                    /* up to 16 million characters, with no catalog views in the plan */
+                                                    FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v1 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v2 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v3 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v4 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v5 (x)
+                                                    CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) AS v6 (x)
+                                                ) AS n
+                                                /* the statement is read in place: a copy for each character is too slow */
+                                                CROSS APPLY
+                                                (
+                                                    SELECT
+                                                        skipped =
+                                                            CASE
+                                                                WHEN s.query_type = 'Statement'
+                                                                THEN s.sample_statement_start / 2
+                                                                ELSE 0
+                                                            END
+                                                ) AS b
+                                                CROSS APPLY
+                                                (
+                                                    SELECT
+                                                        previous_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n - 1, 1)),
+                                                        this_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n, 1)),
+                                                        next_unit = UNICODE(SUBSTRING(st.text COLLATE Latin1_General_BIN2, b.skipped + n.n + 1, 1))
+                                                ) AS u
+                                                ORDER BY
+                                                    n.n
+                                                FOR
+                                                    XML
+                                                    PATH('')
+                                            ),
+                                            2
+                                        )
+                                    )
+                                ELSE
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                        v.t,
+                                    NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+                                    NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+                                    NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
+                            END,
+                            N'?>',
+                            N'??'
+                        )
+                FROM
+                (
+                    VALUES
+                    (
+                        CASE
+                            WHEN s.query_type = 'Statement'
+                            THEN SUBSTRING
+                                 (
+                                     st.text,
+                                     (s.sample_statement_start / 2) + 1,
                                      (
-                                         st.text,
-                                         (s.sample_statement_start / 2) + 1,
-                                         (
-                                             CASE s.sample_statement_end
-                                                 WHEN -1
-                                                 THEN DATALENGTH(st.text)
-                                                 ELSE s.sample_statement_end
-                                             END - s.sample_statement_start
-                                         ) / 2 + 1
-                                     )
-                                ELSE st.text
-                            END COLLATE Latin1_General_BIN2,
-                        NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
-                        NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
-                        NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
+                                         CASE s.sample_statement_end
+                                             WHEN -1
+                                             THEN DATALENGTH(st.text)
+                                             ELSE s.sample_statement_end
+                                         END - s.sample_statement_start
+                                     ) / 2 + 1
+                                 )
+                            ELSE st.text
+                        END COLLATE Latin1_General_BIN2
+                    )
+                ) AS v (t)
                 FOR
                     XML
                     PATH(N''),
