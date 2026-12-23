@@ -142,6 +142,9 @@ Warnings are displayed in the executable_query script header and indicate potent
 * **restricted text**: Query text is restricted (contains passwords or sensitive information)
 * **missing parameter values**: Parameters declared in the query text were not found in the plan. Their value is set to ? and must be filled in by hand
 * **truncated parameter value**: A compiled parameter value is as long as a plan keeps, and its type can hold more. It was probably cut off
+* **parameter value not in plan**: The plan holds no usable value: one too long for the plan or encrypted, an image value, or a cut vector value. It is ? and must be typed in
+* **OPTIMIZE FOR value**: The query has OPTIMIZE FOR with a value for this parameter, so the repro has the hint's value. Query Store does not keep the one that the query ran with
+* **changed parameter value**: The procedure or other module assigns to this parameter, so the query may have run with another value than the one in the repro. Modules over 1 MB of text (1,048,576 characters) are not checked
 * **spatial parameter SRID**: A geography or geometry parameter value is in the plan as text with no SRID. The repro uses the type default (4326 for geography, 0 for geometry). If the original was different, set the SRID by hand
 * **sql_variant parameter**: A sql_variant parameter value is in the plan as text with no base type. The repro binds it as nvarchar. If the original was another type, such as int or datetime, change it by hand
 * **dispatcher plan**: The plan is a dispatcher plan for parameter sensitive plan optimization. No executable query can be made for it, so the warning lists the variant query ids to use
@@ -168,6 +171,7 @@ Warnings are displayed in the executable_query script header and indicate potent
 * Context settings (SET options) are decoded from binary and included in the script to match the original execution environment.
 * For queries using OPTION(RECOMPILE), parameter values are embedded in the plan as constants. These are extracted separately and displayed in the **embedded_constants** column.
 * Plans too large to cast to XML will have parameters extracted using string parsing on the ParameterList fragment.
+* SQL Server writes a control character in a parameter value as ? in the plan, so check a string value that has a ? in it.
 * With `@query_plan_xml`, the repro is the first statement that has a query plan, so the `CREATE PROCEDURE` header and `SET` statements at the top of a cached procedure plan are skipped. The `SET` options come from the plan. A plan does not carry the language, date format, or first day of the week, so the repro leaves those out.
 
 ## Plans passed in @query_plan_xml
