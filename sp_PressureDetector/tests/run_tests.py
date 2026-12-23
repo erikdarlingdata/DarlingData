@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 import traceback
+from xml.etree import ElementTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.join(os.path.dirname(HERE), "sp_PressureDetector.sql")
@@ -396,11 +397,211 @@ def group_logging(server, password, R):
           (first, second))
 
 
+def group_memory(server, password, R):
+    """Memory results, read from made-up tables in the place of the system views."""
+    T, check = begin(server, password, R, "memory")
+    snapshot = DATABASE + "_snapshot"
+    drop_snapshot = "IF DB_ID(N'%s') IS NOT NULL DROP DATABASE %s;" % (snapshot, snapshot)
+    T.sql(drop_snapshot, "master")
+    T.sql("""
+DROP TABLE IF EXISTS dbo.mem_caches, dbo.mem_semaphores, dbo.mem_health,
+    dbo.mem_files, dbo.mem_clerks, dbo.mem_groups;
+CREATE TABLE dbo.mem_caches (name nvarchar(256), pages_kb bigint, pages_in_use_kb bigint,
+    entries_count bigint, entries_in_use_count bigint);
+INSERT dbo.mem_caches VALUES (N'TokenAndPermUserStore', 2097152, NULL, 1, 0),
+    (N'Bound Trees', 1048576, 0, 1, 0), (N'Empty Cache', 0, 0, 0, 0),
+    (N'Tiny Cache', 4000, 4000, 1, 1), (N'Small A', 10486, 0, 1, 0), (N'Small B', 12000, 0, 1, 0);
+CREATE TABLE dbo.mem_semaphores (resource_semaphore_id smallint, target_memory_kb bigint,
+    max_target_memory_kb bigint, total_memory_kb bigint, available_memory_kb bigint,
+    granted_memory_kb bigint, used_memory_kb bigint, grantee_count int, waiter_count int,
+    timeout_error_count bigint, forced_grant_count bigint, pool_id int);
+INSERT dbo.mem_semaphores (resource_semaphore_id, max_target_memory_kb, grantee_count,
+    waiter_count, timeout_error_count, pool_id)
+VALUES (0, 1024, 0, 0, 0, 1), (1, NULL, 0, 0, 0, 1), (0, 1024, 0, 0, 0, 2), (1, NULL, 1, 0, 0, 2),
+    (1, NULL, 0, 1, 0, 3), (1, NULL, 0, 0, 1, 4);
+CREATE TABLE dbo.mem_health (snapshot_time datetime, severity_level int,
+    allocation_potential_memory_mb bigint, reclaimable_cache_memory_mb bigint,
+    top_memory_clerks nvarchar(max));
+CREATE TABLE dbo.mem_clerks (type nvarchar(60), memory_node_id smallint, pages_kb bigint,
+    virtual_memory_committed_kb bigint, awe_allocated_kb bigint,
+    shared_memory_committed_kb bigint);
+INSERT dbo.mem_clerks VALUES (N'MEMORYCLERK_SQLBUFFERPOOL', 0, 2097152, 1048576, 1048576, 1048576);
+CREATE TABLE dbo.mem_groups (name sysname, request_max_memory_grant_percent int,
+    request_max_memory_grant_percent_numeric float, total_reduced_memgrant_count bigint,
+    pool_id int, total_cpu_usage_ms bigint, active_request_count int, queued_request_count int,
+    blocked_task_count int, active_parallel_thread_count bigint);
+INSERT dbo.mem_groups (name, request_max_memory_grant_percent,
+    request_max_memory_grant_percent_numeric, pool_id)
+VALUES (N'whole', 25, 25, 1), (N'half', 0, 0.5, 2);
+CREATE TABLE dbo.mem_files (database_id int, size int);
+GO
+DECLARE @sql nvarchar(max) = N'CREATE DATABASE {1} ON ';
+SELECT @sql += N'(NAME = ' + QUOTENAME(df.name) + N', FILENAME = N''' +
+    REPLACE(df.physical_name, N'''', N'''''') + N'.ss''),'
+FROM sys.database_files AS df
+WHERE df.type = 0;
+SET @sql = LEFT(@sql, LEN(@sql) - 1) + N' AS SNAPSHOT OF {0};';
+EXECUTE (@sql);
+GO
+INSERT dbo.mem_files VALUES (DB_ID(N'{0}'), 131072), (DB_ID(N'{1}'), 131072);
+""".format(DATABASE, snapshot))
+
+    copy = {"sys.dm_os_memory_cache_counters": "dbo.mem_caches",
+            "sys.dm_exec_query_resource_semaphores": "dbo.mem_semaphores",
+            "sys.dm_os_memory_health_history": "dbo.mem_health",
+            "sys.master_files": "dbo.mem_files",
+            "sys.dm_os_memory_clerks": "dbo.mem_clerks",
+            "sys.dm_resource_governor_workload_groups": "dbo.mem_groups",
+            "CONVERT(bigint, c.value_in_use)": "CONVERT(bigint, 6656)"}
+    def run(parameters="@what_to_check = 'memory'", procedure="dbo.sp_pd_memory"):
+        out = T.run_proc(parameters, procedure)
+        check("%s runs without an error" % parameters[:40], not out.errors, out.errors[:3])
+        return out
+
+    def column(out, wanted):
+        """One column of the first result set that has it, as a list."""
+        sets = out.with_columns(wanted)
+        return [r[wanted] for r in sets[0]] if sets else []
+
+    try:
+        name = T.install("sp_pd_memory", copy)
+        out = run()
+        caches = "".join(column(out, "cache_memory"))
+        check("a cache with pages but none in use is listed",
+              "UserStore" in caches and "Bound Trees" in caches and "Empty Cache" not in caches,
+              caches)
+        check("a cache that rounds to 0.00 GB is left out", "Tiny Cache" not in caches, caches)
+        check("caches are ordered by their unrounded size",
+              -1 < caches.find("Small B") < caches.find("Small A"), caches)
+        rows = [(r["pool_id"], r["resource_semaphore_id"]) for s in
+                out.with_columns("resource_semaphore_id") for r in s]
+        check("semaphore 1 is shown only with a grantee, waiter or timeout",
+              rows == [(1, 0), (2, 0), (2, 1), (3, 1), (4, 1)], rows)
+        size = column(out, "total_database_size_gb")
+        check("a database snapshot is not counted", size[:1] == ["1.00"], size[:1])
+        pool = [r["memory_consumed_gb"] for s in out.with_columns("memory_source") for r in s
+                if r["memory_source"] == "Buffer Pool Memory"]
+        check("buffer pool is pages only", pool == [2.0], pool)
+        cap = "".join(column(out, "max_memory_grant_cap")[:1])
+        check("a grant cap keeps its fraction, a whole one stays whole",
+              ">25<" in cap and ">0.5<" in cap, cap)
+
+        history = "".join(column(out, "memory_health_history"))
+        check("an empty history", "No memory health history available" in history, history)
+        T.sql("INSERT dbo.mem_health VALUES (GETDATE(), 1, 1, 1, N'[]');")
+        history = "".join(column(run(), "memory_health_history"))
+        check("a healthy history",
+              "No medium or high severity memory health history" in history, history)
+
+        log = "@log_to_table = 1, @log_database_name = N'%s', @log_table_name_prefix = N'MemLog'" % DATABASE
+        logged = ("SELECT type_name = TYPE_NAME(c.system_type_id), c.scale, "
+                  "gb = (SELECT TOP (1) m.max_server_memory_gb FROM dbo.MemLog_Memory AS m "
+                  "ORDER BY m.id DESC) FROM sys.columns AS c WHERE c.object_id = "
+                  "OBJECT_ID(N'dbo.MemLog_Memory') AND c.name = N'max_server_memory_gb';")
+        T.sql("DROP TABLE IF EXISTS dbo.MemLog_Memory;")
+        # Logging reads more of these views than the copy's tables hold.
+        log_copy = T.install("sp_pd_memory_log",
+                             {"CONVERT(bigint, c.value_in_use)": "CONVERT(bigint, 6656)"})
+        run(log, log_copy)
+        row = T.rows(logged)[0]
+        check("a new log table keeps the decimals",
+              (row["type_name"], row["scale"], row["gb"]) == ("decimal", 2, 6.5), row)
+        T.sql("ALTER TABLE dbo.MemLog_Memory ALTER COLUMN max_server_memory_gb bigint NULL;")
+        run(log, log_copy)
+        row = T.rows(logged)[0]
+        check("a bigint column is changed to decimal",
+              (row["type_name"], row["scale"], row["gb"]) == ("decimal", 2, 6.5), row)
+
+        # The real view: a grant for the statement that reads it would be counted.
+        plans = T.install("sp_pd_memory_plan", {"SET STATISTICS XML OFF;": "SET STATISTICS XML ON;"})
+        out = run(procedure=plans)
+        showplan = "{http://schemas.microsoft.com/sqlserver/2004/07/showplan}"
+        grants = [[g.get("GrantedMemory", "0") for g in statement.iter(showplan + "MemoryGrantInfo")]
+                  for s in out.sets for r in s for v in r.values()
+                  if isinstance(v, str) and v.startswith("<ShowPlanXML")
+                  for statement in ElementTree.fromstring(v).iter(showplan + "StmtSimple")
+                  if "dm_exec_query_resource_semaphores" in statement.get("StatementText", "")]
+        check("the semaphores are read with no memory grant",
+              len(grants) == 1 and set(grants[0]) <= {"0"}, grants)
+
+        # A log table from before the column was decimal, where it cannot be changed.
+        note = "max_server_memory_gb is still bigint"
+        bigint = ("DELETE dbo.MemLog_Memory; "
+                  "ALTER TABLE dbo.MemLog_Memory ALTER COLUMN max_server_memory_gb bigint NULL;")
+
+        def kept(case, out):
+            row = T.rows(logged)[0]
+            notes = [m for m in out.messages if note in m["text"]]
+            check("%s: logs into the bigint column and says so once" % case,
+                  not out.errors and (row["type_name"], row["gb"]) == ("bigint", 6)
+                  and len(notes) == 1 and notes[0]["severity"] <= 10,
+                  (out.errors[:3], row, notes))
+
+        T.sql(bigint + " CREATE INDEX i_max ON dbo.MemLog_Memory (max_server_memory_gb);")
+        kept("an index on the column", T.run_proc(log, log_copy))
+        T.sql("DROP INDEX i_max ON dbo.MemLog_Memory; " + bigint)
+        kept("in a transaction",
+             T.sql("BEGIN TRANSACTION;\nEXECUTE %s %s;\nCOMMIT;" % (log_copy, log), check=False))
+
+        writer = DATABASE + "_writer"
+        drop_writer = "IF SUSER_ID(N'%s') IS NOT NULL DROP LOGIN %s;" % (writer, writer)
+        T.sql(bigint)
+        T.sql(drop_writer, "master")
+        try:
+            T.sql("CREATE LOGIN %s WITH PASSWORD = N'Pd!%s', CHECK_POLICY = OFF;\n"
+                  "GRANT VIEW SERVER STATE TO %s;" % (writer, os.urandom(12).hex(), writer), "master")
+            T.sql("CREATE USER %s FOR LOGIN %s;\nGRANT EXECUTE ON %s TO %s;\n"
+                  "GRANT INSERT, SELECT ON SCHEMA::dbo TO %s;" % (writer, writer, log_copy, writer, writer))
+            kept("a login that can only insert", T.sql(
+                "EXECUTE AS LOGIN = N'%s';\n"
+                "BEGIN TRY EXECUTE %s %s, @log_retention_days = 0; END TRY\n"
+                "BEGIN CATCH REVERT; THROW; END CATCH;\nREVERT;"
+                % (writer, log_copy, log), check=False))
+        finally:
+            T.sql("DROP USER IF EXISTS %s;" % writer)
+            T.sql(drop_writer, "master")
+
+        # Names as long as they can be: a create string over 4,000 characters is cut.
+        long_database = (DATABASE + "_" + "d" * 123)[:123]
+        drop_long = ("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH "
+                     "ROLLBACK IMMEDIATE; DROP DATABASE %s; END;" % ((long_database,) * 3))
+        T.sql(drop_long, "master")
+        try:
+            T.sql("CREATE DATABASE %s;" % long_database, "master")
+            prefix = "p" * 112
+            long_log = ("@log_to_table = 1, @what_to_check = 'memory', @log_database_name = N'%s', "
+                        "@log_table_name_prefix = N'%s'" % (long_database, prefix))
+            run(long_log, log_copy)
+            T.sql("ALTER TABLE dbo.%s_Memory ALTER COLUMN max_server_memory_gb bigint NULL;" % prefix,
+                  long_database)
+            run(long_log, log_copy)
+            row = T.rows("SELECT type_name = TYPE_NAME(system_type_id) FROM sys.columns WHERE "
+                         "object_id = OBJECT_ID(N'dbo.%s_Memory') AND name = N'max_server_memory_gb';"
+                         % prefix, long_database)
+            check("long names, another database: made, then changed",
+                  row and row[0]["type_name"] == "decimal", row)
+        finally:
+            T.sql(drop_long, "master")
+
+        T.sql("ALTER TABLE dbo.mem_groups DROP COLUMN request_max_memory_grant_percent_numeric;")
+        cap = "".join(column(run(), "max_memory_grant_cap")[:1])
+        check("without the _numeric column the integer one is read",
+              ">25<" in cap and ">0<" in cap, cap)
+
+        copy["sys.dm_os_memory_health_history"] = "dbo.mem_no_view"
+        T.install("sp_pd_memory", copy)
+        history = "".join(column(run(), "memory_health_history"))
+        check("no history view", "No memory health history available" in history, history)
+    finally:
+        T.sql(drop_snapshot, "master")
+
+
 GROUPS = [
     group_basic,
     group_sample,
     group_blocking,
     group_logging,
+    group_memory,
 ]
 
 

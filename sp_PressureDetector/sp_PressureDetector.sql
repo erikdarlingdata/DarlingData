@@ -928,7 +928,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @log_table_name_prefix,
             @debug;
 
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -947,7 +947,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     resource_semaphore_id integer NOT NULL,
                     total_database_size_gb varchar(20) NULL,
                     total_physical_memory_gb bigint NULL,
-                    max_server_memory_gb bigint NULL,
+                    max_server_memory_gb decimal(19,2) NULL,
                     max_memory_grant_cap xml NULL,
                     memory_model nvarchar(128) NULL,
                     target_memory_gb decimal(38,2) NULL,
@@ -965,7 +965,89 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
                 IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory logging.'', 0, 1, ''' + REPLACE(@log_table_memory, N'''', N'''''') + N''') WITH NOWAIT; END;
-            END';
+            END;
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Memory''
+                AND   s.name = @schema_name
+                AND   c.name = N''max_server_memory_gb''
+                AND   c.system_type_id = 127 /*bigint*/
+            )
+            BEGIN
+                /*A failed ALTER would doom a caller''s transaction, so none is tried in one*/
+                IF  @@TRANCOUNT = 0
+                AND HAS_PERMS_BY_NAME(N''' + REPLACE(@log_table_memory, N'''', N'''''') + N''', N''OBJECT'', N''ALTER'') = 1
+                AND NOT EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM ' + QUOTENAME(@log_database_name) + N'.sys.index_columns AS ic
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                          ON  c.object_id = ic.object_id
+                          AND c.column_id = ic.column_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                          ON c.object_id = t.object_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                          ON t.schema_id = s.schema_id
+                        WHERE t.name = @table_name + N''_Memory''
+                        AND   s.name = @schema_name
+                        AND   c.name = N''max_server_memory_gb''
+                    )
+                AND NOT EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM ' + QUOTENAME(@log_database_name) + N'.sys.stats_columns AS sc
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.stats AS st
+                          ON  st.object_id = sc.object_id
+                          AND st.stats_id = sc.stats_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                          ON  c.object_id = sc.object_id
+                          AND c.column_id = sc.column_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                          ON c.object_id = t.object_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                          ON t.schema_id = s.schema_id
+                        WHERE t.name = @table_name + N''_Memory''
+                        AND   s.name = @schema_name
+                        AND   c.name = N''max_server_memory_gb''
+                        AND   st.user_created = 1
+                    )
+                BEGIN
+                    BEGIN TRY
+                        EXECUTE sys.sp_executesql
+                            N''ALTER TABLE ' + REPLACE(@log_table_memory, N'''', N'''''') + N' ALTER COLUMN max_server_memory_gb decimal(19,2) NULL;'';
+                        IF @debug = 1 BEGIN RAISERROR(''Changed max_server_memory_gb to decimal in %s for memory logging.'', 0, 1, ''' + REPLACE(@log_table_memory, N'''', N'''''') + N''') WITH NOWAIT; END;
+                    END TRY
+                    BEGIN CATCH
+                        /*The message below says it*/
+                    END CATCH;
+                END;
+            END;
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Memory''
+                AND   s.name = @schema_name
+                AND   c.name = N''max_server_memory_gb''
+                AND   c.system_type_id = 127 /*bigint*/
+            )
+            BEGIN
+                RAISERROR(''max_server_memory_gb is still bigint in %s and is logged in whole GB: it needs ALTER on the table, no index or statistics on the column, and no open transaction.'', 10, 1, ''' + REPLACE(@log_table_memory, N'''', N'''''') + N''') WITH NOWAIT;
+            END;';
 
         EXECUTE sys.sp_executesql
             @create_sql,
@@ -3116,16 +3198,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
                           CASE @pages_kb
                                WHEN 1
                                THEN
-                        N'domc.pages_kb + '
+                        N'domc.pages_kb '
                                ELSE
                         N'domc.single_pages_kb +
-                        domc.multi_pages_kb + '
+                        domc.multi_pages_kb '
                           END
                )
                         + N'
-                        domc.virtual_memory_committed_kb +
-                        domc.awe_allocated_kb +
-                        domc.shared_memory_committed_kb
                     ) / 1024. / 1024.
                 )
         FROM sys.dm_os_memory_clerks AS domc
@@ -3296,6 +3375,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         )
                 FROM sys.master_files AS mf
                 WHERE mf.database_id > 4
+                AND   NOT EXISTS
+                      (
+                          SELECT
+                              1/0
+                          FROM sys.databases AS d
+                          WHERE d.database_id = mf.database_id
+                          AND   d.source_database_id IS NOT NULL
+                      )
                 OPTION(MAXDOP 1, RECOMPILE);';
         END;
 
@@ -3391,6 +3478,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 );
         END;
 
+        DECLARE
+            @memory_grant_cap_sql nvarchar(max),
+            @semaphore_read_sql nvarchar(max),
+            @semaphore_sql nvarchar(max);
+
         SELECT
             @cache_sql += N'
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
@@ -3476,14 +3568,25 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         @pages_kb
                         WHEN 1
                         THEN N'
-                    domcc.pages_in_use_kb'
+                    domcc.pages_kb'
                         ELSE N'
-                    domcc.single_pages_in_use_kb +
-                    domcc.multi_pages_in_use_kb'
+                    domcc.single_pages_kb +
+                    domcc.multi_pages_kb'
                     END + N'
-                ) / 1024. / 1024. > 0
+                ) / 1024. / 1024. >= 0.005
             ORDER BY
-                pages_gb DESC
+                SUM
+                (' +
+                    CASE
+                        @pages_kb
+                        WHEN 1
+                        THEN N'
+                    domcc.pages_kb'
+                        ELSE N'
+                    domcc.single_pages_kb +
+                    domcc.multi_pages_kb'
+                    END + N'
+                ) DESC
             FOR XML
                 PATH(''cache''),
                 TYPE
@@ -3650,6 +3753,33 @@ OPTION(MAXDOP 1, RECOMPILE);',
             END;
         END;
 
+        /*
+        A history with rows but none over severity 1 is a healthy one
+        */
+        IF  @health_history_xml IS NULL
+        AND @health_history = 1
+        BEGIN
+            EXECUTE sys.sp_executesql
+                N'
+                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+                IF  EXISTS (SELECT 1/0 FROM sys.dm_os_memory_health_history AS hh)
+                AND NOT EXISTS (SELECT 1/0 FROM sys.dm_os_memory_health_history AS hh WHERE hh.severity_level > 1)
+                BEGIN
+                    SELECT
+                        @health_history_xml =
+                        (
+                            SELECT
+                                N''No medium or high severity memory health history''
+                            FOR XML
+                                PATH(N''history''),
+                                TYPE
+                        );
+                END;',
+              N'@health_history_xml xml OUTPUT',
+                @health_history_xml OUTPUT;
+        END;
+
         IF @health_history_xml IS NULL
         BEGIN
             SELECT
@@ -3674,6 +3804,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     @health_history_xml;
         END;
 
+        /*
+        The _numeric column (2019+) keeps the fraction of a cap
+        */
+        SET @memory_grant_cap_sql = N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
         SELECT
             @memory_grant_cap =
             (
@@ -3681,13 +3817,30 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     group_name =
                         drgwg.name,
                     max_grant_percent =
-                        drgwg.request_max_memory_grant_percent
+                        ' +
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM sys.all_columns AS ac
+                         WHERE ac.object_id = OBJECT_ID(N'sys.dm_resource_governor_workload_groups')
+                         AND   ac.name = N'request_max_memory_grant_percent_numeric'
+                     )
+                THEN N'FORMAT(drgwg.request_max_memory_grant_percent_numeric, ''0.######'')'
+                ELSE N'drgwg.request_max_memory_grant_percent'
+            END + N'
                 FROM sys.dm_resource_governor_workload_groups AS drgwg
                 FOR XML
-                    PATH(''),
+                    PATH(''''),
                     TYPE
             )
-        OPTION(MAXDOP 1, RECOMPILE);
+        OPTION(MAXDOP 1, RECOMPILE);';
+
+        EXECUTE sys.sp_executesql
+            @memory_grant_cap_sql,
+          N'@memory_grant_cap xml OUTPUT',
+            @memory_grant_cap OUTPUT;
 
         IF @memory_grant_cap IS NULL
         BEGIN
@@ -3718,6 +3871,62 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         TYPE
                 );
         END;
+
+        /*
+        Read first, with no sort or hash: a grant of its own would be counted
+        */
+        SET @semaphore_read_sql = N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+        DECLARE
+            @semaphores table
+        (
+            resource_semaphore_id smallint,
+            target_memory_kb bigint,
+            max_target_memory_kb bigint,
+            total_memory_kb bigint,
+            available_memory_kb bigint,
+            granted_memory_kb bigint,
+            used_memory_kb bigint,
+            grantee_count integer,
+            waiter_count integer,
+            timeout_error_count bigint,
+            forced_grant_count bigint,
+            pool_id integer
+        );
+
+        INSERT
+            @semaphores
+        (
+            resource_semaphore_id,
+            target_memory_kb,
+            max_target_memory_kb,
+            total_memory_kb,
+            available_memory_kb,
+            granted_memory_kb,
+            used_memory_kb,
+            grantee_count,
+            waiter_count,
+            timeout_error_count,
+            forced_grant_count,
+            pool_id
+        )
+        SELECT
+            deqrs.resource_semaphore_id,
+            deqrs.target_memory_kb,
+            deqrs.max_target_memory_kb,
+            deqrs.total_memory_kb,
+            deqrs.available_memory_kb,
+            deqrs.granted_memory_kb,
+            deqrs.used_memory_kb,
+            deqrs.grantee_count,
+            deqrs.waiter_count,
+            deqrs.timeout_error_count,
+            deqrs.forced_grant_count,
+            deqrs.pool_id
+        FROM sys.dm_exec_query_resource_semaphores AS deqrs
+        OPTION(MAXDOP 1, RECOMPILE);
+        ';
 
         SELECT
             @resource_semaphores += N'
@@ -3787,7 +3996,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             deqrs.forced_grant_count,
             wg.total_reduced_memory_grant_count,
             deqrs.pool_id
-        FROM sys.dm_exec_query_resource_semaphores AS deqrs
+        FROM @semaphores AS deqrs
         CROSS APPLY
         (
             SELECT
@@ -3797,15 +4006,27 @@ OPTION(MAXDOP 1, RECOMPILE);',
             WHERE wg.pool_id = deqrs.pool_id
         ) AS wg
         WHERE deqrs.max_target_memory_kb IS NOT NULL
+        OR    /*the small query semaphore, only when something is on it*/
+              (
+                  deqrs.resource_semaphore_id = 1
+              AND (
+                      deqrs.grantee_count > 0
+                   OR deqrs.waiter_count > 0
+                   OR deqrs.timeout_error_count > 0
+                  )
+              )
         ORDER BY
-            deqrs.pool_id
+            deqrs.pool_id,
+            deqrs.resource_semaphore_id
         OPTION(MAXDOP 1, RECOMPILE);
         ';
 
         IF @log_to_table = 0
         BEGIN
+            SET @semaphore_sql = @semaphore_read_sql + @resource_semaphores;
+
             EXECUTE sys.sp_executesql
-                @resource_semaphores,
+                @semaphore_sql,
               N'@database_size_out_gb nvarchar(10),
                 @total_physical_memory_gb bigint,
                 @memory_grant_cap xml',
@@ -3816,8 +4037,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
         IF @log_to_table = 1
         BEGIN
-            SET @insert_sql = N'
-                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+            SET @insert_sql = @semaphore_read_sql + N'
                 INSERT INTO ' + @log_table_memory + N'
                 (
                     resource_semaphore_id,
