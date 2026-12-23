@@ -2176,6 +2176,221 @@ def lv_blocked(server, password, hold, timeout):
     return errs
 
 
+# Parameter values (issue 1153): values the plan cannot hold or cuts, a
+# backslash before a line break, OPTIMIZE FOR, and a module that assigns to its
+# parameter. Each needs the value SQL Server itself puts in a Query Store plan.
+VAL_SETUP = """\
+SET NOCOUNT ON;
+IF DB_ID(N'qrb_values_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_values_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_values_db;
+END;
+CREATE DATABASE qrb_values_db;
+ALTER DATABASE qrb_values_db SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+GO
+USE qrb_values_db;
+CREATE TABLE dbo.vt (a integer NOT NULL);
+INSERT dbo.vt (a) VALUES (1), (5), (5), (9);
+GO
+CREATE PROCEDURE dbo.qrb_val_changed (@a integer) AS
+BEGIN
+    SET @a = ISNULL(@a, 5);
+    SELECT /* qrb_val_changed_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a;
+END;
+GO
+CREATE PROCEDURE dbo.qrb_val_listed (@a integer) AS
+BEGIN
+    DECLARE @x integer;
+    SELECT @x = 1,
+        @a = 5;
+    SELECT /* qrb_val_listed_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a;
+END;
+GO
+CREATE PROCEDURE dbo.qrb_val_after (@a integer) AS
+BEGIN
+    SELECT /* qrb_val_after_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a;
+    SET @a = 9;
+END;
+GO
+CREATE PROCEDURE dbo.qrb_val_passed (@a integer) AS
+BEGIN
+    EXECUTE dbo.qrb_val_after @a = 1;
+    SELECT /* qrb_val_passed_q */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @a;
+END;
+GO
+"""
+# The first statements after Query Store starts are often lost
+VAL_WORKLOAD = """\
+SET NOCOUNT ON;
+DECLARE @n integer = 0;
+WHILE @n < 20
+BEGIN
+    EXECUTE sys.sp_executesql N'SELECT c = COUNT_BIG(*) FROM dbo.vt AS t;';
+    SET @n += 1;
+END;
+EXECUTE sys.sp_query_store_flush_db;
+WAITFOR DELAY '00:00:02';
+GO
+DECLARE @v nvarchar(100) = N'ab\\' + NCHAR(13) + NCHAR(10) + N'cd\\' + NCHAR(10) + N'e';
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_bs */ r = N''QV='' + CONVERT(nvarchar(20), DATALENGTH(@v)) + N'':'' + CONVERT(nvarchar(20), CHECKSUM(@v)) FROM dbo.vt AS t WHERE t.a = 1;',
+    N'@v nvarchar(100)', @v;
+DECLARE @i varbinary(8) = 0x0102;
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_image */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE @p IS NOT NULL;',
+    N'@p image', 0x0102;
+DECLARE @h hierarchyid = CONVERT(hierarchyid, REPLICATE('/1', 200) + '/');
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_long */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE @p IS NOT NULL;',
+    N'@p hierarchyid', @h;
+DECLARE @long nvarchar(400) = REPLICATE(N'a', 400);
+DECLARE @xml xml = N'<r>' + @long + N'</r>', @sv sql_variant = @long;
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_cut_text */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE @p IS NOT NULL;',
+    N'@p text', 'TEXT400';
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_cut_ntext */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE @p IS NOT NULL;',
+    N'@p ntext', N'TEXT400';
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_cut_xml */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE @p IS NOT NULL;',
+    N'@p xml', @xml;
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_cut_variant */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE @p IS NOT NULL;',
+    N'@p sql_variant', @sv;
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_short */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE @p IS NOT NULL;',
+    N'@p ntext', N'short';
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_hint */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @g OPTION(OPTIMIZE FOR (@g = 1));',
+    N'@g integer', 5;
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_unknown */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @g OPTION(OPTIMIZE FOR (@g UNKNOWN));',
+    N'@g integer', 5;
+EXECUTE dbo.qrb_val_changed @a = NULL;
+EXECUTE dbo.qrb_val_listed @a = 1;
+EXECUTE dbo.qrb_val_after @a = 5;
+EXECUTE dbo.qrb_val_passed @a = 5;
+GO
+""".replace("TEXT400", "a" * 400)
+# json and vector: SQL Server 2025 and later
+VAL_WORKLOAD_2025 = """\
+DECLARE @j json = N'{"a":"' + REPLICATE(CONVERT(nvarchar(max), N'a'), 400) + N'"}';
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_cut_json */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE @p IS NOT NULL;',
+    N'@p json', @j;
+DECLARE @s vector(3) = '[1,2,3]';
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_vector */ r = N''QV='' + CONVERT(nvarchar(100), @p) FROM dbo.vt AS t WHERE t.a = 1;',
+    N'@p vector(3)', @s;
+DECLARE @b vector(100) = CONVERT(vector(100), N'[' + REPLICATE(CONVERT(nvarchar(max), N'1,'), 99) + N'1]');
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_long_vector */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE @p IS NOT NULL;',
+    N'@p vector(100)', @b;
+GO
+"""
+VAL_TEARDOWN = """\
+IF DB_ID(N'qrb_values_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_values_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_values_db;
+END;
+"""
+
+VAL_CUT = "so it was probably cut off"
+VAL_ABSENT = "The plan does not hold the value of @p"
+VAL_HINT = "is the one in the OPTIMIZE FOR hint"
+VAL_CHANGED = "The procedure assigns a value to @a"
+# (marker, needs 2025, warnings it must have, script runs, label)
+VAL_CASES = [
+    ("qrb_val_bs", False, [], True, "a backslash before a line break is kept"),
+    ("qrb_val_image", False, [VAL_ABSENT], False, "an image value is ?"),
+    ("qrb_val_long", False, [VAL_ABSENT, "too long for the plan"], False,
+     "a value too long to convert is ?"),
+    ("qrb_val_cut_text", False, [VAL_CUT], True, "a cut text value warns"),
+    ("qrb_val_cut_ntext", False, [VAL_CUT], True, "a cut ntext value warns"),
+    ("qrb_val_cut_xml", False, [VAL_CUT], None, "a cut xml value warns"),
+    ("qrb_val_cut_variant", False, [VAL_CUT], True, "a cut sql_variant value warns"),
+    ("qrb_val_short", False, [], True, "a short value has no warning"),
+    ("qrb_val_hint", False, [VAL_HINT], True, "OPTIMIZE FOR with a value warns"),
+    ("qrb_val_unknown", False, [], False, "OPTIMIZE FOR UNKNOWN has no hint warning"),
+    ("qrb_val_changed_q", False, [VAL_CHANGED], True, "SET @a before the statement warns"),
+    ("qrb_val_listed_q", False, [VAL_CHANGED], True, "a later name of a SELECT list warns"),
+    ("qrb_val_after_q", False, [], True, "an assignment after the statement has no warning"),
+    ("qrb_val_passed_q", False, [], True, "@a = in EXECUTE is not an assignment"),
+    ("qrb_val_cut_json", True, [VAL_CUT], None, "a cut json value warns"),
+    ("qrb_val_vector", True, [], True, "a vector value is quoted"),
+    ("qrb_val_long_vector", True, [VAL_ABSENT, "vector value was cut off"], False,
+     "a cut vector value is ?"),
+]
+
+
+def run_value_cases(server, password, only=None, verbose=False):
+    """Returns (results, setup error or None)."""
+    cases = [c for c in VAL_CASES if not only or only in "values:" + c[0]]
+    if not cases:
+        return [], None
+    results = []
+    try:
+        errs = find_sql_errors(_run_inline(server, password, VAL_SETUP, "val_setup"))
+        ver = _run_pipe(server, password, "SELECT 'VER=' + CONVERT(varchar(10), "
+                        "SERVERPROPERTY('ProductMajorVersion'));", "val_ver")
+        m = re.search(r"VER=(\d+)", ver)
+        new = bool(m) and int(m.group(1)) >= 17
+        work = "USE qrb_values_db;\nGO\n" + VAL_WORKLOAD
+        if new:
+            work += VAL_WORKLOAD_2025
+        work += "EXECUTE sys.sp_query_store_flush_db;\n"
+        truth = _run_pipe(server, password, work, "val_work")
+        errs += find_sql_errors(truth)
+        want = re.findall(r"QV=[^\r\n]*", truth)
+        if errs or not want:
+            return [], "could not build the values fixture: errors=%s" % errs[:2]
+
+        for marker, needs_2025, warnings, runs, label in cases:
+            name = "values:" + marker
+            if needs_2025 and not new:
+                print("SKIP  %s (SQL Server 2025 or later)" % name)
+                continue
+            out = _run_pipe(server, password,
+                            "SET NOCOUNT ON;\nEXECUTE dbo.sp_QueryReproBuilder "
+                            "@database_name = N'qrb_values_db', "
+                            "@query_text_search = N'%s */';" % marker, "val_run")
+            repros = [r for r in re.findall(r"<\?_(.*?)\?>", out, re.DOTALL) if marker in r]
+            ok = bool(repros) and not find_sql_errors(out)
+            detail = "errors=%s repros=%d" % (find_sql_errors(out)[:2], len(repros))
+            for text in (VAL_CUT, VAL_ABSENT, VAL_HINT, VAL_CHANGED):
+                if (text in out) != (text in warnings):
+                    ok = False
+                    detail += " warning '%s': %s" % (text, text in out)
+            for text in warnings:
+                if text not in out:
+                    ok = False
+                    detail += " missing '%s'" % text
+            if ok and runs is not None:
+                ex = execute(server, password, repros[0].strip("\r\n").lstrip())
+                if (ex["exec_result"] == "PASS") != runs:
+                    ok = False
+                    detail += " exec=%s" % ex["exec_result"]
+                if runs and "QV=" in ex["raw"]:
+                    got = re.findall(r"QV=[^\r\n]*", ex["raw"])
+                    if not set(got) <= set(want):
+                        ok = False
+                        detail += " got %s wanted %s" % (got, want)
+                elif runs and marker in ("qrb_val_bs", "qrb_val_vector"):
+                    ok = False
+                    detail += " no value back"
+            results.append((name, ok, label, detail))
+            if ok:
+                print("PASS  %s" % name)
+            else:
+                print("FAIL  %s\n        - %s :: %s" % (name, label, detail))
+    finally:
+        _run_inline(server, password, VAL_TEARDOWN, "val_teardown")
+    return results, None
+
+
 def run_lastvalue_cases(server, password, only=None, verbose=False):
     """Returns (results, setup error or None)."""
     names = ["lastvalues:aborted_then_regular", "enddate:window_from_end",
@@ -2518,6 +2733,13 @@ def main():
         print("ERROR: " + psp_setup_error)
         sys.exit(1)
     results.extend(psp_results)
+
+    val_results, val_setup_error = run_value_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if val_setup_error:
+        print("ERROR: " + val_setup_error)
+        sys.exit(1)
+    results.extend(val_results)
 
     lv_results, lv_setup_error = run_lastvalue_cases(
         args.server, args.password, only=args.only, verbose=args.verbose)

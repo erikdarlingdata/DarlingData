@@ -5803,6 +5803,26 @@ SELECT
             WHEN v.value IS NULL
             THEN N'?'
             /*
+            SQL Server could not put the value in the plan: a value too long
+            to convert (or encrypted), or an image, written as unreadable text
+            */
+            WHEN v.value LIKE N'Showplan: failed to convert%'
+            THEN N'?'
+            WHEN ps.param_data_type = N'image'
+            AND  v.value COLLATE Latin1_General_100_BIN2 <> N'NULL'
+            THEN N'?'
+            /*A vector is written bare, and a long one is cut before its closing bracket*/
+            WHEN ps.param_data_type LIKE N'vector%'
+            AND  v.value COLLATE Latin1_General_100_BIN2 <> N'NULL'
+            THEN
+                CASE
+                    WHEN v.value LIKE N'[[]%]'
+                    THEN N'N''' +
+                         v.value +
+                         N''''
+                    ELSE N'?'
+                END
+            /*
             CLR types (geography, geometry, hierarchyid, and any other
             schema-qualified type) and sql_variant: the plan writes the bare
             text of the value, such as POINT (1 1), /1/2/ or Jan  5 2026 10:00AM.
@@ -5861,10 +5881,24 @@ SELECT
 FROM #parameter_shred AS ps
 CROSS APPLY
 (
-    /* A parameter that was not sniffed has only a runtime value */
+    /*
+    A parameter that was not sniffed has only a runtime value.
+    T-SQL drops a backslash and the line break after it from a string, so
+    each such pair is doubled, which gives back one of each
+    */
     SELECT
         value =
-            ISNULL(ps.param_compiled_value, ps.param_runtime_value)
+            REPLACE
+            (
+                REPLACE
+                (
+                    ISNULL(ps.param_compiled_value, ps.param_runtime_value) COLLATE Latin1_General_100_BIN2,
+                    N'\' + NCHAR(13) + NCHAR(10),
+                    N'\\' + NCHAR(13) + NCHAR(10) + NCHAR(13) + NCHAR(10)
+                ),
+                N'\' + NCHAR(10),
+                N'\\' + NCHAR(10) + NCHAR(10)
+            )
 ) AS v
 OPTION(RECOMPILE);
 
@@ -6669,25 +6703,40 @@ CROSS APPLY
 ) AS t
 WHERE
 (
-    qp.parameter_data_type LIKE N'%char(%'
+    (
+        (
+            qp.parameter_data_type LIKE N'%char(%'
+        AND t.type_length > 256
+        )
+        OR qp.parameter_data_type IN (N'text', N'ntext', N'xml', N'sql_variant', N'json')
+    )
 AND qp.parameter_compiled_value LIKE N'%'''
-AND t.type_length > 256
 AND DATALENGTH
     (
         REPLACE
         (
-            SUBSTRING
+            REPLACE
             (
-                qp.parameter_compiled_value COLLATE Latin1_General_100_BIN2,
-                t.value_start,
-                CASE
-                    WHEN DATALENGTH(qp.parameter_compiled_value) / 2 > t.value_start
-                    THEN DATALENGTH(qp.parameter_compiled_value) / 2 - t.value_start
-                    ELSE 0
-                END
+                REPLACE
+                (
+                    SUBSTRING
+                    (
+                        qp.parameter_compiled_value COLLATE Latin1_General_100_BIN2,
+                        t.value_start,
+                        CASE
+                            WHEN DATALENGTH(qp.parameter_compiled_value) / 2 > t.value_start
+                            THEN DATALENGTH(qp.parameter_compiled_value) / 2 - t.value_start
+                            ELSE 0
+                        END
+                    ),
+                    N'''''',
+                    N''''
+                ),
+                N'\\' + NCHAR(13) + NCHAR(10) + NCHAR(13) + NCHAR(10),
+                N'\' + NCHAR(13) + NCHAR(10)
             ),
-            N'''''',
-            N''''
+            N'\\' + NCHAR(10) + NCHAR(10),
+            N'\' + NCHAR(10)
         )
     ) / 2 = 256
 )
@@ -6697,6 +6746,51 @@ OR
 AND qp.parameter_compiled_value LIKE N'0x%'
 AND t.type_length > 127
 AND DATALENGTH(qp.parameter_compiled_value) / 2 = 256
+)
+OPTION(RECOMPILE);
+
+/*
+Say why a value that the plan holds in no usable form became ?
+*/
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    ps.plan_id,
+    warning_type = N'parameter value not in plan',
+    warning_message =
+        N'The plan does not hold the value of ' +
+        LTRIM(RTRIM(ps.param_column)) +
+        CASE
+            WHEN v.value LIKE N'Showplan: failed to convert%'
+            THEN N': it is too long for the plan, or it is encrypted.'
+            WHEN ps.param_data_type = N'image'
+            THEN N': SQL Server cannot write an image value in a plan.'
+            ELSE N': the vector value was cut off.'
+        END +
+        N' Type it in where the repro has ?.'
+FROM #parameter_shred AS ps
+CROSS APPLY
+(
+    SELECT
+        value =
+            ISNULL(ps.param_compiled_value, ps.param_runtime_value)
+) AS v
+WHERE v.value COLLATE Latin1_General_100_BIN2 <> N'NULL'
+AND
+(
+    v.value LIKE N'Showplan: failed to convert%'
+OR  ps.param_data_type = N'image'
+OR  (
+        ps.param_data_type LIKE N'vector%'
+    AND v.value NOT LIKE N'[[]%]'
+    )
 )
 OPTION(RECOMPILE);
 
@@ -7290,6 +7384,337 @@ OR    qtn.query_sql_text_normalized LIKE N'%DELETE @%'
 OR    qtn.query_sql_text_normalized LIKE N'%MERGE @%'
 OR    qtn.query_sql_text_normalized LIKE N'%MERGE INTO @%'
 OPTION(RECOMPILE);
+
+/*
+With OPTIMIZE FOR (@p = value), the plan's compiled value is the hint's
+*/
+SELECT
+    @current_table = N'checking for OPTIMIZE FOR values';
+
+CREATE TABLE
+    #optimize_for_hints
+(
+    query_text_id bigint NOT NULL,
+    hint_text nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL
+);
+
+INSERT
+    #optimize_for_hints
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    hint_text
+)
+SELECT
+    qtn.query_text_id,
+    hint_text =
+        REPLACE
+        (
+            SUBSTRING
+            (
+                qtn.query_sql_text_normalized,
+                CHARINDEX(N'OPTIMIZE FOR', qtn.query_sql_text_normalized),
+                DATALENGTH(qtn.query_sql_text_normalized) / 2
+            ),
+            N' =',
+            N'='
+        )
+FROM #query_text_normalized AS qtn
+WHERE qtn.query_sql_text_normalized LIKE N'%OPTIMIZE FOR%'
+OPTION(RECOMPILE);
+
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    qp.plan_id,
+    warning_type = N'OPTIMIZE FOR value',
+    warning_message =
+        N'The value of ' +
+        qp.parameter_name +
+        N' in the repro is the one in the OPTIMIZE FOR hint. ' +
+        N'Query Store does not keep the one that the query ran with.'
+FROM #query_parameters AS qp
+JOIN #query_store_plan AS qsp
+  ON qsp.plan_id = qp.plan_id
+JOIN #query_store_query AS qsq
+  ON qsq.query_id = qsp.query_id
+JOIN #optimize_for_hints AS ofh
+  ON ofh.query_text_id = qsq.query_text_id
+WHERE CHARINDEX(UPPER(qp.parameter_name) COLLATE Latin1_General_100_BIN2 + N'=', ofh.hint_text) > 0
+AND   qp.parameter_compiled_value <> N'?'
+OPTION(RECOMPILE);
+
+/*
+The plan has the value from the call. A module that assigns to its parameter
+may have run the statement with another one.
+*/
+IF @query_plan_xml IS NULL
+BEGIN
+    SELECT
+        @current_table = N'checking for parameters that a module changes';
+
+    /*
+    A row per module (query_text_id is NULL) and per statement of a module
+    */
+    CREATE TABLE
+        #assignment_texts
+    (
+        object_id bigint NOT NULL,
+        query_text_id bigint NULL,
+        text_value nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL
+    );
+
+    SELECT
+        @sql = @isolation_level;
+
+    SELECT
+        @sql += N'
+    INSERT
+        #assignment_texts
+    WITH
+        (TABLOCK)
+    (
+        object_id,
+        text_value
+    )
+    SELECT
+        sm.object_id,
+        sm.definition
+    FROM ' + @database_name_quoted + N'.sys.sql_modules AS sm
+    WHERE sm.definition IS NOT NULL
+    AND   EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #query_store_query AS qsq
+              JOIN #query_store_plan AS qsp
+                ON qsp.query_id = qsq.query_id
+              JOIN #query_parameters AS qp
+                ON qp.plan_id = qsp.plan_id
+              WHERE qsq.object_id = sm.object_id
+          )
+    OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    INSERT
+        #assignment_texts
+    WITH
+        (TABLOCK)
+    (
+        object_id,
+        query_text_id,
+        text_value
+    )
+    SELECT DISTINCT
+        qsq.object_id,
+        qsq.query_text_id,
+        text_value =
+            SUBSTRING
+            (
+                qsqt.query_sql_text,
+                ISNULL(rts.text_start, 1),
+                DATALENGTH(qsqt.query_sql_text) / 2
+            )
+    FROM #query_store_query AS qsq
+    JOIN #query_store_query_text AS qsqt
+      ON qsqt.query_text_id = qsq.query_text_id
+    LEFT JOIN #repro_text_starts AS rts
+      ON rts.query_text_id = qsq.query_text_id
+    WHERE EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #assignment_texts AS a
+              WHERE a.object_id = qsq.object_id
+          )
+    OPTION(RECOMPILE);
+
+    /*
+    Upper case, one space for any run of white space, no space before = or
+    after a comma: the same for both, so a statement can be found in its module
+    */
+    UPDATE
+        a
+    SET
+        a.text_value =
+            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                UPPER(a.text_value),
+                NCHAR(13), N' '),
+                NCHAR(10), N' '),
+                NCHAR(9), N' '),
+                N' ', NCHAR(1) + NCHAR(2)),
+                NCHAR(2) + NCHAR(1), N''),
+                NCHAR(1) + NCHAR(2), N' '),
+                N' =', N'='),
+                N', ', N',')
+    FROM #assignment_texts AS a
+    OPTION(RECOMPILE);
+
+    /*
+    The first assignment to each parameter in each module: SET @p =,
+    SELECT @p =, a compound operator, or a later name in a SELECT list
+    */
+    CREATE TABLE
+        #module_assignments
+    (
+        object_id bigint NOT NULL,
+        parameter_name sysname NOT NULL,
+        assigned_at bigint NOT NULL
+    );
+
+    INSERT
+        #module_assignments
+    WITH
+        (TABLOCK)
+    (
+        object_id,
+        parameter_name,
+        assigned_at
+    )
+    SELECT
+        a.object_id,
+        p.parameter_name,
+        assigned_at =
+            MIN(f.found_at)
+    FROM #assignment_texts AS a
+    JOIN
+    (
+        SELECT DISTINCT
+            qsq.object_id,
+            qp.parameter_name
+        FROM #query_store_query AS qsq
+        JOIN #query_store_plan AS qsp
+          ON qsp.query_id = qsq.query_id
+        JOIN #query_parameters AS qp
+          ON qp.plan_id = qsp.plan_id
+    ) AS p
+      ON p.object_id = a.object_id
+    CROSS APPLY
+    (
+        SELECT
+            name =
+                UPPER(p.parameter_name) COLLATE Latin1_General_100_BIN2,
+            list_at =
+                CHARINDEX(N',' + UPPER(p.parameter_name) COLLATE Latin1_General_100_BIN2 + N'=', a.text_value)
+    ) AS n
+    CROSS APPLY
+    (
+        SELECT
+            found_at =
+                CHARINDEX(s.verb + n.name + o.op, a.text_value)
+        FROM
+        (
+            VALUES
+                (N'SET '),
+                (N'SELECT ')
+        ) AS s (verb)
+        CROSS JOIN
+        (
+            VALUES
+                (N'='), (N'+='), (N' +='), (N'-='), (N' -='), (N'*='), (N' *='),
+                (N'/='), (N' /='), (N'%='), (N' %='), (N'&='), (N' &='),
+                (N'|='), (N' |='), (N'^='), (N' ^=')
+        ) AS o (op)
+
+        UNION ALL
+
+        /*
+        A later name counts when no other statement starts between it and
+        the SELECT @ before it
+        */
+        SELECT
+            n.list_at
+        FROM
+        (
+            SELECT
+                before_name =
+                    REVERSE(LEFT(a.text_value, n.list_at))
+        ) AS b
+        CROSS APPLY
+        (
+            SELECT
+                select_back =
+                    CHARINDEX(REVERSE(N'SELECT @'), b.before_name)
+        ) AS r
+        WHERE n.list_at > 0
+        AND   r.select_back > 0
+        AND   LEFT(b.before_name, r.select_back) NOT LIKE N'%' + REVERSE(N' FROM ') + N'%'
+        AND   LEFT(b.before_name, r.select_back) NOT LIKE N'%' + REVERSE(N'EXEC') + N'%'
+        AND   LEFT(b.before_name, r.select_back) NOT LIKE N'%' + REVERSE(N' SET ') + N'%'
+        AND   LEFT(b.before_name, r.select_back) NOT LIKE N'%;%'
+    ) AS f
+    WHERE a.query_text_id IS NULL
+    AND   f.found_at > 0
+    GROUP BY
+        a.object_id,
+        p.parameter_name
+    OPTION(RECOMPILE);
+
+    /*
+    No warning when the statement is in the module once, before the first
+    assignment and before any WHILE
+    */
+    INSERT
+        #reproduction_warnings
+    WITH
+        (TABLOCK)
+    (
+        plan_id,
+        warning_type,
+        warning_message
+    )
+    SELECT DISTINCT
+        qp.plan_id,
+        warning_type = N'changed parameter value',
+        warning_message =
+            N'The procedure assigns a value to ' +
+            qp.parameter_name +
+            N', so the query may have run with another value than the one here.'
+    FROM #query_parameters AS qp
+    JOIN #query_store_plan AS qsp
+      ON qsp.plan_id = qp.plan_id
+    JOIN #query_store_query AS qsq
+      ON qsq.query_id = qsp.query_id
+    JOIN #module_assignments AS ma
+      ON  ma.object_id = qsq.object_id
+      AND ma.parameter_name = qp.parameter_name
+    JOIN #assignment_texts AS m
+      ON  m.object_id = qsq.object_id
+      AND m.query_text_id IS NULL
+    JOIN #assignment_texts AS st
+      ON  st.object_id = qsq.object_id
+      AND st.query_text_id = qsq.query_text_id
+    CROSS APPLY
+    (
+        SELECT
+            statement_at =
+                CHARINDEX(LEFT(st.text_value, 4000), m.text_value)
+    ) AS x
+    WHERE NOT
+    (
+        x.statement_at > 0
+    AND x.statement_at <= ma.assigned_at
+    AND CHARINDEX(LEFT(st.text_value, 4000), m.text_value, x.statement_at + 1) = 0
+    AND CHARINDEX(N' WHILE ', LEFT(m.text_value, x.statement_at)) = 0
+    )
+    OPTION(RECOMPILE);
+END;
 
 /*
 Note the plans whose declarations come from the plan, not the query text
