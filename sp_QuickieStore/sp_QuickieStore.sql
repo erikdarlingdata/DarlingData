@@ -191,7 +191,7 @@ BEGIN
                 WHEN N'@only_queries_with_forced_plan_failures' THEN 'only return queries with forced plan failures'
                 WHEN N'@wait_filter' THEN 'wait category to search for; category details are below'
                 WHEN N'@query_type' THEN 'filter for only ad hoc queries or only from queries from modules'
-                WHEN N'@expert_mode' THEN 'returns additional columns and results'
+                WHEN N'@expert_mode' THEN 'returns additional columns and results. Memory grants and threads come from this database''s plan cache entries and need VIEW SERVER PERFORMANCE STATE (VIEW SERVER STATE before 2022); queries with the same text and query_hash share the totals'
                 WHEN N'@hide_help_table' THEN 'hides the "bottom table" that shows help and support information'
                 WHEN N'@format_output' THEN 'returns numbers formatted with commas and most decimals rounded away'
                 WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped'
@@ -225,7 +225,7 @@ BEGIN
             CASE
                 ap.name
                 WHEN N'@database_name' THEN 'a database name with query store enabled'
-                WHEN N'@sort_order' THEN 'cpu, logical reads, physical reads, writes, duration, memory, log, tempdb, executions, recent, plan count by hashes, cpu waits, lock waits, locks waits, latch waits, latches waits, buffer latch waits, buffer latches waits, buffer io waits, log waits, log io waits, network waits, network io waits, parallel waits, parallelism waits, memory waits, total waits, rows, total cpu, total logical reads, total physical reads, total writes, total duration, total memory, total log, total tempdb, total rows (avg/average prefix also accepted, e.g. avg cpu, average duration)'
+                WHEN N'@sort_order' THEN 'cpu, logical reads, physical reads, writes, duration, memory, log, tempdb, executions, recent, plan count by hashes, cpu waits, lock waits, locks waits, latch waits, latches waits, buffer latch waits, buffer latches waits, buffer io waits, log waits, log io waits, network waits, network io waits, parallel waits, parallelism waits, memory waits, total waits, rows, total cpu, total logical reads, total physical reads, total writes, total duration, total memory, total log, total tempdb, total rows (avg/average prefix also accepted, e.g. avg cpu, average duration; waits are ranked by total wait time with or without it)'
                 WHEN N'@top' THEN '0 or a positive integer up to 9,223,372,036,854,775,807'
                 WHEN N'@start_date' THEN 'January 1, 1753, through December 31, 9999'
                 WHEN N'@end_date' THEN 'January 1, 1753, through December 31, 9999'
@@ -1685,26 +1685,18 @@ CREATE TABLE
     statement_sql_handle varbinary(64) NULL,
     is_part_of_encrypted_module bit NOT NULL,
     has_restricted_text bit NOT NULL,
-    total_grant_mb float NULL,
-    last_grant_mb float NULL,
-    min_grant_mb float NULL,
-    max_grant_mb float NULL,
-    total_used_grant_mb float NULL,
-    last_used_grant_mb float NULL,
-    min_used_grant_mb float NULL,
-    max_used_grant_mb float NULL,
-    total_ideal_grant_mb float NULL,
-    last_ideal_grant_mb float NULL,
-    min_ideal_grant_mb float NULL,
-    max_ideal_grant_mb float NULL,
-    total_reserved_threads bigint NULL,
-    last_reserved_threads bigint NULL,
-    min_reserved_threads bigint NULL,
-    max_reserved_threads bigint NULL,
-    total_used_threads bigint NULL,
-    last_used_threads bigint NULL,
-    min_used_threads bigint NULL,
-    max_used_threads bigint NULL,
+    PRIMARY KEY CLUSTERED (database_id, query_text_id)
+);
+
+/*
+Copies of the query texts that FOR XML cannot take, repaired
+*/
+CREATE TABLE
+    #query_text_repairs
+(
+    database_id integer NOT NULL,
+    query_text_id bigint NOT NULL,
+    query_sql_text nvarchar(max) NULL,
     PRIMARY KEY CLUSTERED (database_id, query_text_id)
 );
 
@@ -1714,7 +1706,9 @@ Figure it out.
 CREATE TABLE
     #dm_exec_query_stats
 (
+    database_id integer NOT NULL,
     statement_sql_handle varbinary(64) NOT NULL,
+    query_hash binary(8) NOT NULL,
     total_grant_mb float NULL,
     last_grant_mb float NULL,
     min_grant_mb float NULL,
@@ -1757,11 +1751,20 @@ CREATE TABLE
             count_executions * 1. /
                 NULLIF
                 (
-                    DATEDIFF
+                    /* less than a second apart counts as one second */
+                    ISNULL
                     (
-                        SECOND,
-                        first_execution_time,
-                        last_execution_time
+                        NULLIF
+                        (
+                            DATEDIFF
+                            (
+                                SECOND,
+                                first_execution_time,
+                                last_execution_time
+                            ),
+                            0
+                        ),
+                        1
                     ),
                     0
                 ),
@@ -2341,17 +2344,17 @@ CREATE TABLE
     database_id integer NOT NULL,
     query_hash binary(8) NOT NULL,
     total_executions bigint NOT NULL,
-    total_duration_ms decimal(19,2) NOT NULL,
-    total_cpu_time_ms decimal(19,2) NOT NULL,
-    total_logical_reads_mb decimal(19,2) NOT NULL,
-    total_physical_reads_mb decimal(19,2) NOT NULL,
-    total_logical_writes_mb decimal(19,2) NOT NULL,
-    total_clr_time_ms decimal(19,2) NOT NULL,
-    total_memory_mb decimal(19,2) NOT NULL,
-    total_rowcount decimal(19,2) NOT NULL,
-    total_num_physical_io_reads decimal(19,2) NULL,
-    total_log_bytes_used_mb decimal(19,2) NULL,
-    total_tempdb_space_used_mb decimal(19,2) NULL,
+    total_duration_ms float NOT NULL,
+    total_cpu_time_ms float NOT NULL,
+    total_logical_reads_mb float NOT NULL,
+    total_physical_reads_mb float NOT NULL,
+    total_logical_writes_mb float NOT NULL,
+    total_clr_time_ms float NOT NULL,
+    total_memory_mb float NOT NULL,
+    total_rowcount float NOT NULL,
+    total_num_physical_io_reads float NULL,
+    total_log_bytes_used_mb float NULL,
+    total_tempdb_space_used_mb float NULL,
     PRIMARY KEY CLUSTERED(query_hash, database_id)
 );
 
@@ -4825,6 +4828,24 @@ SELECT
     @ags_present = 0;
 
 /*
+The plan cache and sys.dm_os_schedulers need a server permission. VIEW SERVER
+PERFORMANCE STATE is new in SQL Server 2022: HAS_PERMS_BY_NAME returns NULL
+for it before that.
+*/
+DECLARE
+    @server_state bit,
+    @plan_cache_denied bit = 0,
+    @plan_cache_message bit = 0;
+
+SELECT
+    @server_state =
+        ISNULL
+        (
+            HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER PERFORMANCE STATE'),
+            ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE'), 0)
+        );
+
+/*
 Some things are version dependent.
 Normally, I'd check for object existence, but the documentation
 leads me to believe that certain things won't be back-ported,
@@ -4922,9 +4943,6 @@ TRUNCATE TABLE
 
 TRUNCATE TABLE
     #query_text_search_not;
-
-TRUNCATE TABLE
-    #dm_exec_query_stats;
 
 TRUNCATE TABLE
     #query_types;
@@ -6277,6 +6295,72 @@ disproportionate resources across multiple dimensions.
 Scores queries using PERCENT_RANK across 6 metrics,
 then shows share-of-total for the 80/20 context.
 */
+/*
+Half of a surrogate pair (half an emoji) makes FOR XML fail with error 6841.
+These patterns find one under a binary collation, where each half is one character:
+a high half (D800 to DBFF) with no low half (DC00 to DFFF) after it,
+or a low half with no high half before it.
+The loop below replaces each one with ? in the query_sql_text of a temp table.
+*/
+DECLARE
+    @surrogate_any nvarchar(10) =
+        N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_high_unpaired nvarchar(20) =
+        N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+        N'[^' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_low_unpaired nvarchar(20) =
+        N'%[^' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+        N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_high_at_end nvarchar(10) =
+        N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']',
+    @surrogate_low_at_start nvarchar(10) =
+        N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_repair_sql nvarchar(max);
+
+SELECT
+    @surrogate_repair_sql = N'
+DECLARE
+    @repaired bigint = 1;
+
+WHILE @repaired > 0
+BEGIN
+    UPDATE
+        r
+    SET
+        r.query_sql_text =
+            STUFF(r.query_sql_text COLLATE Latin1_General_BIN2, p.position, 1, N''?'')
+    FROM {table} AS r
+    CROSS APPLY
+    (
+        SELECT
+            query_sql_text =
+                r.query_sql_text COLLATE Latin1_General_BIN2
+    ) AS t
+    CROSS APPLY
+    (
+        SELECT
+            position =
+                CASE
+                    WHEN PATINDEX(@surrogate_any, t.query_sql_text) = 0
+                    THEN 0
+                    WHEN PATINDEX(@surrogate_high_unpaired, t.query_sql_text) > 0
+                    THEN PATINDEX(@surrogate_high_unpaired, t.query_sql_text)
+                    WHEN PATINDEX(@surrogate_low_unpaired, t.query_sql_text) > 0
+                    THEN PATINDEX(@surrogate_low_unpaired, t.query_sql_text) + 1
+                    WHEN PATINDEX(@surrogate_high_at_end, t.query_sql_text) > 0
+                    THEN PATINDEX(@surrogate_high_at_end, t.query_sql_text)
+                    WHEN PATINDEX(@surrogate_low_at_start, t.query_sql_text) > 0
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS p
+    WHERE p.position > 0
+    OPTION(RECOMPILE);
+
+    SELECT
+        @repaired = ROWCOUNT_BIG();
+END;';
+
 IF @find_high_impact = 1
 BEGIN
     /*Create temp tables for high impact analysis*/
@@ -7268,6 +7352,23 @@ OPTION(RECOMPILE, HASH JOIN);' + @nc10;
         @end_date datetimeoffset(7)',
         @start_date,
         @end_date;
+
+    SELECT
+        @sql =
+            REPLACE(@surrogate_repair_sql, N'{table}', N'#hi_representative_text');
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@surrogate_any nvarchar(10),
+        @surrogate_high_unpaired nvarchar(20),
+        @surrogate_low_unpaired nvarchar(20),
+        @surrogate_high_at_end nvarchar(10),
+        @surrogate_low_at_start nvarchar(10)',
+        @surrogate_any,
+        @surrogate_high_unpaired,
+        @surrogate_low_unpaired,
+        @surrogate_high_at_end,
+        @surrogate_low_at_start;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -8616,11 +8717,12 @@ SELECT
                  [processing-instruction(query)] =
                      REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                      REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                          o.query_sql_text COLLATE Latin1_General_BIN2,
                      NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
                      NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
-                     NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N'''')
+                     NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
+                     NCHAR(65534),N''?''),NCHAR(65535),N''?'')
              FOR XML
                  PATH(N''''),
                  TYPE
@@ -9834,6 +9936,23 @@ OPTION(RECOMPILE);' + @nc10;
     EXECUTE sys.sp_executesql
         @sql;
 
+    SELECT
+        @sql =
+            REPLACE(@surrogate_repair_sql, N'{table}', N'#ps_representative_text');
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@surrogate_any nvarchar(10),
+        @surrogate_high_unpaired nvarchar(20),
+        @surrogate_low_unpaired nvarchar(20),
+        @surrogate_high_at_end nvarchar(10),
+        @surrogate_low_at_start nvarchar(10)',
+        @surrogate_any,
+        @surrogate_high_unpaired,
+        @surrogate_low_unpaired,
+        @surrogate_high_at_end,
+        @surrogate_low_at_start;
+
     IF @troubleshoot_performance = 1
     BEGIN
         SET STATISTICS XML OFF;
@@ -10702,11 +10821,12 @@ SELECT
                  [processing-instruction(query)] =
                      REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                      REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                          o.query_sql_text COLLATE Latin1_General_BIN2,
                      NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
                      NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
-                     NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N'''')
+                     NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
+                     NCHAR(65534),N''?''),NCHAR(65535),N''?'')
              FOR XML
                  PATH(N''''),
                  TYPE
@@ -15568,6 +15688,103 @@ BEGIN
 END;
 
 
+/*
+FOR XML cannot take half of a surrogate pair. Copy the texts of the result
+that have one, and replace it in the copy.
+A text without any surrogate costs one PATINDEX.
+*/
+SELECT
+    @sql += N'
+SELECT
+    @database_id,
+    qsqt.query_text_id,
+    qsqt.query_sql_text
+FROM
+(
+    SELECT DISTINCT
+        qsq.query_text_id
+    FROM #query_store_query AS qsq
+    WHERE qsq.database_id = @database_id
+) AS qsq
+CROSS APPLY
+(
+    SELECT TOP (1)
+        qsqt.*
+    FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+    WHERE qsqt.query_text_id = qsq.query_text_id
+) AS qsqt
+CROSS APPLY
+(
+    SELECT
+        query_sql_text =
+            qsqt.query_sql_text COLLATE Latin1_General_BIN2
+) AS t
+WHERE CASE
+          WHEN PATINDEX(@surrogate_any, t.query_sql_text) = 0
+          THEN 0
+          WHEN PATINDEX(@surrogate_high_unpaired, t.query_sql_text) > 0
+          OR   PATINDEX(@surrogate_low_unpaired, t.query_sql_text) > 0
+          OR   PATINDEX(@surrogate_high_at_end, t.query_sql_text) > 0
+          OR   PATINDEX(@surrogate_low_at_start, t.query_sql_text) > 0
+          THEN 1
+          ELSE 0
+      END = 1
+OPTION(RECOMPILE);' + @nc10;
+
+IF @debug = 1
+BEGIN
+    PRINT LEN(@sql);
+    PRINT @sql;
+END;
+
+INSERT
+    #query_text_repairs
+WITH
+    (TABLOCK)
+(
+    database_id,
+    query_text_id,
+    query_sql_text
+)
+EXECUTE sys.sp_executesql
+    @sql,
+  N'@database_id integer,
+    @surrogate_any nvarchar(10),
+    @surrogate_high_unpaired nvarchar(20),
+    @surrogate_low_unpaired nvarchar(20),
+    @surrogate_high_at_end nvarchar(10),
+    @surrogate_low_at_start nvarchar(10)',
+    @database_id,
+    @surrogate_any,
+    @surrogate_high_unpaired,
+    @surrogate_low_unpaired,
+    @surrogate_high_at_end,
+    @surrogate_low_at_start;
+
+IF ROWCOUNT_BIG() > 0
+BEGIN
+    SELECT
+        @sql =
+            REPLACE(@surrogate_repair_sql, N'{table}', N'#query_text_repairs');
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@surrogate_any nvarchar(10),
+        @surrogate_high_unpaired nvarchar(20),
+        @surrogate_low_unpaired nvarchar(20),
+        @surrogate_high_at_end nvarchar(10),
+        @surrogate_low_at_start nvarchar(10)',
+        @surrogate_any,
+        @surrogate_high_unpaired,
+        @surrogate_low_unpaired,
+        @surrogate_high_at_end,
+        @surrogate_low_at_start;
+
+END;
+
+SELECT
+    @sql = @isolation_level;
+
 SELECT
     @sql += N'
 SELECT
@@ -15579,11 +15796,12 @@ SELECT
                  [processing-instruction(query)] =
                      REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                      REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                         qsqt.query_sql_text COLLATE Latin1_General_BIN2,
+                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                         ISNULL(qtr.query_sql_text, qsqt.query_sql_text) COLLATE Latin1_General_BIN2,
                      NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
                      NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
-                     NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N'''')
+                     NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''''),
+                     NCHAR(65534),N''?''),NCHAR(65535),N''?'')
              FOR XML
                  PATH(''''),
                  TYPE
@@ -15608,6 +15826,9 @@ CROSS APPLY
     FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
     WHERE qsqt.query_text_id = qsq.query_text_id
 ) AS qsqt
+LEFT JOIN #query_text_repairs AS qtr
+  ON  qtr.database_id = @database_id
+  AND qtr.query_text_id = qsqt.query_text_id
 OPTION(RECOMPILE);' + @nc10;
 
 IF @debug = 1
@@ -15671,131 +15892,180 @@ BEGIN
     SET STATISTICS XML ON;
 END;
 
-INSERT
-    #dm_exec_query_stats
-WITH
-    (TABLOCK)
-(
-    statement_sql_handle,
-    total_grant_mb,
-    last_grant_mb,
-    min_grant_mb,
-    max_grant_mb,
-    total_used_grant_mb,
-    last_used_grant_mb,
-    min_used_grant_mb,
-    max_used_grant_mb,
-    total_ideal_grant_mb,
-    last_ideal_grant_mb,
-    min_ideal_grant_mb,
-    max_ideal_grant_mb,
-    total_reserved_threads,
-    last_reserved_threads,
-    min_reserved_threads,
-    max_reserved_threads,
-    total_used_threads,
-    last_used_threads,
-    min_used_threads,
-    max_used_threads
-)
-SELECT
-    deqs_with_lasts.statement_sql_handle,
-    MAX(deqs_with_lasts.total_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.partitioned_last_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.min_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.max_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.total_used_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.partitioned_last_used_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.min_used_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.max_used_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.total_ideal_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.partitioned_last_ideal_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.min_ideal_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.max_ideal_grant_kb) / 1024.,
-    MAX(deqs_with_lasts.total_reserved_threads),
-    MAX(deqs_with_lasts.partitioned_last_reserved_threads),
-    MAX(deqs_with_lasts.min_reserved_threads),
-    MAX(deqs_with_lasts.max_reserved_threads),
-    MAX(deqs_with_lasts.total_used_threads),
-    MAX(deqs_with_lasts.partitioned_last_used_threads),
-    MAX(deqs_with_lasts.min_used_threads),
-    MAX(deqs_with_lasts.max_used_threads)
-FROM
-(
+/*
+Only the plan cache entries of this database: the same text in another database
+has the same statement_sql_handle. The plan attributes are read only for the
+entries that match a text of the result. An ad hoc or prepared statement has the
+database where it ran as its dbid.
+Without the permission the read fails the whole run, so it is skipped. Azure
+SQL Database has other rules, so there it is tried.
+*/
+IF @server_state = 1
+OR @engine = 5
+BEGIN
+    BEGIN TRY
+        /* The entries for the texts of the result, whatever their database */
+        SELECT
+            deqs.statement_sql_handle,
+            deqs.query_hash,
+            deqs.plan_handle,
+            deqs.last_execution_time,
+            deqs.total_grant_kb,
+            deqs.last_grant_kb,
+            deqs.min_grant_kb,
+            deqs.max_grant_kb,
+            deqs.total_used_grant_kb,
+            deqs.last_used_grant_kb,
+            deqs.min_used_grant_kb,
+            deqs.max_used_grant_kb,
+            deqs.total_ideal_grant_kb,
+            deqs.last_ideal_grant_kb,
+            deqs.min_ideal_grant_kb,
+            deqs.max_ideal_grant_kb,
+            deqs.total_reserved_threads,
+            deqs.last_reserved_threads,
+            deqs.min_reserved_threads,
+            deqs.max_reserved_threads,
+            deqs.total_used_threads,
+            deqs.last_used_threads,
+            deqs.min_used_threads,
+            deqs.max_used_threads
+        INTO #plan_cache_matches
+        FROM sys.dm_exec_query_stats AS deqs
+        WHERE EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #query_store_query_text AS qsqt
+                  WHERE qsqt.statement_sql_handle = deqs.statement_sql_handle
+                  AND   qsqt.database_id = @database_id
+              )
+        OPTION(RECOMPILE, HASH JOIN);
+
+        INSERT
+            #dm_exec_query_stats
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            statement_sql_handle,
+            query_hash,
+            total_grant_mb,
+            last_grant_mb,
+            min_grant_mb,
+            max_grant_mb,
+            total_used_grant_mb,
+            last_used_grant_mb,
+            min_used_grant_mb,
+            max_used_grant_mb,
+            total_ideal_grant_mb,
+            last_ideal_grant_mb,
+            min_ideal_grant_mb,
+            max_ideal_grant_mb,
+            total_reserved_threads,
+            last_reserved_threads,
+            min_reserved_threads,
+            max_reserved_threads,
+            total_used_threads,
+            last_used_threads,
+            min_used_threads,
+            max_used_threads
+        )
+        SELECT
+            @database_id,
+            deqs.statement_sql_handle,
+            deqs.query_hash,
+            SUM(deqs.total_grant_kb) / 1024.,
+            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_grant_kb END) / 1024.,
+            MIN(deqs.min_grant_kb) / 1024.,
+            MAX(deqs.max_grant_kb) / 1024.,
+            SUM(deqs.total_used_grant_kb) / 1024.,
+            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_used_grant_kb END) / 1024.,
+            MIN(deqs.min_used_grant_kb) / 1024.,
+            MAX(deqs.max_used_grant_kb) / 1024.,
+            SUM(deqs.total_ideal_grant_kb) / 1024.,
+            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_ideal_grant_kb END) / 1024.,
+            MIN(deqs.min_ideal_grant_kb) / 1024.,
+            MAX(deqs.max_ideal_grant_kb) / 1024.,
+            SUM(deqs.total_reserved_threads),
+            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_reserved_threads END),
+            MIN(deqs.min_reserved_threads),
+            MAX(deqs.max_reserved_threads),
+            SUM(deqs.total_used_threads),
+            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_used_threads END),
+            MIN(deqs.min_used_threads),
+            MAX(deqs.max_used_threads)
+        FROM
+        (
+            SELECT
+                deqs.statement_sql_handle,
+                deqs.query_hash,
+                deqs.total_grant_kb,
+                deqs.last_grant_kb,
+                deqs.min_grant_kb,
+                deqs.max_grant_kb,
+                deqs.total_used_grant_kb,
+                deqs.last_used_grant_kb,
+                deqs.min_used_grant_kb,
+                deqs.max_used_grant_kb,
+                deqs.total_ideal_grant_kb,
+                deqs.last_ideal_grant_kb,
+                deqs.min_ideal_grant_kb,
+                deqs.max_ideal_grant_kb,
+                deqs.total_reserved_threads,
+                deqs.last_reserved_threads,
+                deqs.min_reserved_threads,
+                deqs.max_reserved_threads,
+                deqs.total_used_threads,
+                deqs.last_used_threads,
+                deqs.min_used_threads,
+                deqs.max_used_threads,
+                n =
+                    ROW_NUMBER() OVER
+                    (
+                        PARTITION BY
+                            deqs.statement_sql_handle,
+                            deqs.query_hash
+                        ORDER BY
+                            deqs.last_execution_time DESC
+                    )
+            FROM #plan_cache_matches AS deqs
+            CROSS APPLY sys.dm_exec_plan_attributes(deqs.plan_handle) AS depa
+            WHERE depa.attribute = N'dbid'
+            AND   CONVERT(integer, depa.value) = @database_id
+        ) AS deqs
+        GROUP BY
+            deqs.statement_sql_handle,
+            deqs.query_hash
+        OPTION(RECOMPILE);
+
+        DROP TABLE #plan_cache_matches;
+    END TRY
+    BEGIN CATCH
+        /* Permission errors only */
+        IF ERROR_NUMBER() NOT IN (229, 262, 297, 300, 371)
+        BEGIN
+            THROW;
+        END;
+
+        SELECT
+            @plan_cache_denied = 1;
+    END CATCH;
+END;
+ELSE
+BEGIN
     SELECT
-        deqs.statement_sql_handle,
-        deqs.total_grant_kb,
-        deqs.min_grant_kb,
-        deqs.max_grant_kb,
-        deqs.total_used_grant_kb,
-        deqs.min_used_grant_kb,
-        deqs.max_used_grant_kb,
-        deqs.total_ideal_grant_kb,
-        deqs.min_ideal_grant_kb,
-        deqs.max_ideal_grant_kb,
-        deqs.total_reserved_threads,
-        deqs.min_reserved_threads,
-        deqs.max_reserved_threads,
-        deqs.total_used_threads,
-        deqs.min_used_threads,
-        deqs.max_used_threads,
-        partitioned_last_grant_kb =
-            LAST_VALUE(deqs.last_grant_kb) OVER
-            (
-                PARTITION BY
-                    deqs.statement_sql_handle
-                ORDER BY
-                    deqs.last_execution_time ASC
-                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-            ),
-        partitioned_last_used_grant_kb =
-            LAST_VALUE(deqs.last_used_grant_kb) OVER
-            (
-                PARTITION BY
-                    deqs.statement_sql_handle
-                ORDER BY
-                    deqs.last_execution_time ASC
-                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-            ),
-        partitioned_last_ideal_grant_kb =
-            LAST_VALUE(deqs.last_ideal_grant_kb) OVER
-            (
-                PARTITION BY
-                    deqs.statement_sql_handle
-                ORDER BY
-                    deqs.last_execution_time ASC
-                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-            ),
-       partitioned_last_reserved_threads =
-           LAST_VALUE(deqs.last_reserved_threads) OVER
-           (
-               PARTITION BY
-                   deqs.statement_sql_handle
-               ORDER BY
-                   deqs.last_execution_time ASC
-               ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-           ),
-       partitioned_last_used_threads =
-           LAST_VALUE(deqs.last_used_threads) OVER
-           (
-               PARTITION BY
-                   deqs.statement_sql_handle
-               ORDER BY
-                   deqs.last_execution_time ASC
-               ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-           )
-    FROM sys.dm_exec_query_stats AS deqs
-    WHERE EXISTS
-          (
-              SELECT
-                  1/0
-              FROM #query_store_query_text AS qsqt
-              WHERE qsqt.statement_sql_handle = deqs.statement_sql_handle
-          )
-) AS deqs_with_lasts
-GROUP BY
-    deqs_with_lasts.statement_sql_handle
-OPTION(RECOMPILE, HASH JOIN);
+        @plan_cache_denied = 1;
+END;
+
+IF  @plan_cache_denied = 1
+AND @plan_cache_message = 0
+BEGIN
+    SELECT
+        @plan_cache_message = 1;
+
+    RAISERROR(N'The memory grant and thread numbers from the plan cache are missing. Reading sys.dm_exec_query_stats needs VIEW SERVER PERFORMANCE STATE (VIEW SERVER STATE before SQL Server 2022). On Azure SQL Database it needs VIEW DATABASE STATE, or the ##MS_ServerStateReader## role on Basic, S0, S1 and elastic pools.', 10, 1) WITH NOWAIT;
+END;
 
 SELECT
     @rc = ROWCOUNT_BIG();
@@ -15816,68 +16086,6 @@ BEGIN
         @sql,
         @current_table;
 END; /*End getting runtime stats*/
-
-/*Only update if we got anything*/
-IF @rc > 0
-BEGIN
-    SELECT
-        @current_table = 'updating #dm_exec_query_stats';
-
-    IF @troubleshoot_performance = 1
-    BEGIN
-        EXECUTE sys.sp_executesql
-            @troubleshoot_insert,
-          N'@current_table nvarchar(100)',
-            @current_table;
-
-        SET STATISTICS XML ON;
-    END;
-
-    UPDATE
-        qsqt
-    SET
-        qsqt.total_grant_mb = deqs.total_grant_mb,
-        qsqt.last_grant_mb = deqs.last_grant_mb,
-        qsqt.min_grant_mb = deqs.min_grant_mb,
-        qsqt.max_grant_mb = deqs.max_grant_mb,
-        qsqt.total_used_grant_mb = deqs.total_used_grant_mb,
-        qsqt.last_used_grant_mb = deqs.last_used_grant_mb,
-        qsqt.min_used_grant_mb = deqs.min_used_grant_mb,
-        qsqt.max_used_grant_mb = deqs.max_used_grant_mb,
-        qsqt.total_ideal_grant_mb = deqs.total_ideal_grant_mb,
-        qsqt.last_ideal_grant_mb = deqs.last_ideal_grant_mb,
-        qsqt.min_ideal_grant_mb = deqs.min_ideal_grant_mb,
-        qsqt.max_ideal_grant_mb = deqs.max_ideal_grant_mb,
-        qsqt.total_reserved_threads = deqs.total_reserved_threads,
-        qsqt.last_reserved_threads = deqs.last_reserved_threads,
-        qsqt.min_reserved_threads = deqs.min_reserved_threads,
-        qsqt.max_reserved_threads = deqs.max_reserved_threads,
-        qsqt.total_used_threads = deqs.total_used_threads,
-        qsqt.last_used_threads = deqs.last_used_threads,
-        qsqt.min_used_threads = deqs.min_used_threads,
-        qsqt.max_used_threads = deqs.max_used_threads
-    FROM #query_store_query_text AS qsqt
-    JOIN #dm_exec_query_stats AS deqs
-      ON qsqt.statement_sql_handle = deqs.statement_sql_handle
-    OPTION(RECOMPILE);
-
-    IF @troubleshoot_performance = 1
-    BEGIN
-        SET STATISTICS XML OFF;
-
-        EXECUTE sys.sp_executesql
-            @troubleshoot_update,
-          N'@current_table nvarchar(100)',
-            @current_table;
-
-        EXECUTE sys.sp_executesql
-            @troubleshoot_info,
-          N'@sql nvarchar(max),
-            @current_table nvarchar(100)',
-            @sql,
-            @current_table;
-    END;
-END; /*End updating runtime stats*/
 
 /*
 Check on settings, etc.
@@ -17594,101 +17802,90 @@ SELECT
         nvarchar(max),
         N'
 ) AS x
+/*
+The columns of x are formatted when @format_output = 1, and then they do not
+sort by their value. sv has the value itself, once per database and plan.
+*/
+LEFT JOIN
+(
+    SELECT
+        s.database_id,
+        s.plan_id,
+        sort_value =
+            MAX(' +
+    CASE
+        WHEN @regression_mode = 1
+        THEN N's.change_since_regression_time_period'
+        WHEN @sort_order = 'plan count by hashes'
+        THEN N's.plan_hash_count_for_query_hash'
+        WHEN @sort_order_is_a_wait = 1
+        THEN N's.total_query_wait_time_ms'
+        ELSE
+            N's.' +
+            CASE @sort_order
+                 WHEN 'cpu' THEN N'avg_cpu_time_ms'
+                 WHEN 'logical reads' THEN N'avg_logical_io_reads_mb'
+                 WHEN 'physical reads' THEN N'avg_physical_io_reads_mb'
+                 WHEN 'writes' THEN N'avg_logical_io_writes_mb'
+                 WHEN 'duration' THEN N'avg_duration_ms'
+                 WHEN 'memory' THEN N'avg_query_max_used_memory_mb'
+                 WHEN 'log' THEN N'avg_log_bytes_used_mb'
+                 WHEN 'tempdb' THEN N'avg_tempdb_space_used_mb'
+                 WHEN 'executions' THEN N'count_executions'
+                 WHEN 'recent' THEN N'last_execution_time'
+                 WHEN 'rows' THEN N'avg_rowcount'
+                 WHEN 'total cpu' THEN N'total_cpu_time_ms'
+                 WHEN 'total logical reads' THEN N'total_logical_io_reads_mb'
+                 WHEN 'total physical reads' THEN N'total_physical_io_reads_mb'
+                 WHEN 'total writes' THEN N'total_logical_io_writes_mb'
+                 WHEN 'total duration' THEN N'total_duration_ms'
+                 WHEN 'total memory' THEN N'total_query_max_used_memory_mb'
+                 WHEN 'total log' THEN N'total_log_bytes_used_mb'
+                 WHEN 'total tempdb' THEN N'total_tempdb_space_used_mb'
+                 WHEN 'total rows' THEN N'total_rowcount'
+                 ELSE N'avg_cpu_time_ms'
+            END
+    END + N')
+    FROM ' +
+    CASE
+        WHEN @regression_mode = 1
+        THEN N'#regression_changes'
+        WHEN @sort_order = 'plan count by hashes'
+        THEN N'#plan_ids_with_query_hashes'
+        WHEN @sort_order_is_a_wait = 1
+        THEN N'#plan_ids_with_total_waits'
+        ELSE N'#query_store_runtime_stats'
+    END + N' AS s
+    GROUP BY
+        s.database_id,
+        s.plan_id
+) AS sv
+  ON  sv.plan_id = x.plan_id
+  AND sv.database_id = DB_ID(x.database_name)
 ' + CASE WHEN @regression_mode = 1 THEN N'' ELSE N'WHERE x.n = 1 ' END
 + N'
 ORDER BY
     ' +
-    CASE @format_output
-         WHEN 0
-         THEN
-             CASE WHEN @regression_mode = 1
-             AND @regression_direction IN ('improved', 'better')
-             THEN 'x.change_in_average_for_query_hash_since_regression_time_period ASC,
-                   x.query_hash_from_regression_checking,
-                   x.from_regression_baseline_time_period'
-             WHEN @regression_mode = 1
-             AND @regression_direction IN ('regressed', 'worse')
-             THEN 'x.change_in_average_for_query_hash_since_regression_time_period DESC,
-                   x.query_hash_from_regression_checking,
-                   x.from_regression_baseline_time_period'
-             WHEN @regression_mode = 1
-             AND @regression_direction IN ('magnitude', 'absolute')
-             THEN 'ABS(x.change_in_average_for_query_hash_since_regression_time_period) DESC,
-                   x.query_hash_from_regression_checking,
-                   x.from_regression_baseline_time_period'
-             ELSE
-             CASE @sort_order
-                  WHEN 'cpu' THEN N'x.avg_cpu_time_ms'
-                  WHEN 'logical reads' THEN N'x.avg_logical_io_reads_mb'
-                  WHEN 'physical reads' THEN N'x.avg_physical_io_reads_mb'
-                  WHEN 'writes' THEN N'x.avg_logical_io_writes_mb'
-                  WHEN 'duration' THEN N'x.avg_duration_ms'
-                  WHEN 'memory' THEN N'x.avg_query_max_used_memory_mb'
-                  WHEN 'log' THEN N'x.avg_log_bytes_used_mb'
-                  WHEN 'tempdb' THEN N'x.avg_tempdb_space_used_mb'
-                  WHEN 'executions' THEN N'x.count_executions'
-                  WHEN 'recent' THEN N'x.last_execution_time'
-                  WHEN 'rows' THEN N'x.avg_rowcount'
-                  WHEN 'total cpu' THEN N'x.total_cpu_time_ms'
-                  WHEN 'total logical reads' THEN N'x.total_logical_io_reads_mb'
-                  WHEN 'total physical reads' THEN N'x.total_physical_io_reads_mb'
-                  WHEN 'total writes' THEN N'x.total_logical_io_writes_mb'
-                  WHEN 'total duration' THEN N'x.total_duration_ms'
-                  WHEN 'total memory' THEN N'x.total_query_max_used_memory_mb'
-                  WHEN 'total log' THEN N'x.total_log_bytes_used_mb'
-                  WHEN 'total tempdb' THEN N'x.total_tempdb_space_used_mb'
-                  WHEN 'total rows' THEN N'x.total_rowcount'
-                  WHEN 'plan count by hashes' THEN N'x.plan_hash_count_for_query_hash DESC,
+    CASE
+        WHEN @regression_mode = 1
+        AND  @regression_direction IN ('improved', 'better')
+        THEN N'sv.sort_value ASC,
+    x.query_hash_from_regression_checking,
+    x.from_regression_baseline_time_period'
+        WHEN @regression_mode = 1
+        AND  @regression_direction IN ('regressed', 'worse')
+        THEN N'sv.sort_value DESC,
+    x.query_hash_from_regression_checking,
+    x.from_regression_baseline_time_period'
+        WHEN @regression_mode = 1
+        AND  @regression_direction IN ('magnitude', 'absolute')
+        THEN N'ABS(sv.sort_value) DESC,
+    x.query_hash_from_regression_checking,
+    x.from_regression_baseline_time_period'
+        WHEN @sort_order = 'plan count by hashes'
+        THEN N'sv.sort_value DESC,
     x.query_hash_from_hash_counting'
-                  ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'x.total_wait_time_from_sort_order_ms' ELSE N'x.avg_cpu_time_ms' END
-             END END
-         /*
-         The ORDER BY is on the same level as the topmost SELECT, which is just SELECT x.*.
-         This means that to sort formatted output, we have to un-format it.
-         */
-         WHEN 1
-         THEN
-             CASE WHEN @regression_mode = 1
-                  AND @regression_direction IN ('improved', 'better')
-                  THEN 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) ASC,
-                        x.query_hash_from_regression_checking,
-                        x.from_regression_baseline_time_period'
-                  WHEN @regression_mode = 1
-                  AND @regression_direction IN ('regressed', 'worse')
-                  THEN 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) DESC,
-                        x.query_hash_from_regression_checking,
-                        x.from_regression_baseline_time_period'
-                  WHEN @regression_mode = 1
-                  AND @regression_direction IN ('magnitude', 'absolute')
-                  THEN 'ABS(TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2))) DESC,
-                        x.query_hash_from_regression_checking,
-                        x.from_regression_baseline_time_period'
-             ELSE
-             CASE @sort_order
-                  WHEN 'cpu' THEN N'TRY_PARSE(x.avg_cpu_time_ms AS decimal(19,2))'
-                  WHEN 'logical reads' THEN N'TRY_PARSE(x.avg_logical_io_reads_mb AS decimal(19,2))'
-                  WHEN 'physical reads' THEN N'TRY_PARSE(x.avg_physical_io_reads_mb AS decimal(19,2))'
-                  WHEN 'writes' THEN N'TRY_PARSE(x.avg_logical_io_writes_mb AS decimal(19,2))'
-                  WHEN 'duration' THEN N'TRY_PARSE(x.avg_duration_ms AS decimal(19,2))'
-                  WHEN 'memory' THEN N'TRY_PARSE(x.avg_query_max_used_memory_mb AS decimal(19,2))'
-                  WHEN 'log' THEN N'TRY_PARSE(x.avg_log_bytes_used_mb AS decimal(19,2))'
-                  WHEN 'tempdb' THEN N'TRY_PARSE(x.avg_tempdb_space_used_mb AS decimal(19,2))'
-                  WHEN 'executions' THEN N'TRY_PARSE(x.count_executions AS decimal(19,2))'
-                  WHEN 'recent' THEN N'x.last_execution_time'
-                  WHEN 'rows' THEN N'TRY_PARSE(x.avg_rowcount AS decimal(19,2))'
-                  WHEN 'total cpu' THEN N'TRY_PARSE(x.total_cpu_time_ms AS decimal(19,2))'
-                  WHEN 'total logical reads' THEN N'TRY_PARSE(x.total_logical_io_reads_mb AS decimal(19,2))'
-                  WHEN 'total physical reads' THEN N'TRY_PARSE(x.total_physical_io_reads_mb AS decimal(19,2))'
-                  WHEN 'total writes' THEN N'TRY_PARSE(x.total_logical_io_writes_mb AS decimal(19,2))'
-                  WHEN 'total duration' THEN N'TRY_PARSE(x.total_duration_ms AS decimal(19,2))'
-                  WHEN 'total memory' THEN N'TRY_PARSE(x.total_query_max_used_memory_mb AS decimal(19,2))'
-                  WHEN 'total log' THEN N'TRY_PARSE(x.total_log_bytes_used_mb AS decimal(19,2))'
-                  WHEN 'total tempdb' THEN N'TRY_PARSE(x.total_tempdb_space_used_mb AS decimal(19,2))'
-                  WHEN 'total rows' THEN N'TRY_PARSE(x.total_rowcount AS decimal(19,2))'
-                  WHEN 'plan count by hashes' THEN N'TRY_PARSE(x.plan_hash_count_for_query_hash AS decimal(19,2)) DESC,
-    x.query_hash_from_hash_counting'
-                  ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'TRY_PARSE(x.total_wait_time_from_sort_order_ms AS decimal(19,2))' ELSE N'TRY_PARSE(x.avg_cpu_time_ms AS decimal(19,2))' END
-             END END
+        ELSE N'sv.sort_value'
     END
              /* database_name and plan_id break ties, so a rerun returns the same order */
              + N' DESC,
@@ -18412,7 +18609,7 @@ BEGIN
         (
             SELECT
                 1/0
-            FROM #query_store_query_text AS qsqt
+            FROM #dm_exec_query_stats AS qsqt
             WHERE qsqt.total_grant_mb IS NOT NULL
             OR    qsqt.total_reserved_threads IS NOT NULL
         )
@@ -18598,9 +18795,14 @@ BEGIN
                     END
                 ) + N'
             FROM #query_store_query AS qsq
-            JOIN #query_store_query_text AS qsqt
-              ON  qsq.query_text_id = qsqt.query_text_id
-              AND qsq.database_id = qsqt.database_id
+            JOIN #query_store_query_text AS t
+              ON  qsq.query_text_id = t.query_text_id
+              AND qsq.database_id = t.database_id
+            /* qsqt: the plan cache numbers of the text, for this query_hash */
+            JOIN #dm_exec_query_stats AS qsqt
+              ON  qsqt.database_id = t.database_id
+              AND qsqt.statement_sql_handle = t.statement_sql_handle
+              AND qsqt.query_hash = qsq.query_hash
             WHERE
             (
                 qsqt.total_grant_mb IS NOT NULL
@@ -22011,7 +22213,8 @@ BEGIN
     Rule 17 needs the schedulers the server can use: a batch mode plan cannot run above that,
     whatever MAXDOP says, so on a 2 core server DOP 2 is not the Standard Edition cap.
     */
-    IF @pp_engine_edition = 2
+    IF  @pp_engine_edition = 2
+    AND @server_state = 1
     BEGIN
         SELECT
             @pp_schedulers = COUNT_BIG(*)
@@ -23789,6 +23992,7 @@ BEGIN
                     END
         ) AS ud
         WHERE pf.max_dop = 2
+        AND   @pp_schedulers IS NOT NULL
         AND   pf.qs_hint_maxdop_2 = 0
         AND   NOT EXISTS
               (

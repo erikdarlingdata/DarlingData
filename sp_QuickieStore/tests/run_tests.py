@@ -41,6 +41,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 TEST_DB = "quickiestore_test"
@@ -2271,14 +2272,12 @@ def regression_window_tests(server, password, R, state):
     eps_slow = 0
     for r in main_rows:
         gap = whole_seconds(r["first_execution_time"], r["last_execution_time"])
-        want = int(r["count_executions"]) / gap if gap > 0 else None
+        # less than a second apart counts as one second
+        want = int(r["count_executions"]) / max(gap, 1)
         have = r.get("executions_per_second")
         have = float(have) if have not in (None, "", "NULL") else None
-        if want is None:
-            ok = have is None or have == 0
-        else:
-            ok = have is not None and abs(have - want) < 1e-6
-            eps_slow += 1 if want < 1 else 0
+        ok = have is not None and abs(have - want) < 1e-6
+        eps_slow += 1 if want < 1 else 0
         if not ok:
             eps_bad.append((r.get("plan_id"), r["count_executions"], gap, have))
     R.check("WaitWindow", "executions_per_second is a fraction below one per second",
@@ -3968,6 +3967,414 @@ def last_values_tests(server, password, R):
         _sqlcmd(server, password, LV_CLEANUP_SQL)
 
 
+TS_DB = "fix_dd_1094_a"
+TS_OTHER_DB = "fix_dd_1094_b"
+
+TS_DROP_SQL = """
+SET NOCOUNT ON;
+DECLARE @db sysname = N'fix_dd_1094_a';
+WHILE @db IS NOT NULL
+BEGIN
+    IF DB_ID(@db) IS NOT NULL
+    BEGIN
+        EXECUTE (N'ALTER DATABASE ' + @db + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE ' + @db + N';');
+    END;
+    SELECT @db = CASE @db WHEN N'fix_dd_1094_a' THEN N'fix_dd_1094_b' END;
+END;
+"""
+
+TS_CREATE_SQL = TS_DROP_SQL + """
+CREATE DATABASE fix_dd_1094_a;
+CREATE DATABASE fix_dd_1094_b;
+ALTER DATABASE fix_dd_1094_a SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+"""
+
+# The same statement runs in both databases, so it has one statement_sql_handle.
+TS_GRANT_QUERY = ("SELECT /* fix_dd_1094_g */ m = MAX(q.r) FROM (SELECT r = ROW_NUMBER() "
+                  "OVER (ORDER BY g.f, g.id) FROM dbo.g AS g) AS q;")
+
+TS_OTHER_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.g (id integer NOT NULL PRIMARY KEY, f char(200) NOT NULL);
+INSERT dbo.g (id, f)
+SELECT TOP (50000) ROW_NUMBER() OVER (ORDER BY 1/0), 'a'
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+GO
+""" + TS_GRANT_QUERY + "\n"
+
+# The updates read, write and log 1 to 60 pages: all of those MB values print
+# as 0 with no decimals. They run from the smallest to the largest, so ordering
+# by plan_id alone is the wrong way around.
+TS_WORK_SQL = """
+SET NOCOUNT ON;
+SET QUOTED_IDENTIFIER ON;
+CREATE TABLE dbo.p (id integer NOT NULL PRIMARY KEY, f char(8000) NOT NULL);
+INSERT dbo.p (id, f)
+SELECT TOP (60) ROW_NUMBER() OVER (ORDER BY 1/0), 'a' FROM sys.all_columns;
+CREATE TABLE dbo.g (id integer NOT NULL PRIMARY KEY, f char(200) NOT NULL);
+INSERT dbo.g (id, f)
+SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY 1/0), 'a'
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+GO
+UPDATE /* fix_dd_1094_w */ dbo.p SET f = 'b' WHERE id <= 1 AND 1 = (SELECT 1);
+GO
+UPDATE /* fix_dd_1094_w */ dbo.p SET f = 'c' WHERE id <= 15 AND 1 = (SELECT 1);
+GO
+UPDATE /* fix_dd_1094_w */ dbo.p SET f = 'd' WHERE id <= 30 AND 1 = (SELECT 1);
+GO
+UPDATE /* fix_dd_1094_w */ dbo.p SET f = 'e' WHERE id <= 60 AND 1 = (SELECT 1);
+GO
+/* two cached plans of one text: two SET options, two sizes */
+SET ARITHABORT ON;
+GO
+""" + TS_GRANT_QUERY + """
+GO
+""" + TS_GRANT_QUERY + """
+GO
+DELETE dbo.g WHERE id > 500;
+UPDATE STATISTICS dbo.g;
+GO
+SET ARITHABORT OFF;
+GO
+""" + TS_GRANT_QUERY + """
+GO
+/* one text, two tables behind the name x, so two query_hash values */
+CREATE SCHEMA s1;
+GO
+CREATE SCHEMA s2;
+GO
+CREATE TABLE s1.x (id integer NOT NULL PRIMARY KEY, f char(200) NOT NULL);
+CREATE TABLE s2.y (id integer NOT NULL PRIMARY KEY, f char(2000) NOT NULL);
+GO
+CREATE VIEW s2.x AS SELECT y.id, y.f FROM s2.y AS y WHERE y.id > 0;
+GO
+INSERT s1.x (id, f) SELECT TOP (500) ROW_NUMBER() OVER (ORDER BY 1/0), 'a' FROM sys.all_columns;
+INSERT s2.y (id, f) SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY 1/0), 'a'
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+CREATE USER u1 WITHOUT LOGIN WITH DEFAULT_SCHEMA = s1;
+CREATE USER u2 WITHOUT LOGIN WITH DEFAULT_SCHEMA = s2;
+GRANT SELECT ON SCHEMA::s1 TO u1;
+GRANT SELECT ON SCHEMA::s2 TO u2;
+GO
+EXECUTE AS USER = 'u1';
+GO
+SELECT /* fix_dd_1094_h */ m = MAX(q.r) FROM (SELECT r = ROW_NUMBER() OVER (ORDER BY f, id) FROM x) AS q;
+GO
+REVERT;
+GO
+EXECUTE AS USER = 'u2';
+GO
+SELECT /* fix_dd_1094_h */ m = MAX(q.r) FROM (SELECT r = ROW_NUMBER() OVER (ORDER BY f, id) FROM x) AS q;
+GO
+REVERT;
+GO
+/*
+Texts that FOR XML cannot take (D800 and DC00 are halves of a surrogate pair),
+and a whole emoji (3DD8 00DE) that has to stay
+*/
+DECLARE
+    @hi nchar(1) = CONVERT(nchar(1), 0x00D8),
+    @lo nchar(1) = CONVERT(nchar(1), 0x00DC),
+    @emoji nvarchar(2) = CONVERT(nvarchar(2), 0x3DD800DE),
+    @s nvarchar(max),
+    @i integer = 0;
+
+SELECT @s = N'SELECT /* fix_dd_1094_t1 [' + @hi + N'] */ c = COUNT_BIG(*) FROM dbo.p;';
+EXECUTE sys.sp_executesql @s;
+SELECT @s = N'SELECT /* fix_dd_1094_t2 */ c = COUNT_BIG(*), v = N''[' + @lo + N']'' FROM dbo.p;';
+EXECUTE sys.sp_executesql @s;
+SELECT @s = N'SELECT /* fix_dd_1094_t3 [' + NCHAR(65534) + NCHAR(65535) + N'] */ c = COUNT_BIG(*) FROM dbo.p;';
+EXECUTE sys.sp_executesql @s;
+SELECT @s = N'SELECT /* fix_dd_1094_t4 [' + @emoji + N'] */ c = COUNT_BIG(*) FROM dbo.p;';
+EXECUTE sys.sp_executesql @s;
+SELECT @s = N'SELECT /* fix_dd_1094_t5 [' + @hi + @emoji + @lo + @hi + @hi + N'] */ c = COUNT_BIG(*) FROM dbo.p;';
+
+WHILE @i < 5
+BEGIN
+    EXECUTE sys.sp_executesql @s;
+    SELECT @i += 1;
+END;
+GO
+/* heavy and uneven, so high impact and parameter sensitive both show it */
+DECLARE
+    @s nvarchar(max) =
+        N'SELECT /* fix_dd_1094_t9 [' + CONVERT(nchar(1), 0x00D8) + N'] */ m = MAX(q.r) FROM
+(SELECT TOP (@n) r = CHECKSUM(a.name, b.name) FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b) AS q;',
+    @i integer = 0;
+
+EXECUTE sys.sp_executesql @s, N'@n bigint', 1;
+
+WHILE @i < 3
+BEGIN
+    EXECUTE sys.sp_executesql @s, N'@n bigint', 2000000;
+    SELECT @i += 1;
+END;
+GO
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+# What the plan cache holds for this database, one row per query_hash
+TS_TRUTH_SQL = """
+SET NOCOUNT ON;
+SELECT
+    'TS|id|' + CONVERT(varchar(20), q.query_id) + '|' + CONVERT(varchar(20), q.query_hash, 1) +
+    '|' + CASE WHEN t.query_sql_text LIKE N'%fix[_]dd[_]1094[_]g%' THEN 'g' ELSE 'h' END
+FROM sys.query_store_query AS q
+JOIN sys.query_store_query_text AS t
+  ON t.query_text_id = q.query_text_id
+WHERE t.query_sql_text LIKE N'%fix[_]dd[_]1094[_][gh]%';
+
+WITH
+    s AS
+(
+    SELECT
+        s.*,
+        n = ROW_NUMBER() OVER (PARTITION BY s.query_hash ORDER BY s.last_execution_time DESC)
+    FROM sys.dm_exec_query_stats AS s
+    CROSS APPLY sys.dm_exec_plan_attributes(s.plan_handle) AS a
+    CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t
+    WHERE a.attribute = N'dbid'
+    AND   CONVERT(integer, a.value) = DB_ID()
+    AND   t.text LIKE N'%fix[_]dd[_]1094[_][gh]%'
+    AND   t.text NOT LIKE N'%TS|%'
+)
+SELECT
+    'TS|grant|' + CONVERT(varchar(20), s.query_hash, 1) + '|' +
+    CONVERT(varchar(20), COUNT_BIG(*)) + '|' +
+    CONVERT(varchar(20), SUM(s.total_grant_kb)) + '|' +
+    CONVERT(varchar(20), MAX(CASE WHEN s.n = 1 THEN s.last_grant_kb END)) + '|' +
+    CONVERT(varchar(20), MIN(s.min_grant_kb)) + '|' +
+    CONVERT(varchar(20), MAX(s.max_grant_kb)) + '|' +
+    CONVERT(varchar(20), SUM(s.total_used_grant_kb)) + '|' +
+    CONVERT(varchar(20), MIN(s.min_used_grant_kb)) + '|' +
+    CONVERT(varchar(20), SUM(s.total_ideal_grant_kb))
+FROM s
+GROUP BY
+    s.query_hash;
+"""
+
+# The repaired texts, read back as bytes from the logging table
+TS_LOGGED_SQL = """
+SET NOCOUNT ON;
+SELECT DISTINCT
+    'TS|text|' + SUBSTRING(x.q, PATINDEX(N'%fix[_]dd[_]1094[_]t%', x.q), 14) + '|' +
+    CONVERT(varchar(100), CONVERT(varbinary(40), SUBSTRING(x.q, CHARINDEX(N'[', x.q) + 1,
+        CHARINDEX(N']', x.q) - CHARINDEX(N'[', x.q) - 1) COLLATE Latin1_General_BIN2), 2)
+FROM dbo.ts_RuntimeStats AS r
+CROSS APPLY (SELECT q = CONVERT(nvarchar(max), r.query_sql_text) COLLATE Latin1_General_BIN2) AS x
+WHERE x.q LIKE N'%fix[_]dd[_]1094[_]t%';
+"""
+
+
+TS_LOGIN = "fix_dd_1094_login"
+
+TS_LOGIN_DROP_SQL = """
+SET NOCOUNT ON;
+IF EXISTS (SELECT 1/0 FROM sys.database_principals AS dp WHERE dp.name = N'fix_dd_1094_login')
+BEGIN
+    DROP USER fix_dd_1094_login;
+END;
+IF EXISTS (SELECT 1/0 FROM sys.server_principals AS sp WHERE sp.name = N'fix_dd_1094_login')
+BEGIN
+    DROP LOGIN fix_dd_1094_login;
+END;
+"""
+
+TS_LOGIN_SQL = TS_LOGIN_DROP_SQL + """
+CREATE LOGIN fix_dd_1094_login WITH PASSWORD = N'Qs!perm_0123_Test', CHECK_POLICY = OFF;
+CREATE USER fix_dd_1094_login FOR LOGIN fix_dd_1094_login;
+GRANT EXECUTE ON dbo.sp_QuickieStore TO fix_dd_1094_login;
+"""
+
+TS_USER_SQL = """
+SET NOCOUNT ON;
+CREATE USER fix_dd_1094_login FOR LOGIN fix_dd_1094_login;
+GRANT VIEW DATABASE STATE TO fix_dd_1094_login;
+"""
+
+def ts_close(got, expected):
+    """sqlcmd prints a float with about six decimals."""
+    got = number(got)
+    return got is not None and abs(got - expected) <= 2e-6
+
+
+def text_sort_expert_tests(server, password, R):
+    """Query texts that FOR XML cannot take, the sort order of values that print
+    alike, the plan cache numbers of expert mode, hash totals and
+    executions_per_second."""
+    G = "TextSortExpert"
+    try:
+        out, err = _sqlcmd(server, password, TS_CREATE_SQL)
+        errs = find_sql_errors(out + "\n" + err)
+        for db, sql in ((TS_OTHER_DB, TS_OTHER_SQL), (TS_DB, TS_WORK_SQL)):
+            path = None
+            try:
+                # GO needs a script file
+                with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False,
+                                                 encoding="ascii") as f:
+                    f.write(sql)
+                    path = f.name
+                r = subprocess.run(
+                    _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password,
+                                        "-d", db, "-i", path],
+                    capture_output=True, timeout=120)
+                errs += find_sql_errors(r.stdout.decode("utf-8", errors="replace") +
+                                        r.stderr.decode("utf-8", errors="replace"))
+            finally:
+                if path:
+                    os.remove(path)
+        R.check(G, "fixture built", not errs, str(errs[:3]))
+        if errs:
+            return
+
+        def qs(extra):
+            return run_qs(server, password, ", @hide_help_table = 1" + extra,
+                          database_name=TS_DB)
+
+        # ---- query texts ----
+        for name, extra in (("main result", ", @query_text_search = 'fix_dd_1094_t'"),
+                            ("@find_high_impact", ", @find_high_impact = 1"),
+                            ("@find_parameter_sensitive", ", @find_parameter_sensitive = 1")):
+            out, combined = qs(extra)
+            errs = find_sql_errors(combined)
+            R.check(G, "%s runs with half a surrogate pair in a text" % name,
+                    not errs, str(errs[:2]))
+            R.check(G, "%s shows the repaired text" % name, "fix_dd_1094_t9 [?]" in out, "")
+            R.check(G, "%s prints no join order warning" % name,
+                    "join order" not in combined, "")
+
+        out, combined = qs(", @query_text_search = 'fix_dd_1094_t', @log_to_table = 1, "
+                           "@log_database_name = '%s', @log_schema_name = 'dbo', "
+                           "@log_table_name_prefix = 'ts'" % TS_DB)
+        errs = find_sql_errors(combined)
+        out, err = _sqlcmd(server, password, TS_LOGGED_SQL, database=TS_DB)
+        texts = dict((m[0].split("_")[-1].strip(), m[1]) for m in
+                     re.findall(r"TS\|text\|(fix_dd_1094_t\d)\|([0-9A-F]+)", out))
+        # ? is 3F00, the whole emoji is 3DD800DE
+        for marker, expected in (("t1", "3F00"), ("t2", "3F00"), ("t3", "3F003F00"),
+                                 ("t4", "3DD800DE"),
+                                 ("t5", "3F003DD800DE3F003F003F00")):
+            R.check(G, "text %s has ? for what XML cannot take, and nothing else changed" % marker,
+                    texts.get(marker) == expected,
+                    "got %s expected %s %s" % (texts.get(marker), expected, errs[:1]))
+
+        # ---- sort order ----
+        sorts = (("cpu", "avg_cpu_time_ms"), ("duration", "avg_duration_ms"),
+                 ("logical reads", "avg_logical_io_reads_mb"),
+                 ("total logical reads", "total_logical_io_reads_mb"),
+                 ("writes", "avg_logical_io_writes_mb"),
+                 ("log", "avg_log_bytes_used_mb"),
+                 ("total cpu", "total_cpu_time_ms"), ("rows", "avg_rowcount"))
+        batch = "SET NOCOUNT ON;\n"
+        for sort_order, _column in sorts:
+            for fo in (0, 1):
+                batch += ("SELECT marker = 'TS_RUN|%s|%d';\n"
+                          "EXECUTE dbo.sp_QuickieStore @database_name = '%s', "
+                          "@hide_help_table = 1, @expert_mode = 1, @format_output = %d, "
+                          "@sort_order = '%s', @query_text_search = 'fix_dd_1094_w';\n"
+                          % (sort_order, fo, TS_DB, fo, sort_order))
+        out, err = _sqlcmd(server, password, batch, timeout=200)
+        runs = {}
+        current = None
+        for header, rows in result_sets(out):
+            if header == ["marker"] and rows:
+                current = tuple(rows[0][0].split("|")[1:])
+                runs[current] = []
+            elif header[0] == "source" and current:
+                runs[current] += [dict(zip(header, r)) for r in rows
+                                  if r[0] == "runtime_stats"]
+        errs = find_sql_errors(out + "\n" + err)
+        R.check(G, "sort order runs are clean", not errs, str(errs[:2]))
+        for sort_order, column in sorts:
+            raw = runs.get((sort_order, "0"), [])
+            formatted = runs.get((sort_order, "1"), [])
+            values = [number(r.get(column)) for r in raw]
+            R.check(G, "@sort_order = '%s' is ordered by the value" % sort_order,
+                    len(values) == 4 and None not in values
+                    and values == sorted(values, reverse=True),
+                    "values=%s" % values)
+            ids = [r.get("query_id") for r in formatted]
+            R.check(G, "@sort_order = '%s' has one order for both formats" % sort_order,
+                    len(ids) == 4 and ids == [r.get("query_id") for r in raw],
+                    "formatted=%s raw=%s" % (ids, [r.get("query_id") for r in raw]))
+
+        # ---- executions_per_second and hash totals ----
+        out, combined = qs(", @format_output = 0, @include_query_hash_totals = 1, "
+                           "@query_text_search = 'fix_dd_1094_w'")
+        rows = source_rows(out, "runtime_stats")
+        R.check(G, "one execution is one execution per second",
+                len(rows) == 4 and all(ts_close(r.get("executions_per_second"), 1) for r in rows),
+                "got %s" % [r.get("executions_per_second") for r in rows])
+        totals = {}
+        for r in rows:
+            totals[r["query_hash"]] = totals.get(r["query_hash"], 0) + \
+                (number(r.get("total_logical_io_reads_mb")) or 0)
+        R.check(G, "hash totals are not rounded with @format_output = 0",
+                len(rows) == 4 and all(
+                    ts_close(r.get("total_logical_io_reads_mb_by_query_hash"),
+                             totals[r["query_hash"]]) for r in rows),
+                "got %s expected %s" % (
+                    [r.get("total_logical_io_reads_mb_by_query_hash") for r in rows], totals))
+
+        # ---- plan cache numbers ----
+        out, err = _sqlcmd(server, password, TS_TRUTH_SQL, database=TS_DB)
+        queries = re.findall(r"TS\|id\|(\d+)\|(0x[0-9A-F]+)\|([gh])", out)
+        truth = dict((f[0], [float(v) for v in f[1:]]) for f in
+                     (m.split("|") for m in re.findall(r"TS\|grant\|(\S+)", out)))
+        g_hashes = set(h for _i, h, k in queries if k == "g")
+        h_hashes = set(h for _i, h, k in queries if k == "h")
+        R.check(G, "one text has two cached plans, another has two query_hash values",
+                len(g_hashes) == 1 and truth.get(min(g_hashes or [""]), [0])[0] == 2
+                and len(h_hashes) == 2, "queries=%s truth=%s" % (queries, truth))
+
+        out, combined = qs(", @expert_mode = 1, @format_output = 0, "
+                           "@query_text_search = 'fix_dd_1094_'")
+        got = dict((r["query_id"], r) for r in source_rows(out, "resource_stats"))
+        for query_id, query_hash, kind in queries:
+            row = got.get(query_id, {})
+            expected = truth.get(query_hash)
+            columns = ("total_grant_mb", "last_grant_mb", "min_grant_mb", "max_grant_mb",
+                       "total_used_grant_mb", "min_used_grant_mb", "total_ideal_grant_mb")
+            R.check(G, "query %s (%s) has the plan cache numbers of this database and hash"
+                    % (query_id, kind),
+                    expected is not None and all(
+                        ts_close(row.get(c), v / 1024.0)
+                        for c, v in zip(columns, expected[1:])),
+                    "got %s expected kb %s" % ([row.get(c) for c in columns],
+                                               expected and expected[1:]))
+        # ---- a login with rights in the database only ----
+        out, err = _sqlcmd(server, password, TS_LOGIN_SQL)
+        errs = find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, TS_USER_SQL, database=TS_DB)
+        errs += find_sql_errors(out + "\n" + err)
+        R.check(G, "a login with VIEW DATABASE STATE only created", not errs, str(errs))
+        for name, extra in (("defaults", "@database_name = '%s'" % TS_DB),
+                            ("@expert_mode = 1",
+                             "@database_name = '%s', @expert_mode = 1" % TS_DB),
+                            ("@get_all_databases = 1",
+                             "@get_all_databases = 1, @include_databases = N'%s', "
+                             "@expert_mode = 1" % TS_DB)):
+            out, err = _sqlcmd(
+                server, password,
+                "SET NOCOUNT ON; EXECUTE AS LOGIN = N'%s'; EXECUTE dbo.sp_QuickieStore "
+                "%s; REVERT;" % (TS_LOGIN, extra))
+            combined = out + "\n" + err
+            errs = find_sql_errors(combined)
+            rows = result_rows(out)
+            R.check(G, "a database-only login gets its rows with %s" % name,
+                    completed(out) and not errs and rows > 0,
+                    "completed=%s rows=%d %s" % (completed(out), rows, errs[:2]))
+            R.check(G, "a database-only login is told once what is missing with %s" % name,
+                    combined.count("memory grant and thread numbers from the plan cache") == 1
+                    and not source_rows(out, "resource_stats"), "")
+    except Exception as e:
+        R.check(G, "text, sort and expert tests ran", False, repr(e))
+    finally:
+        _sqlcmd(server, password, TS_LOGIN_DROP_SQL)
+        _sqlcmd(server, password, TS_DROP_SQL)
+
+
 
 # Review fixes, one small database. Two statements in a procedure (the sort
 # gets a memory grant, the count after it does not), a function and a trigger
@@ -5257,6 +5664,7 @@ GROUPS = (
     (id_list_tests, 2, True),
     (end_date_tests, 2, True),
     (last_values_tests, 2, False),
+    (text_sort_expert_tests, 2, False),
     (misc_fix_tests, 2, False),
     (plan_parsing_tests, 1, False),
     (plan_rules_tests, 2, False),
