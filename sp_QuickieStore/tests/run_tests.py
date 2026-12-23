@@ -2068,8 +2068,9 @@ CREATE INDEX grp ON dbo.skew (grp);
 CHECKPOINT;
 """
 
+# It has to use more than 1,000 ms of CPU on a fast machine too.
 HF_HEAVY_SQL = ("select heavy_1093 = sum(convert(bigint, (a.i + b.i) % r.k)) from dbo.n as a join dbo.n as b on b.i <= a.i "
-                "cross join (values (1), (2), (3)) as r (k) option (maxdop 1, loop join, force order);")
+                "cross join (values (1), (2), (3), (5), (7), (11), (13)) as r (k) option (maxdop 1, loop join, force order);")
 
 # 45 equal queries and one single-row INSERT, which has all of the writes
 HF_FLAT_TABLES_SQL = """
@@ -2160,18 +2161,22 @@ def hf_batches(server, password, db, batches):
 
 # Keeps only this group's queries, then stops Query Store. A monitoring tool
 # can query every database on a server, and its text has line breaks, which
-# the tab delimited parser cannot read.
+# the tab delimited parser cannot read. Its text can hold the database name,
+# which has 1093 in it. The text of a plan variant (PLAN PER VALUE) also has
+# the database name, and has to stay.
 HF_FREEZE_SQL = [
     "execute sys.sp_query_store_flush_db;",
     "alter database current set query_store (query_capture_mode = none);",
     "declare @s nvarchar(max) = N''; select @s += N'execute sys.sp_query_store_remove_query ' + "
     "convert(nvarchar(20), q.query_id) + N';' from sys.query_store_query as q join sys.query_store_query_text as qt "
-    "on qt.query_text_id = q.query_text_id where qt.query_sql_text not like N'%1093%'; execute (@s);",
+    "on qt.query_text_id = q.query_text_id where qt.query_sql_text not like N'%1093%' "
+    "or (qt.query_sql_text like N'%' + db_name() + N'%' and qt.query_sql_text not like N'%PLAN PER VALUE%'); "
+    "execute (@s);",
     "alter database current set query_store (operation_mode = read_only);",
 ]
 
 
-def hf_blocked_workload(server, password, database, select, fast_runs):
+def hf_blocked_workload(server, password, database, select, fast_runs, seconds=4):
     """A cheap query that runs, and then runs once more while blocked."""
     errs = hf_batches(server, password, database,
                       ["set nocount on; declare @i integer = 0; while @i < %d begin %s set @i += 1; end;"
@@ -2180,7 +2185,7 @@ def hf_blocked_workload(server, password, database, select, fast_runs):
         _sqlcmd_prefix() + [
             "-S", server, "-U", "sa", "-P", password, "-d", database, "-Q",
             "set nocount on; begin transaction; update l_1093 set v = v + 1 from dbo.lock_t as l_1093; "
-            "waitfor delay '00:00:04'; commit;"],
+            "waitfor delay '00:00:%02d'; commit;" % seconds],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1)
     errs += hf_batches(server, password, database, [select])
@@ -2210,7 +2215,7 @@ def high_impact_fix_tests(server, password, R):
         # query is not first for duration.
         errs += hf_blocked_workload(
             server, password, HF_DB,
-            "select waits_1093 = l.v from dbo.lock_t as l where l.id = 1;", 3)
+            "select waits_1093 = l.v from dbo.lock_t as l where l.id = 1;", 3, seconds=15)
         errs += hf_batches(server, password, HF_DB, HF_FREEZE_SQL)
         R.check(G, "score workload runs", not errs, str(errs[:2]))
 
@@ -2229,7 +2234,14 @@ def high_impact_fix_tests(server, password, R):
                 len(heavy) == 1 and float(heavy[0]["cpu_share"]) >= 10
                 and float(heavy[0]["total_cpu_ms"]) >= 1000
                 and float(heavy[0]["impact_score"]) < 0.50,
-                str([(r["cpu_share"], r["impact_score"]) for r in heavy]))
+                str([(r["cpu_share"], r["total_cpu_ms"], r["impact_score"]) for r in heavy]
+                    or "not shown; Query Store has (executions, cpu ms): %s" % sm_query(
+                        server, password, HF_DB,
+                        "SELECT qsrs.count_executions, qsrs.avg_cpu_time / 1000.0 FROM sys.query_store_runtime_stats AS qsrs "
+                        "JOIN sys.query_store_plan AS qsp ON qsp.plan_id = qsrs.plan_id "
+                        "JOIN sys.query_store_query AS qsq ON qsq.query_id = qsp.query_id "
+                        "JOIN sys.query_store_query_text AS qsqt ON qsqt.query_text_id = qsq.query_text_id "
+                        "WHERE qsqt.query_sql_text LIKE N'select heavy[_]1093%';")))
 
         found = diagnostics(rows, "inst_1093")
         R.check(G, "31 texts with one plan shape are not plan instability",
