@@ -1038,10 +1038,12 @@ def multi_database_tests(server, password, R):
             "@include_databases = N'%s', @expert_mode = 1, @top = 50;"
             % ",".join(MD_DBS))
         combined = out + "\n" + err
-        runtime = sum(1 for line in out.splitlines()
-                      if line.startswith("runtime_stats"))
-        compile_rows = sum(1 for line in out.splitlines()
-                           if line.startswith("compilation_stats"))
+        runtime_rows = source_rows(out, "runtime_stats")
+        runtime = len(runtime_rows)
+        # runtime_stats has a row for each plan, compilation_stats for each query
+        queries = len(set((r.get("database_name"), r.get("query_id"))
+                          for r in runtime_rows))
+        compile_rows = len(source_rows(out, "compilation_stats"))
         R.check("MultiDb", "@get_all_databases runs cleanly",
                 completed(out) and not find_sql_errors(combined),
                 str(find_sql_errors(combined)))
@@ -1050,8 +1052,8 @@ def multi_database_tests(server, password, R):
         R.check("MultiDb",
                 "expert mode returns one compilation_stats row per query "
                 "when ids collide across databases",
-                compile_rows == runtime,
-                "runtime_stats=%d compilation_stats=%d" % (runtime, compile_rows))
+                queries >= 8 and compile_rows == queries,
+                "queries=%d compilation_stats=%d" % (queries, compile_rows))
 
         # The query hash totals table is filled once per database. It must
         # keep every database's rows, not only the last database's.
@@ -4538,6 +4540,84 @@ CREATE USER fix_dd_1094_login FOR LOGIN fix_dd_1094_login;
 GRANT VIEW DATABASE STATE TO fix_dd_1094_login;
 """
 
+# The repair of half surrogate pairs, run alone: Query Store cannot be given a
+# text with a half at its very start. {declarations} is the procedure's own code.
+TS_HALVES_SQL = """
+SET NOCOUNT ON;
+DECLARE
+{declarations}
+DECLARE
+    @high nchar(1) = CONVERT(nchar(1), 0x3DD8),
+    @low nchar(1) = CONVERT(nchar(1), 0x00DE),
+    @other nchar(1) = CONVERT(nchar(1), 0x00D8),
+    @emoji nvarchar(2) = CONVERT(nvarchar(2), 0x3DD800DE),
+    @started datetime2(7);
+
+CREATE TABLE
+    #texts
+(
+    id integer NOT NULL,
+    query_sql_text nvarchar(max) NOT NULL,
+    expected nvarchar(max) NOT NULL
+);
+
+/* 3,000 halves of three values beside whole emojis, one at each end too */
+INSERT
+    #texts
+VALUES
+(
+    1,
+    @low + REPLICATE(CONVERT(nvarchar(max), @high + N'a' + @emoji + @low + N'b' + @other + N'c'), 1000) + @high,
+    N'?' + REPLICATE(CONVERT(nvarchar(max), N'?a' + @emoji + N'?b?c'), 1000) + N'?'
+),
+(2, @emoji + N' x ' + @emoji, @emoji + N' x ' + @emoji),
+(3, @low + @high, N'??'),
+(4, @high + @high + @low + @low, N'?' + @emoji + N'?');
+
+SELECT
+    @surrogate_repair_sql = REPLACE(@surrogate_repair_sql, N'{{table}}', N'#texts'),
+    @started = SYSDATETIME();
+
+EXECUTE sys.sp_executesql
+    @surrogate_repair_sql,
+  N'@surrogate_any nvarchar(10),
+    @surrogate_high_unpaired nvarchar(20),
+    @surrogate_low_unpaired nvarchar(20),
+    @surrogate_high_at_end nvarchar(10),
+    @surrogate_low_at_start nvarchar(10)',
+    @surrogate_any,
+    @surrogate_high_unpaired,
+    @surrogate_low_unpaired,
+    @surrogate_high_at_end,
+    @surrogate_low_at_start;
+
+SELECT 'TS|halves_ms|' + CONVERT(varchar(20), DATEDIFF(MILLISECOND, @started, SYSDATETIME()));
+
+SELECT
+    'TS|halves|' + CONVERT(varchar(10), t.id) + '|' +
+    CASE
+        WHEN CONVERT(varbinary(max), t.query_sql_text) = CONVERT(varbinary(max), t.expected)
+        THEN 'right'
+        ELSE 'wrong'
+    END
+FROM #texts AS t;
+"""
+
+
+def ts_halves_sql():
+    """TS_HALVES_SQL with the declarations and the repair text of the procedure."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                        "sp_QuickieStore.sql")
+    with open(path, encoding="utf-8-sig") as f:
+        source = f.read()
+    start = source.index("    @surrogate_any nvarchar(10) =")
+    end = source.index("IF @find_high_impact = 1", start)
+    declarations = source[start:end].replace(
+        "@surrogate_repair_sql nvarchar(max);\n\nSELECT\n    @surrogate_repair_sql = N'",
+        "@surrogate_repair_sql nvarchar(max) = N'")
+    return TS_HALVES_SQL.format(declarations=declarations)
+
+
 def ts_close(got, expected):
     """sqlcmd prints a float with about six decimals."""
     got = number(got)
@@ -4603,6 +4683,17 @@ def text_sort_expert_tests(server, password, R):
             R.check(G, "text %s has ? for what XML cannot take, and nothing else changed" % marker,
                     texts.get(marker) == expected,
                     "got %s expected %s %s" % (texts.get(marker), expected, errs[:1]))
+
+        out, err = _sqlcmd(server, password, ts_halves_sql(), database=TS_DB)
+        errs = find_sql_errors(out + "\n" + err)
+        results = dict(re.findall(r"TS\|halves\|(\d)\|(\w+)", out))
+        R.check(G, "every half is replaced, at both ends too, and whole emojis stay",
+                results == dict((n, "right") for n in "1234"),
+                "%s %s" % (results, errs[:2]))
+        took = re.search(r"TS\|halves_ms\|(\d+)", out)
+        R.check(G, "3,000 halves in one text are repaired in under 2 seconds",
+                took is not None and int(took.group(1)) < 2000,
+                "ms=%s" % (took.group(1) if took else None))
 
         # ---- sort order ----
         sorts = (("cpu", "avg_cpu_time_ms"), ("duration", "avg_duration_ms"),

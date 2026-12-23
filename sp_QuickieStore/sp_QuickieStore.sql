@@ -6588,7 +6588,9 @@ Half of a surrogate pair (half an emoji) makes FOR XML fail with error 6841.
 These patterns find one under a binary collation, where each half is one character:
 a high half (D800 to DBFF) with no low half (DC00 to DFFF) after it,
 or a low half with no high half before it.
-The loop below replaces each one with ? in the query_sql_text of a temp table.
+The update below replaces them with ? in the query_sql_text of a temp table.
+It rebuilds a text once, from the bytes of its characters in hex,
+so the time does not grow with the number of halves.
 */
 DECLARE
     @surrogate_any nvarchar(10) =
@@ -6607,47 +6609,73 @@ DECLARE
 
 SELECT
     @surrogate_repair_sql = N'
-DECLARE
-    @repaired bigint = 1;
-
-WHILE @repaired > 0
-BEGIN
-    UPDATE
-        r
-    SET
-        r.query_sql_text =
-            STUFF(r.query_sql_text COLLATE Latin1_General_BIN2, p.position, 1, N''?'')
-    FROM {table} AS r
-    CROSS APPLY
-    (
-        SELECT
-            query_sql_text =
-                r.query_sql_text COLLATE Latin1_General_BIN2
-    ) AS t
-    CROSS APPLY
-    (
-        SELECT
-            position =
-                CASE
-                    WHEN PATINDEX(@surrogate_any, t.query_sql_text) = 0
-                    THEN 0
-                    WHEN PATINDEX(@surrogate_high_unpaired, t.query_sql_text) > 0
-                    THEN PATINDEX(@surrogate_high_unpaired, t.query_sql_text)
-                    WHEN PATINDEX(@surrogate_low_unpaired, t.query_sql_text) > 0
-                    THEN PATINDEX(@surrogate_low_unpaired, t.query_sql_text) + 1
-                    WHEN PATINDEX(@surrogate_high_at_end, t.query_sql_text) > 0
-                    THEN PATINDEX(@surrogate_high_at_end, t.query_sql_text)
-                    WHEN PATINDEX(@surrogate_low_at_start, t.query_sql_text) > 0
-                    THEN 1
-                    ELSE 0
-                END
-    ) AS p
-    WHERE p.position > 0
-    OPTION(RECOMPILE);
-
+UPDATE
+    r
+SET
+    r.query_sql_text =
+        CONVERT(nvarchar(max), CONVERT(varbinary(max), x.hex, 2))
+FROM {table} AS r
+CROSS APPLY
+(
     SELECT
-        @repaired = ROWCOUNT_BIG();
-END;';
+        query_sql_text =
+            r.query_sql_text COLLATE Latin1_General_BIN2
+) AS t
+CROSS APPLY
+(
+    SELECT
+        hex =
+        (
+            SELECT
+                CASE
+                    /* a high half with no low half after it */
+                    WHEN u.this_unit BETWEEN 55296 AND 56319
+                    AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                    THEN ''3F00''
+                    /* a low half with no high half before it */
+                    WHEN u.this_unit BETWEEN 56320 AND 57343
+                    AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                    THEN ''3F00''
+                    ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(t.query_sql_text, n.n, 1)), 2)
+                END
+            FROM
+            (
+                SELECT TOP (DATALENGTH(t.query_sql_text) / 2)
+                    n =
+                        ROW_NUMBER() OVER
+                        (
+                            ORDER BY
+                                1/0
+                        )
+                FROM sys.all_columns AS ac1
+                CROSS JOIN sys.all_columns AS ac2
+            ) AS n
+            CROSS APPLY
+            (
+                SELECT
+                    previous_unit = UNICODE(SUBSTRING(t.query_sql_text, n.n - 1, 1)),
+                    this_unit = UNICODE(SUBSTRING(t.query_sql_text, n.n, 1)),
+                    next_unit = UNICODE(SUBSTRING(t.query_sql_text, n.n + 1, 1))
+            ) AS u
+            ORDER BY
+                n.n
+            FOR
+                XML
+                PATH(''''),
+                TYPE
+        ).value(''.'', ''varchar(max)'')
+) AS x
+WHERE CASE
+          WHEN PATINDEX(@surrogate_any, t.query_sql_text) = 0
+          THEN 0
+          WHEN PATINDEX(@surrogate_high_unpaired, t.query_sql_text) > 0
+          OR   PATINDEX(@surrogate_low_unpaired, t.query_sql_text) > 0
+          OR   PATINDEX(@surrogate_high_at_end, t.query_sql_text) > 0
+          OR   PATINDEX(@surrogate_low_at_start, t.query_sql_text) > 0
+          THEN 1
+          ELSE 0
+      END = 1
+OPTION(RECOMPILE);';
 
 IF @find_high_impact = 1
 BEGIN
