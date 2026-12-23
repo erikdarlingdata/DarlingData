@@ -8,7 +8,7 @@ The problem is, hardly anyone ever looks at it, and when they do, they realize h
 
 This stored procedure takes all that pain away.
 
-Note that it focuses on performance data, and does not output security details or most other non-performance related data. The one exception is severe errors (severity 16 and up, or 19 and up when @warnings_only = 1).
+Note that it focuses on performance data, and does not output security details or most other non-performance related data. The one exception is severe errors (severity 16 and up, or 19 and up when @warnings_only = 1). Errors 17830 and 18056 are always left out.
 
 Does not run on Azure SQL Database.
 
@@ -25,6 +25,7 @@ Typical result set will show you:
 * Memory node out-of-memory events
 * Overall system health
 * Scheduler monitor health
+* Scheduler problems (deadlocked, non-yielding and stalled schedulers), only when there are any. They are not logged to a table with `@log_to_table = 1`
 * Severe errors
 * A limited version of the blocked process report
 * XML deadlock report
@@ -53,7 +54,7 @@ Waits by count and waits by duration show SQL Server's non-preemptive top waits 
 | @wait_round_interval_minutes | bigint         | interval to round minutes to for wait stats                         | interval to round minutes to for top wait stats by count and duration | 60              |
 | @skip_locks                  | bit            | skip the blocking and deadlocking section                           | 0 or 1                                                                | 0               |
 | @skip_waits                  | bit            | skip the wait stats section                                         | 0 or 1                                                                | 0               |
-| @pending_task_threshold      | integer        | minimum number of pending tasks to display                          | a valid integer                                                       | 10              |
+| @pending_task_threshold      | integer        | minimum number of pending tasks to display. Snapshots with a deadlocked schedulers or unresolvable deadlock flag are always shown | a valid integer                                                       | 10              |
 | @use_ring_buffer             | bit            | use ring_buffer target instead of file target for faster collection | 0 or 1                                                                | 0               |
 | @log_to_table                | bit            | enable logging to permanent tables instead of returning results. Each logging table keeps the UTC time of every event in event_time_utc. Each run logs only the events newer than the newest one stored there, so a daylight saving change does not lose or repeat events. Tables made by older versions get the column on the next run. The two waits tables get a time bucket (@wait_round_interval_minutes) only when it is complete: it ended by @end_date and at least 2 minutes ago. The newest, still open bucket is logged by a later run. Their start date is rounded down to the bucket size, so the first bucket is logged too, with the events from the start date on | 0 or 1                                                                | 0               |
 | @log_database_name           | sysname        | database to store logging tables                                    | valid database name                                                   | NULL (current database) |
@@ -64,6 +65,8 @@ Waits by count and waits by duration show SQL Server's non-preemptive top waits 
 | @help                        | bit            | how you got here                                                    | 0 or 1                                                                | 0               |
 | @version                     | varchar        | OUTPUT; for support                                                 | none                                                                  | none; OUTPUT    |
 | @version_date                | datetime       | OUTPUT; for support                                                 | none                                                                  | none; OUTPUT    |
+
+In the memory broker log table, `new_target`, `overall` and the `currently_` and `previously_` columns are raw counts of 8 KB pages.
 
 ## Examples
 
