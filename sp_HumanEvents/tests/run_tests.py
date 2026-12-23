@@ -1687,6 +1687,151 @@ def group_blockviewer_logging(server, password, R, caps):
                 "residual objects = %s" % (mm.group(1) if mm else "?"))
 
 
+def _bvf_event(n, loop, victim, blocker):
+    """One report. victim and blocker are dicts of the process attributes that
+    the findings read; {dbid} and {dbname} are filled in by _bv_load_sql."""
+    v = dict(spid=60, name="SELECT", lock="S", log=0, res="KEY: 5:1 (a)", text="select 1;")
+    v.update(victim)
+    b = dict(spid=50, status="suspended", tc=1, o2=128056, iso="read committed (2)", text="update 1;")
+    b.update(blocker)
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 3600 + n))
+    return (
+        '<event name="blocked_process_report" package="sqlserver" timestamp="' + ts + '">'
+        '<data name="database_id"><value>{dbid}</value></data>'
+        '<data name="object_id"><value>0</value></data>'
+        '<data name="transaction_id"><value>%d</value></data>'
+        '<data name="resource_owner_type"><value>1</value><text>%s</text></data>'
+        '<data name="blocked_process"><value><blocked-process-report monitorLoop="%d">'
+        '<blocked-process><process waitresource="%s" waittime="10000" transactionname="%s" '
+        'lasttranstarted="2026-12-01T10:00:00.000" lockMode="%s" status="suspended" spid="%d" ecid="0" '
+        'trancount="1" logused="%d" lastbatchstarted="2026-12-01T10:00:00.000" '
+        'isolationlevel="read committed (2)" currentdb="{dbid}" currentdbname="{dbname}" '
+        'clientoption1="671088672" clientoption2="128056">'
+        '<executionStack/><inputbuf>%s</inputbuf></process></blocked-process>'
+        '<blocking-process><process status="%s" spid="%d" ecid="0" trancount="%d" '
+        'lastbatchstarted="2026-12-01T09:00:00.000" isolationlevel="%s" currentdb="{dbid}" '
+        'currentdbname="{dbname}" clientoption1="671088672" clientoption2="%d">'
+        '<executionStack/><inputbuf>%s</inputbuf></process></blocking-process>'
+        '</blocked-process-report></value></data></event>'
+    ) % (7000 + n, v.get("owner", "LOCK"), loop, v["res"], v["name"], v["lock"], v["spid"], v["log"],
+         v["text"], b["status"], b["spid"], b["tc"], b["iso"], b["o2"], b["text"])
+
+
+def _bvf_fixtures():
+    """Table name to events. Each table is one case of the findings."""
+    def behind(blocker, first=61, **victim):
+        """Three victims, each with its own transaction, behind one blocker."""
+        return [_bvf_event(i, i + 1, dict(victim, spid=first + i), blocker) for i in range(3)]
+
+    xact = "XACT: 5:100:0 KEY: 5:1 (a)"
+    reads = [
+        _bvf_event(1, 1, dict(spid=61), {}),
+        _bvf_event(2, 2, dict(spid=62, name="user_transaction"), {}),
+        # the same session again, in a later transaction
+        _bvf_event(3, 3, dict(spid=61), {}),
+        # writes: optimized locking, then foreign key checks
+        _bvf_event(4, 4, dict(spid=63, name="UPDATE", res=xact), {}),
+        _bvf_event(5, 5, dict(spid=64, name="user_transaction", res=xact), {}),
+        _bvf_event(6, 6, dict(spid=65, name="INSERT", log=216), {}),
+        _bvf_event(7, 7, dict(spid=66, name="user_transaction", log=236), {}),
+    ]
+    one_time = [
+        _bvf_event(1, 1, dict(spid=60 + i, owner="EXCHANGE", name="SELECT", lock="", res=""),
+                   dict(spid=60 + i))
+        for i in range(3)
+    ]
+    return {
+        "reads": reads,
+        "sleeper": behind(dict(status="sleeping")),
+        "implicit": behind(dict(status="sleeping", o2=128058)),
+        "running": behind(dict(tc=2)),
+        "repeatable": behind(dict(iso="repeatable read (3)")),
+        "serializable": behind(dict(iso="serializable (4)")),
+        "background": behind(dict(status="background")),
+        "done": behind(dict(status="done")),
+        "compile": behind({}, lock="X", res="OBJECT: 5:100:0 [[COMPILE]]"),
+        "applock": behind({}, lock="X", res="APPLICATION: 5:0:[r1]:(a)"),
+        "stats": [_bvf_event(1, 1, dict(spid=61, name="UpdateQPStats"), {})],
+        "sqlsource": [_bvf_event(i, i, dict(spid=60 + i, name="sqlsource_transform", lock="Sch-S"), {})
+                      for i in (1, 2)],
+        "nonlock": one_time,
+    }
+
+
+def group_blockviewer_findings(server, password, R, caps):
+    """sp_HumanEventsBlockViewer: what the findings count, read from fixture
+    XML in a table.
+
+    Blocked writes are not select queries. The blocking process counts for the
+    implicit and user transaction findings. A compile is not a statistics
+    update. The findings count sessions or lock resources, not victims'
+    transactions, and non-lock reports are counted per report."""
+    db = "sp_HumanEvents_test_bvf"
+    group = "BlockViewerFindings"
+    drop_db = ("IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+               "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+               "DROP DATABASE [" + db + "]; END;")
+
+    def execute(sql, database=db):
+        o, e = _sqlcmd(server, password, sql, database=database, subprocess_timeout=120)
+        return o + "\n" + e
+
+    o = execute("SET NOCOUNT ON; " + drop_db + " CREATE DATABASE [" + db + "];", "master")
+    R.check(group, "setup: scratch database created", not find_sql_errors(o), str(find_sql_errors(o)))
+    if find_sql_errors(o):
+        return
+    try:
+        install = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                               "sp_HumanEventsBlockViewer.sql")
+        r = subprocess.run(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", install],
+            capture_output=True, timeout=300)
+        R.check(group, "setup: procedure installed", r.returncode == 0,
+                r.stdout.decode("utf-8", errors="replace")[:300])
+        execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL);")
+
+        found = {}
+        for table, events in _bvf_fixtures().items():
+            o = execute(_bv_load_sql(table, events))
+            R.check(group, table + ": fixture loaded", not find_sql_errors(o), str(find_sql_errors(o)))
+            o = execute("SET NOCOUNT ON; EXECUTE dbo.sp_HumanEventsBlockViewer "
+                        "@target_type = N'table', @target_database = N'" + db + "', "
+                        "@target_schema = N'dbo', @target_table = N'" + table + "', "
+                        "@target_column = N'x', @skip_execution_plans = 1;")
+            R.check(group, table + ": no errors", not find_sql_errors(o), str(find_sql_errors(o)))
+            found[table] = o
+
+        def says(table, text, name):
+            lines = [l.strip()[:250] for l in found[table].splitlines()
+                     if "There have been" in l or "has had" in l]
+            R.check(group, name, text in found[table], "%r not in %s" % (text, lines))
+
+        def silent(table, text, name):
+            R.check(group, name, text not in found[table], "%r was found" % text)
+
+        says("reads", "been 2 select queries", "check 3: two reading sessions, no writes")
+        says("sleeper", "been 1 sleeping queries", "check 6: one sleeping blocker counts once")
+        says("sleeper", "been 1 user transaction queries", "check 7: a sleeping blocker is found")
+        silent("sleeper", "implicit transaction queries", "check 7: not an implicit transaction")
+        says("implicit", "been 1 implicit transaction queries", "check 7: an implicit blocker is found")
+        silent("implicit", "user transaction queries", "check 7: implicit is not a user transaction")
+        silent("running", "user transaction queries", "check 7: a running statement is not counted")
+        says("repeatable", "been 1 repeatable read queries", "check 4: one repeatable read blocker")
+        says("serializable", "been 1 serializable queries", "check 5: one serializable blocker")
+        says("background", "been 1 background queries", "check 6: one background blocker")
+        says("done", "been 1 done queries", "check 6: one done blocker")
+        says("compile", "been 1 compile locks", "check 6: one compile lock")
+        says("applock", "been 1 application locks", "check 6: one application lock")
+        says("stats", "been 1 auto stats updates", "check 7: a statistics update")
+        silent("sqlsource", "auto stats updates", "check 7: a compile is not a statistics update")
+        says("sqlsource", "been 2 queries waiting for a lock while compiling",
+             "check 7: waits during compile")
+        says("nonlock", "has had 3 blocked process report(s)", "check 10: reports of the same time")
+    finally:
+        execute("SET NOCOUNT ON; " + drop_db, "master")
+
+
 def group_blockviewer_results(server, password, R, caps):
     """sp_HumanEventsBlockViewer results (#1025), from fixture XML in a table,
     plus two event sessions for the file pattern.
@@ -4320,6 +4465,7 @@ GROUPS = (
     (group_compiles_and_waits, 1),
     (group_blockviewer_analysis, 2),
     (group_blockviewer_logging, 2),
+    (group_blockviewer_findings, 2),
     (group_blockviewer_results, 2),
     (group_blockviewer_dst, 2),
 )
