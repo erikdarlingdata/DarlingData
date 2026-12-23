@@ -1972,6 +1972,176 @@ def group_blockviewer_results(server, password, R, caps):
                 "residual objects = %s" % (mm.group(1) if mm else "?"))
 
 
+def group_blockviewer_objects(server, password, R, caps):
+    """sp_HumanEventsBlockViewer object names, plans and query text (#1117),
+    from made-up reports in a table. The procedure is installed in the group's
+    own database."""
+    db = "sp_HumanEvents_test_bvo"
+    group = "BlockViewerObjects"
+    drop_db = ("IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+               "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+               "DROP DATABASE [" + db + "]; END; ")
+
+    def execute(sql, database=db):
+        o, e = _sqlcmd(server, password, sql, database=database, subprocess_timeout=120)
+        return o + "\n" + e
+
+    def run_viewer(table, extra=", @skip_execution_plans = 1"):
+        return execute(
+            "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEventsBlockViewer @target_type = N'table', "
+            "@target_database = N'" + db + "', @target_schema = N'dbo', "
+            "@target_table = N'" + table + "', @target_column = N'x'" + extra + ";")
+
+    def rows(o):
+        """The blocked detail rows, keyed by the spid that waits."""
+        found = {}
+        for chunk in re.split(r"(?m)^(?=blocked_process_report |findings |available_plans )", o):
+            mm = re.search(r"\sblocked\s.*?\)\s(\d+)\s0\s", chunk, re.S)
+            if chunk.startswith("blocked_process_report ") and mm:
+                found[int(mm.group(1))] = chunk
+        return found
+
+    def event(spid, resource, text="select 1;", object_id=0, gone=False, frames=""):
+        ev = _bv_event(30, 20000, spid, 9000 + spid, spid, resource, text,
+                       spid + 100, "sleeping", "", frames, "select 0;")
+        ev = ev.replace('<value>0</value></data><data name="transaction_id">',
+                        '<value>%s</value></data><data name="transaction_id">' % object_id)
+        name = "gone_db" if gone else "{dbname}"
+        ev = ev.replace('<data name="object_id">',
+                        '<data name="database_name"><value>%s</value></data>'
+                        '<data name="object_id">' % name)
+        return ev.replace('currentdbname="{dbname}"', 'currentdbname="%s"' % name)
+
+    def load(table, events, ids):
+        """ids maps a token in the events to a T-SQL string expression."""
+        sql = _bv_load_sql(table, events)
+        for token, expression in ids.items():
+            sql += ("\nUPDATE dbo." + table + " SET x = CONVERT(xml, REPLACE(CONVERT(nvarchar(max), x), "
+                    "N'" + token + "', " + expression + "));")
+        o = execute(sql)
+        R.check(group, "setup: " + table + " loaded", not find_sql_errors(o), str(find_sql_errors(o)))
+
+    def hobt(name):
+        return ("(SELECT CONVERT(nvarchar(20), p.hobt_id) FROM sys.partitions AS p "
+                "WHERE p.object_id = OBJECT_ID(N'" + name + "'))")
+
+    out = execute("SET NOCOUNT ON; " + drop_db + "CREATE DATABASE [" + db + "];", "master")
+    R.check(group, "setup: scratch database created", not find_sql_errors(out), out[:300])
+    if find_sql_errors(out):
+        return
+    hold = None
+    try:
+        install = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                               "sp_HumanEventsBlockViewer.sql")
+        r = subprocess.run(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", install],
+            capture_output=True, timeout=300)
+        R.check(group, "setup: procedure installed", r.returncode == 0,
+                r.stdout.decode("utf-8", errors="replace")[:300])
+        execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL PRIMARY KEY); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL PRIMARY KEY); "
+                "INSERT dbo.t1 (id) VALUES (1); INSERT dbo.t2 (id) VALUES (1);")
+        dbid = "CONVERT(nvarchar(20), DB_ID())"
+        ids = {"HOBT1": hobt("dbo.t1"), "DBID": dbid,
+               "SYSID": "CONVERT(nvarchar(20), OBJECT_ID(N'sys.sysschobjs'))",
+               "T1ID": "CONVERT(nvarchar(20), OBJECT_ID(N'dbo.t1'))"}
+        proc = "&#x0A;Proc [Database Id = DBID Object Id = T1ID]"
+
+        load("names", [
+            event(61, "KEY: DBID:HOBT1 (aaaa)", gone=True),
+            event(62, "{t1}", proc, object_id="T1ID", gone=True),
+            event(63, "HOBT: DBID:HOBT1"),
+            event(64, "ROWGROUP: DBID:HOBT1:0"),
+            event(65, "KEY: DBID:1 (aaaa)", object_id="SYSID"),
+            event(66, "KEY: DBID:HOBT1 (aaaa)"),
+            event(67, "{t1}", "&#x0A;Proc [Database Id = DBID Object Id = 12345]"),
+            event(68, "{t1}", proc),
+        ], ids)
+        o = run_viewer("names")
+        got = rows(o)
+
+        def has(spid, text):
+            return text in got.get(spid, "")
+
+        def show(spid):
+            return got.get(spid, o)[:300]
+
+        R.check(group, "another database's name: a KEY lock is not resolved by the id",
+                has(61, "Unresolved: key lock, database: gone_db"), show(61))
+        R.check(group, "another database's name: OBJECT lock and Proc text are not resolved",
+                has(62, "Unresolved: object lock") and has(62, "Proc [Database Id = ")
+                and not has(62, "dbo.t1"), show(62))
+        R.check(group, "HOBT lock names the table", has(63, "dbo.t1"), show(63))
+        R.check(group, "ROWGROUP lock names the table", has(64, "dbo.t1"), show(64))
+        R.check(group, "KEY lock: a system table from the event object_id is not used",
+                has(65, "Unresolved: key lock") and not has(65, "sys."), show(65))
+        R.check(group, "KEY lock of a live database still resolves", has(66, "dbo.t1"), show(66))
+        R.check(group, "Proc that cannot be found leaves the input buffer text",
+                has(67, "Object Id = 12345]"), show(67))
+        R.check(group, "Proc that is found shows its name",
+                len(re.findall(r"dbo\.t1", got.get(68, ""))) >= 2, show(68))
+
+        # --- a name lookup that times out
+        load("locked", [event(81, "{t1}"), event(82, "{t2}")], {})
+        hold = subprocess.Popen(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-Q",
+                                "BEGIN TRANSACTION; ALTER TABLE dbo.t2 ADD c integer NULL; "
+                                "WAITFOR DELAY '00:00:40'; ROLLBACK TRANSACTION;"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(3)
+        o = run_viewer("locked", ", @skip_execution_plans = 1, @object_name = N'dbo.t1'")
+        R.check(group, "time-out: the other table keeps its name",
+                list(rows(o)) == [81], o[:400])
+        R.check(group, "time-out: a warning says the filter can miss rows",
+                "A name lookup timed out" in o, o[:400])
+        hold.kill()
+        hold.wait()
+        hold = None
+        execute("SET NOCOUNT ON; DECLARE @k nvarchar(max) = N''; SELECT @k += N'KILL ' + "
+                "CONVERT(nvarchar(10), s.session_id) + N';' FROM sys.dm_exec_sessions AS s "
+                "WHERE s.database_id = DB_ID() AND s.session_id <> @@SPID AND s.is_user_process = 1; "
+                "EXECUTE (@k);")
+
+        # --- plans: compiled from master, and one too deep for xml
+        deep = ("SELECT /*bvo_deep*/ COUNT_BIG(*) FROM " + db + ".dbo.t1 AS a0 "
+                + " ".join("JOIN %s.dbo.t1 AS a%d ON a%d.id = a0.id" % (db, i, i) for i in range(1, 90))
+                + " OPTION (FORCE ORDER, LOOP JOIN, MAXDOP 1);")
+        execute("SELECT /*bvo_caller*/ COUNT_BIG(*) FROM " + db + ".dbo.t1 AS c;", "master")
+        execute(deep)
+
+        def handle(marker):
+            return ("(SELECT TOP (1) CONCAT(CONVERT(nvarchar(130), s.sql_handle, 1), "
+                    "N'\" stmtstart=\"', s.statement_start_offset, N'\" stmtend=\"', s.statement_end_offset) "
+                    "FROM sys.dm_exec_query_stats AS s CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t "
+                    "WHERE t.text LIKE N'SELECT /*' + N'" + marker + "*/%' "
+                    "ORDER BY s.last_execution_time DESC)")
+
+        def frame(token):
+            return '<frame line="1" sqlhandle="%s"/>' % token
+
+        load("plans", [event(91, "{t1}", frames=frame("CALLER")),
+                       event(92, "{t2}", frames=frame("CALLER")),
+                       event(93, "{t1}", frames=frame("DEEP"))],
+             {"CALLER": handle("bvo_caller"), "DEEP": handle("bvo_deep")})
+        o = run_viewer("plans", "")
+        plans = [l for l in re.split(r"(?m)^(?=available_plans |findings )", o)
+                 if l.startswith("available_plans ")]
+        callers = [p for p in plans if "bvo_caller" in p]
+        # a row with no plan has no statement text to search for
+        deeps = [p for p in plans if "bvo_caller" not in p]
+        R.check(group, "plans: a caller compiled in another database is listed once",
+                len(callers) == 1, "rows=%d %s" % (len(callers), str(find_sql_errors(o))))
+        R.check(group, "plans: a plan too deep for xml keeps its row",
+                len(deeps) == 1 and "NULL" in deeps[0], "rows=%d" % len(deeps))
+        R.check(group, "plans: the warning says how to get the deep plan",
+                "too deeply nested" in o, str(find_sql_errors(o)))
+    finally:
+        if hold is not None:
+            hold.kill()
+            hold.wait()
+        execute("SET NOCOUNT ON; " + drop_db, "master")
+
+
 def group_blockviewer_dst(server, password, R, caps):
     """sp_HumanEventsBlockViewer in the repeated autumn hour (#1057). The
     installed copy is made to use US Eastern time, so the local times repeat
@@ -4321,6 +4491,7 @@ GROUPS = (
     (group_blockviewer_analysis, 2),
     (group_blockviewer_logging, 2),
     (group_blockviewer_results, 2),
+    (group_blockviewer_objects, 2),
     (group_blockviewer_dst, 2),
 )
 
