@@ -4318,7 +4318,31 @@ AND   ca.utc_timestamp < @end_date';
                 ),
             hasUnresolvableDeadlockOccurred = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@hasUnresolvableDeadlockOccurred)[1]', 'bit'),
             hasDeadlockedSchedulersOccurred = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@hasDeadlockedSchedulersOccurred)[1]', 'bit'),
-            didBlockingOccur = wi.sp_server_diagnostics_component_result.exist('/event/data/value/queryProcessing/blockingTasks/blocked-process-report'),
+            /* The same rule as in the blocked process report results: a task that waits on nobody is not blocking */
+            didBlockingOccur =
+                wi.sp_server_diagnostics_component_result.exist
+                ('
+                    for $r in /event/data/value/queryProcessing/blockingTasks/blocked-process-report
+                    let $w := string(($r/blocked-process/process/@waitresource)[1])
+                    where
+                    (
+                        $r/blocking-process/process/@spid != $r/blocked-process/process/@spid
+                    )
+                    or
+                    (
+                        empty($r/blocking-process/process/@spid)
+                    and
+                    (
+                        substring($w, 1, 4) = ("KEY:", "RID:", "OIB:") or
+                        substring($w, 1, 5) = ("PAGE:", "FILE:", "XACT:", "HOBT:") or
+                        substring($w, 1, 7) = ("OBJECT:", "EXTENT:") or
+                        substring($w, 1, 9) = ("DATABASE:", "METADATA:", "ROWGROUP:") or
+                        substring($w, 1, 10) = ("ROW_GROUP:") or
+                        substring($w, 1, 12) = ("APPLICATION:") or
+                        substring($w, 1, 16) = ("ALLOCATION_UNIT:")
+                    ))
+                    return $r
+                '),
             /* Only the @debug output reads this XML copy */
             xml =
                 CASE
