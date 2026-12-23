@@ -416,8 +416,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @db_size_sql nvarchar(max) = N'',
         @tempdb_files_sql nvarchar(max) = N'',
         /* TempDB pagelatch contention variables */
-        @pagelatch_wait_hours decimal(20,2),
-        @server_uptime_hours decimal(20,2),
+        @pagelatch_wait_hours decimal(38, 6),
+        @wait_base_hours decimal(38, 6),
         @pagelatch_ratio_to_uptime decimal(10,4),
         /* Memory health history variables (SQL Server 2025+) */
         @health_history_exists bit =
@@ -752,7 +752,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         wait_time_minutes AS (wait_time_ms / 1000.0 / 60.0),
         wait_time_hours AS (wait_time_ms / 1000.0 / 60.0 / 60.0),
         waiting_tasks_count bigint NOT NULL,
-        avg_wait_ms AS (wait_time_ms / NULLIF(waiting_tasks_count, 0)),
+        avg_wait_ms AS (wait_time_ms * 1.0 / NULLIF(waiting_tasks_count, 0)),
         percentage decimal(5, 2) NOT NULL,
         signal_wait_time_ms bigint NOT NULL,
         /*
@@ -1316,7 +1316,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     CROSS JOIN sys.dm_os_sys_info AS osi
     WHERE RTRIM(p.counter_name) = N'Number of Deadlocks/sec'
     AND   RTRIM(p.instance_name) = N'_Total'
-    AND   p.cntr_value > 0
+    AND   p.cntr_value > 9 /* A few deadlocks soon after a restart are not a daily rate */
     AND
     (
         p.cntr_value *
@@ -2131,6 +2131,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END;
 
     /* Check for significant wait stats */
+    DECLARE
+        @tick_uptime_ms bigint,
+        @wait_collection_ms bigint,
+        @wait_base_ms bigint,
+        @wait_base_text nvarchar(60) = N'server uptime',
+        @waits_cleared bit = 0,
+        @waits_cleared_minutes decimal(38, 1);
+
     IF @has_view_server_state = 1
     BEGIN
         /* Get uptime */
@@ -2142,6 +2150,90 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     ELSE DATEDIFF(MILLISECOND, osi.sqlserver_start_time, SYSDATETIME())
                 END
         FROM sys.dm_os_sys_info AS osi;
+
+        SET @wait_base_ms = @uptime_ms;
+
+        /*
+        Uptime from the tick counter, which clock changes do not move
+        */
+        SELECT
+            @tick_uptime_ms =
+                osi.ms_ticks - osi.sqlserver_start_time_ms_ticks
+        FROM sys.dm_os_sys_info AS osi;
+
+        /*
+        Each of these waits belongs to one background thread that is nearly
+        always waiting, so its total is a lower limit of how long the wait
+        statistics have been collected. Two of them must agree, because one
+        alone may be a thread that does not run all the time here.
+        */
+        SELECT
+            @wait_collection_ms =
+                CASE
+                    WHEN SUM
+                         (
+                             CASE
+                                 WHEN bgw.wait_time_ms >= bgw.longest_ms * 0.9
+                                 THEN 1
+                                 ELSE 0
+                             END
+                         ) >= 2
+                    THEN MAX(bgw.longest_ms)
+                    ELSE NULL
+                END
+        FROM
+        (
+            SELECT
+                obw.wait_time_ms,
+                longest_ms = MAX(obw.wait_time_ms) OVER ()
+            FROM sys.dm_os_wait_stats AS obw
+            WHERE obw.wait_type IN
+                  (
+                      N'DIRTY_PAGE_POLL',
+                      N'HADR_FILESTREAM_IOMGR_IOCOMPLETION',
+                      N'REQUEST_FOR_DEADLOCK_SEARCH',
+                      N'SQLTRACE_INCREMENTAL_FLUSH_SLEEP',
+                      N'XE_TIMER_EVENT'
+                  )
+        ) AS bgw;
+
+        /*
+        Cleared wait statistics cover less time than the server has been up.
+        The 5 minute gap keeps a slow startup from looking like a clear.
+        */
+        IF  @azure_sql_db = 0
+        AND @wait_collection_ms > 0
+        AND @wait_collection_ms < @uptime_ms * 0.9
+        AND @wait_collection_ms < @tick_uptime_ms * 0.9
+        AND @uptime_ms - @wait_collection_ms >= 300000
+        AND @tick_uptime_ms - @wait_collection_ms >= 300000
+        BEGIN
+            SELECT
+                @waits_cleared = 1,
+                @wait_base_ms = @wait_collection_ms,
+                @wait_base_text = N'the time since the wait statistics were cleared',
+                @waits_cleared_minutes = @wait_collection_ms / 60000.0;
+
+            INSERT INTO
+                #server_info
+            (
+                info_type,
+                value
+            )
+            VALUES
+            (
+                N'Wait Statistics Cleared',
+                N'About ' +
+                CASE
+                    WHEN @waits_cleared_minutes >= 2880
+                    THEN CONVERT(nvarchar(20), CONVERT(decimal(18, 1), @waits_cleared_minutes / 1440.0)) + N' days'
+                    WHEN @waits_cleared_minutes >= 120
+                    THEN CONVERT(nvarchar(20), CONVERT(decimal(18, 1), @waits_cleared_minutes / 60.0)) + N' hours'
+                    ELSE CONVERT(nvarchar(20), @waits_cleared_minutes) + N' minutes'
+                END +
+                N' ago (wait percentages use this time, not server uptime)'
+            );
+        END;
 
         /* Get total wait time */
         SELECT
@@ -2343,14 +2435,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             OR dows.wait_type = N'RESMGR_THROTTLED'
         )
         /*
-        Only include waits that are significant in terms of percentage of uptime,
+        Only include waits that are significant in terms of percentage of uptime
+        (or of the time since the wait statistics were cleared),
         or average wait time (>1 second) backed by at least 60 seconds of total
         wait time. Without that floor, a handful of long waits (a few
         WAIT_AT_LOW_PRIORITY lock waits from an online index rebuild) is enough.
         */
         AND
         (
-             (dows.wait_time_ms * 100.0 / NULLIF(@uptime_ms, 0)) > @significant_wait_threshold_pct
+             (dows.wait_time_ms * 100.0 / NULLIF(@wait_base_ms, 0)) > @significant_wait_threshold_pct
           OR (
                   (dows.wait_time_ms * 1.0 / NULLIF(dows.waiting_tasks_count, 0)) > 1000.0 /* Average wait time > 1 second */
               AND dows.wait_time_ms >= 60000 /* ...and at least 60 seconds in total */
@@ -2362,7 +2455,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             #wait_stats
         SET
             #wait_stats.wait_time_percent_of_uptime =
-                (wait_time_ms * 100.0 / NULLIF(@uptime_ms, 0));
+                (wait_time_ms * 100.0 / NULLIF(@wait_base_ms, 0));
 
         /*
         Surface the significant waits as a health-check diagnosis rather than a
@@ -2438,7 +2531,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ws.wait_type +
                 N' accounts for ' +
                 CONVERT(nvarchar(40), CONVERT(decimal(38, 2), ws.wait_time_percent_of_uptime)) +
-                N'% of server uptime (' +
+                N'% of ' +
+                @wait_base_text +
+                N' (' +
                 CONVERT(nvarchar(20), CONVERT(decimal(10, 2), ws.wait_time_hours)) +
                 N' hours), averaging ' +
                 CONVERT(nvarchar(40), CONVERT(decimal(38, 2), ws.avg_wait_ms)) +
@@ -2490,17 +2585,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     IF @has_view_server_state = 1
     BEGIN
         /* Calculate pagelatch wait time for TempDB contention check.
-           Deliberately two scalar SELECTs. Assigning the aggregated value
-           (@pagelatch_wait_hours) and the non-aggregated one
-           (@server_uptime_hours) in a single SELECT would mean joining
-           wait_stats to sys_info and grouping by the uptime expression,
-           which only works because sys_info is always a single-row view
-           and reads as though the GROUP BY were meaningful. Keep them
-           separate. */
-        SELECT
-            @server_uptime_hours =
-                DATEDIFF(SECOND, osi.sqlserver_start_time, SYSDATETIME()) / 3600.0
-        FROM sys.dm_os_sys_info AS osi;
+           It uses the same base time as the other wait checks. */
+        SET @wait_base_hours = @wait_base_ms / 3600000.0;
 
         SELECT
             @pagelatch_wait_hours =
@@ -2515,7 +2601,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM sys.dm_os_wait_stats AS osw;
 
         SET @pagelatch_ratio_to_uptime =
-            @pagelatch_wait_hours / NULLIF(@server_uptime_hours, 0) * 100;
+            @pagelatch_wait_hours / NULLIF(@wait_base_hours, 0) * 100;
 
         /* Check for CPU scheduling pressure (signal wait ratio) */
         /* Get total and signal wait times */
@@ -2556,11 +2642,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     (@signal_wait_time_ms * 100.0) / @total_wait_time_ms;
 
             /* Calculate SOS_SCHEDULER_YIELD percentage of uptime */
-            IF  @uptime_ms > 0
+            IF  @wait_base_ms > 0
             AND @sos_scheduler_yield_ms > 0
             BEGIN
                 SET @sos_scheduler_yield_pct_of_uptime =
-                        (@sos_scheduler_yield_ms * 100.0) / @uptime_ms;
+                        (@sos_scheduler_yield_ms * 100.0) / @wait_base_ms;
             END;
 
             /* Add CPU scheduling info to server_info */
@@ -2576,6 +2662,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                  CONVERT(nvarchar(10), CONVERT(decimal(10, 2), @signal_wait_ratio)) +
                  N'%' +
                  CASE
+                     WHEN @signal_wait_time_ms < @wait_base_ms * 0.01
+                     THEN N' (Very little time spent waiting for CPU)'
                      WHEN @signal_wait_ratio >= 50.0
                      THEN N' (High - CPU pressure detected)'
                      WHEN @signal_wait_ratio >= 25.0
@@ -2604,12 +2692,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             @sos_scheduler_yield_pct_of_uptime
                         )
                     ) +
-                    N'% of server uptime'
+                    N'% of ' +
+                    @wait_base_text
                 );
             END;
 
-            /* Add finding if signal wait ratio exceeds threshold */
-            IF @signal_wait_ratio >= 25.0
+            /*
+            Add finding if signal wait ratio exceeds threshold. On an idle server
+            the ratio can be high when almost nothing waited for CPU.
+            */
+            IF  @signal_wait_ratio >= 25.0
+            AND @signal_wait_time_ms >= @wait_base_ms * 0.01
             BEGIN
                 INSERT INTO
                     #results
@@ -2669,7 +2762,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N'High SOS_SCHEDULER_YIELD Waits',
                     N'SOS_SCHEDULER_YIELD waits account for ' +
                     CONVERT(nvarchar(10), CONVERT(decimal(10, 2), @sos_scheduler_yield_pct_of_uptime)) +
-                    N'% of server uptime. This indicates tasks frequently giving up their quantum of CPU time. ' +
+                    N'% of ' +
+                    @wait_base_text +
+                    N'. This indicates tasks frequently giving up their quantum of CPU time. ' +
                     N'This can be caused by CPU-intensive queries, causing threads to context switch frequently. ' +
                     N'Consider tuning queries with high CPU usage or adding CPU resources.',
                     N'https://erikdarling.com/sp_perfcheck/#CPUPressure'
@@ -2689,31 +2784,50 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM sys.dm_os_memory_clerks AS domc
         WHERE domc.type = N'MEMORYCLERK_SQLBUFFERPOOL';
 
-        /* Get stolen memory.
-           Anchored both object_name (LIKE %Memory Manager% to cover
-           both default and named-instance prefixes like
-           "SQLServer:Memory Manager" and "MSSQL$INST:Memory Manager")
-           and counter_name (exact match). Previous filter was a loose
-           LIKE N'Stolen Server%' that relied on the counter name being
-           globally unique; fine today but would silently drift if a
-           future build adds another prefix-matching counter. */
+        /* Get stolen memory, and its share of the memory that SQL Server can use:
+           the larger of the target and the total. The total can be above the
+           target for a while after max server memory is lowered.
+           object_name is matched with LIKE to cover default and named instances
+           ("SQLServer:Memory Manager" and "MSSQL$INST:Memory Manager"). */
         SELECT
             @stolen_memory_gb =
                 CONVERT
                 (
                     decimal(38, 2),
-                    dopc.cntr_value / 1024.0 / 1024.0
-                )
-        FROM sys.dm_os_performance_counters AS dopc
-        WHERE RTRIM(dopc.object_name) LIKE N'%Memory Manager%'
-        AND   RTRIM(dopc.counter_name) = N'Stolen Server Memory (KB)';
+                    mm.stolen_kb / 1024.0 / 1024.0
+                ),
+            @stolen_memory_pct =
+                mm.stolen_kb * 100.0 /
+                  NULLIF
+                  (
+                      CASE
+                          WHEN mm.target_kb > mm.total_kb
+                          THEN mm.target_kb
+                          ELSE mm.total_kb
+                      END,
+                      0
+                  )
+        FROM
+        (
+            SELECT
+                stolen_kb =
+                    MAX(CASE WHEN RTRIM(dopc.counter_name) = N'Stolen Server Memory (KB)' THEN dopc.cntr_value ELSE 0 END),
+                target_kb =
+                    MAX(CASE WHEN RTRIM(dopc.counter_name) = N'Target Server Memory (KB)' THEN dopc.cntr_value ELSE 0 END),
+                total_kb =
+                    MAX(CASE WHEN RTRIM(dopc.counter_name) = N'Total Server Memory (KB)' THEN dopc.cntr_value ELSE 0 END)
+            FROM sys.dm_os_performance_counters AS dopc
+            WHERE RTRIM(dopc.object_name) LIKE N'%Memory Manager%'
+            AND   RTRIM(dopc.counter_name) IN
+                  (
+                      N'Stolen Server Memory (KB)',
+                      N'Target Server Memory (KB)',
+                      N'Total Server Memory (KB)'
+                  )
+        ) AS mm;
 
-        /* Calculate stolen memory percentage */
         IF @buffer_pool_size_gb > 0
         BEGIN
-            SET @stolen_memory_pct =
-                    (@stolen_memory_gb / (@buffer_pool_size_gb + @stolen_memory_gb)) * 100.0;
-
             /* Query memory health history if available (SQL Server 2025+).
                OBJECT_ID existence-check only requires VIEW DEFINITION
                metadata access; reading the DMV itself requires
@@ -2776,7 +2890,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ISNULL(@stolen_memory_pct, 0)
                     )
                 ) +
-                N'%)'
+                N'% of the memory that SQL Server can use)'
             );
 
             /* Add memory health history count if available */
@@ -2829,7 +2943,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     CONVERT(nvarchar(20), ISNULL(@stolen_memory_gb, 0)) +
                     N' GB (' +
                     CONVERT(nvarchar(10), CONVERT(decimal(10, 1), ISNULL(@stolen_memory_pct, 0))) +
-                    N'% of total memory). This reduces memory available for data caching and can impact performance. ' +
+                    N'% of the memory that SQL Server can use). This reduces memory available for data caching and can impact performance. ' +
                     N'Consider investigating memory usage by CLR, extended stored procedures, linked servers, or other memory clerks.',
                     N'https://erikdarling.com/sp_perfcheck/#StolenMemory'
                 );
@@ -3933,7 +4047,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 CONVERT(nvarchar(20), CONVERT(decimal(10,2), @pagelatch_wait_hours)) +
                 N' hours (' +
                 CONVERT(nvarchar(40), CONVERT(decimal(38, 2), @pagelatch_ratio_to_uptime)) +
-                N'% of uptime) waiting on page latches, in all databases. Possible TempDB allocation contention: server-wide wait stats do not say which database. ' +
+                N'% of ' +
+                CASE WHEN @waits_cleared = 1 THEN @wait_base_text ELSE N'uptime' END +
+                N') waiting on page latches, in all databases. Possible TempDB allocation contention: server-wide wait stats do not say which database. ' +
                 N'The resource of a current wait starts with 2: for tempdb. TempDB has ' +
                 CONVERT(nvarchar(10), @tempdb_data_file_count) +
                 N' data files. If the waits are in tempdb, consider adding files up to ' +

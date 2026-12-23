@@ -39,7 +39,10 @@
 
 The wait percentages are measured against server uptime and are deliberately wide
 (`decimal(38, 2)`): cumulative wait time across all schedulers routinely exceeds
-100% of wall-clock uptime on a many-core server.
+100% of wall-clock uptime on a many-core server. When the wait statistics were
+cleared after the server started, the percentages are measured against the time
+since then, and the server information has a `Wait Statistics Cleared` row that says
+about how long ago that was.
 
 Any of the threshold parameters left NULL or set to a negative number falls back
 to its default, so you can override only the ones you care about.
@@ -114,7 +117,7 @@ without being raised as findings.
 | 2004 | Uneven TempDB Data File Sizes | Low (40) | Data files vary in size by more than 10% |
 | 2005 | Mixed TempDB Autogrowth Settings | Low (40) | Inconsistent growth settings across files |
 | 2006 | Percentage Auto-Growth Setting in TempDB | Low (40) | Percentage-based growth in TempDB files |
-| 2010 | Possible TempDB Allocation Contention | Medium (30) | Cumulative PAGELATCH waits since startup are 1% or more of uptime, with fewer than 8 data files and no more files than logical processors. The wait stats are server-wide, so the waits can be in any database |
+| 2010 | Possible TempDB Allocation Contention | Medium (30) | Cumulative PAGELATCH waits are 1% or more of uptime (or of the time since the wait statistics were cleared), with fewer than 8 data files and no more files than logical processors. The wait stats are server-wide, so the waits can be in any database |
 
 ### Storage Performance
 
@@ -154,7 +157,7 @@ unactionable.
 | 5003 | Potentially Disruptive DBCC Commands | Medium (30) / Informational (50) | FREEPROCCACHE (whole cache or a pool), FREESYSTEMCACHE, DROPCLEANBUFFERS and WRITEPAGE = Medium. FREEPROCCACHE for a single plan handle and other commands = Informational |
 | 5004 | Default Trace Not Readable | Informational (50) | Default trace is registered but cannot be read; expected on Linux |
 | 5004 | Default Trace Disabled | Informational (50) | The default trace is turned off, so checks 5001 through 5003 did not run |
-| 5103 | High Number of Deadlocks | High (20) / Medium (30) | More than 50/day = High, more than 9/day = Medium |
+| 5103 | High Number of Deadlocks | High (20) / Medium (30) | More than 50/day = High, more than 9/day = Medium. Needs more than 9 deadlocks in total since startup |
 
 Checks 5001 through 5003 read the default trace and look back at most 7 days.
 Check 5004 tells a server that has nothing to report from a server where these
@@ -166,11 +169,16 @@ trace at all.
 
 | Check | Finding | Priority | Description |
 |-------|---------|----------|-------------|
-| 6001 | Per-category wait findings | High (20) / Medium (30) / Low (40) | Top 10 waits by percent of uptime; see below |
-| 6002 | High Stolen Memory Percentage | High (20) / Medium (30) / Low (40) | Over 30% = High, over 15% = Medium |
+| 6001 | Per-category wait findings | High (20) / Medium (30) / Low (40) | Top 10 waits by percent of uptime, from a fixed list of wait types; see below |
+| 6002 | High Stolen Memory Percentage | High (20) / Medium (30) / Low (40) | Stolen memory as a share of the memory that SQL Server can use (the larger of target and total server memory). Over 30% = High, over 15% = Medium |
 | 6003 | Top Memory Consumer | Informational (50) | When 6002 fires: top 5 non-buffer-pool memory clerks using 1 GB or more |
-| 6101 | High Signal Wait Ratio | High (20) / Medium (30) / Low (40) | CPU scheduler contention; 50% = High, 30% = Medium, fires at 25% |
+| 6101 | High Signal Wait Ratio | High (20) / Medium (30) / Low (40) | CPU scheduler contention; 50% = High, 30% = Medium, fires at 25%. Needs signal waits of at least 1% of uptime (or of the time since the wait statistics were cleared) |
 | 6102 | High SOS_SCHEDULER_YIELD Waits | High (20) / Medium (30) / Low (40) | CPU pressure from frequent yields; same 50/30/25 thresholds |
+
+Check 6001 looks only at a fixed list of wait types, picked because they mean
+something for performance. A wait type that is not on the list, such as `LATCH_EX`,
+is never reported, however large it is. The list is in `sp_PerfCheck.sql`:
+search for "Insert important waits", and look at the `WHERE` clause of that query.
 
 Check 6001 does not emit a generic "high wait" finding. It names each finding by
 what the wait means for the server: `Storage-Related Waits`, `Memory-Related Waits`,
