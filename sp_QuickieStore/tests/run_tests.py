@@ -1342,26 +1342,26 @@ HF_HEAVY_SQL = ("select heavy_1093 = count_big(*) from dbo.n as a join dbo.n as 
 
 def hf_score_workload():
     """One query with most of the CPU that runs once and returns one row, small
-    queries that run more often and return more rows, 30 texts with one plan
+    queries that run more often and return more rows, 31 texts with one plan
     shape and one query with two plan shapes.
     The index is created while Query Store is read only, so it is not captured."""
     small = "".join(
-        "select top (5) small_1093_%d = n.i from dbo.n as n where n.i > %d order by n.i desc "
+        "select top (2) small_1093_%d = n.i from dbo.n as n where n.i > %d order by n.i desc "
         "option (min_grant_percent = 0.2);\n" % (k, k) for k in range(6))
     texts = "".join(
         "select inst_1093 = count_big(*) from dbo.p as p join dbo.n as n on n.i = p.id where p.b = %d;\n" % k
-        for k in range(1, 31))
+        for k in range(1, 32))
     shapes = ("select recomp_1093 = count_big(*) from dbo.p as p join dbo.n as n on n.i = p.id "
               "where p.a = 7 and p.recompile_count = 0;")
     return [
         HF_HEAVY_SQL,
-        small * 4,
+        small * 42 + small.split("\n")[0] * 4,
         texts,
         shapes * 4,
         "alter database current set query_store (operation_mode = read_only);",
         "create index pa on dbo.p (a) include (recompile_count);",
         "alter database current set query_store (operation_mode = read_write);",
-        shapes * 4,
+        shapes * 3,
     ]
 
 
@@ -1372,7 +1372,7 @@ HF_SPILL_SQL = (
     "(13), (14), (15), (16)) as v (k)) as x option (maxdop 1, max_grant_percent = 3);")
 
 HF_DML_SPILL_SQL = (
-    "insert dbo.sink (c) select max(x.rn) from (select rn = row_number() over (order by s.filler, v.k, s.id) "
+    "insert dbo.sink (c) select dml_1093 = max(x.rn) from (select rn = row_number() over (order by s.filler, v.k, s.id) "
     "from dbo.src as s cross join (values (1), (2), (3), (4)) as v (k)) as x "
     "option (maxdop 1, max_grant_percent = 0.5);")
 
@@ -1406,6 +1406,19 @@ def hf_batches(server, password, db, batches):
     return errs
 
 
+# Keeps only this group's queries, then stops Query Store. A monitoring tool
+# can query every database on a server, and its text has line breaks, which
+# the tab delimited parser cannot read.
+HF_FREEZE_SQL = [
+    "execute sys.sp_query_store_flush_db;",
+    "alter database current set query_store (query_capture_mode = none);",
+    "declare @s nvarchar(max) = N''; select @s += N'execute sys.sp_query_store_remove_query ' + "
+    "convert(nvarchar(20), q.query_id) + N';' from sys.query_store_query as q join sys.query_store_query_text as qt "
+    "on qt.query_text_id = q.query_text_id where qt.query_sql_text not like N'%1093%'; execute (@s);",
+    "alter database current set query_store (operation_mode = read_only);",
+]
+
+
 def hf_blocked_workload(server, password, database, select, fast_runs):
     """A cheap query that runs, and then runs once more while blocked."""
     errs = hf_batches(server, password, database,
@@ -1414,7 +1427,7 @@ def hf_blocked_workload(server, password, database, select, fast_runs):
     blocker = subprocess.Popen(
         _sqlcmd_prefix() + [
             "-S", server, "-U", "sa", "-P", password, "-d", database, "-Q",
-            "set nocount on; begin transaction; update dbo.lock_t set v = v + 1; "
+            "set nocount on; begin transaction; update l_1093 set v = v + 1 from dbo.lock_t as l_1093; "
             "waitfor delay '00:00:04'; commit;"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1)
@@ -1445,9 +1458,7 @@ def high_impact_fix_tests(server, password, R):
         errs += hf_blocked_workload(
             server, password, HF_DB,
             "select waits_1093 = l.v from dbo.lock_t as l where l.id = 1;", 3)
-        errs += hf_batches(server, password, HF_DB, [
-            "execute sys.sp_query_store_flush_db;",
-            "alter database current set query_store (operation_mode = read_only);"])
+        errs += hf_batches(server, password, HF_DB, HF_FREEZE_SQL)
         R.check(G, "score workload runs", not errs, str(errs[:2]))
 
         out, combined = sm_run(server, password, HF_DB, ", @find_high_impact = 1")
@@ -1467,7 +1478,7 @@ def high_impact_fix_tests(server, password, R):
                 str([(r["cpu_share"], r["impact_score"]) for r in heavy]))
 
         found = diagnostics(rows, "inst_1093")
-        R.check(G, "30 texts with one plan shape are not plan instability",
+        R.check(G, "31 texts with one plan shape are not plan instability",
                 len(found) == 1 and "plan instability" not in found[0], str(found))
         found = diagnostics(rows, "recomp_1093")
         R.check(G, "two plan shapes are plan instability, and a column named recompile_count "
@@ -1545,9 +1556,8 @@ def high_impact_fix_tests(server, password, R):
             "ALTER DATABASE {db} SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE {db} SET ONLINE;".format(
                 db=HF_WORK_DB)])
         errs += hf_batches(server, password, HF_WORK_DB, [
-            "select scan_1093 = count_big(*) from dbo.big as b where b.filler like '%q%' option (maxdop 1);",
-            "execute sys.sp_query_store_flush_db;",
-            "alter database current set query_store (operation_mode = read_only);"])
+            "select scan_1093 = count_big(*) from dbo.big as b where b.filler like '%q%' option (maxdop 1);"]
+            + HF_FREEZE_SQL)
         R.check(G, "work workload runs", not errs, str(errs[:2]))
 
         out, combined = sm_run(server, password, HF_WORK_DB,
