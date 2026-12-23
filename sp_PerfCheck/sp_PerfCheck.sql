@@ -5562,7 +5562,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                          ISNULL(QUOTENAME(SUSER_SNAME()), N'[your login]')
                     /* A contained database user has no login, and shows this kind of SID */
                     WHEN SUSER_SNAME() LIKE N'S-1-9-3-%'
-                    THEN N'use a server login that has VIEW SERVER STATE. This is a contained database user, which cannot get it'
+                    THEN N'use a server login, because a contained database user cannot get this: GRANT VIEW SERVER STATE TO [that login]'
                     ELSE N'GRANT VIEW SERVER STATE TO ' +
                          ISNULL(QUOTENAME(SUSER_SNAME()), N'[your login]')
                 END +
