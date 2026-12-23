@@ -2361,6 +2361,168 @@ END;
 """
 
 
+# ------------------------------------------------------- the row of an XML plan
+
+XR_DB = "qrb_xmlrow_db"
+
+XR_SETUP = """\
+SET NOCOUNT ON;
+IF DB_ID(N'qrb_xmlrow_db') IS NULL CREATE DATABASE qrb_xmlrow_db;
+IF DB_ID(N'qrb_xmlrow_other') IS NULL CREATE DATABASE qrb_xmlrow_other;
+GO
+USE qrb_xmlrow_db;
+DROP TABLE IF EXISTS dbo.qrb_xmlrow_t;
+CREATE TABLE dbo.qrb_xmlrow_t (v integer NOT NULL, s varchar(10) NOT NULL);
+INSERT dbo.qrb_xmlrow_t (v, s) VALUES (5, 'row5');
+"""
+
+XR_TEARDOWN = """\
+SET NOCOUNT ON;
+DECLARE @d sysname, @s nvarchar(max);
+DECLARE d CURSOR LOCAL STATIC FOR
+    SELECT name FROM sys.databases WHERE name IN (N'qrb_xmlrow_db', N'qrb_xmlrow_other');
+OPEN d;
+FETCH NEXT FROM d INTO @d;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @s = N'ALTER DATABASE ' + QUOTENAME(@d) + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE ' + QUOTENAME(@d) + N';';
+    EXECUTE (@s);
+    FETCH NEXT FROM d INTO @d;
+END;
+"""
+
+XR_RUN = """\
+SET NOCOUNT ON;
+DECLARE @plan xml = CONVERT(xml, N'{plan}');
+EXECUTE dbo.sp_QueryReproBuilder @query_plan_xml = @plan{extra};
+"""
+
+XR_TEXT = "SELECT s FROM dbo.qrb_xmlrow_t WHERE v = 5"
+
+
+def xr_plan(databases=(), text=XR_TEXT, actual=False, constant=None, more=""):
+    """One statement (plus `more`), with the objects and runtime numbers asked for."""
+    objects = "".join('<Object Database="[%s]" Table="[t]"/>' % d for d in databases)
+    const = ""
+    if constant:
+        const = '<ScalarOperator><Const ConstValue="%s"/></ScalarOperator>' % constant
+    plan_attr = plan_info = rows = ""
+    if actual:
+        plan_attr = ' DegreeOfParallelism="8"'
+        plan_info = ('<MemoryGrantInfo MaxUsedMemory="3584"/>'
+                     '<QueryTimeStats CpuTime="227" ElapsedTime="44"/>')
+        rows = ('<RunTimeInformation><RunTimeCountersPerThread Thread="1" ActualRows="3"/>'
+                '<RunTimeCountersPerThread Thread="2" ActualRows="4"/></RunTimeInformation>')
+    return ('<ShowPlanXML xmlns="%s"><BatchSequence><Batch><Statements>'
+            '<StmtSimple StatementText="%s"><QueryPlan%s>%s'
+            '<RelOp NodeId="0" PhysicalOp="Table Scan">%s<TableScan>%s%s</TableScan></RelOp>'
+            '</QueryPlan></StmtSimple>%s</Statements></Batch></BatchSequence></ShowPlanXML>'
+            % (NS, xesc(text), plan_attr, plan_info, rows, objects, const, more))
+
+
+def run_xmlrow_cases(server, password, only=None, verbose=False):
+    """Returns (results, setup error or None)."""
+    name = "xmlrow:row_of_a_plan_given_as_xml"
+    if only and only not in name:
+        return [], None
+    results = []
+
+    def check(ok, label, detail=""):
+        results.append((name, ok, label, detail))
+
+    def run(plan, extra=""):
+        out = _run_pipe(server, password,
+                        XR_RUN.format(plan=plan.replace("'", "''"), extra=extra), "xr_run")
+        start = out.find("results|")
+        f = out[start:].split("|") if start >= 0 else []
+        row = {}
+        if len(f) > 40:
+            row = {"database_name": f[1], "script": f[2], "constants": f[4], "clickable": f[10],
+                   "numbers": [f[i].strip() for i in (12, 13, 14, 16, 18, 23, 28, 31, 40)]}
+        return row, out
+
+    try:
+        errs = find_sql_errors(_run_inline(server, password, XR_SETUP, "xr_setup"))
+        if errs:
+            return [], "could not build the xmlrow fixture: %s" % errs[:2]
+
+        warned = "@database_name was not given"
+        missing = "does not exist on this server"
+
+        row, out = run(xr_plan((XR_DB, "tempdb", "mssqlsystemresource")))
+        script = row.get("script", "")
+        check("USE [%s];" % XR_DB in script and row.get("database_name") == XR_DB
+              and warned not in script,
+              "the database comes from the plan",
+              "database_name=%s out=%s" % (row.get("database_name"), out[:300]))
+        repro = script[script.find("<?_") + 3:script.rfind("?>")]
+        ran = execute(server, password, repro)
+        check(ran["exec_result"] == "PASS" and "row5" in ran["raw"],
+              "the script finds its table from another database", ran["raw"][:300])
+        check(XR_TEXT in row.get("clickable", ""), "query_sql_text_clickable shows the statement",
+              "clickable=%s" % row.get("clickable"))
+
+        for label, dbs, reason in (
+            ("no database", ("tempdb",), "names no user database"),
+            ("two databases", (XR_DB, "qrb_xmlrow_other"), "names more than one database"),
+            ("a database that is not here", ("qrb_xmlrow_nope",), "is not on this server"),
+        ):
+            row, out = run(xr_plan(dbs))
+            script = row.get("script", "")
+            check(warned in script and reason in script and "USE [" not in script,
+                  "%s in the plan is warned about" % label, out[:600])
+
+        row, out = run(xr_plan((XR_DB,)), ", @database_name = N'qrb_xmlrow_nope'")
+        script = row.get("script", "")
+        check(missing in script and "USE [qrb_xmlrow_nope];" in script
+              and row.get("database_name") == "qrb_xmlrow_nope",
+              "a given database that does not exist is warned about", out[:600])
+
+        row, out = run(xr_plan(("qrb_xmlrow_other",)), ", @database_name = N'%s'" % XR_DB)
+        script = row.get("script", "")
+        check("USE [%s];" % XR_DB in script and warned not in script and missing not in script,
+              "a given database wins, without a warning", out[:600])
+
+        second = ('<StmtSimple StatementText="SELECT 2"><QueryPlan><RelOp NodeId="0" '
+                  'PhysicalOp="Table Scan"><TableScan><ScalarOperator><Const ConstValue="(4321)"/>'
+                  '</ScalarOperator></TableScan></RelOp></QueryPlan></StmtSimple>')
+        row, out = run(xr_plan((XR_DB,), text=XR_TEXT + " OPTION (RECOMPILE)",
+                               constant="(5)", more=second))
+        check(row.get("constants") == "5", "embedded_constants are of the scripted statement",
+              "constants=%s" % row.get("constants"))
+
+        row, out = run(xr_plan((XR_DB,)))
+        check(row.get("numbers") == ["NULL"] * 9, "an estimated plan has no numbers",
+              "numbers=%s" % row.get("numbers"))
+
+        row, out = run(xr_plan((XR_DB,), actual=True))
+        got = row.get("numbers") or [""] * 9
+        check(got[:4] == ["Regular", "NULL", "NULL", "1"]
+              and [_float(x) for x in got[4:]] == [44.0, 227.0, 8.0, 3.5, 7.0],
+              "an actual plan shows its own numbers", "numbers=%s" % got)
+
+        for extra in (", @procedure_name = N'qrb_nope'",
+                      ", @procedure_name = N'qrb_xmlrow_nope.dbo.p'",
+                      ", @top = 0"):
+            row, out = run(xr_plan((XR_DB,)), extra)
+            check(XR_TEXT in row.get("script", "") and "USE [%s];" % XR_DB in row.get("script", ""),
+                  "%s is ignored" % extra.strip(", "), out[:400])
+    finally:
+        _run_inline(server, password, XR_TEARDOWN, "xr_teardown")
+
+    failed = [r for r in results if not r[1]]
+    if failed:
+        print("FAIL  %s" % name)
+        for _n, _ok, label, detail in failed:
+            print("        - %s :: %s" % (label, detail))
+    else:
+        print("PASS  %s" % name)
+        if verbose:
+            for _n, _ok, label, _d in results:
+                print("        - %s" % label)
+    return results, None
+
+
 def run_maintenance_cases(server, password, only=None, verbose=False):
     """Returns (results, setup error or None)."""
     name = "maintenance:online_and_sampled_index_plans"
@@ -2525,6 +2687,13 @@ def main():
         print("ERROR: " + lv_setup_error)
         sys.exit(1)
     results.extend(lv_results)
+
+    xr_results, xr_setup_error = run_xmlrow_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if xr_setup_error:
+        print("ERROR: " + xr_setup_error)
+        sys.exit(1)
+    results.extend(xr_results)
 
     mx_results, mx_setup_error = run_maintenance_cases(
         args.server, args.password, only=args.only, verbose=args.verbose)

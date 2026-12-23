@@ -168,6 +168,9 @@ Warnings are displayed in the executable_query script header and indicate potent
 - A parameter with no compiled value gets its runtime value when the plan has one (actual plans), with a warning. With neither, it is ?.
 - A plan holds only the first 3,999 characters of a statement. A warning says so when the text is that long.
 - A BEGIN that opens a block, BEGIN TRY, or BEGIN CATCH before the statement is left out of the script.
+- Without `@database_name`, the script uses the database that the objects in the plan are in, when that is one database on this server. Otherwise a warning says that the database is a guess. On Azure SQL Database there is no `USE`, only the warning.
+- `embedded_constants` holds the constants of the statement that the script is for, not of the other statements.
+- The numbers in the row come from an actual plan (elapsed and CPU time, degree of parallelism, memory, rows, one execution) and are NULL when the plan does not hold them, as are the execution times.
 
 ## Resources
 * [Blog post](https://www.erikdarling.com/sp_queryreprobuilder/)

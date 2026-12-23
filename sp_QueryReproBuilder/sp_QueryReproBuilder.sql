@@ -310,6 +310,15 @@ SELECT
     @procedure_name =
         NULLIF(@procedure_name, '');
 
+/*A plan passed in @query_plan_xml is the whole input: the filters do not apply*/
+IF @query_plan_xml IS NOT NULL
+BEGIN
+    SELECT
+        @procedure_schema = NULL,
+        @procedure_name = NULL,
+        @top = NULL;
+END;
+
 IF  @procedure_name IS NOT NULL
 AND @procedure_schema IS NULL
 AND PARSENAME(@procedure_name, 2) IS NOT NULL
@@ -330,6 +339,71 @@ BEGIN
     SELECT
         @procedure_schema = PARSENAME(@procedure_name, 2),
         @procedure_name   = PARSENAME(@procedure_name, 1);
+END;
+
+/*
+With @query_plan_xml and no @database_name, the database is the one the
+objects in the plan are in, when there is exactly one and it is here. Azure
+SQL Database cannot USE another database, so there it is only reported.
+*/
+DECLARE
+    @xml_database sysname,
+    @xml_database_count integer,
+    @xml_database_reason nvarchar(400);
+
+IF  @query_plan_xml IS NOT NULL
+AND @database_name IS NULL
+BEGIN
+    SELECT
+        @xml_database_count = COUNT_BIG(DISTINCT d.database_name),
+        @xml_database = MIN(d.database_name)
+    FROM
+    (
+        SELECT
+            database_name =
+                PARSENAME(o.n.value(N'@Database', N'nvarchar(258)'), 1)
+        FROM @query_plan_xml.nodes
+        (
+            N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+              //Object[@Database]'
+        ) AS o (n)
+    ) AS d
+    WHERE LOWER(d.database_name) NOT IN (N'master', N'model', N'msdb', N'tempdb', N'mssqlsystemresource')
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF CONVERT(sysname, SERVERPROPERTY('EDITION')) = N'SQL Azure'
+    BEGIN
+        SELECT
+            @xml_database_reason =
+                CASE
+                    WHEN @xml_database_count = 1
+                    AND  @xml_database = DB_NAME()
+                    THEN NULL
+                    WHEN @xml_database_count = 1
+                    THEN N'the plan is from database ' + REPLACE(@xml_database, N'*/', N'* /')
+                    WHEN @xml_database_count = 0
+                    THEN N'the plan names no user database'
+                    ELSE N'the plan names more than one database'
+                END;
+    END;
+    ELSE IF @xml_database_count = 1
+    AND     DB_ID(@xml_database) IS NOT NULL
+    BEGIN
+        SELECT
+            @database_name = @xml_database;
+    END;
+    ELSE
+    BEGIN
+        SELECT
+            @xml_database_reason =
+                CASE
+                    WHEN @xml_database_count = 0
+                    THEN N'the plan names no user database'
+                    WHEN @xml_database_count = 1
+                    THEN N'the database the plan names, ' + REPLACE(@xml_database, N'*/', N'* /') + N', is not on this server'
+                    ELSE N'the plan names more than one database'
+                END;
+    END;
 END;
 
 /*Fix NULL @database_name*/
@@ -1277,74 +1351,79 @@ CREATE TABLE
     INDEX plan_id CLUSTERED (plan_id),
     runtime_stats_interval_id bigint NOT NULL,
     execution_type_desc nvarchar(60) NULL,
-    first_execution_time datetimeoffset(7) NOT NULL,
-    last_execution_time datetimeoffset(7) NOT NULL,
-    count_executions bigint NOT NULL,
+    first_execution_time datetimeoffset(7) NULL,
+    last_execution_time datetimeoffset(7) NULL,
+    count_executions bigint NULL,
     executions_per_second AS
-        ISNULL
-        (
-            count_executions * 1. /
-                NULLIF
+        CASE
+            /*No times: a plan passed in @query_plan_xml*/
+            WHEN first_execution_time IS NOT NULL
+            THEN
+                ISNULL
                 (
-                    DATEDIFF
-                    (
-                        SECOND,
-                        first_execution_time,
-                        last_execution_time
-                    ),
+                    count_executions * 1. /
+                        NULLIF
+                        (
+                            DATEDIFF
+                            (
+                                SECOND,
+                                first_execution_time,
+                                last_execution_time
+                            ),
+                            0
+                        ),
                     0
-                ),
-            0
-        ),
+                )
+        END,
     avg_duration_ms float NULL,
-    last_duration_ms float NOT NULL,
-    min_duration_ms float NOT NULL,
-    max_duration_ms float NOT NULL,
+    last_duration_ms float NULL,
+    min_duration_ms float NULL,
+    max_duration_ms float NULL,
     total_duration_ms AS
         (avg_duration_ms * count_executions),
     avg_cpu_time_ms float NULL,
-    last_cpu_time_ms float NOT NULL,
-    min_cpu_time_ms float NOT NULL,
-    max_cpu_time_ms float NOT NULL,
+    last_cpu_time_ms float NULL,
+    min_cpu_time_ms float NULL,
+    max_cpu_time_ms float NULL,
     total_cpu_time_ms AS
         (avg_cpu_time_ms * count_executions),
     avg_logical_io_reads_mb float NULL,
-    last_logical_io_reads_mb float NOT NULL,
-    min_logical_io_reads_mb float NOT NULL,
-    max_logical_io_reads_mb float NOT NULL,
+    last_logical_io_reads_mb float NULL,
+    min_logical_io_reads_mb float NULL,
+    max_logical_io_reads_mb float NULL,
     total_logical_io_reads_mb AS
         (avg_logical_io_reads_mb * count_executions),
     avg_logical_io_writes_mb float NULL,
-    last_logical_io_writes_mb float NOT NULL,
-    min_logical_io_writes_mb float NOT NULL,
-    max_logical_io_writes_mb float NOT NULL,
+    last_logical_io_writes_mb float NULL,
+    min_logical_io_writes_mb float NULL,
+    max_logical_io_writes_mb float NULL,
     total_logical_io_writes_mb AS
         (avg_logical_io_writes_mb * count_executions),
     avg_physical_io_reads_mb float NULL,
-    last_physical_io_reads_mb float NOT NULL,
-    min_physical_io_reads_mb float NOT NULL,
-    max_physical_io_reads_mb float NOT NULL,
+    last_physical_io_reads_mb float NULL,
+    min_physical_io_reads_mb float NULL,
+    max_physical_io_reads_mb float NULL,
     total_physical_io_reads_mb AS
         (avg_physical_io_reads_mb * count_executions),
     avg_clr_time_ms float NULL,
-    last_clr_time_ms float NOT NULL,
-    min_clr_time_ms float NOT NULL,
-    max_clr_time_ms float NOT NULL,
+    last_clr_time_ms float NULL,
+    min_clr_time_ms float NULL,
+    max_clr_time_ms float NULL,
     total_clr_time_ms AS
         (avg_clr_time_ms * count_executions),
-    last_dop bigint NOT NULL,
-    min_dop bigint NOT NULL,
-    max_dop bigint NOT NULL,
+    last_dop bigint NULL,
+    min_dop bigint NULL,
+    max_dop bigint NULL,
     avg_query_max_used_memory_mb float NULL,
-    last_query_max_used_memory_mb float NOT NULL,
-    min_query_max_used_memory_mb float NOT NULL,
-    max_query_max_used_memory_mb float NOT NULL,
+    last_query_max_used_memory_mb float NULL,
+    min_query_max_used_memory_mb float NULL,
+    max_query_max_used_memory_mb float NULL,
     total_query_max_used_memory_mb AS
         (avg_query_max_used_memory_mb * count_executions),
     avg_rowcount float NULL,
-    last_rowcount bigint NOT NULL,
-    min_rowcount bigint NOT NULL,
-    max_rowcount bigint NOT NULL,
+    last_rowcount bigint NULL,
+    min_rowcount bigint NULL,
+    max_rowcount bigint NULL,
     total_rowcount AS
         (avg_rowcount * count_executions),
     avg_num_physical_io_reads float NULL,
@@ -1749,6 +1828,38 @@ BEGIN
         @synthetic_header_text nvarchar(100),
         @synthetic_context_settings nvarchar(256);
 
+    /*NULL unless the plan is an actual plan and holds the number*/
+    DECLARE
+        @synthetic_executions bigint,
+        @synthetic_elapsed_ms bigint,
+        @synthetic_cpu_ms bigint,
+        @synthetic_dop bigint,
+        @synthetic_memory_mb float,
+        @synthetic_rows bigint;
+
+    SELECT
+        @synthetic_executions = 1,
+        @synthetic_elapsed_ms = q.n.value(N'(*:QueryTimeStats/@ElapsedTime)[1]', N'bigint'),
+        @synthetic_cpu_ms = q.n.value(N'(*:QueryTimeStats/@CpuTime)[1]', N'bigint'),
+        /*A serial plan can say 0; Query Store says 1*/
+        @synthetic_dop =
+            ISNULL(NULLIF(q.n.value(N'@DegreeOfParallelism', N'bigint'), 0), 1),
+        @synthetic_memory_mb = q.n.value(N'(*:MemoryGrantInfo/@MaxUsedMemory)[1]', N'float') / 1024.,
+        /*The rows of the top operator, over its threads*/
+        @synthetic_rows =
+            CASE
+                WHEN q.n.exist(N'*:RelOp/*:RunTimeInformation/*:RunTimeCountersPerThread') = 1
+                THEN q.n.value(N'sum(*:RelOp/*:RunTimeInformation/*:RunTimeCountersPerThread/@ActualRows)', N'float')
+            END
+    FROM @query_plan_xml.nodes
+    (
+        N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+          (//StmtSimple[QueryPlan])[1]/QueryPlan'
+    ) AS q (n)
+    WHERE q.n.exist(N'*:QueryTimeStats') = 1
+    OR    q.n.exist(N'.//*:RunTimeInformation') = 1
+    OPTION(RECOMPILE, MAXDOP 1);
+
     /*
     Extract the statement text from the plan XML. A cached plan of a
     procedure starts with statements that have no query plan: the
@@ -1871,6 +1982,37 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
             N'The plan holds ' +
             RTRIM(@synthetic_statement_count) +
             N' statements that have a query plan. The repro is the first one that is not an IF or WHILE condition or a cursor, with its parameters. Pass the plan of a single statement for another.'
+        );
+    END;
+
+    /*The database of the script is a guess, or is not here*/
+    IF @xml_database_reason IS NOT NULL
+    OR (@database_name IS NOT NULL AND @database_id IS NULL)
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'database of the script',
+            CASE
+                WHEN @xml_database_reason IS NULL
+                THEN N'Database ' + @database_name + N' does not exist on this server. Change the USE line, or run the script in the right database.'
+                ELSE N'@database_name was not given, and ' + @xml_database_reason + N'. ' +
+                     CASE
+                         WHEN @azure = 0
+                         AND  @database_name IS NOT NULL
+                         THEN N'The script uses the current database, ' + @database_name + N', which is a guess. Pass @database_name to set it.'
+                         ELSE N'The script has no USE line: run it in the database the plan came from.'
+                     END
+            END
         );
     END;
 
@@ -2142,45 +2284,45 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         -1,
         @synthetic_plan_id,
         -1,
-        N'Regular',
-        @synthetic_now,
-        @synthetic_now,
-        1,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        1,
-        1,
-        1,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
+        CASE WHEN @synthetic_executions = 1 THEN N'Regular' END,
+        NULL,
+        NULL,
+        @synthetic_executions,
+        @synthetic_elapsed_ms,
+        @synthetic_elapsed_ms,
+        @synthetic_elapsed_ms,
+        @synthetic_elapsed_ms,
+        @synthetic_cpu_ms,
+        @synthetic_cpu_ms,
+        @synthetic_cpu_ms,
+        @synthetic_cpu_ms,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        @synthetic_dop,
+        @synthetic_dop,
+        @synthetic_dop,
+        @synthetic_memory_mb,
+        @synthetic_memory_mb,
+        @synthetic_memory_mb,
+        @synthetic_memory_mb,
+        @synthetic_rows,
+        @synthetic_rows,
+        @synthetic_rows,
+        @synthetic_rows,
         @synthetic_context_settings
     );
 END;
@@ -6868,7 +7010,22 @@ SELECT DISTINCT
 FROM #reproduction_warnings AS rw
 JOIN #query_plan_xml AS x
   ON x.plan_id = rw.plan_id
-CROSS APPLY x.query_plan_xml.nodes
+CROSS APPLY
+(
+    /*A plan passed in @query_plan_xml: only the statement the script is for*/
+    SELECT
+        statement_xml =
+            CASE
+                WHEN @query_plan_xml IS NULL
+                THEN x.query_plan_xml
+                ELSE x.query_plan_xml.query
+                     (
+                         N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                           (//StmtSimple[QueryPlan])[1]/QueryPlan'
+                     )
+            END
+) AS st
+CROSS APPLY st.statement_xml.nodes
 (
     /*
     A table scan is a leaf, like the index operators. A filter is not, so only
@@ -7691,7 +7848,8 @@ SELECT
     table_name =
         N'results',
     database_name =
-        DB_NAME(qsrs.database_id),
+        /*A @database_name that is not here has no id: show the name given*/
+        ISNULL(DB_NAME(qsrs.database_id), @database_name),
     executable_query =
         (
             SELECT
