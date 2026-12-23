@@ -1,0 +1,862 @@
+#!/usr/bin/env python3
+"""Assertion tests for sp_QuickieCache.
+
+    python run_tests.py --server SQL2022 --password <sa password>
+
+Installs the procedure in its own scratch database (QC_TEST_DATABASE) and
+drops the database at the end. Needs pwsh. Never installs in master.
+
+The procedure reads the live plan cache, so most groups run a copy that reads
+made-up tables instead: T.workload(rows) fills them and returns the copy's
+name. Every share and score is then known before the call. To add a test,
+write a group_ function and add it to GROUPS.
+"""
+
+import argparse
+import atexit
+import base64
+import contextlib
+import datetime
+from decimal import Decimal, ROUND_HALF_UP
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from xml.etree import ElementTree
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCE = os.path.join(os.path.dirname(HERE), "sp_QuickieCache.sql")
+# Two runs on one server at the same time need two names.
+DATABASE = os.environ.get("QC_TEST_DATABASE", "quickiecache_test")
+PROCEDURE = "dbo.sp_QuickieCache"
+
+# Reads one JSON request per line, answers with one JSON line.
+CLIENT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$script:messages = [Collections.Generic.List[object]]::new()
+function Add-Errors($errors) {
+    foreach ($e in $errors) {
+        $script:messages.Add(@{number = $e.Number; severity = [int]$e.Class; text = $e.Message})
+    }
+}
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $request = $line | ConvertFrom-Json
+    $script:messages.Clear()
+    $sets = [Collections.Generic.List[object]]::new()
+    $connection = $null
+    try {
+        $connection = [System.Data.SqlClient.SqlConnection]::new($request.connection)
+        $connection.FireInfoMessageEventOnUserErrors = $true
+        $connection.add_InfoMessage({ param($s, $a) Add-Errors $a.Errors })
+        $connection.Open()
+        foreach ($batch in $request.batches) {
+            $command = $connection.CreateCommand()
+            $command.CommandText = $batch
+            $command.CommandTimeout = 170
+            $reader = $command.ExecuteReader()
+            do {
+                if ($reader.FieldCount -gt 0) {
+                    $columns = @(for ($i = 0; $i -lt $reader.FieldCount; $i++) { $reader.GetName($i) })
+                    $rows = [Collections.Generic.List[object]]::new()
+                    while ($reader.Read()) {
+                        $row = [object[]]::new($reader.FieldCount)
+                        for ($i = 0; $i -lt $reader.FieldCount; $i++) {
+                            if ($reader.IsDBNull($i)) { continue }
+                            $value = $reader.GetValue($i)
+                            if ($value -is [datetime]) { $value = $value.ToString('yyyy-MM-ddTHH:mm:ss.fff') }
+                            elseif ($value -is [byte[]]) { $value = '0x' + [Convert]::ToHexString($value) }
+                            elseif ($value -is [timespan] -or $value -is [datetimeoffset] -or $value -is [guid]) { $value = "$value" }
+                            $row[$i] = $value
+                        }
+                        $rows.Add($row)
+                    }
+                    $sets.Add(@{columns = $columns; rows = $rows})
+                }
+            } while ($reader.NextResult())
+            $reader.Close()
+        }
+    }
+    catch {
+        $e = $_.Exception.GetBaseException()
+        if ($e -is [System.Data.SqlClient.SqlException]) { Add-Errors $e.Errors }
+        else { $script:messages.Add(@{number = 0; severity = 16; text = "$e"}) }
+    }
+    # A held connection stays open, with its transaction, until the process ends.
+    if (-not $request.hold -and $null -ne $connection) { $connection.Dispose() }
+    [Console]::Out.WriteLine((@{messages = $script:messages; sets = $sets} | ConvertTo-Json -Depth 6 -Compress))
+}
+"""
+
+
+class Results:
+    def __init__(self):
+        self.items = []
+
+    def check(self, group, name, condition, detail=""):
+        self.items.append({"group": group, "name": name,
+                           "passed": bool(condition), "detail": str(detail)})
+
+    @property
+    def passed(self):
+        return sum(1 for i in self.items if i["passed"])
+
+    @property
+    def failed(self):
+        return sum(1 for i in self.items if not i["passed"])
+
+
+class ResultSet(list):
+    """The rows of one result set as dictionaries; .columns is there when it has no rows."""
+
+    def __init__(self, columns, rows):
+        # A column with no name, or a name used twice, gets its position added.
+        self.columns = []
+        for i, name in enumerate(columns):
+            self.columns.append(name if name and name not in self.columns else "%s#%d" % (name, i))
+        super().__init__(dict(zip(self.columns, row)) for row in rows)
+
+
+class Output:
+    """What one call returned: .messages, .errors (severity 11 and up) and .sets."""
+
+    def __init__(self, reply):
+        self.messages = reply["messages"]
+        self.errors = [m for m in self.messages if m["severity"] >= 11]
+        # Result sets are told apart by their order here, and by their column
+        # names (see with_columns): SqlClient hands them over one at a time.
+        self.sets = [ResultSet(s["columns"], s["rows"]) for s in reply["sets"]]
+
+    def with_columns(self, *columns):
+        """The result sets that have all of these columns."""
+        return [s for s in self.sets if set(columns) <= set(s.columns)]
+
+
+class Client:
+    """One pwsh process that runs batches."""
+
+    def __init__(self):
+        self.process = subprocess.Popen(
+            [os.environ.get("PWSH_BIN", "pwsh"), "-NoProfile", "-NonInteractive",
+             "-EncodedCommand", base64.b64encode(CLIENT.encode("utf-16-le")).decode()],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def send(self, connection, batches, hold=False):
+        request = {"connection": connection, "batches": batches, "hold": hold}
+        self.process.stdin.write((json.dumps(request) + "\n").encode())
+        self.process.stdin.flush()
+
+    def receive(self):
+        line = self.process.stdout.readline()
+        if not line:
+            raise RuntimeError("the pwsh client ended without an answer")
+        return Output(json.loads(line.decode("utf-8")))
+
+    def close(self):
+        self.process.kill()
+        self.process.wait()
+
+
+class Tester:
+    """Runs SQL and the procedure on one server."""
+
+    def __init__(self, server, password):
+        self.server, self.password = server, password
+        self.client = Client()
+
+    def connection(self, database, app="qc_test"):
+        """The connection string for one database."""
+        def quoted(value):
+            return '"%s"' % value.replace('"', '""')
+        return ("Server=%s;Database=%s;User ID=sa;Password=%s;Application Name=%s;"
+                "Encrypt=False;TrustServerCertificate=True"
+                % (quoted(self.server), quoted(database), quoted(self.password), quoted(app)))
+
+    def sql(self, sql, database=DATABASE, check=True):
+        """Run a script (GO on its own line works). Raises on an error unless check=False."""
+        batches = [b for b in re.split(r"(?im)^[ \t]*GO[ \t]*\r?$", sql) if b.strip()]
+        self.client.send(self.connection(database), batches)
+        out = self.client.receive()
+        if check and out.errors:
+            raise RuntimeError("Msg %(number)s, Level %(severity)s: %(text)s" % out.errors[0])
+        return out
+
+    def rows(self, select, database=DATABASE):
+        """Run one SELECT and return its rows."""
+        return self.sql(select, database).sets[0]
+
+    def run_proc(self, parameters="", procedure=PROCEDURE, before=""):
+        """Run the procedure (or a copy) and return its messages and every result set."""
+        return self.sql("%s\nEXECUTE %s %s;" % (before, procedure, parameters), check=False)
+
+    def install(self, name=PROCEDURE.split(".")[1], replacements=None):
+        """Install the source file as dbo.<name>, with {old text: new text} replaced."""
+        text = open(SOURCE, encoding="utf-8-sig").read()
+        for old, new in (replacements or {}).items():
+            # The whole file is replaced, so the text inside dynamic SQL is too.
+            text, count = re.subn(re.escape(old) + r"(?![A-Za-z0-9_])", lambda m: new, text,
+                                  flags=re.IGNORECASE)
+            if not count:
+                raise RuntimeError("install: '%s' is not in the procedure" % old)
+        text = re.sub(r"dbo\.sp_QuickieCache\b", "dbo." + name, text)
+        self.sql(text)
+        return "dbo." + name
+
+    def create(self):
+        """Make the scratch database and install the procedure."""
+        self.drop()
+        self.sql("CREATE DATABASE %s;\nGO\nALTER DATABASE %s SET RECOVERY SIMPLE;"
+                 % (DATABASE, DATABASE), "master")
+        self.install()
+
+    def drop(self):
+        """Drop the scratch database."""
+        self.sql("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH "
+                 "ROLLBACK IMMEDIATE; DROP DATABASE %s; END;" % ((DATABASE,) * 3), "master")
+
+    @contextlib.contextmanager
+    def background(self, name, sql, until, timeout=30):
+        """Hold a session that runs sql until the block ends; wait first until 'until' gives a row.
+
+        {app} in until is the program_name of that session. The session stays
+        connected after sql ends, so an open transaction stays open.
+        """
+        app = "qc_bg_%s_%d" % (name, os.getpid())
+        until = until.replace("{app}", app)
+        client, answer = Client(), []
+
+        def read():
+            with contextlib.suppress(Exception):
+                answer.append(client.receive())
+
+        try:
+            client.send(self.connection(DATABASE, app), [sql], hold=True)
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            deadline = time.monotonic() + timeout
+            while not self.rows(until):
+                if answer and answer[0].errors:
+                    raise RuntimeError("background %s: %s" % (name, answer[0].errors[0]["text"]))
+                if time.monotonic() > deadline:
+                    raise RuntimeError("background %s: no row in %ss from %s" % (name, timeout, until))
+                time.sleep(0.2)
+            yield app
+        finally:
+            client.close()
+            # The server can take a moment to see that the client is gone.
+            self.sql(
+                "DECLARE @i integer = 0, @kill nvarchar(max) = N'';\n"
+                "WHILE @i < 50 AND EXISTS (SELECT 1/0 FROM sys.dm_exec_sessions AS s "
+                "WHERE s.program_name = N'{0}') BEGIN WAITFOR DELAY '00:00:00.100'; "
+                "SET @i += 1; END;\n"
+                "SELECT @kill += N'KILL ' + CONVERT(nvarchar(11), s.session_id) + N';' "
+                "FROM sys.dm_exec_sessions AS s WHERE s.program_name = N'{0}';\n"
+                "EXECUTE sys.sp_executesql @kill;".format(app))
+
+
+TESTERS = {}
+
+
+def begin(server, password, R, group):
+    """Start a group: returns the Tester (database made once) and check(name, condition, detail)."""
+    T = TESTERS.get((server, password))
+    if T is None:
+        T = TESTERS[(server, password)] = Tester(server, password)
+        atexit.register(cleanup, server, password)
+        T.create()
+
+    def check(name, condition, detail=""):
+        R.check(group, name, condition, detail)
+
+    return T, check
+
+
+def cleanup(server, password):
+    """Drop the database and end the client of one server, once."""
+    T = TESTERS.pop((server, password), None)
+    if T:
+        try:
+            T.drop()
+        finally:
+            T.client.close()
+
+
+def ran(check, name, out, sets):
+    """Check that a call gave no error and this many result sets."""
+    check(name, not out.errors and len(out.sets) == sets,
+          "errors %s; %d result sets, %d expected: %s"
+          % (out.errors[:3], len(out.sets), sets, [s.columns[:2] for s in out.sets]))
+
+
+# What the copy of the procedure reads in place of the plan cache.
+MADE = {
+    "sys.dm_exec_query_stats": "dbo.made_query_stats",
+    "sys.dm_exec_procedure_stats": "dbo.made_procedure_stats",
+    "sys.dm_exec_function_stats": "dbo.made_function_stats",
+    "sys.dm_exec_trigger_stats": "dbo.made_trigger_stats",
+    "sys.dm_exec_cached_plans": "dbo.made_cached_plans",
+    "sys.dm_exec_plan_attributes": "dbo.made_plan_attributes",
+    # The server raises error 569 on a made-up handle, so these are made up too.
+    "sys.dm_exec_sql_text": "dbo.made_sql_text",
+    "sys.dm_exec_text_query_plan": "dbo.made_query_plan",
+    "sys.dm_os_memory_clerks": "dbo.made_memory_clerks",
+}
+
+OBJECT_KINDS = ("procedure", "function", "trigger")
+
+
+def row(kind="statement", hash=1, plan=None, execs=10, cpu=0, dur=0, reads=0, writes=0,
+        grant=0, spills=0, rows=0, db=None, obj=None, created=2880, **more):
+    """One row of a made-up workload.
+
+    kind: statement, procedure, function, trigger, or plan (a cached plan with
+    no stats). cpu and dur are total milliseconds, reads are physical reads,
+    writes logical, grant total MB. created is minutes ago, or a 'yyyymmdd'
+    string. db None is the scratch database. plan is a number that stands for
+    the plan handle; rows with one number share a plan. A statement of a
+    procedure has the procedure's plan number.
+    more: sql, start, gen, shape, objtype, usecounts, size, text, cached.
+    """
+    r = dict(kind=kind, hash=hash, plan=hash if plan is None else plan, execs=execs, cpu=cpu,
+             dur=dur, reads=reads, writes=writes, grant=grant, spills=spills, rows=rows,
+             db=db or DATABASE, obj=obj, created=created, start=0, gen=1, shape=hash,
+             objtype="Proc" if kind in OBJECT_KINDS else "Adhoc", usecounts=execs, size=16384,
+             cached=True, text=None)
+    r.update(more)
+    r.setdefault("sql", r["plan"])
+    return r
+
+
+def handle(prefix, number):
+    return "0x%s%036X" % (prefix, number)
+
+
+def when(created):
+    if isinstance(created, str):
+        return "'%s'" % created
+    return "DATEADD(MINUTE, -%d, GETDATE())" % created
+
+
+MADE_TABLES = """
+DROP TABLE IF EXISTS dbo.made_query_stats, dbo.made_procedure_stats, dbo.made_function_stats,
+    dbo.made_trigger_stats, dbo.made_cached_plans, dbo.made_attributes, dbo.made_texts,
+    dbo.made_memory_clerks;
+%s
+CREATE TABLE dbo.made_attributes (plan_handle varbinary(64) NOT NULL, dbid integer NOT NULL);
+CREATE TABLE dbo.made_texts (handle varbinary(64) NOT NULL, text nvarchar(max) NOT NULL);
+CREATE TABLE dbo.made_memory_clerks (type nvarchar(60) NOT NULL, pages_kb bigint NOT NULL);
+GO
+CREATE OR ALTER FUNCTION dbo.made_plan_attributes (@handle varbinary(64))
+RETURNS TABLE AS RETURN
+SELECT attribute = N'dbid', value = CONVERT(sql_variant, a.dbid)
+FROM dbo.made_attributes AS a WHERE a.plan_handle = @handle;
+GO
+CREATE OR ALTER FUNCTION dbo.made_sql_text (@handle varbinary(64))
+RETURNS TABLE AS RETURN
+SELECT t.text FROM dbo.made_texts AS t WHERE t.handle = @handle;
+GO
+CREATE OR ALTER FUNCTION dbo.made_query_plan (@handle varbinary(64), @start integer, @end integer)
+RETURNS TABLE AS RETURN
+SELECT query_plan = CONVERT(nvarchar(max), NULL);
+""" % "\n".join(
+    # The outer join makes every column of the view nullable.
+    "SELECT TOP (0) v.* INTO dbo.made_%s FROM (SELECT one = 1) AS o "
+    "LEFT JOIN sys.dm_exec_%s AS v ON 1 = 0;" % (name, name)
+    for name in ("query_stats", "procedure_stats", "function_stats", "trigger_stats",
+                 "cached_plans"))
+
+
+def insert(table, values):
+    return "INSERT dbo.%s (%s) SELECT %s;" % (
+        table, ", ".join(values), ", ".join(str(v) for v in values.values()))
+
+
+def workload(self, rows, replacements=None, name="qc_made"):
+    """Fill the made-up plan cache with these rows; return the copy that reads it.
+
+    replacements are extra changes to the source, on top of MADE.
+    """
+    script, objects, plans, texts = [], {}, {}, {}
+    for r in rows:
+        plan, sql = handle("0600", r["plan"]), handle("0300", r["sql"])
+        dbid = "DB_ID(N'%s')" % r["db"]
+        times = {"last_execution_time": "GETDATE()"}
+        texts.setdefault(sql, r["text"] or "SELECT /* made %d */ 1;" % r["sql"])
+        if r["cached"]:
+            plans.setdefault(plan, (r, dbid))
+        if r["kind"] == "statement":
+            per = max(r["execs"], 1)
+            values = dict(
+                query_hash="0x%016X" % r["hash"], query_plan_hash="0x%016X" % r["shape"],
+                plan_handle=plan, sql_handle=sql, statement_start_offset=r["start"],
+                statement_end_offset=-1, plan_generation_num=r["gen"],
+                execution_count=r["execs"], total_logical_reads=r["reads"],
+                total_logical_writes=r["writes"], max_dop=1,
+                total_grant_kb=r["grant"] * 1024, total_used_grant_kb=r["grant"] * 1024,
+                max_grant_kb=r["grant"] * 1024 // per, max_used_grant_kb=r["grant"] * 1024 // per,
+                total_spills=r["spills"], max_spills=r["spills"],
+                creation_time=when(r["created"]), **times)
+            for column, total in (("worker_time", r["cpu"] * 1000), ("elapsed_time", r["dur"] * 1000),
+                                  ("physical_reads", r["reads"]), ("rows", r["rows"])):
+                values["total_" + column] = total
+                values["min_" + column] = values["max_" + column] = total // per
+            script.append(insert("made_query_stats", values))
+        elif r["kind"] in OBJECT_KINDS:
+            objects[r["obj"]] = None
+            script.append(insert("made_%s_stats" % r["kind"], dict(
+                database_id=dbid, object_id="OBJECT_ID(N'%s')" % r["obj"], plan_handle=plan,
+                sql_handle=sql, execution_count=r["execs"], total_worker_time=r["cpu"] * 1000,
+                total_elapsed_time=r["dur"] * 1000, total_logical_reads=r["reads"],
+                total_logical_writes=r["writes"], total_physical_reads=r["reads"],
+                cached_time=when(r["created"]), **times)))
+    for plan, (r, dbid) in plans.items():
+        script.append(insert("made_cached_plans", dict(
+            plan_handle=plan, cacheobjtype="N'Compiled Plan'", objtype="N'%s'" % r["objtype"],
+            usecounts=r["usecounts"], size_in_bytes=r["size"])))
+        script.append(insert("made_attributes", dict(plan_handle=plan, dbid=dbid)))
+    for sql, text in texts.items():
+        literal = "N'%s'" % text.replace("'", "''")
+        script.append(insert("made_texts", dict(handle=sql, text=literal)))
+        # A plan with no stats gets its text from the plan handle.
+        script.append(insert("made_texts", dict(handle=sql.replace("0x0300", "0x0600"), text=literal)))
+    # Real procedures, so that OBJECT_NAME has a name to give.
+    made = "".join("IF OBJECT_ID(N'%s') IS NULL EXECUTE(N'CREATE PROCEDURE %s AS RETURN;');\n"
+                   % (o, o) for o in objects)
+    self.sql(MADE_TABLES)
+    self.sql(made + "\n".join(script) or "SELECT 1;")
+    if replacements or name not in self.copies:
+        self.copies[name] = self.install(name, dict(MADE, **(replacements or {})))
+    return self.copies[name]
+
+
+Tester.workload = workload
+Tester.copies = None
+
+
+def made(server, password, R, group):
+    """begin() for a group that uses T.workload."""
+    T, check = begin(server, password, R, group)
+    if T.copies is None:
+        T.copies = {}
+    return T, check
+
+
+def group_basic(server, password, R):
+    T, check = made(server, password, R, "basic")
+    proc = T.workload([row(hash=1, execs=5, cpu=100, dur=100), row(hash=2, execs=3, cpu=50, dur=60)])
+
+    for name, parameters, sets in (
+            ("default call", "", 3),
+            ("single-use list", "@find_single_use_plans = 1", 1),
+            ("duplicate list", "@find_duplicate_plans = 1", 1),
+            ("both lists", "@find_single_use_plans = 1, @find_duplicate_plans = 1", 2),
+            ("@help = 1", "@help = 1", 3)):
+        ran(check, name, T.run_proc(parameters, proc), sets)
+        if name != "default call":
+            ran(check, name + ", live cache", T.run_proc(parameters), sets)
+
+    out = T.run_proc("@debug = 1", proc)
+    ran(check, "@debug = 1", out, 3)
+    check("@debug = 1 prints", any("Unique candidates" in m["text"] for m in out.messages), out.messages[:5])
+
+    # The live cache decides whether there are queries (3 sets) or only health findings (1).
+    for parameters in ("", "@debug = 1"):
+        out = T.run_proc(parameters)
+        check("live cache %s" % (parameters or "default call"),
+              not out.errors and len(out.sets) in (1, 3) and "priority" in out.sets[-1].columns,
+              (out.errors[:3], len(out.sets)))
+
+    for parameters, text in (
+            ("@database_name = N'no_such_database_qc'", "does not exist"),
+            ("@impact_threshold = 1.01", "@impact_threshold must be"),
+            ("@impact_threshold = -0.01", "@impact_threshold must be"),
+            ("@top = 0", "@top must be"),
+            ("@sort_order = 'nope'", "@sort_order must be")):
+        out = T.run_proc(parameters)
+        check("bad value: " + parameters,
+              len(out.sets) == 0 and len(out.errors) == 1 and text in out.errors[0]["text"],
+              (out.errors[:3], len(out.sets)))
+
+
+DIMENSIONS = ("cpu", "dur", "reads", "writes", "grant", "spills", "execs")
+
+
+def rounded(value, places):
+    return Decimal(value).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+
+
+def percent(part, whole):
+    return float(min(rounded(Decimal(part) * 100 / whole, 2), Decimal(100))) if whole else 0.0
+
+
+def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
+    """What the README says the report holds for these rows, worked out here."""
+    scope = [r for r in rows if (r["db"] == database if database
+                                 else r["db"] not in ("master", "tempdb", "model", "msdb"))]
+    statements = [r for r in scope if r["kind"] == "statement"]
+    totals = {d: sum(r[d] for r in statements) for d in DIMENSIONS}
+    groups = {}
+    for r in scope:
+        key = "0x%016X" % r["hash"] if r["kind"] == "statement" else r["obj"]
+        entry = groups.setdefault(key, dict({d: 0 for d in DIMENSIONS},
+                                            key=key, kind=r["kind"], plans=set()))
+        entry["plans"].add(r["plan"])
+        for d in DIMENSIONS:
+            # Grants and spills have no object total.
+            entry[d] += 0 if d in ("grant", "spills") and r["kind"] != "statement" else r[d]
+    entries = [e for e in groups.values() if e["execs"] >= min_execs]
+
+    candidates = set()
+    for d in DIMENSIONS:
+        ranked = [e for e in entries if e[d] > 0 or d not in ("grant", "spills")]
+        candidates |= {e["key"] for e in sorted(ranked, key=lambda e: -e[d])[:top]}
+
+    surfaced = []
+    for e in entries:
+        ranks = {}
+        for d in DIMENSIONS:
+            if totals[d] and e[d] * 1000 >= totals[d]:
+                below = sum(1 for o in entries if o[d] < e[d])
+                ranks[d] = rounded(Decimal(below) / (len(entries) - 1) if len(entries) > 1 else 1, 4)
+        if not ranks or e["key"] not in candidates:
+            continue
+        score = rounded(sum(ranks.values()) / len(ranks), 2)
+        if score >= Decimal(threshold):
+            names = ("cpu", "duration", "physical reads", "writes", "memory", "spills", "executions")
+            signals = [n for n, d in zip(names, DIMENSIONS) if ranks.get(d, 0) >= Decimal("0.80")]
+            surfaced.append(dict(
+                e, score=float(score), signals=", ".join(signals) or None,
+                shares={d: percent(e[d], totals[d]) for d in DIMENSIONS}))
+
+    hashes = {e["key"] for e in surfaced if e["kind"] == "statement"}
+    plans = set().union(*[e["plans"] for e in surfaced if e["kind"] != "statement"])
+    captured = [r for r in statements if "0x%016X" % r["hash"] in hashes or r["plan"] in plans]
+    return dict(entries=len(entries), surfaced=surfaced,
+                captured={d: percent(sum(r[d] for r in captured), totals[d])
+                          for d in ("cpu", "reads", "dur", "grant")})
+
+
+SHARE_COLUMNS = ("cpu_share", "duration_share", "reads_share", "writes_share", "grant_share",
+                 "spills_share", "executions_share")
+
+
+def report_checks(check, name, out, want):
+    """Check all three result sets of a report against expected()."""
+    ran(check, name + ": result sets", out, 3)
+    if out.errors or len(out.sets) != 3:
+        return
+    summary, queries = out.sets[0][0], out.sets[1]
+    wanted = {e["key"]: e for e in want["surfaced"]}
+    got = {(q["query_hash"] if q["query_type"] == "Statement"
+            else q["object_name"].replace("[", "").replace("]", "")): q for q in queries}
+    check(name + ": surfaced rows", sorted(got) == sorted(wanted) and len(got) == len(queries),
+          "got %s, expected %s" % (sorted(got), sorted(wanted)))
+    for label, value in (("impact_score", lambda e: e["score"]),
+                         ("high_signals", lambda e: e["signals"]),
+                         ("total_executions", lambda e: e["execs"])):
+        wrong = [(k, got[k][label], value(e)) for k, e in wanted.items()
+                 if k in got and got[k][label] != value(e)]
+        check("%s: %s" % (name, label), not wrong, "key, got, expected: %s" % wrong[:4])
+    wrong = [(k, column, got[k][column], e["shares"][d]) for k, e in wanted.items() if k in got
+             for column, d in zip(SHARE_COLUMNS, DIMENSIONS)
+             if abs(got[k][column] - e["shares"][d]) > 0.001]
+    check(name + ": shares", not wrong, "key, column, got, expected: %s" % wrong[:4])
+    wrong = []
+    for k, e in wanted.items():
+        if k not in got:
+            continue
+        metrics = ElementTree.fromstring(got[k]["resource_metrics"])
+        for element, attribute, d in (("cpu", "total_ms", "cpu"), ("duration", "total_ms", "dur"),
+                                      ("physical_reads", "total", "reads"),
+                                      ("logical_writes", "total", "writes"),
+                                      ("grant", "total_mb", "grant"), ("spills", "total", "spills")):
+            value = float(metrics.find(element).get(attribute))
+            if abs(value - e[d]) > 0.001:
+                wrong.append((k, element, value, e[d]))
+    check(name + ": resource_metrics totals", not wrong, "key, metric, got, expected: %s" % wrong[:4])
+    order = [(q["impact_score"], q["cpu_share"]) for q in queries]
+    check(name + ": order", order == sorted(order, reverse=True), order)
+    counts = (summary["total_plan_cache_entries"], summary["surfaced_entries"])
+    check(name + ": entry counts", counts == (want["entries"], len(wanted)),
+          "got %s, expected %s" % (counts, (want["entries"], len(wanted))))
+    got_pct = [summary[c] for c in ("cpu_captured_pct", "reads_captured_pct",
+                                    "duration_captured_pct", "grant_captured_pct")]
+    want_pct = [want["captured"][d] for d in ("cpu", "reads", "dur", "grant")]
+    check(name + ": captured", all(abs(g - w) <= 0.011 for g, w in zip(got_pct, want_pct)),
+          "got %s, expected %s" % (got_pct, want_pct))
+    most = max(want_pct[0], want_pct[1])
+    profile = "Concentrated" if most >= 50 else "Moderate" if most >= 25 else "Flat"
+    check(name + ": profile", summary["workload_profile"].startswith(profile),
+          (summary["workload_profile"], profile))
+
+
+def shares_rows():
+    def s(number, execs, cpu, dur, reads, writes, grant=0, spills=0, **more):
+        return row(hash=number, execs=execs, cpu=cpu, dur=dur, reads=reads, writes=writes,
+                   grant=grant, spills=spills, rows=execs, **more)
+
+    def p(name, plan, execs, cpu, dur, reads, writes):
+        return row("procedure", plan=plan, obj=name, execs=execs, cpu=cpu, dur=dur,
+                   reads=reads, writes=writes)
+
+    return [
+        s(1, 200, 40000, 50000, 9000, 800, 100, 50),
+        s(2, 50, 25000, 20000, 30000, 100, 300),
+        s(3, 1000, 12000, 60000, 500, 4000, 0, 200),
+        s(4, 5000, 8000, 8100, 7000, 50, 50),
+        s(5, 20, 5000, 4000, 100, 2000, 20, 10),
+        s(6, 300, 3000, 3100, 2000, 20),
+        s(7, 8, 400, 600, 40000, 10, 5),
+        s(8, 90, 300, 350, 90, 900),
+        s(9, 45, 2000, 2200, 600, 300, 10, plan=100),
+        s(10, 41, 1500, 1600, 300, 200, plan=100, start=2),
+        s(11, 13, 900, 950, 1000, 30, 0, 5, plan=101),
+        s(12, 1, 1000, 1100, 200, 60, 2),
+        # Under 0.1% of every resource, so it has no score.
+        s(13, 3, 20, 25, 30, 1),
+        s(14, 70, 500000, 500000, 500000, 50000, db="msdb"),
+        p("dbo.made_proc_a", 100, 40, 3700, 3900, 950, 520),
+        p("dbo.made_proc_b", 101, 12, 950, 1000, 1100, 35),
+    ]
+
+
+def group_shares(server, password, R):
+    T, check = made(server, password, R, "shares")
+    rows = shares_rows()
+    proc = T.workload(rows)
+
+    for name, parameters, arguments in (
+            ("default", "", {}),
+            ("threshold 0", "@impact_threshold = 0", dict(threshold="0")),
+            ("threshold 0.75", "@impact_threshold = 0.75", dict(threshold="0.75")),
+            ("@top 1", "@top = 1, @impact_threshold = 0", dict(top=1, threshold="0")),
+            ("@top 3", "@top = 3", dict(top=3)),
+            ("@minimum_execution_count 1", "@minimum_execution_count = 1, @impact_threshold = 0",
+             dict(min_execs=1, threshold="0")),
+            ("@minimum_execution_count 100", "@minimum_execution_count = 100", dict(min_execs=100)),
+            ("@database_name", "@database_name = N'%s'" % DATABASE, dict(database=DATABASE)),
+            ("@database_name msdb", "@database_name = N'msdb'", dict(database="msdb"))):
+        report_checks(check, name, T.run_proc(parameters, proc), expected(rows, **arguments))
+
+    out = T.run_proc("@impact_threshold = 0", proc)
+    names = {q["query_hash"]: q["object_name"] for q in out.sets[1] if q["query_type"] == "Statement"}
+    check("a statement of a procedure carries its name",
+          names.get("0x%016X" % 9) == "[dbo].[made_proc_a]" and names.get("0x%016X" % 1) is None, names)
+
+    # Two rows with one score each: the sort order's share decides which comes first.
+    columns = dict(cpu="cpu", duration="dur", reads="reads", writes="writes", memory="grant",
+                   spills="spills", executions="execs")
+    for order, column in columns.items():
+        other = "dur" if column == "cpu" else "cpu"
+        for winner in (1, 2):
+            pair = []
+            for number in (1, 2):
+                values = {d: 100 for d in DIMENSIONS}
+                values[column if number == winner else other] = 200
+                pair.append(row(hash=number, **values))
+            T.workload(pair)
+            out = T.run_proc("@sort_order = '%s', @impact_threshold = 0" % order, proc)
+            got = [(q["query_hash"], q["impact_score"]) for q in out.sets[1]] if len(out.sets) == 3 else []
+            check("@sort_order %s, row %d has the larger share" % (order, winner),
+                  [g[0] for g in got] == ["0x%016X" % n for n in (winner, 3 - winner)]
+                  and got[0][1] == got[1][1], (out.errors[:2], got))
+
+
+def findings(out):
+    """(finding_group, database_name, priority) of the health findings, plan age left out."""
+    return sorted((f["finding_group"], f["database_name"], f["priority"])
+                  for f in out.sets[-1] if not f["finding_group"].startswith("Plan Cache"))
+
+
+def age(out):
+    return [f for f in out.sets[-1] if f["finding_group"].startswith("Plan Cache")]
+
+
+def group_health(server, password, R):
+    T, check = made(server, password, R, "health")
+    every = "@ignore_system_databases = 0"
+
+    def cache(db, first, count, single, hashes=None, **more):
+        """count plans of one database, the first 'single' of them used once."""
+        return [row(hash=hashes[i] if hashes and i < len(hashes) else first + i, plan=first + i,
+                    db=db, execs=1 if i < single else 5, cpu=10, dur=10, **more)
+                for i in range(count)]
+
+    def run(rows, parameters=every):
+        proc = T.workload(rows)
+        out = T.run_proc(parameters, proc)
+        check("call without error", not out.errors and len(out.sets) in (1, 3), out.errors[:3])
+        return out
+
+    out = run(cache(DATABASE, 100, 10, 0))
+    check("healthy cache has no finding", findings(out) == [], findings(out))
+    ages = age(out)
+    check("healthy plan age row", len(ages) == 1 and ages[0]["priority"] == 254
+          and ages[0]["finding"] == "Plan age distribution looks healthy"
+          and "10 cached compiled plans, 10 have execution stats" in ages[0]["details"]
+          and "0.00% were compiled in the last 24 hours" in ages[0]["details"], ages)
+
+    for name, created, priority, pcts in (
+            ("8 of 10 plans recent", [30] * 4 + [180] * 2 + [720] * 2 + [2880] * 2, 1,
+             ("80.00", "60.00", "40.00")),
+            ("7 of 10 plans recent", [720] * 7 + [2880] * 3, 254, ("70.00", "0.00", "0.00"))):
+        rows = cache(DATABASE, 100, 10, 0)
+        for r, minutes in zip(rows, created):
+            r["created"] = minutes
+        ages = age(run(rows))
+        text = "%s%% were compiled in the last 24 hours, %s%% in the last 4 hours, %s%% in the last 1 hour" % pcts
+        check(name, len(ages) == 1 and ages[0]["priority"] == priority and text in ages[0]["details"], ages)
+
+    out = run(cache(DATABASE, 100, 10, 8) + cache("msdb", 200, 10, 1))
+    check("single-use: 80% is reported, 10% is not",
+          findings(out) == [("Single-Use Plan Bloat", DATABASE, 1)], findings(out))
+    detail = [f["details"] for f in out.sets[-1] if f["database_name"] == DATABASE]
+    check("single-use details", detail and detail[0].startswith("8 of 10 cached plans (80.00%)"), detail)
+
+    out = run(cache(DATABASE, 100, 10, 2) + cache("msdb", 200, 20, 16))
+    check("single-use: a finding for each of two databases", findings(out) == [
+        ("Single-Use Plan Bloat", "msdb", 1), ("Single-Use Plans", DATABASE, 254)], findings(out))
+    out = run(cache(DATABASE, 100, 10, 2) + cache("msdb", 200, 20, 16), "")
+    check("single-use: system databases left out by default",
+          findings(out) == [("Single-Use Plans", DATABASE, 254)], findings(out))
+
+    out = run(cache(DATABASE, 100, 10, 0, hashes=[1] * 6) + cache("msdb", 200, 10, 0, hashes=[2] * 5))
+    check("duplicates: 6 plans of a hash are reported, 5 are not",
+          findings(out) == [("Plan Duplication", DATABASE, 254)], findings(out))
+    detail = [f["details"] for f in out.sets[-1] if f["finding_group"] == "Plan Duplication"]
+    check("duplicate details", detail and detail[0].startswith(
+        "1 query hashes with more than 5 plans in this database, totaling 6 plans (60.00%"), detail)
+
+    out = run(cache(DATABASE, 100, 10, 0, hashes=[1] * 8) + cache("msdb", 200, 20, 0, hashes=[2] * 6))
+    check("duplicates: each database by its own plans", findings(out) == [
+        ("Plan Duplication", "msdb", 254), ("Severe Plan Duplication", DATABASE, 1)], findings(out))
+
+
+def group_lists(server, password, R):
+    T, check = made(server, password, R, "lists")
+
+    def plan(number, size, **more):
+        more.setdefault("execs", 1)
+        return row(hash=number, plan=number, size=size * 1024, **more)
+
+    rows = [
+        plan(1, 40, created=2880),
+        plan(2, 80, created="20200115"),
+        # Two statements in one plan are one row.
+        plan(3, 60), row(hash=33, plan=3, execs=1, start=2, size=60 * 1024),
+        # A plan with no query stats.
+        plan(4, 100, kind="plan", text="EXECUTE dbo.only_a_call;"),
+        plan(5, 500, usecounts=2),
+        plan(6, 500, objtype="Proc"),
+        plan(7, 20, db="msdb"),
+    ]
+    proc = T.workload(rows)
+
+    def sizes(parameters=""):
+        out = T.run_proc("@find_single_use_plans = 1, " + (parameters or "@top = 10"), proc)
+        ran(check, "single-use list %s" % parameters, out, 1)
+        return (out.sets[0] if len(out.sets) == 1 else []), [
+            r["cached_plan_size_kb"] for s in out.sets for r in s]
+
+    listed, got = sizes()
+    check("single-use: one row per plan, largest first", got == [100, 80, 60, 40], got)
+    if got == [100, 80, 60, 40]:
+        only = listed[0]
+        check("plan with no stats has text and no times",
+              "only_a_call" in only["query_text"] and only["creation_time"] is None
+              and only["query_hash"] is None and only["plan_age"] is None, only)
+        check("single-use columns", listed[3]["database_name"] == DATABASE
+              and listed[3]["query_hash"] == "0x%016X" % 1 and listed[3]["plan_age"].startswith("2d 0h ")
+              and listed[3]["clear_plan_command"].startswith("DBCC FREEPROCCACHE (0x0600"), listed[3])
+    for parameters, want in (
+            ("@top = 2", [100, 80]),
+            ("@ignore_system_databases = 0", [100, 80, 60, 40, 20]),
+            ("@database_name = N'msdb'", [20]),
+            ("@start_date = '20210101'", [60, 40]),
+            ("@end_date = '20210101'", [80])):
+        got = sizes(parameters)[1]
+        check("single-use " + parameters, got == want, "got %s, expected %s" % (got, want))
+
+    def dup(number, plan_number, cpu, **more):
+        return row(hash=number, plan=plan_number, execs=2, cpu=cpu, dur=cpu * 2, reads=7,
+                   writes=3, rows=4, size=524288, **more)
+
+    rows = [
+        dup(1, 11, 5), dup(1, 12, 5),
+        dup(2, 21, 100), dup(2, 22, 100, created="20200115"), dup(2, 23, 100),
+        # A second statement with the hash in one plan: the size counts once.
+        dup(2, 23, 100, start=2),
+        dup(3, 31, 900), dup(3, 32, 900),
+        dup(4, 41, 9999),
+    ]
+    T.workload(rows)
+
+    def hashes(parameters=""):
+        out = T.run_proc("@find_duplicate_plans = 1, " + (parameters or "@top = 10"), proc)
+        ran(check, "duplicate list %s" % parameters, out, 1)
+        return {int(r["query_hash"], 16): r for s in out.sets for r in s}
+
+    got = hashes()
+    check("duplicates: most plans first, then most CPU", list(got) == [2, 3, 1], list(got))
+    if 2 in got:
+        want = dict(plan_count="3", total_executions="8", total_cpu_ms="400.000",
+                    total_duration_ms="800.000", total_logical_reads="28", total_logical_writes="12",
+                    total_physical_reads="28", total_rows="16", min_rows="2", max_rows="2",
+                    total_cached_size_mb="1.50", database_name=DATABASE)
+        wrong = {k: got[2][k] for k, v in want.items() if got[2][k] != v}
+        check("duplicates: counts and size", not wrong, (wrong, want))
+        check("duplicates: dates and text", got[2]["oldest_plan"].startswith("2020-01-15")
+              and "made" in got[2]["sample_query_text"], got[2])
+    for parameters, want in (
+            ("@top = 2", [2, 3]),
+            ("@start_date = '20210101'", [3, 2, 1]),
+            ("@end_date = '20210101'", [])):
+        found = list(hashes(parameters))
+        # With the old plan left out, hashes 2 and 3 have two plans each and CPU decides.
+        check("duplicates " + parameters, found == want, "got %s, expected %s" % (found, want))
+
+
+GROUPS = [
+    group_basic,
+    group_shares,
+    group_health,
+    group_lists,
+]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--server", default="SQL2022")
+    ap.add_argument("--password", default="L!nt0044")
+    args = ap.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    print("Running sp_QuickieCache assertion tests against %s..." % args.server)
+    R = Results()
+    try:
+        for function in GROUPS:
+            start = time.monotonic()
+            try:
+                function(args.server, args.password, R)
+            except Exception:
+                R.check(function.__name__, "the test function finished", False,
+                        traceback.format_exc()[-1500:])
+            print("[timing] %5.1fs %s" % (time.monotonic() - start, function.__name__), flush=True)
+    finally:
+        cleanup(args.server, args.password)
+
+    for r in R.items:
+        print("  [%s] %s: %s%s" % ("PASS" if r["passed"] else "FAIL", r["group"], r["name"],
+                                   "" if r["passed"] else "  (%s)" % r["detail"][:600]))
+    print("\nResults: %d passed, %d failed, %d total" % (R.passed, R.failed, len(R.items)))
+    sys.exit(1 if R.failed or not R.items else 0)
+
+
+if __name__ == "__main__":
+    main()
