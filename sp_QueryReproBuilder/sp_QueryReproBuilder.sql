@@ -286,6 +286,7 @@ DECLARE
     @include_plans_seeded bit = 0,
     @match nvarchar(max) = N'',
     @psp_message nvarchar(max) = N'',
+    @psp_line nvarchar(max) = N'',
     @list_parameter sysname = NULL,
     @list_item nvarchar(4000) = NULL,
     @list_is_binary bit = 0;
@@ -4181,18 +4182,33 @@ BEGIN
 
     SELECT
         @sql += N'
-SELECT DISTINCT
+DECLARE
+    @all_rows bigint = 9223372036854775807;
+
+SELECT
     qsp.plan_id
 FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-  ON qsq.query_id = qsp.query_id
-/*
-The text patterns are matched in here so that each text is tested once,
-before the join, and not once for each of its plans.
-*/
-LEFT JOIN
+WHERE qsp.is_online_index_plan = 1
+
+UNION ALL
+
+SELECT
+    qsp.plan_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+WHERE qsp.is_online_index_plan = 0
+AND   qsp.query_id IN
 (
     SELECT
+        qsq.query_id
+    FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    JOIN
+    (
+    /*
+    Each text is tested once here, before the join, and not once for each of
+    its plans. The TOP keeps the row estimate, and so the memory grant, small,
+    and the HASH JOIN hint keeps that estimate from picking a loop join.
+    */
+    SELECT TOP (@all_rows)
         qsqt.query_text_id
     FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
     CROSS APPLY
@@ -4221,19 +4237,19 @@ LEFT JOIN
     )
     OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
     OR    CHARINDEX(N''/*sp_QueryReproBuilder own statement*/'', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
-) AS maintenance_texts
-  ON maintenance_texts.query_text_id = qsq.query_text_id
-WHERE qsp.is_online_index_plan = 1
-OR    maintenance_texts.query_text_id IS NOT NULL
-OR    EXISTS
-      (
-          SELECT
-              1/0
-          FROM ' + @database_name_quoted + N'.sys.objects AS o
-          WHERE o.object_id = qsq.object_id
-          AND   o.name = N''sp_QueryReproBuilder''
-      )
-OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
+    ) AS maintenance_texts
+      ON maintenance_texts.query_text_id = qsq.query_text_id
+
+    UNION ALL
+
+    SELECT
+        qsq.query_id
+    FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    JOIN ' + @database_name_quoted + N'.sys.objects AS o
+      ON o.object_id = qsq.object_id
+    WHERE o.name = N''sp_QueryReproBuilder''
+)
+OPTION(RECOMPILE, HASH JOIN, OPTIMIZE FOR (@all_rows = 100)/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -4794,7 +4810,12 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 IF @debug = 1
 BEGIN
     PRINT LEN(@sql);
-    PRINT @sql;
+    /*PRINT stops at 4,000 characters*/
+    PRINT SUBSTRING(@sql, 1, 4000);
+    PRINT SUBSTRING(@sql, 4001, 4000);
+    PRINT SUBSTRING(@sql, 8001, 4000);
+    PRINT SUBSTRING(@sql, 12001, 4000);
+    PRINT SUBSTRING(@sql, 16001, 4000);
 END;
 
 /*Execute the population query*/
@@ -5635,7 +5656,9 @@ OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
     IF @debug = 1
     BEGIN
         PRINT LEN(@sql);
-        PRINT @sql;
+        /*PRINT stops at 4,000 characters*/
+        PRINT SUBSTRING(@sql, 1, 4000);
+        PRINT SUBSTRING(@sql, 4001, 4000);
     END;
 
     INSERT
@@ -5876,7 +5899,17 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
                         N''
                     );
 
-            RAISERROR(N'%s', 10, 1, @psp_message) WITH NOWAIT;
+            /*One message for each parent: RAISERROR stops at 2,047 characters*/
+            WHILE LEN(@psp_message) > 0
+            BEGIN
+                SELECT
+                    @psp_line =
+                        LEFT(@psp_message, CHARINDEX(NCHAR(10), @psp_message + NCHAR(10)) - 1),
+                    @psp_message =
+                        STUFF(@psp_message, 1, LEN(@psp_line) + 1, N'');
+
+                RAISERROR(N'%s', 10, 1, @psp_line) WITH NOWAIT;
+            END;
         END;
     END;
 
@@ -7302,6 +7335,39 @@ WHERE rts.declaration_failed = 1
 OPTION(RECOMPILE);
 
 /*
+Plans from early SQL Server 2016 builds have no parameter types, so take them
+from the query text. A value that needs its type to be read becomes ?
+*/
+UPDATE
+    qp
+SET
+    qp.parameter_data_type = dp.parameter_data_type,
+    qp.parameter_compiled_value =
+        CASE
+            WHEN qp.parameter_compiled_value COLLATE Latin1_General_100_BIN2 = N'NULL'
+            THEN qp.parameter_compiled_value
+            WHEN dp.parameter_data_type IN (N'sql_variant', N'image')
+            OR   dp.parameter_data_type LIKE N'%.%'
+            OR   dp.parameter_data_type IN (N'geography', N'geometry', N'hierarchyid')
+            OR   qp.parameter_compiled_value LIKE N'Showplan: failed to convert%'
+            THEN N'?'
+            WHEN dp.parameter_data_type IN (N'datetime', N'smalldatetime')
+            AND  qp.parameter_compiled_value LIKE N'''[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:%'''
+            THEN STUFF(qp.parameter_compiled_value, 12, 1, N'T')
+            ELSE qp.parameter_compiled_value
+        END
+FROM #query_parameters AS qp
+JOIN #query_store_plan AS qsp
+  ON qsp.plan_id = qp.plan_id
+JOIN #query_store_query AS qsq
+  ON qsq.query_id = qsp.query_id
+JOIN #declared_parameters AS dp
+  ON  dp.query_text_id = qsq.query_text_id
+  AND dp.parameter_name = qp.parameter_name
+WHERE qp.parameter_data_type IS NULL
+OPTION(RECOMPILE);
+
+/*
 Fill in parameters declared in query text
 but missing from the plan's ParameterList.
 Uses ? as compiled value so the query cannot
@@ -7646,6 +7712,9 @@ so they are read from its rows instead of searching every query text again
 SELECT
     @current_table = N'extracting embedded constants from plans';
 
+DECLARE
+    @all_rows bigint = 9223372036854775807;
+
 INSERT
     #embedded_constants
 WITH
@@ -7655,7 +7724,7 @@ WITH
     constant_value
 )
 SELECT DISTINCT
-    rw.plan_id,
+    x.plan_id,
     constant_value =
         CASE
             WHEN cv.const_value LIKE N'(%)'
@@ -7667,9 +7736,16 @@ SELECT DISTINCT
                  )
             ELSE LTRIM(RTRIM(cv.const_value))
         END
-FROM #reproduction_warnings AS rw
-JOIN #query_plan_xml AS x
-  ON x.plan_id = rw.plan_id
+FROM
+(
+    SELECT TOP (@all_rows)
+        rw.plan_id,
+        qpx.query_plan_xml
+    FROM #reproduction_warnings AS rw
+    JOIN #query_plan_xml AS qpx
+      ON qpx.plan_id = rw.plan_id
+    WHERE rw.warning_type = N'parameter embedding optimization'
+) AS x
 CROSS APPLY
 (
     /*A plan passed in @query_plan_xml: only the statement the script is for*/
@@ -7685,28 +7761,30 @@ CROSS APPLY
                      )
             END
 ) AS st
-CROSS APPLY st.statement_xml.nodes
-(
-    /*
-    A table scan is a leaf, like the index operators. A filter is not, so only
-    its own predicate is read, not the operators under it
-    */
-    N'declare namespace p="http://schemas.microsoft.com/sqlserver/2004/07/showplan";
-      //p:RelOp[@PhysicalOp="Index Scan" or @PhysicalOp="Index Seek" or @PhysicalOp="Clustered Index Scan" or @PhysicalOp="Clustered Index Seek" or @PhysicalOp="Table Scan"]//p:Const[@ConstValue],
-      //p:RelOp[@PhysicalOp="Filter"]/p:Filter/p:Predicate//p:Const[@ConstValue]'
-) AS c (const)
 CROSS APPLY
 (
-    /* Read the attribute once; each .value() call is its own XML reader */
-    SELECT
+    /*Read the attribute once; each .value() call is its own XML reader*/
+    SELECT TOP (@all_rows)
         const_value =
             c.const.value(N'@ConstValue', N'nvarchar(max)')
+    FROM st.statement_xml.nodes
+    (
+        /*
+        A table scan is a leaf, like the index operators. A filter is not, so only
+        its own predicate is read, not the operators under it
+        */
+        N'declare namespace p="http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+          //p:IndexScan//p:Const,
+          //p:TableScan//p:Const,
+          //p:Filter/p:Predicate//p:Const'
+    ) AS c (const)
 ) AS cv
 /*
 No IS NOT NULL test on the xml here: .nodes() returns no rows for NULL.
+The TOPs and OPTIMIZE FOR keep the row estimates, and so the cost and the
+memory grant, small, however many plans there are.
 */
-WHERE rw.warning_type = N'parameter embedding optimization'
-OPTION(RECOMPILE);
+OPTION(RECOMPILE, MAXDOP 1, OPTIMIZE FOR (@all_rows = 1));
 
 /*
 Check for encrypted modules and restricted text

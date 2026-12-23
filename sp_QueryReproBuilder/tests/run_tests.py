@@ -44,6 +44,7 @@ Exits 1 if any assertion fails.
 import argparse
 import atexit
 import base64
+import html
 import os
 import re
 import shlex
@@ -4165,6 +4166,204 @@ def run_names_cases(server, password, only=None, verbose=False):
     return results, None
 
 
+SMALL_TEARDOWN = """\
+IF DB_ID(N'qrb_small_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_small_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_small_db;
+END;
+"""
+
+# The database gets a copy of the installed procedure without its SET
+# STATISTICS XML OFF, so the actual plans of its statements can be read.
+SMALL_SETUP = SMALL_TEARDOWN + """\
+CREATE DATABASE qrb_small_db;
+ALTER DATABASE qrb_small_db SET RECOVERY SIMPLE;
+ALTER DATABASE qrb_small_db SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL, INTERVAL_LENGTH_MINUTES = 1440);
+GO
+DECLARE @definition nvarchar(max) =
+    REPLACE(OBJECT_DEFINITION(OBJECT_ID(N'dbo.sp_QueryReproBuilder')), N'SET STATISTICS XML OFF;', N'');
+EXECUTE qrb_small_db.sys.sp_executesql @definition;
+GO
+USE qrb_small_db;
+GO
+CREATE TABLE dbo.s_t (id integer NOT NULL PRIMARY KEY, c integer NOT NULL);
+INSERT dbo.s_t (id, c) VALUES (1, 1), (2, 2);
+GO
+SELECT c = COUNT_BIG(*) FROM sys.objects AS o;
+SELECT c = COUNT_BIG(*) FROM sys.columns AS c;
+SELECT c = COUNT_BIG(*) FROM sys.schemas AS s;
+GO
+"""
+
+# Enough queries for a big memory grant in the old maintenance statement
+SMALL_LOAD = """\
+SET NOCOUNT ON;
+USE qrb_small_db;
+GO
+DECLARE @i integer = 1, @sql nvarchar(400), @c bigint;
+WHILE @i <= 9000
+BEGIN
+    SELECT @sql =
+        N'SELECT @c = ' +
+        CASE WHEN @i % 20 = 0 THEN N'/*SELECT STATMAN qrb_small_maint*/ ' ELSE N'/*qrb_small_query*/ ' END +
+        N'COUNT_BIG(*) FROM dbo.s_t AS s_' + CONVERT(nvarchar(10), @i) +
+        N' WHERE s_' + CONVERT(nvarchar(10), @i) + N'.c = 1' +
+        CASE WHEN @i % 20 = 1 THEN N' OPTION(RECOMPILE)' ELSE N'' END;
+    EXECUTE sys.sp_executesql @sql, N'@c bigint OUTPUT', @c OUTPUT;
+    SELECT @i += 1;
+END;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+SMALL_RUN = """\
+SET NOCOUNT ON;
+USE qrb_small_db;
+GO
+SET STATISTICS XML ON;
+EXECUTE dbo.sp_QueryReproBuilder @database_name = N'qrb_small_db', @top = 500;
+"""
+
+# Fourteen parameter sensitive plan parents, whose lines are over 2,047 characters
+SMALL_PSP = """\
+SET NOCOUNT ON;
+ALTER DATABASE qrb_small_db SET COMPATIBILITY_LEVEL = 160;
+GO
+USE qrb_small_db;
+GO
+CREATE TABLE dbo.s_p (id integer NOT NULL PRIMARY KEY CLUSTERED, val integer NOT NULL, pad char(200) NOT NULL);
+INSERT dbo.s_p WITH (TABLOCK) (id, val, pad)
+SELECT x.n, CASE WHEN x.n <= 1000000 THEN 1 ELSE x.n END, 'x'
+FROM
+(
+    SELECT TOP (2000000) n = CONVERT(integer, ROW_NUMBER() OVER (ORDER BY 1/0))
+    FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b
+) AS x;
+CREATE INDEX v ON dbo.s_p (val);
+UPDATE STATISTICS dbo.s_p WITH FULLSCAN;
+GO
+DECLARE @i integer = 1, @sql nvarchar(400);
+WHILE @i <= 14
+BEGIN
+    SELECT @sql = N'SELECT m = MAX(p_' + CONVERT(nvarchar(10), @i) + N'.pad) FROM dbo.s_p AS p_' +
+        CONVERT(nvarchar(10), @i) + N' WHERE p_' + CONVERT(nvarchar(10), @i) + N'.val = @v';
+    EXECUTE sys.sp_executesql @sql, N'@v integer', 1500000;
+    EXECUTE sys.sp_executesql @sql, N'@v integer', 1;
+    SELECT @i += 1;
+END;
+EXECUTE sys.sp_query_store_flush_db;
+GO
+DECLARE @ids nvarchar(max) =
+    STUFF((SELECT DISTINCT N',' + RTRIM(v.parent_query_id) FROM sys.query_store_query_variant AS v FOR XML PATH(N'')), 1, 1, N'');
+SELECT 'PARENTS|' + ISNULL(@ids, '');
+SELECT 'VARIANT|' + RTRIM(v.query_variant_query_id) FROM sys.query_store_query_variant AS v;
+EXECUTE master.dbo.sp_QueryReproBuilder @database_name = N'qrb_small_db', @include_query_ids = @ids;
+"""
+
+
+SMALL_MAINT_KB = 5120
+
+
+def run_small_cases(server, password, only=None, verbose=False):
+    """Memory grants of two statements, the @debug prints, and two small fixes.
+    Returns (results, setup error or None)."""
+    name = "small:grants_prints_and_types"
+    if only and only not in name:
+        return [], None
+    results = []
+
+    def check(ok, label, detail=""):
+        results.append((name, ok, label, detail))
+
+    try:
+        # A plan with no parameter types, as early builds of 2016 write it
+        plan = make_plan("(@a int,@d datetime)SELECT a = @a, d = @d",
+                         [("@a", "int", "(5)"), ("@d", "datetime", "'2020-01-15 10:20:30.123'")])
+        gen = generate(server, password, re.sub(r' ParameterDataType="[^"]*"', "", plan))
+        repro = gen["repro"] or ""
+        ran = execute(server, password, repro) if repro else None
+        check("N'@a int, @d datetime'" in repro and "5, '2020-01-15T10:20:30.123'" in repro
+              and "Msg" not in str(ran and ran["exec_result"]),
+              "a plan without parameter types takes them from the query text",
+              "repro=%s ran=%s" % (repro[-300:], ran and ran["exec_result"]))
+
+        errs = find_sql_errors(_run_inline(server, password, SMALL_SETUP, "small_setup"))
+        if errs:
+            return [], "could not build the small fixture: %s" % errs[:2]
+
+        version = int(re.search(r"V\|(\d+)", _run_pipe(
+            server, password, "SET NOCOUNT ON;\nSELECT 'V', SERVERPROPERTY('ProductMajorVersion');\n",
+            "small_version")).group(1))
+        # Before the load: Query Store can stop taking queries after it
+        if version >= 16:
+            out = _run_pipe(server, password, SMALL_PSP, "small_psp")
+            parents = re.search(r"PARENTS\|([\d,]*)", out).group(1).split(",")
+            variants = re.findall(r"VARIANT\|(\d+)", out)
+            lines = "\n".join(l for l in out.splitlines() if "is a parameter sensitive plan parent" in l)
+            missing = [v for v in variants if not re.search(r"[',]%s[',]" % v, lines)]
+            check(len(parents) >= 12 and variants and not missing,
+                  "every parameter sensitive plan parent is in the message with its variants",
+                  "parents=%s missing variants=%s" % (parents, missing))
+        else:
+            print("      (%s: no parameter sensitive plans before SQL Server 2022, that check skipped)" % name)
+
+        errs = find_sql_errors(_run_inline(server, password, SMALL_LOAD, "small_load"))
+        if errs:
+            return [], "could not load the small fixture: %s" % errs[:2]
+
+        out = _run_inline(server, password, SMALL_RUN, "small_grants")
+        plans = re.findall(r"<ShowPlanXML.*?</ShowPlanXML>", out, re.DOTALL)
+
+        def grant(needle):
+            """The largest request of the statements with this in their text,
+            spaces and line breaks left out."""
+            found = []
+            for p in plans:
+                text = re.search(r'StatementText="([^"]*)"', p)
+                memory = re.search(r'RequestedMemory="(\d+)"', p)
+                if text and memory and needle in re.sub(r"\s+", "", html.unescape(text.group(1))):
+                    found.append(int(memory.group(1)))
+            return max(found or [0])
+
+        constants = grant("INSERT#embedded_constants")
+        maintenance = grant("ASmaintenance_texts")
+        check(0 < constants <= 2048, "reading embedded constants asks for 2 MB or less",
+              "requested %d KB" % constants)
+        check(0 < maintenance <= SMALL_MAINT_KB, "listing maintenance plans asks for %d KB or less" % SMALL_MAINT_KB,
+              "requested %d KB" % maintenance)
+        check(not find_sql_errors(out) and "qrb_small_query" in out, "and the run shows the workload",
+              "errors=%s" % find_sql_errors(out)[:2])
+
+        out = _run_inline(server, password,
+                          "EXECUTE dbo.sp_QueryReproBuilder @database_name = N'qrb_small_db', "
+                          "@query_text_search = N'qrb[_]small[_]', @top = 500, @debug = 1;", "small_debug")
+        # A piece can end anywhere, so the line breaks do not count
+        flat = re.sub(r"\s+", "", out)
+        check("MAX(qsrs_with_lasts.partitioned_last_execution_time)DESCOPTION(RECOMPILE,HASHJOIN" in flat,
+              "@debug prints the runtime stats statement to its end")
+        if version >= 14:
+            check("qsws_with_lasts.wait_category_descOPTION(RECOMPILE" in flat,
+                  "@debug prints the wait statistics statement to its end")
+        rows = re.findall(r"<\?_.*?\?>", out, re.DOTALL)
+        check("qrb_small_query" in "".join(rows) and "qrb_small_maint" not in "".join(rows),
+              "maintenance queries are left out", "scripts=%d" % len(rows))
+    finally:
+        _run_inline(server, password, SMALL_TEARDOWN, "small_teardown")
+
+    failed = [r for r in results if not r[1]]
+    if failed:
+        print("FAIL  %s" % name)
+        for _n, _ok, label, detail in failed:
+            print("        - %s :: %s" % (label, detail))
+    else:
+        print("PASS  %s" % name)
+        if verbose:
+            for _n, _ok, label, _d in results:
+                print("        - %s" % label)
+    return results, None
+
+
 def run_window_cases(server, password, only=None, verbose=False):
     """Which plans a run returns, and what it shows for them.
     Returns (results, setup error or None)."""
@@ -4261,14 +4460,23 @@ def run_window_cases(server, password, only=None, verbose=False):
         out, errs = run("%s, @start_date = '2025-01-10', @end_date = '2025-01-20'" % db, "win_ordered")
         check(not errs and message not in out, "a correct window says nothing", out[:300])
 
-        # The procedure's own statements, run from inside the database
-        flush = ";\nEXECUTE sys.sp_query_store_flush_db"
+        # The procedure's own statements, run from inside the database. A
+        # monitoring tool can fill the default top 10 with its own queries.
+        flush = "@top = 500;\nEXECUTE sys.sp_query_store_flush_db"
         mark = "sp_QueryReproBuilder own statement"
         for i in (1, 2, 3):
             out, errs = run(flush, "win_own%d" % i, use="qrb_window_db")
+            own = ""
+            if mark in out:
+                at = out.rfind("<?_", 0, out.index(mark))
+                script = out[max(at, 0):out.index(mark)]
+                plan_id = re.search(r"Plan ID: (\d+)", script)
+                text = re.sub(r"(?m)^(?:SET|USE) .*$|^\s+", "", script.split("*/", 1)[-1])
+                own = " plan_id=%s statement=%r" % (
+                    plan_id and plan_id.group(1), text[:200])
             check(not errs and busy in out and mark not in out,
                   "default run %d from the database returns the workload, not its own statements" % i,
-                  "errors=%s busy=%s own=%s" % (errs[:2], busy in out, mark in out))
+                  "errors=%s busy=%s own=%s%s" % (errs[:2], busy in out, mark in out, own))
         unmarked = _run_pipe(server, password, WIN_UNMARKED, "win_unmarked")
         check("UNMARKED|0|" in unmarked, "every statement of the procedure has the mark", unmarked[:400])
         out, errs = run("%s, @include_maintenance = 1, @top = 500" % db, "win_own_all")
@@ -4449,6 +4657,13 @@ def main():
         print("ERROR: " + nm_setup_error)
         sys.exit(1)
     results.extend(nm_results)
+
+    small_results, small_setup_error = run_small_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if small_setup_error:
+        print("ERROR: " + small_setup_error)
+        sys.exit(1)
+    results.extend(small_results)
 
     win_results, win_setup_error = run_window_cases(
         args.server, args.password, only=args.only, verbose=args.verbose)
