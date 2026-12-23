@@ -1590,6 +1590,15 @@ GO
 CREATE TABLE dbo.one (id integer NOT NULL PRIMARY KEY, x integer NOT NULL);
 INSERT dbo.one (id, x) VALUES (1, 10), (2, 20), (3, 30);
 CREATE TABLE dbo.seen (x integer NOT NULL);
+CREATE TABLE dbo.io (id integer NOT NULL PRIMARY KEY);
+CREATE TABLE dbo.inserted (x integer NOT NULL);
+GO
+CREATE TRIGGER dbo.tr_io ON dbo.io INSTEAD OF INSERT AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT dbo.seen (x) SELECT /*t_instead*/ i.id FROM inserted AS i;
+    INSERT dbo.seen (x) SELECT /*t_instead_top*/ TOP (0) i.id FROM inserted AS i;
+END;
 GO
 SELECT COUNT_BIG(*) FROM dbo.one AS o1;
 SELECT COUNT_BIG(*) FROM dbo.one AS o2;
@@ -1606,6 +1615,8 @@ BEGIN
     SET NOCOUNT ON;
     DECLARE @i integer = 0;
     DECLARE @o TABLE (x integer);
+    DECLARE @k TABLE (id integer NOT NULL PRIMARY KEY);
+    CREATE TABLE #k (id integer NOT NULL PRIMARY KEY);
     IF EXISTS (SELECT /*t_if*/ 1/0 FROM dbo.one AS o WHERE o.x > @a) SET @i = 1;
     IF @a > (SELECT /*t_noparen*/ COUNT_BIG(*) FROM dbo.one AS o) SET @i = 2;
     /*lead comment*/
@@ -1627,11 +1638,28 @@ BEGIN
     AND o.x < @a;
     DECLARE c CURSOR LOCAL FOR SELECT /*t_cursor*/ o.x FROM dbo.one AS o;
     OPEN c; FETCH NEXT FROM c INTO @i; CLOSE c; DEALLOCATE c;
+    SELECT /*t_gone_temp*/ n = COUNT_BIG(*) FROM dbo.one AS o LEFT JOIN #k AS k ON k.id = o.id;
+    SELECT /*t_gone_var*/ n = COUNT_BIG(*) FROM dbo.one AS o LEFT JOIN @k AS k ON k.id = o.id;
+    SELECT /*t_gone_top*/ TOP (0) x.x FROM #x AS x;
+    SELECT /*t_quiet*/ n = COUNT_BIG(*), s = N'FROM #x JOIN @v FROM deleted' /* FROM #x, deleted */ FROM dbo.one AS o -- FROM @v JOIN inserted
+    ;
+    WITH deleted AS (SELECT o.x FROM dbo.one AS o) SELECT /*t_cte*/ n = COUNT_BIG(*) FROM deleted;
+    SELECT /*t_real*/ n = COUNT_BIG(*) FROM dbo.inserted AS i;
+    DECLARE
+        @y integer = (SELECT /*t_not_cursor*/ /*CURSOR x*/ COUNT_BIG(*) FROM dbo.one AS o);
+    DECLARE @cv CURSOR;
+    SET @cv = CURSOR LOCAL FOR SELECT /*t_cursor_set*/ o.x FROM dbo.one AS o;
+    OPEN @cv; FETCH NEXT FROM @cv INTO @i; CLOSE @cv;
+    DECLARE u CURSOR LOCAL FOR SELECT o.x FROM dbo.one AS o FOR UPDATE;
+    OPEN u; FETCH NEXT FROM u INTO @i;
+    UPDATE /*t_current_of*/ dbo.one SET x = x WHERE CURRENT OF u;
+    CLOSE u; DEALLOCATE u;
     RETURN (SELECT /*t_return*/ COUNT_BIG(*) FROM dbo.one AS o);
 END;
 GO
 EXECUTE dbo.p @a = 15;
 UPDATE dbo.one SET x = x;
+INSERT dbo.io (id) VALUES (1);
 EXECUTE sys.sp_query_store_flush_db;
 GO
 """
@@ -1658,6 +1686,8 @@ TEXT_WARNINGS = {
     "return": "so the repro uses SELECT in its place",
     "cursor": "The repro only declares the cursor",
     "trigger": "which exist only inside a trigger",
+    "cursor_set": "This sets a cursor variable",
+    "current_of": "WHERE CURRENT OF needs an open cursor",
     "temp": "Query contains temp table(s)",
     "variable": "Query may contain table variable(s)",
 }
@@ -1675,6 +1705,17 @@ TEXT_EXPECT = {
     "t_control": ([], None),
     "t_temp_comma": (["temp"], None),
     "t_temp_db": (["temp"], None),
+    "t_gone_temp": (["temp"], None),
+    "t_gone_var": (["variable"], None),
+    "t_gone_top": (["temp"], None),
+    "t_quiet": ([], None),
+    "t_cte": ([], None),
+    "t_real": ([], None),
+    "t_instead": (["trigger"], None),
+    "t_instead_top": (["trigger"], None),
+    "t_not_cursor": ([], None),
+    "t_cursor_set": (["cursor_set"], None),
+    "t_current_of": (["current_of"], None),
     "t_var": (["variable"], None),
     "t_bs_crlf": ([], "700001"),
     "t_bs_lf": ([], "800001"),
@@ -1687,7 +1728,7 @@ TEXT_RUNS = ("t_if", "t_noparen", "t_while", "t_return", "t_cursor",
 
 def run_text_cases(server, password, only=None, verbose=False):
     """Returns (results, setup error or None)."""
-    names = ["text:" + m for m in sorted(TEXT_EXPECT)]
+    names = ["text:" + m for m in sorted(TEXT_EXPECT) + ["xml_if", "xml_return"]]
     if only and not any(only in n for n in names):
         return [], None
     results = []
@@ -1709,6 +1750,8 @@ def run_text_cases(server, password, only=None, verbose=False):
                 continue
             expected, value = TEXT_EXPECT[marker]
             found = sorted(set(r for r in repros if "/*%s*/" % marker in r and "USE [qrb_text_db]" in r))
+            # one statement can have two plans
+            found = list(dict((r[r.index("USE ["):], r) for r in found).values())
             checks = [(len(found) == 1, "one repro", "found %d" % len(found))]
             if len(found) == 1:
                 repro = found[0]
@@ -1731,6 +1774,23 @@ def run_text_cases(server, password, only=None, verbose=False):
                 for ok, label, detail in checks:
                     if not ok:
                         print("        - %s :: %s" % (label, detail))
+
+        # A plan passed as XML: an IF and a RETURN can be its statement
+        for marker, key, statement, kind in (
+                ("xml_if", "condition", "IF EXISTS (SELECT 1/0 FROM sys.objects)",
+                 "COND WITH QUERY"),
+                ("xml_return", "return", "RETURN (SELECT COUNT_BIG(*) FROM sys.objects)",
+                 "RETURN WITH QUERY")):
+            name = "text:" + marker
+            if only and only not in name:
+                continue
+            plan = make_plan(statement).replace(
+                "<StmtSimple ", '<StmtSimple StatementType="%s" ' % kind)
+            repro = generate(server, password, plan)["repro"] or ""
+            ex = execute(server, password, repro)
+            ok = TEXT_WARNINGS[key] in repro and ex["exec_result"] == "PASS"
+            results.append((name, ok, "the repro warns and runs", "%s" % ex["exec_result"]))
+            print("%s  %s" % ("PASS" if ok else "FAIL", name))
     finally:
         _run_inline(server, password, TEXT_TEARDOWN, "text_teardown")
     return results, None
