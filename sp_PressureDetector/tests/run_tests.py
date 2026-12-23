@@ -430,7 +430,9 @@ def group_grants(server, password, R):
             "AND s.status = N'sleeping'")
     dropped = ("SELECT TOP (5000) pad = CONVERT(char(8000), 'x') INTO #t FROM sys.all_columns AS a "
                "CROSS JOIN sys.all_columns AS b; DROP TABLE #t;")
-    with T.background("dropped", dropped, spid) as app:
+    used = (spid + " AND EXISTS (SELECT 1/0 FROM sys.dm_db_session_space_usage AS u "
+            "WHERE u.session_id = s.session_id AND u.user_objects_alloc_page_count > 4000)")
+    with T.background("dropped", dropped, used) as app:
         session_id = T.rows(spid.replace("{app}", app))[0]["session_id"]
         info = column(T.run_proc(), "tempdb_info")
         check("a dropped temp table uses no tempdb", [c for _, c in current(info, session_id)] == ["0.00"],
@@ -438,8 +440,8 @@ def group_grants(server, password, R):
     snapshot = ("SET TRANSACTION ISOLATION LEVEL SNAPSHOT; BEGIN TRANSACTION; "
                 "SELECT /* pd_mars */ s.x FROM dbo.snap AS s;")
 
-    def blocker(session_id):
-        out = T.run_proc(procedure=made)
+    def blocker(session_id, procedure):
+        out = T.run_proc(procedure=procedure)
         info = column(out, "tempdb_info")
         rows = [b for b in re.findall("<version_store_blockers><session_id>.*?</version_store_blockers>", info)
                 if "<session_id>%d</session_id>" % session_id in b]
@@ -450,18 +452,19 @@ def group_grants(server, password, R):
         T.sql("INSERT dbo.made_connections SELECT c.session_id, v.h, DATEADD(SECOND, -v.age, GETDATE()) "
               "FROM sys.dm_exec_connections AS c CROSS APPLY (VALUES (c.most_recent_sql_handle, 0), "
               "(NULL, 60), (NULL, 120)) AS v (h, age) WHERE c.session_id = %d;" % session_id)
-        out, info, rows = blocker(session_id)
+        out, info, rows = blocker(session_id, made)
         check("3 connections give 1 blocker row, with the query read last",
               len(rows) == 1 and "pd_mars" in rows[0], (out.errors[:2], ascii(rows[:2] or info[:200])))
-        # A lone high surrogate, a NUL and a whole pair. Made on the server: the client cannot send it.
-        T.sql("DECLARE @sql nvarchar(max) = N'/* pd_half ' + NCHAR(55357) + N'| ' + NCHAR(0) + N'| ' + "
-              "NCHAR(55357) + NCHAR(56832) + N'| */ INSERT dbo.made_connections SELECT %d, r.sql_handle, "
-              "DATEADD(SECOND, 60, GETDATE()) FROM sys.dm_exec_requests AS r WHERE r.session_id = @@SPID;';\n"
-              "EXECUTE sys.sp_executesql @sql;" % session_id)
-        out, info, rows = blocker(session_id)
+        # A lone high surrogate, a NUL and a whole pair. From a table, so that no cached plan has them.
+        T.sql("DROP TABLE IF EXISTS dbo.made_text;\nCREATE TABLE dbo.made_text (text nvarchar(max));\n"
+              "INSERT dbo.made_text SELECT N'pd_half ' + NCHAR(55357) + N'| ' + NCHAR(0) + N'| ' + "
+              "NCHAR(55357) + NCHAR(56832) + N'|';")
+        half = T.install("pd_half", {"sys.dm_exec_sql_text(vsbr.sql_handle)": "(SELECT mt.text FROM dbo.made_text AS mt)"})
+        out, info, rows = blocker(session_id, half)
         check("half a surrogate pair and NUL in last_query become ?",
               not out.errors and len(rows) == 1 and "pd_half ?| ?| \U0001F600|" in rows[0],
               (out.errors[:2], ascii(rows[:1] or info[:200])))
+        T.sql("DROP PROCEDURE IF EXISTS %s;" % half)
     T.sql("".join("DROP PROCEDURE IF EXISTS %s;\n" % p for p in (proc, windows, linux, made)))
 
 
