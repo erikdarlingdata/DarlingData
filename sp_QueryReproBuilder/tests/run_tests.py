@@ -51,6 +51,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GEN_TEMPLATE = os.path.join(HERE, "template_generate.sql")
@@ -3227,6 +3228,17 @@ JOIN qrb_window_db.sys.query_store_query_text AS t ON t.query_text_id = q.query_
 WHERE t.query_sql_text LIKE N'%qrb[_]win[_]busy%';
 """
 
+# Texts of the procedure without its mark. A monitoring tool on the server can
+# put its own Query Store queries in any database; those name it as an alias.
+WIN_UNMARKED = """\
+SET NOCOUNT ON;
+SELECT 'UNMARKED', COUNT_BIG(*), MIN(LEFT(t.query_sql_text, 200))
+FROM qrb_window_db.sys.query_store_query_text AS t
+WHERE t.query_sql_text LIKE N'%query[_]store[_]%'
+AND   t.query_sql_text NOT LIKE N'%sp[_]QueryReproBuilder own statement%'
+AND   t.query_sql_text NOT LIKE N'%PerformanceMonitor%';
+"""
+
 WIN_STUB = """\
 USE qrb_window_db;
 GO
@@ -3243,6 +3255,214 @@ BEGIN
     DROP DATABASE qrb_window_db;
 END;
 """
+
+
+NM_TEARDOWN = """\
+IF DB_ID(N'qrb_names_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_names_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_names_db;
+END;
+IF DB_ID(N'qrb_names_ac_db') IS NOT NULL
+BEGIN
+    IF DATABASEPROPERTYEX(N'qrb_names_ac_db', 'Status') = N'OFFLINE'
+        ALTER DATABASE qrb_names_ac_db SET ONLINE;
+    ALTER DATABASE qrb_names_ac_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_names_ac_db;
+END;
+GO
+IF USER_ID(N'qrb_names_blind') IS NOT NULL DROP USER qrb_names_blind;
+IF USER_ID(N'qrb_names_none') IS NOT NULL DROP USER qrb_names_none;
+IF SUSER_ID(N'qrb_names_blind') IS NOT NULL DROP LOGIN qrb_names_blind;
+IF SUSER_ID(N'qrb_names_none') IS NOT NULL DROP LOGIN qrb_names_none;
+"""
+
+NM_SETUP = NM_TEARDOWN + """\
+GO
+CREATE DATABASE qrb_names_db;
+CREATE DATABASE qrb_names_ac_db;
+GO
+ALTER DATABASE qrb_names_db SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+ALTER DATABASE qrb_names_ac_db SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+GO
+DECLARE @sql nvarchar(max) =
+    N'CREATE LOGIN qrb_names_blind WITH PASSWORD = N''aA1!' + CONVERT(nvarchar(36), NEWID()) + N''', CHECK_POLICY = OFF;
+      CREATE LOGIN qrb_names_none WITH PASSWORD = N''aA1!' + CONVERT(nvarchar(36), NEWID()) + N''', CHECK_POLICY = OFF;';
+EXECUTE (@sql);
+CREATE USER qrb_names_blind FOR LOGIN qrb_names_blind;
+CREATE USER qrb_names_none FOR LOGIN qrb_names_none;
+GRANT EXECUTE ON dbo.sp_QueryReproBuilder TO qrb_names_blind;
+GRANT EXECUTE ON dbo.sp_QueryReproBuilder TO qrb_names_none;
+GO
+USE qrb_names_db;
+GO
+CREATE TABLE dbo.n_t (id integer NOT NULL);
+GO
+CREATE PROCEDURE dbo.usp_One @p integer AS SELECT c = COUNT_BIG(*) FROM dbo.n_t AS qrb_names_one WHERE qrb_names_one.id = @p;
+GO
+CREATE PROCEDURE dbo.[[qrb]]] AS SELECT c = COUNT_BIG(*) FROM dbo.n_t AS qrb_names_bracketed;
+GO
+CREATE PROCEDURE dbo.usp_Gone AS SELECT c = COUNT_BIG(*) FROM dbo.n_t AS qrb_names_gone;
+GO
+CREATE USER qrb_names_blind FOR LOGIN qrb_names_blind;
+GRANT VIEW DATABASE STATE TO qrb_names_blind;
+GRANT SELECT ON dbo.n_t TO qrb_names_blind;
+GO
+SELECT c = COUNT_BIG(*) FROM sys.objects AS o;
+SELECT c = COUNT_BIG(*) FROM sys.columns AS c;
+SELECT c = COUNT_BIG(*) FROM sys.schemas AS s;
+GO
+EXECUTE dbo.usp_One @p = 1;
+EXECUTE dbo.[[qrb]]];
+EXECUTE dbo.usp_Gone;
+GO
+EXECUTE sys.sp_query_store_flush_db;
+GO
+SELECT 'ID|' + o.name + '|' + CONVERT(varchar(20), p.plan_id)
+FROM sys.objects AS o
+JOIN sys.query_store_query AS q ON q.object_id = o.object_id
+JOIN sys.query_store_plan AS p ON p.query_id = q.query_id;
+GO
+DROP PROCEDURE dbo.usp_Gone;
+GO
+USE qrb_names_ac_db;
+GO
+CREATE TABLE dbo.n_t (id integer NOT NULL);
+GO
+SELECT c = COUNT_BIG(*) FROM sys.objects AS o;
+SELECT c = COUNT_BIG(*) FROM sys.columns AS c;
+SELECT c = COUNT_BIG(*) FROM sys.schemas AS s;
+GO
+SELECT c = COUNT_BIG(*) FROM dbo.n_t AS qrb_names_closed;
+GO
+EXECUTE sys.sp_query_store_flush_db;
+GO
+USE master;
+GO
+ALTER DATABASE qrb_names_ac_db SET AUTO_CLOSE ON;
+"""
+
+
+def run_names_cases(server, password, only=None, verbose=False):
+    """Database checks, procedure names and their messages.
+    Returns (results, setup error or None)."""
+    name = "names:databases_and_messages"
+    if only and only not in name:
+        return [], None
+    results = []
+
+    def check(ok, label, detail=""):
+        results.append((name, ok, label, detail))
+
+    def run(args, tag, before="", after=""):
+        out = _run_pipe(server, password, "SET NOCOUNT ON;\nUSE master;\nGO\n%s\nEXECUTE dbo.sp_QueryReproBuilder %s;\n%s\n"
+                        % (before, args, after), tag)
+        return out, find_sql_errors(out)
+
+    db = "@database_name = N'qrb_names_db'"
+    try:
+        setup = _run_pipe(server, password, NM_SETUP, "nm_setup")
+        errs = find_sql_errors(setup)
+        plans = dict(re.findall(r"ID\|([^|\r\n]+)\|(\d+)", setup))
+        if errs or set(plans) != {"usp_One", "[qrb]", "usp_Gone"}:
+            return [], "could not build the names fixture: errors=%s plans=%s" % (errs[:2], plans)
+
+        for i, (label, args) in enumerate((
+            ("a bracketed name", db + ", @procedure_name = N'[usp_One]'"),
+            ("a bracketed wildcard", db + ", @procedure_name = N'[usp%]'"),
+            ("db..name", db + ", @procedure_name = N'qrb_names_db..usp_One'"),
+            ("db..name without @database_name", "@procedure_name = N'qrb_names_db..usp_One'"),
+            ("a bracketed @procedure_schema", db + ", @procedure_schema = N'[dbo]', @procedure_name = N'usp_One'"),
+            ("@procedure_schema and schema.name", db + ", @procedure_schema = N'dbo', @procedure_name = N'dbo.usp_One'"),
+            ("@procedure_schema and db.schema.name", "@procedure_schema = N'[dbo]', @procedure_name = N'qrb_names_db.dbo.usp_One'"),
+        )):
+            out, errs = run(args, "nm_name%d" % i)
+            check(not errs and "qrb_names_one" in out, "%s finds the procedure" % label,
+                  "errors=%s out=%s" % (errs[:2], out.strip()[:200]))
+
+        out, errs = run(db + ", @procedure_name = N'[qrb]'", "nm_literal")
+        check(not errs and "qrb_names_bracketed" in out,
+              "a name that has brackets in it is found as given", "errors=%s" % errs[:2])
+
+        out, errs = run(db + ", @procedure_schema = N'dbo', @procedure_name = N'other.usp_One'", "nm_two")
+        check("pass one of them" in out and "qrb_names_one" not in out,
+              "two different schemas are refused", out.strip()[:200])
+
+        out, errs = run("", "nm_master")
+        check(not errs and "Pass @database_name" in out and "does not exist" not in out,
+              "from master without @database_name, the message asks for it", out.strip()[:200])
+
+        out, errs = run(db + ", @procedure_name = N'usp_One'", "nm_rowcount",
+                        before="SET ROWCOUNT 1;",
+                        after="DECLARE @t table (i integer);\nSELECT o.object_id INTO #r FROM sys.all_objects AS o;\n"
+                              "SELECT 'RC|' + CONVERT(varchar(20), @@ROWCOUNT);")
+        check(not errs and "qrb_names_one" in out and "RC|1" in out,
+              "SET ROWCOUNT 1 in the caller cuts nothing and is still set afterwards",
+              "errors=%s found=%s rc=%s" % (errs[:2], "qrb_names_one" in out, re.findall(r"RC\|\d+", out)))
+
+        blind = "EXECUTE AS LOGIN = N'qrb_names_blind';"
+        for label, args, tag in (
+            ("by name", db + ", @procedure_name = N'usp_One'", "nm_blind_name"),
+            ("by wildcard", db + ", @procedure_name = N'usp_On%'", "nm_blind_wild"),
+        ):
+            out, errs = run(args, tag, before=blind)
+            check(not errs and "VIEW DEFINITION" in out,
+                  "without VIEW DEFINITION, a search %s says so" % label, out.strip()[:300])
+
+        out, errs = run(db + ", @include_plan_ids = N'%s'" % plans["usp_One"], "nm_blind_plan", before=blind)
+        check(not errs and "see its name" in out and "Unknown object_id" not in out,
+              "without VIEW DEFINITION, object_name says the login can't see it",
+              "errors=%s out=%s" % (errs[:2], out.strip()[:300]))
+
+        out, errs = run(db + ", @include_plan_ids = N'%s'" % plans["usp_Gone"], "nm_gone")
+        check(not errs and "Unknown object_id: " in out,
+              "with VIEW DEFINITION, a dropped procedure is still Unknown object_id", "errors=%s" % errs[:2])
+
+        out, errs = run(db + ", @procedure_name = N'usp_Nothing'", "nm_nothing")
+        check(not errs and "does not appear to have" in out and "VIEW DEFINITION" not in out,
+              "with VIEW DEFINITION, the message does not mention it", out.strip()[:300])
+
+        out, errs = run(db, "nm_noaccess", before="EXECUTE AS LOGIN = N'qrb_names_none';")
+        check(not errs and "can't open database qrb_names_db" in out,
+              "a login without access is told so", out.strip()[:300])
+
+        ac = "@database_name = N'qrb_names_ac_db'"
+        state = ""
+        for i in range(10):
+            state = _run_pipe(server, password,
+                              "SET NOCOUNT ON;\nSELECT 'C|' + ISNULL(d.collation_name, 'closed') FROM sys.databases AS d "
+                              "WHERE d.name = N'qrb_names_ac_db';\n", "nm_state")
+            if "C|closed" in state:
+                break
+            time.sleep(1)
+        if "C|closed" in state:
+            out, errs = run(ac, "nm_closed")
+            check(not errs and "qrb_names_closed" in out,
+                  "a database closed by AUTO_CLOSE is read", "errors=%s out=%s" % (errs[:2], out.strip()[:200]))
+        else:
+            print("SKIP  %s: the AUTO_CLOSE database did not close" % name)
+
+        _run_inline(server, password, "ALTER DATABASE qrb_names_ac_db SET OFFLINE WITH ROLLBACK IMMEDIATE;", "nm_off")
+        out, errs = run(ac, "nm_offline")
+        check(not errs and "its state is OFFLINE" in out and "does not exist" not in out,
+              "an offline database gets its state in the message", out.strip()[:300])
+
+        out, errs = run("@database_name = N'qrb_names_no_such_db'", "nm_missing")
+        check(not errs and "does not exist" in out, "a missing database is still missing", out.strip()[:200])
+    finally:
+        _run_inline(server, password, NM_TEARDOWN, "nm_teardown")
+
+    failed = [r for r in results if not r[1]]
+    if failed:
+        print("FAIL  %s" % name)
+        for _n, _ok, label, detail in failed:
+            print("        - %s :: %s" % (label, detail))
+    else:
+        print("PASS  %s" % name)
+        if verbose:
+            for _n, _ok, label, _d in results:
+                print("        - %s" % label)
+    return results, None
 
 
 def run_window_cases(server, password, only=None, verbose=False):
@@ -3343,13 +3563,16 @@ def run_window_cases(server, password, only=None, verbose=False):
 
         # The procedure's own statements, run from inside the database
         flush = ";\nEXECUTE sys.sp_query_store_flush_db"
+        mark = "sp_QueryReproBuilder own statement"
         for i in (1, 2, 3):
             out, errs = run(flush, "win_own%d" % i, use="qrb_window_db")
-            check(not errs and busy in out and "query_store_" not in out,
+            check(not errs and busy in out and mark not in out,
                   "default run %d from the database returns the workload, not its own statements" % i,
-                  "errors=%s busy=%s own=%s" % (errs[:2], busy in out, "query_store_" in out))
+                  "errors=%s busy=%s own=%s" % (errs[:2], busy in out, mark in out))
+        unmarked = _run_pipe(server, password, WIN_UNMARKED, "win_unmarked")
+        check("UNMARKED|0|" in unmarked, "every statement of the procedure has the mark", unmarked[:400])
         out, errs = run("%s, @include_maintenance = 1, @top = 500" % db, "win_own_all")
-        check(not errs and "query_store_" in out, "@include_maintenance = 1 keeps them",
+        check(not errs and mark in out, "@include_maintenance = 1 keeps them",
               "errors=%s" % errs[:2])
 
         errs = find_sql_errors(_run_inline(server, password, WIN_STUB, "win_stub"))
@@ -3505,6 +3728,13 @@ def main():
         print("ERROR: " + mx_setup_error)
         sys.exit(1)
     results.extend(mx_results)
+
+    nm_results, nm_setup_error = run_names_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if nm_setup_error:
+        print("ERROR: " + nm_setup_error)
+        sys.exit(1)
+    results.extend(nm_results)
 
     win_results, win_setup_error = run_window_cases(
         args.server, args.password, only=args.only, verbose=args.verbose)
