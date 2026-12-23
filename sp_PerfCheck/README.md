@@ -15,7 +15,7 @@
 ## Requirements
 
 - SQL Server 2016 SP2 or newer
-- VIEW SERVER STATE permissions for full functionality. A login without it still gets both result sets, with "Information unavailable" rows for what it cannot read
+- VIEW SERVER STATE permissions for full functionality. On SQL Server 2022 and later, VIEW SERVER PERFORMANCE STATE and VIEW SERVER SECURITY STATE together are enough too. A login without it still gets both result sets, with "Information unavailable" rows for what it cannot read and one row (check 9992) that names the server checks that did not run
 - VIEW ANY DEFINITION to see the names, locations and sizes of database files
 - Database access permissions for database-level checks
 
@@ -257,11 +257,18 @@ Findings in the `Errors` category are not health checks. They record that a
 collection step could not run (missing permissions, an unreadable DMV) so that a
 skipped check is never mistaken for a clean result.
 
+One covers the server:
+
+- **9992, Server Checks Skipped**: the login does not have the permissions for them. The
+  details name the checks that did not run, and the GRANT that makes them run.
+
 Two of them cover databases:
 
 - **9994, Database Not Checked**: a user database was left out. Either it is not
-  ONLINE (offline, restoring, and so on), or the procedure was unable to open it.
-  The details give the state or the error. A database that is restoring on purpose
+  ONLINE (offline, restoring, and so on), the login is not able to open it, or an
+  ALTER DATABASE or DROP DATABASE is waiting for exclusive use of it. The details give the reason.
+  A row with no database name means that the login does not have VIEW ANY DATABASE,
+  so some databases may be missing from the results. A database that is restoring on purpose
   gets no row: a log shipping secondary, a database mirroring partner, or an
   availability group database. A database stuck in RESTORING that is none of those
   still gets the row. A caller who cannot read msdb's log shipping table still sees

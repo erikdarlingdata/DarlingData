@@ -76,6 +76,8 @@ WITH RECOMPILE
 AS
 BEGIN
     SET NOCOUNT ON;
+    SET ROWCOUNT 0; /* A caller's limit would cut the results short */
+    SET NUMERIC_ROUNDABORT OFF; /* A caller's ON would end the run with error 8115 */
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
     BEGIN TRY
@@ -351,6 +353,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 IS_SRVROLEMEMBER(N'sysadmin'),
                 0
             ),
+        @can_read_file_io bit = 0,
         @has_view_server_state bit =
         /*
             I'm using this as a shortcut here so I don't
@@ -428,8 +431,38 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @health_history_count bigint = 0;
 
 
-    /* Check for VIEW SERVER STATE permission */
-    IF @is_sysadmin = 0
+    /*
+    Check for VIEW SERVER STATE permission. Ask for it by name: on SQL Server
+    2022 and later, VIEW SERVER PERFORMANCE STATE is enough to read
+    sys.dm_os_sys_info, but not for every view that the checks read. Together
+    with VIEW SERVER SECURITY STATE it is.
+    Azure SQL DB has no such permission to ask for, so it gets a test read.
+    */
+    IF  @is_sysadmin = 0
+    AND @engine_edition <> 5
+    BEGIN
+        SET @has_view_server_state =
+            ISNULL
+            (
+                HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE'),
+                0
+            );
+
+        /* These two names give NULL before SQL Server 2022 */
+        IF  @has_view_server_state = 0
+        AND HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER PERFORMANCE STATE') = 1
+        BEGIN
+            SET @can_read_file_io = 1;
+
+            IF HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER SECURITY STATE') = 1
+            BEGIN
+                SET @has_view_server_state = 1;
+            END;
+        END;
+    END;
+
+    IF  @is_sysadmin = 0
+    AND @engine_edition = 5
     BEGIN
         BEGIN TRY
             EXECUTE sys.sp_executesql
@@ -444,6 +477,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         BEGIN CATCH
             SET @has_view_server_state = 0;
         END CATCH;
+    END;
+
+    IF @has_view_server_state = 1
+    OR @engine_edition = 5
+    BEGIN
+        SET @can_read_file_io = 1;
     END;
 
     IF @debug = 1
@@ -3506,58 +3545,64 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         PRINT @file_io_sql;
     END;
 
-    /* Gather IO Stats */
-    BEGIN TRY
-        INSERT INTO
-            #io_stats
-        (
-            database_name,
-            database_id,
-            file_name,
-            type_desc,
-            io_stall_read_ms,
-            num_of_reads,
-            avg_read_latency_ms,
-            io_stall_write_ms,
-            num_of_writes,
-            avg_write_latency_ms,
-            io_stall_ms,
-            total_io,
-            avg_io_latency_ms,
-            size_mb,
-            drive_location,
-            physical_name
-        )
-        EXECUTE sys.sp_executesql
-            @file_io_sql,
-          N'@filter_database_id integer',
-            @filter_database_id;
-    END TRY
-    BEGIN CATCH
-        IF @debug = 1
-        BEGIN
-            SET @error_message = N'Error collecting file IO stats: ' + ERROR_MESSAGE();
-            PRINT @error_message;
-        END;
+    /*
+    Gather IO Stats. Without the permission, skip the read: a failed read
+    would end the transaction of a caller that has XACT_ABORT ON.
+    */
+    IF @can_read_file_io = 1
+    BEGIN
+        BEGIN TRY
+            INSERT INTO
+                #io_stats
+            (
+                database_name,
+                database_id,
+                file_name,
+                type_desc,
+                io_stall_read_ms,
+                num_of_reads,
+                avg_read_latency_ms,
+                io_stall_write_ms,
+                num_of_writes,
+                avg_write_latency_ms,
+                io_stall_ms,
+                total_io,
+                avg_io_latency_ms,
+                size_mb,
+                drive_location,
+                physical_name
+            )
+            EXECUTE sys.sp_executesql
+                @file_io_sql,
+              N'@filter_database_id integer',
+                @filter_database_id;
+        END TRY
+        BEGIN CATCH
+            IF @debug = 1
+            BEGIN
+                SET @error_message = N'Error collecting file IO stats: ' + ERROR_MESSAGE();
+                PRINT @error_message;
+            END;
 
-        /* Log error in results */
-        INSERT INTO #results
-        (
-            check_id,
-            priority,
-            category,
-            finding,
-            details
-        )
-        VALUES
-        (
-            9996,
-            50, /* Informational: collection error */
-            N'Errors',
-            N'Error Collecting File IO Statistics',
-            N'Unable to collect file IO statistics: ' + ERROR_MESSAGE()
-        );
-    END CATCH;
+            /* Log error in results */
+            INSERT INTO #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                details
+            )
+            VALUES
+            (
+                9996,
+                50, /* Informational: collection error */
+                N'Errors',
+                N'Error Collecting File IO Statistics',
+                N'Unable to collect file IO statistics: ' + ERROR_MESSAGE()
+            );
+        END CATCH;
+    END;
 
     /* Say what is missing for the files this login cannot see */
     SELECT
@@ -5170,10 +5215,70 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
             EXECUTE sys.sp_executesql
                 @sql;
+
+            /* sys.databases leaves out the databases this login may not see */
+            IF HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW ANY DATABASE') = 0
+            BEGIN
+                INSERT INTO
+                    #results
+                (
+                    check_id,
+                    priority,
+                    category,
+                    finding,
+                    details
+                )
+                VALUES
+                (
+                    9994,
+                    50, /* Informational: databases may be missing */
+                    N'Errors',
+                    N'Database Not Checked',
+                    N'This login does not have VIEW ANY DATABASE, so it cannot see every database. ' +
+                    N'Some databases may be missing from these results.'
+                );
+            END;
+        END;
+
+        /*
+        Find databases where a session waits for exclusive use, such as for
+        ALTER DATABASE ... SET READ_ONLY. Opening one of those would wait
+        behind that session. sys.dm_tran_locks can be large, so read it once,
+        and only when some session waits for an exclusive lock.
+        */
+        DECLARE
+            @exclusive_waits table
+        (
+            database_id integer NOT NULL
+        );
+
+        IF @has_view_server_state = 1
+        BEGIN
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM sys.dm_os_waiting_tasks AS dowt
+                WHERE dowt.wait_type = N'LCK_M_X'
+            )
+            BEGIN
+                INSERT INTO
+                    @exclusive_waits
+                (
+                    database_id
+                )
+                SELECT DISTINCT
+                    dtl.resource_database_id
+                FROM sys.dm_tran_locks AS dtl
+                WHERE dtl.resource_type = N'DATABASE'
+                AND   dtl.request_status IN (N'WAIT', N'CONVERT') /* CONVERT: it holds a weaker lock already */
+                AND   dtl.request_mode = N'X';
+            END;
         END;
 
         /* Check each database for accessibility using three-part naming */
         DECLARE
+            @skip_reason nvarchar(4000),
             @db_cursor CURSOR;
 
         SET @db_cursor =
@@ -5196,6 +5301,79 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         WHILE @@FETCH_STATUS = 0
         BEGIN
+            /*
+            Skip a database that is known not to open. A failed read would end
+            the caller's transaction, even inside of TRY/CATCH. The lock test
+            goes first, because HAS_DBACCESS can wait on that lock as well.
+            */
+            SET @skip_reason = NULL;
+
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM @exclusive_waits AS ew
+                WHERE ew.database_id = @current_database_id
+            )
+            BEGIN
+                SET @skip_reason =
+                    N'An ALTER DATABASE or DROP DATABASE is waiting for exclusive use of the database, so none of its checks ran. ' +
+                    N'Run this again when that command is done.';
+            END;
+            ELSE IF ISNULL(HAS_DBACCESS(@current_database_name), 0) <> 1
+            BEGIN
+                SET @skip_reason =
+                    N'The database could not be opened, so none of its checks ran: this login has no access to it, ' +
+                    N'or it is not available right now (in single user mode, for example).';
+            END;
+
+            IF @skip_reason IS NOT NULL
+            BEGIN
+                UPDATE
+                    dl
+                SET
+                    dl.can_access = 0
+                FROM #database_list AS dl
+                WHERE dl.database_id = @current_database_id;
+
+                INSERT INTO
+                    #results
+                (
+                    check_id,
+                    priority,
+                    category,
+                    finding,
+                    database_name,
+                    details
+                )
+                VALUES
+                (
+                    9994,
+                    50, /* Informational: database skipped */
+                    N'Errors',
+                    N'Database Not Checked',
+                    @current_database_name,
+                    @skip_reason
+                );
+
+                IF @debug = 1
+                BEGIN
+                    SET @message =
+                        N'Skipped database: ' +
+                        @current_database_name;
+
+                    RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
+                END;
+
+                FETCH NEXT
+                FROM @db_cursor
+                INTO
+                    @current_database_name,
+                    @current_database_id;
+
+                CONTINUE;
+            END;
+
             /* Try to access database using three-part naming to ensure we have proper permissions */
             BEGIN TRY
                 SET @sql = N'
@@ -5325,6 +5503,70 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 @current_database_name,
                 @current_database_id;
         END;
+    END;
+
+    /* Name the server checks that this login could not run, in one row */
+    IF @has_view_server_state = 0
+    BEGIN
+        INSERT INTO
+            #results
+        (
+            check_id,
+            priority,
+            category,
+            finding,
+            details
+        )
+        SELECT
+            check_id = 9992,
+            priority = 50, /* Informational: checks skipped */
+            category = N'Errors',
+            finding = N'Server Checks Skipped',
+            details =
+                N'This login cannot read server state, so these checks did not run: ' +
+                N'waits, signal waits, page latch waits, stolen memory, memory grants, deadlocks, ' +
+                N'I/O stalls, ' +
+                CASE
+                    WHEN @can_read_file_io = 0
+                    THEN N'file latency, '
+                    ELSE N''
+                END +
+                N'security token cache, Resource Governor' +
+                CASE
+                    WHEN @azure_sql_db = 0
+                    THEN N', offline CPUs'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN @azure_sql_db = 0
+                    AND  @azure_managed_instance = 0
+                    THEN N', memory dumps'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN @azure_sql_db = 0
+                    AND  @azure_managed_instance = 0
+                    AND  @aws_rds = 0
+                    THEN N', Lock Pages in Memory, Instant File Initialization'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN @azure_sql_db = 0
+                    THEN N', and settings compared with the CPU count or physical memory'
+                    ELSE N''
+                END +
+                N'. To run them: ' +
+                CASE
+                    WHEN @azure_sql_db = 1
+                    THEN N'in master, ALTER SERVER ROLE ##MS_ServerStateReader## ADD MEMBER ' +
+                         ISNULL(QUOTENAME(SUSER_SNAME()), N'[your login]')
+                    /* A contained database user has no login, and shows this kind of SID */
+                    WHEN SUSER_SNAME() LIKE N'S-1-9-3-%'
+                    THEN N'use a server login, because a contained database user cannot get this: GRANT VIEW SERVER STATE TO [that login]'
+                    ELSE N'GRANT VIEW SERVER STATE TO ' +
+                         ISNULL(QUOTENAME(SUSER_SNAME()), N'[your login]')
+                END +
+                N';';
     END;
 
     IF @debug = 1

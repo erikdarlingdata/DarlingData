@@ -862,6 +862,160 @@ def linux_path_tests(server, password, R):
             str(got) + err[:200])
 
 
+def rights_tests(server, password, R):
+    """Skipped checks leave a row, a run inside a transaction survives a
+    database that does not open, and the caller's SET options change nothing."""
+    grp = "Rights"
+    db = "perfcheck_test_rights_db"
+    login = "perfcheck_test_rights_login"
+    drop = (
+        "SET NOCOUNT ON; DROP USER IF EXISTS [%s]; "
+        "IF SUSER_ID('%s') IS NOT NULL DROP LOGIN [%s]; "
+        "IF DB_ID('%s') IS NOT NULL BEGIN "
+        "ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [%s]; END;" % (login, login, login, db, db, db)
+    )
+    as_login = "SET NOCOUNT ON; EXECUTE AS LOGIN = N'%s'; " % login
+    proc = "EXECUTE dbo.sp_PerfCheck; "
+    sessions = []
+
+    def run(sql):
+        out, err = _sqlcmd(server, password, sql)
+        return out, any_sql_errors(out + chr(10) + err), parse_result_rows(out)
+
+    def start(sql):
+        # A session that stays open. Killing its sqlcmd ends it.
+        sessions.append(subprocess.Popen(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-Q", sql],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+    def wait_for(sql):
+        for _ in range(60):
+            if "YES" in _sqlcmd(server, password, "SET NOCOUNT ON; IF EXISTS (%s) SELECT 'YES';" % sql,
+                                headers=False)[0]:
+                return True
+            time.sleep(0.25)
+        return False
+
+    def in_transactions(who):
+        for label, begin in (("open", "BEGIN TRANSACTION; "),
+                             ("implicit", "SET IMPLICIT_TRANSACTIONS ON; "),
+                             ("XACT_ABORT", "SET XACT_ABORT ON; BEGIN TRANSACTION; ")):
+            out, errors, rows = run(as_login + begin + proc +
+                                    "SELECT 'state ' + CONVERT(varchar(5), XACT_STATE()); "
+                                    "IF @@TRANCOUNT > 0 ROLLBACK;")
+            R.check(grp, "%s: an %s transaction gets results and stays usable" % (who, label),
+                    not errors and SERVER_INFO_MARKER in out and "state 1" in out
+                    and find_db_finding(rows, "Database Not Checked", db) is not None, str(errors))
+
+    _sqlcmd(server, password, drop)
+    try:
+        # The login's random password is never printed or written to a file.
+        _, errors, _ = run(
+            "SET NOCOUNT ON; CREATE DATABASE [%s]; CREATE LOGIN [%s] WITH PASSWORD = N'%sAa!'; "
+            "CREATE USER [%s] FOR LOGIN [%s]; GRANT EXECUTE ON dbo.sp_PerfCheck TO [%s]; "
+            % (db, login, uuid.uuid4(), login, login, login))
+        R.check(grp, "setup: scratch database and login created", not errors, str(errors))
+
+        # No VIEW SERVER STATE: one row names what did not run.
+        _, errors, rows = run(as_login + proc)
+        skipped = [r for r in rows if r[0] == "9992"]
+        R.check(grp, "without VIEW SERVER STATE there is one row for the skipped server checks",
+                not errors and len(skipped) == 1, str(errors) + str(skipped))
+        text = skipped[0][7] if skipped else ""
+        R.check(grp, "that row names the checks and the GRANT",
+                all(w in text for w in ("waits", "stolen memory", "deadlocks", "memory dumps", "memory grants",
+                                        "offline CPUs", "file latency", "security token cache",
+                                        "GRANT VIEW SERVER STATE TO [%s];" % login)), text)
+
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));", headers=False)
+        version = out.split()[0]
+        in_transactions("without VIEW SERVER STATE")
+        if int(version) >= 16:
+            run("GRANT VIEW SERVER PERFORMANCE STATE TO [%s];" % login)
+            _, errors, rows = run(as_login + proc)
+            skipped = [r for r in rows if r[0] == "9992"]
+            R.check(grp, "VIEW SERVER PERFORMANCE STATE alone is not VIEW SERVER STATE, but reads file latency",
+                    not errors and len(skipped) == 1 and "file latency" not in skipped[0][7]
+                    and not [r for r in rows if r[0] == "9996" and "Unable to collect" in r[7]],
+                    str(errors) + str(skipped))
+            run("GRANT VIEW SERVER SECURITY STATE TO [%s];" % login)
+            _, errors, rows = run(as_login + proc)
+            R.check(grp, "with VIEW SERVER SECURITY STATE too, no server check is skipped",
+                    not errors and rows and not [r for r in rows if r[0] == "9992"], str(errors))
+            in_transactions("with both of those permissions")
+            run("REVOKE VIEW SERVER SECURITY STATE TO [%s]; REVOKE VIEW SERVER PERFORMANCE STATE TO [%s];"
+                % (login, login))
+        else:
+            print("  [SKIP] %s: VIEW SERVER PERFORMANCE STATE needs SQL Server 2022" % grp)
+
+        # A database this login cannot open.
+        run("GRANT VIEW SERVER STATE TO [%s];" % login)
+        _, errors, rows = run(as_login + proc)
+        row = find_db_finding(rows, "Database Not Checked", db)
+        R.check(grp, "a database without access gets a 9994 row, from a test and not from an error",
+                not errors and row is not None and row[0] == "9994" and "no access to it" in row[7],
+                str(errors) + str(row))
+        R.check(grp, "with VIEW SERVER STATE there is no row for skipped server checks",
+                not [r for r in rows if r[0] == "9992"], "9992 present")
+        unseen = "does not have VIEW ANY DATABASE"
+        R.check(grp, "with VIEW ANY DATABASE there is no row about unseen databases",
+                not [r for r in rows if unseen in r[7]], "row present")
+        in_transactions("with VIEW SERVER STATE")
+
+        run("DENY VIEW ANY DATABASE TO [%s];" % login)
+        _, errors, rows = run(as_login + proc)
+        rows = [r for r in rows if r[0] == "9994" and unseen in r[7]]
+        R.check(grp, "without VIEW ANY DATABASE one 9994 row says that databases may be missing",
+                not errors and len(rows) == 1, str(errors) + str(rows))
+
+        # SET options of the caller.
+        # A quiet server can have two findings, so count the lines of the whole output:
+        # the server information has many more rows than the limit on every server.
+        plain = len(run(proc)[0].splitlines())
+        out, errors, rows = run("SET ROWCOUNT 2; " + proc +
+                                "SELECT 'cut' FROM sys.all_objects AS o;")
+        R.check(grp, "SET ROWCOUNT does not cut the results",
+                not errors and SERVER_INFO_MARKER in out and len(out.splitlines()) >= plain - 3,
+                "%s %d of %d lines" % (errors, len(out.splitlines()), plain))
+        R.check(grp, "SET ROWCOUNT of the caller is back after the run",
+                len(re.findall(r"^cut\s*$", out, re.M)) == 2, out[-200:])
+        out, errors, _ = run("SET NUMERIC_ROUNDABORT ON; " + proc +
+                             "SELECT 'roundabort ' + CONVERT(varchar(5), @@OPTIONS & 8192);")
+        R.check(grp, "SET NUMERIC_ROUNDABORT ON does not end the run, and is back after it",
+                not errors and SERVER_INFO_MARKER in out and "roundabort 8192" in out, str(errors))
+
+        # An ALTER DATABASE that waits for exclusive use of a database.
+        start("USE [%s]; BEGIN TRANSACTION; CREATE TABLE dbo.t (i integer); WAITFOR DELAY '00:01:00';" % db)
+        ready = wait_for("SELECT 1/0 FROM sys.dm_tran_locks AS l WHERE l.resource_type = 'OBJECT' "
+                         "AND l.resource_database_id = DB_ID('%s')" % db)
+        start("ALTER DATABASE [%s] SET READ_ONLY;" % db)
+        ready = ready and wait_for(
+            "SELECT 1/0 FROM sys.dm_tran_locks AS l WHERE l.resource_type = 'DATABASE' AND l.request_mode = 'X' "
+            "AND l.request_status IN ('WAIT', 'CONVERT') AND l.resource_database_id = DB_ID('%s')" % db)
+        R.check(grp, "setup: an ALTER DATABASE waits", ready, "no waiting X lock")
+        began = time.monotonic()
+        _, errors, rows = run(proc)
+        took = time.monotonic() - began
+        row = find_db_finding(rows, "Database Not Checked", db)
+        R.check(grp, "a database behind a waiting ALTER DATABASE is skipped, with a 9994 row",
+                not errors and row is not None and "DROP DATABASE is waiting" in row[7] and took < 45,
+                "%s %s %.0f s" % (errors, row, took))
+    finally:
+        # The waiting ALTER DATABASE goes first, so that it never gets its lock.
+        for session in reversed(sessions):
+            session.kill()
+            session.wait()
+            wait_for("SELECT 1 WHERE NOT EXISTS (SELECT 1/0 FROM sys.dm_tran_locks AS l "
+                     "WHERE l.resource_type = 'DATABASE' AND l.request_mode = 'X' "
+                     "AND l.resource_database_id = DB_ID('%s'))" % db)
+        out, err = _sqlcmd(server, password, drop)
+        R.check(grp, "cleanup: scratch database and login dropped",
+                not any_sql_errors(out + err) and not DB_marker(server, password, db),
+                str(any_sql_errors(out + err)))
+
+
 def waits_tests(server, password, R):
     """Wait percentages, signal waits, page latches, stolen memory and deadlocks,
     from a scratch copy of the proc that reads made-up waits, counters and uptime
@@ -1601,6 +1755,7 @@ def main():
     scratch_wait_tests(args.server, args.password, R)
     long_name_and_query_store_tests(args.server, args.password, R)
     linux_path_tests(args.server, args.password, R)
+    rights_tests(args.server, args.password, R)
     waits_tests(args.server, args.password, R)
     storage_tests(args.server, args.password, R)
     server_tests(args.server, args.password, R)
