@@ -1794,124 +1794,153 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             record one informational note, rather than letting the error abort
             the whole procedure before it returns any findings.
             */
-            BEGIN TRY
-                INSERT INTO
-                    #trace_events
-                (
-                    event_time,
-                    event_class,
-                    event_subclass,
-                    database_name,
-                    database_id,
-                    file_name,
-                    object_name,
-                    object_type,
-                    duration_ms,
-                    severity,
-                    success,
-                    error,
-                    text_data,
-                    file_growth,
-                    is_auto,
-                    spid
-                )
-                SELECT
-                    event_time = t.StartTime,
-                    event_class = t.EventClass,
-                    event_subclass = t.EventSubClass,
-                    /*
-                    The name that the trace row carries comes first: the id may
-                    belong to another database now. The last fallbacks keep this
-                    from being NULL, because database_name in #results is NOT
-                    NULL, and Msg 515 would end the run.
-                    */
-                    database_name =
-                        COALESCE
+            /*
+            On Linux, the read can fail for some seconds with error 568 (unexpected
+            end of trace file), while SQL Server writes to that file. Try again.
+            */
+            DECLARE
+                @trace_attempt integer = 0;
+
+            WHILE @trace_attempt < 6
+            BEGIN
+                SET @trace_attempt += 1;
+
+                BEGIN TRY
+                    INSERT INTO
+                        #trace_events
+                    (
+                        event_time,
+                        event_class,
+                        event_subclass,
+                        database_name,
+                        database_id,
+                        file_name,
+                        object_name,
+                        object_type,
+                        duration_ms,
+                        severity,
+                        success,
+                        error,
+                        text_data,
+                        file_growth,
+                        is_auto,
+                        spid
+                    )
+                    SELECT
+                        event_time = t.StartTime,
+                        event_class = t.EventClass,
+                        event_subclass = t.EventSubClass,
+                        /*
+                        The name that the trace row carries comes first: the id may
+                        belong to another database now. The last fallbacks keep this
+                        from being NULL, because database_name in #results is NOT
+                        NULL, and Msg 515 would end the run.
+                        */
+                        database_name =
+                            COALESCE
+                            (
+                                t.DatabaseName,
+                                DB_NAME(t.DatabaseID),
+                                N'database_id ' + CONVERT(nvarchar(11), t.DatabaseID),
+                                N'N/A'
+                            ),
+                        database_id = t.DatabaseID,
+                        file_name = t.FileName,
+                        object_name = t.ObjectName,
+                        object_type = t.ObjectType,
+                        duration_ms = t.Duration / 1000, /* Duration is in microseconds, convert to ms */
+                        severity = t.Severity,
+                        success = t.Success,
+                        error = t.Error,
+                        text_data = t.TextData,
+                        file_growth = t.IntegerData, /* Size of growth in Data/Log Auto Grow event */
+                        is_auto = t.IsSystem,
+                        spid = t.SPID
+                    FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t
+                    WHERE
+                    (
+                        /* Auto-grow and auto-shrink events */
+                        t.EventClass IN (92, 93, 94, 95)
+                        /* DBCC Events */
+                        OR
                         (
-                            t.DatabaseName,
-                            DB_NAME(t.DatabaseID),
-                            N'database_id ' + CONVERT(nvarchar(11), t.DatabaseID),
-                            N'N/A'
-                        ),
-                    database_id = t.DatabaseID,
-                    file_name = t.FileName,
-                    object_name = t.ObjectName,
-                    object_type = t.ObjectType,
-                    duration_ms = t.Duration / 1000, /* Duration is in microseconds, convert to ms */
-                    severity = t.Severity,
-                    success = t.Success,
-                    error = t.Error,
-                    text_data = t.TextData,
-                    file_growth = t.IntegerData, /* Size of growth in Data/Log Auto Grow event */
-                    is_auto = t.IsSystem,
-                    spid = t.SPID
-                FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t
-                WHERE
-                (
-                    /* Auto-grow and auto-shrink events */
-                    t.EventClass IN (92, 93, 94, 95)
-                    /* DBCC Events */
-                    OR
-                    (
-                          t.EventClass = 116
-                      AND
-                      (
-                             t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
-                      )
+                              t.EventClass = 116
+                          AND
+                          (
+                                 t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
+                          )
+                        )
+                        /* Server memory change events */
+                        OR t.EventClass = 137
+                        /* Deadlock events - typically not in default trace but including for completeness */
+                        OR t.EventClass = 148
                     )
-                    /* Server memory change events */
-                    OR t.EventClass = 137
-                    /* Deadlock events - typically not in default trace but including for completeness */
-                    OR t.EventClass = 148
-                )
-                /* Look back at the past 7 days of events at most */
-                AND t.StartTime > DATEADD(DAY, -7, SYSDATETIME())
-                AND
-                (
-                    @filter_database_id IS NULL
-                    /* An id can be reused, so the recorded name has to match too */
-                    OR
+                    /* Look back at the past 7 days of events at most */
+                    AND t.StartTime > DATEADD(DAY, -7, SYSDATETIME())
+                    AND
                     (
-                          t.DatabaseID = @filter_database_id
-                      AND ISNULL(t.DatabaseName, @database_name) = @database_name
-                    )
-                    /* The database of a DBCC command is not known, so keep them all */
-                    OR
+                        @filter_database_id IS NULL
+                        /* An id can be reused, so the recorded name has to match too */
+                        OR
+                        (
+                              t.DatabaseID = @filter_database_id
+                          AND ISNULL(t.DatabaseName, @database_name) = @database_name
+                        )
+                        /* The database of a DBCC command is not known, so keep them all */
+                        OR
+                        (
+                              t.EventClass = 116
+                          AND @trace_has_dbcc_database = 0
+                        )
+                    );
+
+                    BREAK;
+                END TRY
+                BEGIN CATCH
+                    IF  ERROR_NUMBER() = 568
+                    AND XACT_STATE() <> -1
+                    AND @trace_attempt < 6
+                    BEGIN
+                        WAITFOR DELAY '00:00:01.500';
+                        CONTINUE;
+                    END;
+
+                    INSERT INTO
+                        #results
                     (
-                          t.EventClass = 116
-                      AND @trace_has_dbcc_database = 0
+                        check_id,
+                        priority,
+                        category,
+                        finding,
+                        details,
+                        url
                     )
-                );
-            END TRY
-            BEGIN CATCH
-                INSERT INTO
-                    #results
-                (
-                    check_id,
-                    priority,
-                    category,
-                    finding,
-                    details,
-                    url
-                )
-                VALUES
-                (
-                    5004,
-                    50, /* Informational: skipped check, not a problem */
-                    N'Default Trace',
-                    N'Default Trace Not Readable',
-                    N'The default trace is registered but could not be read (' +
-                    ERROR_MESSAGE() +
-                    N'). Its auto-grow, auto-shrink, and DBCC findings are ' +
-                    N'unavailable.',
-                    N'https://erikdarling.com/sp_perfcheck/'
-                );
-            END CATCH;
+                    VALUES
+                    (
+                        5004,
+                        50, /* Informational: skipped check, not a problem */
+                        N'Default Trace',
+                        N'Default Trace Not Readable',
+                        N'The default trace is registered but could not be read (' +
+                        ERROR_MESSAGE() +
+                        N'). Its auto-grow, auto-shrink, and DBCC findings are ' +
+                        N'unavailable.' +
+                        CASE
+                            WHEN ERROR_NUMBER() = 568
+                            THEN N' SQL Server was writing to the file. Run this again to get them.'
+                            ELSE N''
+                        END,
+                        N'https://erikdarling.com/sp_perfcheck/'
+                    );
+
+                    BREAK;
+                END CATCH;
+            END;
 
             /* Update event names from map */
             UPDATE

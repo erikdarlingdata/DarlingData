@@ -159,7 +159,9 @@ unactionable.
 Checks 5001 through 5003 read the default trace and look back at most 7 days.
 Check 5004 tells a server that has nothing to report from a server where these
 checks did not run. It appears when the default trace cannot be read, or when the
-default trace is turned off. The default trace is read on Linux too.
+default trace is turned off. On Linux, the read can
+fail while SQL Server writes to the file. The procedure tries six times, which can add
+about 10 seconds, and then check 5004 says to run it again.
 
 Check 5003 names a database when all commands in the row ran in that database, and
 otherwise says how many databases they ran in. SQL Server 2016, 2017, and 2019 do not
