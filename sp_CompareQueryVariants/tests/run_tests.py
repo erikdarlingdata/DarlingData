@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROC_FILE = os.path.join(HERE, "..", "sp_CompareQueryVariants.sql")
@@ -152,12 +153,19 @@ class Case:
         self.absent = absent  # text that must not be in the raw output
 
 
+# The scratch database is made again for every run, and can get another
+# database_id. SQL Server then reuses the cached plan of a batch with the same
+# text and fails with Msg 615, so the text is different in every run.
+RUN_ID = uuid.uuid4()
+
+
 def build_sql(case):
     # A name of None goes in as NULL.
     values = ",\n".join(
         "({}, {}, {})".format(i, "NULL" if n is None else q(n), q(s))
         for (i, n, s) in case.variants)
-    return """SET NOCOUNT ON;
+    return """/* {run_id} */
+SET NOCOUNT ON;
 USE [{db}];
 {setup}
 CREATE TABLE #variants
@@ -171,7 +179,8 @@ VALUES
 {values};
 {pre_exec}
 EXECUTE dbo.sp_CompareQueryVariants{params};
-""".format(db=DB, setup=case.setup, values=values, pre_exec=case.pre_exec,
+""".format(run_id=RUN_ID, db=DB, setup=case.setup, values=values,
+           pre_exec=case.pre_exec,
            params=(" " + case.params) if case.params else "")
 
 
