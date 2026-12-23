@@ -1217,6 +1217,15 @@ def group_text(server, password, R):
                 "SELECT r = SESSIONPROPERTY('NUMERIC_ROUNDABORT');" % (options, proc), check=False)
     check("SET options of the caller come back",
           len(out.sets[-2]) == 1 and out.sets[-1][0]["r"] == 1, out.sets[-2:])
+    # A caller's temp tables are visible in the procedure: one with a name that it uses breaks it.
+    names = ("query_stats", "scored", "candidates", "callers", "dm_exec_query_stats",
+             "dm_exec_object_stats", "plan_cache_health", "health_plans", "single_use_plans",
+             "single_use_statements", "duplicate_plans", "duplicate_rows", "list_texts")
+    tables = " ".join("CREATE TABLE #%s (x integer NULL);" % n for n in names)
+    for name, parameters in (("results", ""), ("both lists", "@find_single_use_plans = 1, @find_duplicate_plans = 1")):
+        plain, out = T.run_proc(parameters, proc), T.run_proc(parameters, proc, before=tables)
+        check("temp tables of the caller: %s" % name,
+              not out.errors and [len(s) for s in out.sets] == [len(s) for s in plain.sets], out.errors[:2])
     check("@top still limits the rows", len(T.run_proc(
         "@find_single_use_plans = 1, @top = 1", proc).sets[0]) == 1)
 
