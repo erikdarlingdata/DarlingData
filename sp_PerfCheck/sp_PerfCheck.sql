@@ -4974,6 +4974,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
            and Azure might be reporting is_query_store_on incorrectly */
         AND   @azure_sql_db = 0;
 
+        /*
+        A cached plan holds the id of the database it was compiled for. The id
+        at the start of the statements below gives a database that was made
+        again under its old name a new plan.
+        */
+
         /* For Azure SQL DB, explicitly check Query Store status since is_query_store_on might be incorrect */
         IF  @azure_sql_db = 1
         AND NOT EXISTS
@@ -4986,6 +4992,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
         BEGIN
             SET @sql = N'
+            /* database_id: ' + CONVERT(nvarchar(11), @current_database_id) + N' */
             SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
             SELECT
@@ -4999,8 +5006,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                           over time and identify regression issues.'',
                 url = N''https://erikdarling.com/sp_perfcheck/#QueryStore''
             FROM ' + QUOTENAME(@current_database_name) + N'.sys.database_query_store_options AS qso
-            WHERE qso.actual_state = 0 /* OFF */
-            OPTION(RECOMPILE); /* A cached plan can keep the id of a dropped database */';
+            WHERE qso.actual_state = 0 /* OFF */;';
 
             IF @debug = 1
             BEGIN
@@ -5028,6 +5034,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         BEGIN TRY
             /* The nvarchar(max) start keeps text of over 4,000 characters whole */
             SET @sql = CONVERT(nvarchar(max), N'') + N'
+            /* database_id: ' + CONVERT(nvarchar(11), @current_database_id) + N' */
             SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
             SELECT
@@ -5112,8 +5119,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             intentional READ_ONLY (desired = actual) are already excluded by
             the predicates above.
             */
-            AND   qso.actual_state IN (0, 1, 3)
-            OPTION(RECOMPILE);';
+            AND   qso.actual_state IN (0, 1, 3);';
 
             IF @debug = 1
             BEGIN
@@ -5138,6 +5144,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
             /* Check for Query Store with potentially problematic settings */
             SET @sql = N'
+            /* database_id: ' + CONVERT(nvarchar(11), @current_database_id) + N' */
             SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
             SELECT
@@ -5197,8 +5204,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 OR qso.size_based_cleanup_mode_desc = N''OFF''
                 OR (qso.stale_query_threshold_days > 0 AND qso.stale_query_threshold_days < 3) /* 0 turns time-based cleanup off */
                 OR (qso.max_plans_per_query > 0 AND qso.max_plans_per_query < 10) /* 0 means no limit */
-            )
-            OPTION(RECOMPILE);';
+            );';
 
             IF @debug = 1
             BEGIN
@@ -5224,6 +5230,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             /* Check for non-default database scoped configurations */
             /* First check if the sys.database_scoped_configurations view exists */
             SET @sql = N'
+            /* database_id: ' + CONVERT(nvarchar(11), @current_database_id) + N' */
             IF EXISTS
             (
                 SELECT
@@ -5354,8 +5361,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         their default of 1. 43 does not exist.
                         */
                         42, 44, 47
-                      )
-                OPTION(RECOMPILE);
+                      );
             END;';
 
             IF @debug = 1
