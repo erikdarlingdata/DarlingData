@@ -36,6 +36,10 @@ With `@database_name`, a blocking pair or a deadlock is shown whole when any of 
 
 The blocking results name the batch times `last_batch_started` and `last_batch_completed`. The blocking logging table stores the same batch times (not transaction times) in `last_transaction_started` and `last_transaction_completed`, and does not have `blocking_spid`.
 
+The plan results name the database of an ad hoc or prepared plan in `plan_database_name`: a plan from another database than the process can be the plan of the same text there.
+
+Waits by count and waits by duration show SQL Server's non-preemptive top waits only, and leave out its preemptive list.
+
 ## Parameters
 
 |        parameter_name        |   data_type    |                             description                             |                             valid_inputs                              |    defaults     |
