@@ -865,30 +865,34 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         INTO #quickie_cache_duplicate_rows
         FROM
         (
+            /*
+            FORMAT returns nvarchar(4000). At that size the sort of the last
+            SELECT asks for far more memory than it uses.
+            */
             SELECT TOP (@top)
                 database_name =
                     DB_NAME(CONVERT(integer, pa.value)),
                 qs.query_hash,
                 plan_count =
-                    FORMAT(COUNT_BIG(DISTINCT qs.plan_handle), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(COUNT_BIG(DISTINCT qs.plan_handle), N'N0')),
                 total_executions =
-                    FORMAT(SUM(qs.execution_count), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.execution_count), N'N0')),
                 total_cpu_ms =
-                    FORMAT(SUM(qs.total_worker_time) / 1000.0, N'N3'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_worker_time) / 1000.0, N'N3')),
                 total_duration_ms =
-                    FORMAT(SUM(qs.total_elapsed_time) / 1000.0, N'N3'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_elapsed_time) / 1000.0, N'N3')),
                 total_logical_reads =
-                    FORMAT(SUM(qs.total_logical_reads), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_logical_reads), N'N0')),
                 total_logical_writes =
-                    FORMAT(SUM(qs.total_logical_writes), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_logical_writes), N'N0')),
                 total_physical_reads =
-                    FORMAT(SUM(qs.total_physical_reads), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_physical_reads), N'N0')),
                 total_rows =
-                    FORMAT(SUM(qs.total_rows), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(SUM(qs.total_rows), N'N0')),
                 min_rows =
-                    FORMAT(MIN(qs.min_rows), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(MIN(qs.min_rows), N'N0')),
                 max_rows =
-                    FORMAT(MAX(qs.max_rows), N'N0'),
+                    CONVERT(nvarchar(40), FORMAT(MAX(qs.max_rows), N'N0')),
                 /*
                 size_in_bytes is an integer, so SUM() over it overflows
                 past 2 GB for one group. It is also a per-plan value on a
@@ -897,17 +901,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 statement row of each (query_hash, plan) pair counts it.
                 */
                 total_cached_size_mb =
-                    FORMAT
+                    CONVERT
                     (
-                        SUM
+                        nvarchar(40),
+                        FORMAT
                         (
-                            CASE
-                                WHEN qs.plan_row = 1
-                                THEN CONVERT(bigint, cp.size_in_bytes)
-                                ELSE 0
-                            END
-                        ) / 1048576.0,
-                        N'N2'
+                            SUM
+                            (
+                                CASE
+                                    WHEN qs.plan_row = 1
+                                    THEN CONVERT(bigint, cp.size_in_bytes)
+                                    ELSE 0
+                                END
+                            ) / 1048576.0,
+                            N'N2'
+                        )
                     ),
                 oldest_plan =
                     MIN(qs.creation_time),
