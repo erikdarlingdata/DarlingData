@@ -30,6 +30,16 @@ Typical result set will show you:
 * XML deadlock report
 * Query plans for queries involved in blocking and deadlocks (when available)
 
+A blocked process report that shows no blocking is left out: the spid waits on itself, or no blocker is named and the wait is not for a lock.
+
+With `@database_name`, a blocking pair or a deadlock is shown whole when any of its sessions is in that database.
+
+The blocking results name the batch times `last_batch_started` and `last_batch_completed`. The blocking logging table stores the same batch times (not transaction times) in `last_transaction_started` and `last_transaction_completed`, and does not have `blocking_spid`.
+
+The plan results name the database of an ad hoc or prepared plan in `plan_database_name`: a plan from another database than the process can be the plan of the same text there.
+
+Waits by count and waits by duration show SQL Server's non-preemptive top waits only, and leave out its preemptive list.
+
 ## Parameters
 
 |        parameter_name        |   data_type    |                             description                             |                             valid_inputs                              |    defaults     |
@@ -38,7 +48,7 @@ Typical result set will show you:
 | @start_date                  | datetimeoffset | earliest date to show data for. A value without an offset (or with +00:00) is server local time, like the output. It is converted to UTC internally | a reasonable date                                                     | seven days before @end_date or now, whichever is earlier; a start after the end is an error |
 | @end_date                    | datetimeoffset | latest date to show data for. A value without an offset (or with +00:00) is server local time, like the output. It is converted to UTC internally | a reasonable date                                                     | current date    |
 | @warnings_only               | bit            | only show rows where a warning or error was reported (the blocked process report is not filtered). Memory broker rows count as a warning only when the notification is SHRINK. | NULL, 0, 1                                                            | 0               |
-| @database_name               | sysname        | database name to show blocking events for                           | the name of a database                                                | NULL            |
+| @database_name               | sysname        | database name to show blocking events, deadlocks and their plans for| the name of a database                                                | NULL            |
 | @wait_duration_ms            | bigint         | minimum wait duration                                               | the minimum duration of a wait for queries with interesting waits     | 500             |
 | @wait_round_interval_minutes | bigint         | interval to round minutes to for wait stats                         | interval to round minutes to for top wait stats by count and duration | 60              |
 | @skip_locks                  | bit            | skip the blocking and deadlocking section                           | 0 or 1                                                                | 0               |

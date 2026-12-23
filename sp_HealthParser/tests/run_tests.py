@@ -11,8 +11,8 @@ of the procedure, made from the source file next to this folder:
 
   * it is created in a scratch database and reads its events from the table
     dbo.hp_events instead of the .xel files
-  * it writes each of its dynamic result sets to dbo.hp_results as JSON, so a
-    test can look at a column by name
+  * it writes each of its dynamic result sets, and the two plan results, to
+    dbo.hp_results as JSON, so a test can look at a column by name
 
 Everything else in the copy is the text of the source file. The procedure in
 master is not used, except where a test says so.
@@ -52,6 +52,10 @@ FILE_READ = re.compile(r"sys\.fn_xe_file_target_read_file\s*\([^)]*\)")
 RESULT_RUN = re.compile(
     r"EXECUTE sys\.sp_executesql\s*\n\s*@dsql"
     r"(?:;|,\s*N'@server_time_zone sysname',\s*@server_time_zone;)")
+# The two plan results are static SELECTs, not dynamic SQL.
+PLAN_RUN = re.compile(
+    r"SELECT\s+aap\.\*\s+(FROM #all_available_plans AS aap\s+WHERE [^\n]+\s+ORDER BY\s+"
+    r"aap\.avg_worker_time_ms DESC)\s+OPTION\(RECOMPILE\);")
 
 
 def find_sql_errors(text):
@@ -157,6 +161,11 @@ class Tester:
             "N'OPTION(RECOMPILE);', N'FOR JSON PATH, INCLUDE_NULL_VALUES)'); "
             "EXECUTE sys.sp_executesql @dsql, N'@server_time_zone sysname', "
             "@server_time_zone;", text)
+        text, plans = PLAN_RUN.subn(
+            r"INSERT dbo.hp_results (j) SELECT (SELECT aap.* \1 "
+            r"FOR JSON PATH, INCLUDE_NULL_VALUES);", text)
+        if plans != 2:
+            raise RuntimeError("the copy saves %d plan results; 2 are expected" % plans)
         if reads < 2 or results < 12:
             raise RuntimeError("the copy reads %d times from the table and saves %d results; "
                                "at least 2 and 12 are expected" % (reads, results))
