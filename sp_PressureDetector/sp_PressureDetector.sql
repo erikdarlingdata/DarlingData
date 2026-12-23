@@ -928,7 +928,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @log_table_name_prefix,
             @debug;
 
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -947,7 +947,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     resource_semaphore_id integer NOT NULL,
                     total_database_size_gb varchar(20) NULL,
                     total_physical_memory_gb bigint NULL,
-                    max_server_memory_gb bigint NULL,
+                    max_server_memory_gb decimal(19,2) NULL,
                     max_memory_grant_cap xml NULL,
                     memory_model nvarchar(128) NULL,
                     target_memory_gb decimal(38,2) NULL,
@@ -965,7 +965,89 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
                 IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory logging.'', 0, 1, ''' + REPLACE(@log_table_memory, N'''', N'''''') + N''') WITH NOWAIT; END;
-            END';
+            END;
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Memory''
+                AND   s.name = @schema_name
+                AND   c.name = N''max_server_memory_gb''
+                AND   c.system_type_id = 127 /*bigint*/
+            )
+            BEGIN
+                /*A failed ALTER would doom a caller''s transaction, so none is tried in one*/
+                IF  @@TRANCOUNT = 0
+                AND HAS_PERMS_BY_NAME(N''' + REPLACE(@log_table_memory, N'''', N'''''') + N''', N''OBJECT'', N''ALTER'') = 1
+                AND NOT EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM ' + QUOTENAME(@log_database_name) + N'.sys.index_columns AS ic
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                          ON  c.object_id = ic.object_id
+                          AND c.column_id = ic.column_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                          ON c.object_id = t.object_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                          ON t.schema_id = s.schema_id
+                        WHERE t.name = @table_name + N''_Memory''
+                        AND   s.name = @schema_name
+                        AND   c.name = N''max_server_memory_gb''
+                    )
+                AND NOT EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM ' + QUOTENAME(@log_database_name) + N'.sys.stats_columns AS sc
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.stats AS st
+                          ON  st.object_id = sc.object_id
+                          AND st.stats_id = sc.stats_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                          ON  c.object_id = sc.object_id
+                          AND c.column_id = sc.column_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                          ON c.object_id = t.object_id
+                        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                          ON t.schema_id = s.schema_id
+                        WHERE t.name = @table_name + N''_Memory''
+                        AND   s.name = @schema_name
+                        AND   c.name = N''max_server_memory_gb''
+                        AND   st.user_created = 1
+                    )
+                BEGIN
+                    BEGIN TRY
+                        EXECUTE sys.sp_executesql
+                            N''ALTER TABLE ' + REPLACE(@log_table_memory, N'''', N'''''') + N' ALTER COLUMN max_server_memory_gb decimal(19,2) NULL;'';
+                        IF @debug = 1 BEGIN RAISERROR(''Changed max_server_memory_gb to decimal in %s for memory logging.'', 0, 1, ''' + REPLACE(@log_table_memory, N'''', N'''''') + N''') WITH NOWAIT; END;
+                    END TRY
+                    BEGIN CATCH
+                        /*The message below says it*/
+                    END CATCH;
+                END;
+            END;
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                  ON c.object_id = t.object_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Memory''
+                AND   s.name = @schema_name
+                AND   c.name = N''max_server_memory_gb''
+                AND   c.system_type_id = 127 /*bigint*/
+            )
+            BEGIN
+                RAISERROR(''max_server_memory_gb is still bigint in %s and is logged in whole GB: it needs ALTER on the table, no index or statistics on the column, and no open transaction.'', 10, 1, ''' + REPLACE(@log_table_memory, N'''', N'''''') + N''') WITH NOWAIT;
+            END;';
 
         EXECUTE sys.sp_executesql
             @create_sql,
@@ -1513,6 +1595,10 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     THEN N'Potential tempdb contention'
                     WHEN dows.wait_type = N'PAGELATCH_UP'
                     THEN N'Potential tempdb contention'
+                    WHEN dows.wait_type = N'LATCH_EX'
+                    THEN N'Non-page latches: parallel scans, file and heap growth'
+                    WHEN dows.wait_type = N'LATCH_SH'
+                    THEN N'Non-page latches: parallel scans, file and heap growth'
                     WHEN dows.wait_type LIKE N'LCK%'
                     THEN N'Queries waiting to acquire locks'
                     WHEN dows.wait_type = N'WRITELOG'
@@ -1541,9 +1627,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     THEN N'Potential batch mode performance issues'
                     WHEN dows.wait_type = N'HTBUILD'
                     THEN N'Potential batch mode performance issues'
+                    WHEN dows.wait_type = N'HTBUILD_AGG'
+                    THEN N'Potential batch mode performance issues'
+                    WHEN dows.wait_type = N'HTBUILD_JOIN'
+                    THEN N'Potential batch mode performance issues'
                     WHEN dows.wait_type = N'HTMEMO'
                     THEN N'Potential batch mode performance issues'
                     WHEN dows.wait_type = N'HTDELETE'
+                    THEN N'Potential batch mode performance issues'
+                    WHEN dows.wait_type = N'HTDELETE_AGG'
+                    THEN N'Potential batch mode performance issues'
+                    WHEN dows.wait_type = N'HTDELETE_JOIN'
                     THEN N'Potential batch mode performance issues'
                     WHEN dows.wait_type = N'HTREINIT'
                     THEN N'Potential batch mode performance issues'
@@ -1652,6 +1746,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
                      N'PAGELATCH_EX',
                      N'PAGELATCH_SH',
                      N'PAGELATCH_UP',
+                     /*Latches that are not on data pages*/
+                     N'LATCH_EX',
+                     N'LATCH_SH',
                      /*Transaction log*/
                      N'WRITELOG',
                      N'LOGBUFFER',
@@ -1664,7 +1761,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                      N'SLEEP_TASK',
                      /*Batch Mode*/
                      N'HTBUILD',
+                     N'HTBUILD_AGG',
+                     N'HTBUILD_JOIN',
                      N'HTDELETE',
+                     N'HTDELETE_AGG',
+                     N'HTDELETE_JOIN',
                      N'HTMEMO',
                      N'HTREINIT',
                      N'HTREPARTITION',
@@ -1719,6 +1820,44 @@ OPTION(MAXDOP 1, RECOMPILE);',
             AND @pass = 1
             )
             BEGIN
+                /*
+                A lower count or wait time in the second sample means the
+                wait statistics were cleared, which resets every wait, so
+                count all of them from zero.
+                */
+                UPDATE
+                    w
+                SET
+                    w.hours_wait_time = 0,
+                    w.max_wait_time_ms = 0,
+                    w.signal_wait_time_ms = 0,
+                    w.wait_time_ms = 0,
+                    w.waiting_tasks_count_n = 0
+                FROM @waits AS w
+                WHERE w.sample_time <
+                (
+                    SELECT
+                        MAX(w9.sample_time)
+                    FROM @waits AS w9
+                )
+                AND EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM @waits AS w1
+                    JOIN @waits AS w2
+                      ON  w2.wait_type = w1.wait_type
+                      AND w2.sample_time > w1.sample_time
+                    WHERE w2.waiting_tasks_count_n < w1.waiting_tasks_count_n
+                    OR    w2.wait_time_ms < w1.wait_time_ms
+                )
+                OPTION(MAXDOP 1, RECOMPILE);
+
+                IF ROWCOUNT_BIG() > 0
+                BEGIN
+                    RAISERROR('Wait statistics were cleared during the sample, so the waits since the clear are shown.', 10, 1) WITH NOWAIT;
+                END;
+
                 SELECT
                     w.wait_type,
                     w.description,
@@ -1908,6 +2047,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 ),
             drive =
                 CASE
+                    WHEN f.physical_name IS NULL
+                    THEN N''Unknown''
                     WHEN f.physical_name LIKE N''http%''
                     THEN f.physical_name
                     /* Linux paths: use the first directory, not the first two characters */
@@ -1936,45 +2077,56 @@ OPTION(MAXDOP 1, RECOMPILE);',
             database_name =
                  DB_NAME(vfs.database_id),
             database_file_details =
-                ISNULL
-                (
-                    f.name COLLATE DATABASE_DEFAULT,
-                    N''''
-                ) +
-                SPACE(1) +
-                ISNULL
-                (
-                    CASE f.type
-                         WHEN 0
-                         THEN N''(data file)''
-                         WHEN 1
-                         THEN N''(transaction log)''
-                         WHEN 2
-                         THEN N''(filestream)''
-                         WHEN 4
-                         THEN N''(full-text)''
-                         ELSE QUOTENAME
-                              (
-                                  f.type_desc COLLATE DATABASE_DEFAULT,
-                                  N''()''
-                              )
-                    END,
-                    N''''
-                ) +
-                SPACE(1) +
-                ISNULL
-                (
-                    N''('' +
-                    f.physical_name COLLATE DATABASE_DEFAULT +
-                    N'')'',
-                    N''''
-                ),
+                CASE
+                    WHEN f.file_id IS NULL
+                    THEN N''file id '' +
+                         CONVERT(nvarchar(11), vfs.file_id) +
+                         N'' (file names and sizes need VIEW ANY DEFINITION)''
+                    ELSE
+                        ISNULL
+                        (
+                            f.name COLLATE DATABASE_DEFAULT,
+                            N''''
+                        ) +
+                        SPACE(1) +
+                        ISNULL
+                        (
+                            CASE f.type
+                                 WHEN 0
+                                 THEN N''(data file)''
+                                 WHEN 1
+                                 THEN N''(transaction log)''
+                                 WHEN 2
+                                 THEN N''(filestream)''
+                                 WHEN 4
+                                 THEN N''(full-text)''
+                                 ELSE QUOTENAME
+                                      (
+                                          f.type_desc COLLATE DATABASE_DEFAULT,
+                                          N''()''
+                                      )
+                            END,
+                            N''''
+                        ) +
+                        SPACE(1) +
+                        ISNULL
+                        (
+                            N''('' +
+                            f.physical_name COLLATE DATABASE_DEFAULT +
+                            N'')'',
+                            N''''
+                        )
+                END,
             file_size_gb =
-                CONVERT
-                (
-                    decimal(38, 2),
-                    vfs.size_on_disk_bytes / 1073741824.
-                ),
+                CASE
+                    WHEN f.file_id IS NOT NULL
+                    THEN
+                        CONVERT
+                        (
+                            decimal(38, 2),
+                            vfs.size_on_disk_bytes / 1073741824.
+                        )
+                END,
             total_gb_read =
                 CASE
                     WHEN vfs.num_of_bytes_read > 0
@@ -2098,16 +2250,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
         END + N',
             NULL
         ) AS vfs
-        JOIN ' +
+        ' +
         CONVERT
         (
             nvarchar(max),
             CASE
                 WHEN @azure = 1
-                THEN N'sys.database_files AS f
+                THEN N'JOIN sys.database_files AS f
           ON  vfs.file_id = f.file_id
           AND vfs.database_id = DB_ID()'
-                ELSE N'sys.master_files AS f
+                ELSE N'LEFT JOIN sys.master_files AS f
           ON  vfs.file_id = f.file_id
           AND vfs.database_id = f.database_id'
         END +
@@ -2117,11 +2269,32 @@ OPTION(MAXDOP 1, RECOMPILE);',
         and would drop out of the join. The final select filters on the
         change in I/O.
         */
+        /*
+        A file with no sys.master_files row is kept only when the login
+        sees no row in that view, and never for a database that was just dropped.
+        */
+        N'
+        WHERE DB_NAME(vfs.database_id) IS NOT NULL' +
+        CASE
+            WHEN @azure = 1
+            THEN N''
+            ELSE N'
+        AND
+        (
+             f.file_id IS NOT NULL
+          OR NOT EXISTS
+             (
+                 SELECT
+                     1/0
+                 FROM sys.master_files AS mf
+             )
+        )'
+        END +
         CASE
             WHEN @sample_seconds > 0
             THEN N''
             ELSE N'
-        WHERE
+        AND
         (
              vfs.num_of_reads  > 0
           OR vfs.num_of_writes > 0
@@ -2163,6 +2336,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
         )
         EXECUTE sys.sp_executesql
             @disk_check;
+
+        IF
+        (
+            @pass = 1
+        AND EXISTS
+            (
+                SELECT
+                    1/0
+                FROM @file_metrics AS fm
+                WHERE fm.database_file_details LIKE N'file id %(file names and sizes need VIEW ANY DEFINITION)'
+            )
+        )
+        BEGIN
+            RAISERROR('This login does not have VIEW ANY DEFINITION, so file names, drives and sizes are missing from the file stats.', 10, 1) WITH NOWAIT;
+        END;
 
         IF @log_to_table = 0
         BEGIN
@@ -2356,12 +2544,51 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             fm.sample_time,
                         sample_time_t =
                             fm2.sample_time
-                    FROM @file_metrics AS fm
-                    JOIN @file_metrics AS fm2
-                      ON  fm.drive = fm2.drive
-                      AND fm.database_name = fm2.database_name
-                      AND fm.database_file_details = fm2.database_file_details
-                      AND fm.sample_time < fm2.sample_time
+                    FROM @file_metrics AS fm2
+                    LEFT JOIN @file_metrics AS fm1
+                      ON  fm1.drive = fm2.drive
+                      /* Names that differ only in case are different databases */
+                      AND fm1.database_name = fm2.database_name COLLATE Latin1_General_100_BIN2
+                      AND fm1.database_file_details = fm2.database_file_details
+                      AND fm1.sample_time < fm2.sample_time
+                    /* A file that is new in the sample starts from zero */
+                    CROSS APPLY
+                    (
+                        SELECT
+                            fm2.drive,
+                            fm2.database_name,
+                            fm2.database_file_details,
+                            file_size_gb =
+                                CASE
+                                    WHEN fm1.sample_time IS NULL
+                                    THEN fm2.file_size_gb
+                                    ELSE fm1.file_size_gb
+                                END,
+                            total_mb_read = ISNULL(fm1.total_mb_read, 0),
+                            total_mb_written = ISNULL(fm1.total_mb_written, 0),
+                            total_read_count = ISNULL(fm1.total_read_count, 0),
+                            total_write_count = ISNULL(fm1.total_write_count, 0),
+                            num_of_bytes_read = ISNULL(fm1.num_of_bytes_read, 0),
+                            num_of_bytes_written = ISNULL(fm1.num_of_bytes_written, 0),
+                            io_stall_read_ms = ISNULL(fm1.io_stall_read_ms, 0),
+                            io_stall_write_ms = ISNULL(fm1.io_stall_write_ms, 0),
+                            sample_time =
+                                ISNULL
+                                (
+                                    fm1.sample_time,
+                                    (
+                                        SELECT
+                                            MIN(fm0.sample_time)
+                                        FROM @file_metrics AS fm0
+                                    )
+                                )
+                    ) AS fm
+                    WHERE fm2.sample_time =
+                    (
+                        SELECT
+                            MAX(fm9.sample_time)
+                        FROM @file_metrics AS fm9
+                    )
                 )
                 SELECT
                     f.drive,
@@ -2708,40 +2935,25 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         dopc.object_name,
                         dopc.counter_name,
                         dopc.instance_name,
-                        first_cntr_value =
-                            FORMAT(dopc.cntr_value, 'N0'),
-                        second_cntr_value =
-                            FORMAT(dopc2.cntr_value, 'N0'),
-                        total_difference =
-                            FORMAT((dopc2.cntr_value - dopc.cntr_value), 'N0'),
-                        total_difference_per_second =
-                            CASE
-                                WHEN dopc.cntr_type = 272696576
-                                THEN
-                                    FORMAT
-                                    (
-                                        (dopc2.cntr_value - dopc.cntr_value) /
-                                        ISNULL
-                                        (
-                                            DATEDIFF
-                                            (
-                                                SECOND,
-                                                dopc.sample_time,
-                                                dopc2.sample_time
-                                            ),
-                                            1
-                                        ),
-                                        'N0'
-                                    )
-                            END,
-                        sample_seconds =
-                            DATEDIFF(SECOND, dopc.sample_time, dopc2.sample_time),
+                        dopc.cntr_type,
+                        sort_order =
+                            ROW_NUMBER() OVER
+                                (
+                                    ORDER BY
+                                        dopc.object_name,
+                                        dopc.counter_name,
+                                        (dopc2.cntr_value - dopc.cntr_value) DESC
+                                ),
+                        first_value_i =
+                            dopc.cntr_value,
+                        second_value_i =
+                            dopc2.cntr_value,
+                        total_difference_i =
+                            (dopc2.cntr_value - dopc.cntr_value),
                         first_sample_time =
                             dopc.sample_time,
                         second_sample_time =
-                            dopc2.sample_time,
-                        total_difference_i =
-                            (dopc2.cntr_value - dopc.cntr_value)
+                            dopc2.sample_time
                     FROM @dm_os_performance_counters AS dopc
                     JOIN @dm_os_performance_counters AS dopc2
                       ON  dopc.object_name = dopc2.object_name
@@ -2764,20 +2976,45 @@ OPTION(MAXDOP 1, RECOMPILE);',
                       )
                     )
                 )
+                /*
+                The row number sorts the plain values, so that the memory grant
+                does not have to hold the wide FORMAT strings.
+                */
                 SELECT
                     p.object_name,
                     p.counter_name,
                     p.instance_name,
-                    p.first_cntr_value,
-                    p.second_cntr_value,
-                    p.total_difference,
-                    p.total_difference_per_second,
-                    p.sample_seconds
+                    first_cntr_value =
+                        FORMAT(p.first_value_i, 'N0'),
+                    second_cntr_value =
+                        FORMAT(p.second_value_i, 'N0'),
+                    total_difference =
+                        FORMAT(p.total_difference_i, 'N0'),
+                    total_difference_per_second =
+                        CASE
+                            WHEN p.cntr_type = 272696576
+                            THEN
+                                FORMAT
+                                (
+                                    p.total_difference_i * 1000 /
+                                    NULLIF
+                                    (
+                                        DATEDIFF
+                                        (
+                                            MILLISECOND,
+                                            p.first_sample_time,
+                                            p.second_sample_time
+                                        ),
+                                        0
+                                    ),
+                                    'N0'
+                                )
+                        END,
+                    sample_seconds =
+                        DATEDIFF(SECOND, p.first_sample_time, p.second_sample_time)
                 FROM p
                 ORDER BY
-                    p.object_name,
-                    p.counter_name,
-                    p.total_difference_i DESC
+                    p.sort_order
                 OPTION(MAXDOP 1, RECOMPILE);
             END;
         END;
@@ -3116,16 +3353,13 @@ OPTION(MAXDOP 1, RECOMPILE);',
                           CASE @pages_kb
                                WHEN 1
                                THEN
-                        N'domc.pages_kb + '
+                        N'domc.pages_kb '
                                ELSE
                         N'domc.single_pages_kb +
-                        domc.multi_pages_kb + '
+                        domc.multi_pages_kb '
                           END
                )
                         + N'
-                        domc.virtual_memory_committed_kb +
-                        domc.awe_allocated_kb +
-                        domc.shared_memory_committed_kb
                     ) / 1024. / 1024.
                 )
         FROM sys.dm_os_memory_clerks AS domc
@@ -3296,6 +3530,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         )
                 FROM sys.master_files AS mf
                 WHERE mf.database_id > 4
+                AND   NOT EXISTS
+                      (
+                          SELECT
+                              1/0
+                          FROM sys.databases AS d
+                          WHERE d.database_id = mf.database_id
+                          AND   d.source_database_id IS NOT NULL
+                      )
                 OPTION(MAXDOP 1, RECOMPILE);';
         END;
 
@@ -3391,6 +3633,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 );
         END;
 
+        DECLARE
+            @memory_grant_cap_sql nvarchar(max),
+            @semaphore_read_sql nvarchar(max),
+            @semaphore_sql nvarchar(max);
+
         SELECT
             @cache_sql += N'
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
@@ -3476,14 +3723,25 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         @pages_kb
                         WHEN 1
                         THEN N'
-                    domcc.pages_in_use_kb'
+                    domcc.pages_kb'
                         ELSE N'
-                    domcc.single_pages_in_use_kb +
-                    domcc.multi_pages_in_use_kb'
+                    domcc.single_pages_kb +
+                    domcc.multi_pages_kb'
                     END + N'
-                ) / 1024. / 1024. > 0
+                ) / 1024. / 1024. >= 0.005
             ORDER BY
-                pages_gb DESC
+                SUM
+                (' +
+                    CASE
+                        @pages_kb
+                        WHEN 1
+                        THEN N'
+                    domcc.pages_kb'
+                        ELSE N'
+                    domcc.single_pages_kb +
+                    domcc.multi_pages_kb'
+                    END + N'
+                ) DESC
             FOR XML
                 PATH(''cache''),
                 TYPE
@@ -3650,6 +3908,33 @@ OPTION(MAXDOP 1, RECOMPILE);',
             END;
         END;
 
+        /*
+        A history with rows but none over severity 1 is a healthy one
+        */
+        IF  @health_history_xml IS NULL
+        AND @health_history = 1
+        BEGIN
+            EXECUTE sys.sp_executesql
+                N'
+                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+                IF  EXISTS (SELECT 1/0 FROM sys.dm_os_memory_health_history AS hh)
+                AND NOT EXISTS (SELECT 1/0 FROM sys.dm_os_memory_health_history AS hh WHERE hh.severity_level > 1)
+                BEGIN
+                    SELECT
+                        @health_history_xml =
+                        (
+                            SELECT
+                                N''No medium or high severity memory health history''
+                            FOR XML
+                                PATH(N''history''),
+                                TYPE
+                        );
+                END;',
+              N'@health_history_xml xml OUTPUT',
+                @health_history_xml OUTPUT;
+        END;
+
         IF @health_history_xml IS NULL
         BEGIN
             SELECT
@@ -3674,6 +3959,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     @health_history_xml;
         END;
 
+        /*
+        The _numeric column (2019+) keeps the fraction of a cap
+        */
+        SET @memory_grant_cap_sql = N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
         SELECT
             @memory_grant_cap =
             (
@@ -3681,13 +3972,30 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     group_name =
                         drgwg.name,
                     max_grant_percent =
-                        drgwg.request_max_memory_grant_percent
+                        ' +
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM sys.all_columns AS ac
+                         WHERE ac.object_id = OBJECT_ID(N'sys.dm_resource_governor_workload_groups')
+                         AND   ac.name = N'request_max_memory_grant_percent_numeric'
+                     )
+                THEN N'FORMAT(drgwg.request_max_memory_grant_percent_numeric, ''0.######'')'
+                ELSE N'drgwg.request_max_memory_grant_percent'
+            END + N'
                 FROM sys.dm_resource_governor_workload_groups AS drgwg
                 FOR XML
-                    PATH(''),
+                    PATH(''''),
                     TYPE
             )
-        OPTION(MAXDOP 1, RECOMPILE);
+        OPTION(MAXDOP 1, RECOMPILE);';
+
+        EXECUTE sys.sp_executesql
+            @memory_grant_cap_sql,
+          N'@memory_grant_cap xml OUTPUT',
+            @memory_grant_cap OUTPUT;
 
         IF @memory_grant_cap IS NULL
         BEGIN
@@ -3718,6 +4026,62 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         TYPE
                 );
         END;
+
+        /*
+        Read first, with no sort or hash: a grant of its own would be counted
+        */
+        SET @semaphore_read_sql = N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+        DECLARE
+            @semaphores table
+        (
+            resource_semaphore_id smallint,
+            target_memory_kb bigint,
+            max_target_memory_kb bigint,
+            total_memory_kb bigint,
+            available_memory_kb bigint,
+            granted_memory_kb bigint,
+            used_memory_kb bigint,
+            grantee_count integer,
+            waiter_count integer,
+            timeout_error_count bigint,
+            forced_grant_count bigint,
+            pool_id integer
+        );
+
+        INSERT
+            @semaphores
+        (
+            resource_semaphore_id,
+            target_memory_kb,
+            max_target_memory_kb,
+            total_memory_kb,
+            available_memory_kb,
+            granted_memory_kb,
+            used_memory_kb,
+            grantee_count,
+            waiter_count,
+            timeout_error_count,
+            forced_grant_count,
+            pool_id
+        )
+        SELECT
+            deqrs.resource_semaphore_id,
+            deqrs.target_memory_kb,
+            deqrs.max_target_memory_kb,
+            deqrs.total_memory_kb,
+            deqrs.available_memory_kb,
+            deqrs.granted_memory_kb,
+            deqrs.used_memory_kb,
+            deqrs.grantee_count,
+            deqrs.waiter_count,
+            deqrs.timeout_error_count,
+            deqrs.forced_grant_count,
+            deqrs.pool_id
+        FROM sys.dm_exec_query_resource_semaphores AS deqrs
+        OPTION(MAXDOP 1, RECOMPILE);
+        ';
 
         SELECT
             @resource_semaphores += N'
@@ -3787,7 +4151,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             deqrs.forced_grant_count,
             wg.total_reduced_memory_grant_count,
             deqrs.pool_id
-        FROM sys.dm_exec_query_resource_semaphores AS deqrs
+        FROM @semaphores AS deqrs
         CROSS APPLY
         (
             SELECT
@@ -3797,15 +4161,27 @@ OPTION(MAXDOP 1, RECOMPILE);',
             WHERE wg.pool_id = deqrs.pool_id
         ) AS wg
         WHERE deqrs.max_target_memory_kb IS NOT NULL
+        OR    /*the small query semaphore, only when something is on it*/
+              (
+                  deqrs.resource_semaphore_id = 1
+              AND (
+                      deqrs.grantee_count > 0
+                   OR deqrs.waiter_count > 0
+                   OR deqrs.timeout_error_count > 0
+                  )
+              )
         ORDER BY
-            deqrs.pool_id
+            deqrs.pool_id,
+            deqrs.resource_semaphore_id
         OPTION(MAXDOP 1, RECOMPILE);
         ';
 
         IF @log_to_table = 0
         BEGIN
+            SET @semaphore_sql = @semaphore_read_sql + @resource_semaphores;
+
             EXECUTE sys.sp_executesql
-                @resource_semaphores,
+                @semaphore_sql,
               N'@database_size_out_gb nvarchar(10),
                 @total_physical_memory_gb bigint,
                 @memory_grant_cap xml',
@@ -3816,8 +4192,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
         IF @log_to_table = 1
         BEGIN
-            SET @insert_sql = N'
-                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+            SET @insert_sql = @semaphore_read_sql + N'
                 INSERT INTO ' + @log_table_memory + N'
                 (
                     resource_semaphore_id,
@@ -3941,32 +4316,40 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             END
                     FROM
                     (
+                        /* the aggregate makes the text be computed once, not at every use */
                         SELECT
                             query_text =
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                                REPLACE(
-                                    SUBSTRING
-                                    (
-                                        dest.text COLLATE Latin1_General_BIN2,
-                                        (der.statement_start_offset / 2) + 1,
+                                MAX(z.q)
+                        FROM
+                        (
+                            SELECT
+                                q =
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                                    REPLACE(
+                                        SUBSTRING
                                         (
+                                            dest.text COLLATE Latin1_General_BIN2,
+                                            (der.statement_start_offset / 2) + 1,
                                             (
-                                                CASE
-                                                    der.statement_end_offset
-                                                    WHEN -1
-                                                    THEN DATALENGTH(dest.text)
-                                                    ELSE der.statement_end_offset
-                                                END
-                                                - der.statement_start_offset
-                                            ) / 2
-                                        ) + 1
-                                    ),
-                                NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
-                                NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),NCHAR(11),N''?''),
-                                NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''?''),
-                                N''<?'', N''??''), N''?>'', N''??'')
+                                                (
+                                                    CASE
+                                                        der.statement_end_offset
+                                                        WHEN -1
+                                                        THEN DATALENGTH(dest.text)
+                                                        ELSE der.statement_end_offset
+                                                    END
+                                                    - der.statement_start_offset
+                                                ) / 2
+                                            ) + 1
+                                        ),
+                                    NCHAR(65535),N''?''),NCHAR(65534),N''?''),
+                                    NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
+                                    NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),NCHAR(11),N''?''),
+                                    NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''?''),
+                                    N''<?'', N''??''), N''?>'', N''??'')
+                        ) AS z
                     ) AS t
                     FOR XML
                         PATH(''''),
