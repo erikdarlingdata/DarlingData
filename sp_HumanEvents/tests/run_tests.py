@@ -60,6 +60,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 
 # ---------------------------------------------------------------- error scanning
@@ -2094,6 +2095,219 @@ def group_blockviewer_dst(server, password, R, caps):
     finally:
         os.remove(patched)
         execute("SET NOCOUNT ON; " + drop_db, "master")
+
+
+def _bv_sh_process(spid, waitresource, dbname, text):
+    """One <process> of a system_health blocked-process-report."""
+    return ('<process spid="%d" ecid="0" waitresource="%s" waittime="60000" status="suspended" '
+            'currentdbname="%s" trancount="1"><executionStack/><inputbuf>%s</inputbuf></process>'
+            % (spid, waitresource, dbname, text))
+
+
+def _bv_sh_event(minutes_ago, reports):
+    """A system_health sp_server_diagnostics_component_result event. reports is
+    a list of (victim spid, its wait resource, its database, blocker spid or
+    None for an empty blocking-process, the blocker's database, marker)."""
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
+                       time.gmtime(time.time() - minutes_ago * 60))
+    body = ""
+    for vspid, vres, vdb, bspid, bdb, mark in reports:
+        blocker = ("<process/>" if bspid is None
+                   else _bv_sh_process(bspid, "", bdb, "select /*blocker_%s*/ 1;" % mark))
+        body += ('<blocked-process-report monitorLoop="1"><blocked-process>%s</blocked-process>'
+                 '<blocking-process>%s</blocking-process></blocked-process-report>'
+                 % (_bv_sh_process(vspid, vres, vdb, "select /*victim_%s*/ 1;" % mark), blocker))
+    return ('<event name="sp_server_diagnostics_component_result" package="sqlserver" timestamp="%s">'
+            '<data name="data"><value><queryProcessing><blockingTasks>%s</blockingTasks>'
+            '</queryProcessing></value></data></event>' % (ts, body))
+
+
+def group_blockviewer_sources(server, password, R, caps):
+    """sp_HumanEventsBlockViewer sources and parameters (#1118). The installed
+    copy reads its ring buffer XML from dbo.bv_ring and does not ask for a
+    blocked process threshold, so the server's settings stay as they are."""
+    db = "sp_HumanEvents_test_bvs"
+    group = "BlockViewerSources"
+    ring_only = db + "_ring"
+    counter_only = db + "_counter"
+    login = db + "_login"
+    login_password = "Bv1!" + uuid.uuid4().hex
+    cleanup = (
+        "IF EXISTS (SELECT 1/0 FROM sys.server_event_sessions WHERE name = N'" + ring_only + "') "
+        "DROP EVENT SESSION [" + ring_only + "] ON SERVER; "
+        "IF EXISTS (SELECT 1/0 FROM sys.server_event_sessions WHERE name = N'" + counter_only + "') "
+        "DROP EVENT SESSION [" + counter_only + "] ON SERVER; "
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END; "
+        "IF SUSER_ID(N'" + login + "') IS NOT NULL DROP LOGIN [" + login + "];")
+
+    def execute(sql, database=db):
+        o, e = _sqlcmd(server, password, sql, database=database, subprocess_timeout=120)
+        return o + "\n" + e
+
+    def viewer(args, before=""):
+        return execute("SET NOCOUNT ON; SET QUOTED_IDENTIFIER ON; " + before +
+                       "EXECUTE dbo.sp_HumanEventsBlockViewer " + args + ";")
+
+    table_args = ("@target_type = N'table', @target_database = N'" + db + "', @target_schema = N'dbo', "
+                  "@target_table = N'bv_two', @target_column = N'x', @skip_execution_plans = 1")
+
+    out = execute("SET NOCOUNT ON; " + cleanup + " CREATE DATABASE [" + db + "];", "master")
+    R.check(group, "setup: scratch database created", not find_sql_errors(out), out[:300])
+    if find_sql_errors(out):
+        return
+    install = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                           "sp_HumanEventsBlockViewer.sql")
+    fd, patched = tempfile.mkstemp(suffix=".sql")
+    os.close(fd)
+    try:
+        with open(install, encoding="utf-8-sig") as f:
+            text = f.read()
+        text, n1 = re.subn(r"x = TRY_CAST\(t\.target_data AS xml\)",
+                           "x = (SELECT TOP (1) r.x FROM dbo.bv_ring AS r)", text)
+        text, n2 = re.subn(r"AND   CONVERT\(integer, c\.value_in_use\) = 0", "AND   1 = 0", text)
+        R.check(group, "setup: the installed copy can be given ring buffer XML", n1 == 2 and n2 == 1,
+                "replaced %d and %d" % (n1, n2))
+        with open(patched, "w", encoding="utf-8-sig") as f:
+            f.write(text)
+        r = subprocess.run(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", patched],
+            capture_output=True, timeout=300)
+        R.check(group, "setup: procedure installed", r.returncode == 0,
+                r.stdout.decode("utf-8", errors="replace")[:300])
+        execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL); CREATE TABLE dbo.bv_ring (x xml NOT NULL);")
+        execute(_bv_load_sql("bv_two", [
+            _bv_event(30, 7000, 1, 9001, 61, "{t1}", "select 1;", 55, "sleeping", "", "", "select 0;"),
+            _bv_event(20, 8000, 2, 9002, 62, "{t2}", "select 2;", 56, "sleeping", "", "", "select 0;")]))
+        execute(_bv_load_sql("bv_old", [
+            _bv_event(60 * 24 * 30, 7000, 1, 9101, 61, "{t1}", "select 1;", 55, "sleeping", "", "",
+                      "select 0;")]))
+
+        # --- SET ROWCOUNT in the caller's session
+        o = viewer(table_args, "SET ROWCOUNT 1; ")
+        R.check(group, "SET ROWCOUNT 1: both reports are still read", "(2 total events" in o, o[-400:])
+
+        # --- dates
+        old_end = time.strftime("%Y-%m-%dT%H:%M:%S",
+                                time.localtime(time.time() - 29 * 86400))
+        o = viewer(table_args.replace("bv_two", "bv_old") + ", @end_date = '" + old_end + "'")
+        R.check(group, "@end_date alone: the 7 days before it are read", "(1 total events" in o, o[-400:])
+        o = viewer(table_args + ", @start_date = '20260102', @end_date = '20260101'")
+        R.check(group, "reversed dates are refused", "@start_date must be before @end_date" in o, o[-400:])
+
+        # --- @object_name
+        o = viewer(table_args + ", @object_name = N'[dbo].[t1]'")
+        R.check(group, "@object_name in brackets matches", "(1 total events" in o, o[-400:])
+        o = viewer(table_args + ", @object_name = N't1'")
+        R.check(group, "@object_name without a schema warns", "needs a schema" in o, o[-400:])
+        o = viewer(table_args + ", @object_name = N'Unresolved: key lock, database: x'")
+        R.check(group, "@object_name with an Unresolved value does not warn", "needs a schema" not in o
+                and not find_sql_errors(o), o[-400:])
+
+        # --- @timestamp_column
+        execute("SET NOCOUNT ON; SELECT b.x, d = CONVERT(date, SYSUTCDATETIME()), "
+                "d2 = SYSUTCDATETIME() INTO dbo.bv_stamped FROM dbo.bv_two AS b;")
+        stamped = table_args.replace("bv_two", "bv_stamped")
+        o = viewer(stamped + ", @timestamp_column = N'd'")
+        R.check(group, "a date @timestamp_column is refused", "must be of datetime" in o, o[-400:])
+        o = viewer(stamped + ", @timestamp_column = N'd2'")
+        R.check(group, "a datetime2 @timestamp_column is accepted", "(2 total events" in o, o[-400:])
+
+        # --- logging with the limit reached
+        log_args = (table_args + ", @log_to_table = 1, @log_database_name = N'" + db + "', "
+                    "@log_schema_name = N'dbo', @log_retention_days = 0, @max_blocking_events = ")
+        o = viewer(log_args + "1")
+        R.check(group, "logging: a reached limit warns", "older reports may have been skipped" in o, o[-400:])
+        execute("SET NOCOUNT ON; DROP TABLE IF EXISTS dbo.HumanEventsBlockViewer_BlockedProcessReport;")
+        o = viewer(log_args + "100")
+        R.check(group, "logging: no warning under the limit",
+                "older reports may have been skipped" not in o and not find_sql_errors(o), o[-400:])
+
+        # --- targets
+        o = execute(
+            "SET NOCOUNT ON; CREATE EVENT SESSION [" + ring_only + "] ON SERVER "
+            "ADD EVENT sqlserver.blocked_process_report ADD TARGET package0.ring_buffer; "
+            "ALTER EVENT SESSION [" + ring_only + "] ON SERVER STATE = START; "
+            "CREATE EVENT SESSION [" + counter_only + "] ON SERVER "
+            "ADD EVENT sqlserver.blocked_process_report ADD TARGET package0.event_counter; "
+            "ALTER EVENT SESSION [" + counter_only + "] ON SERVER STATE = START;")
+        R.check(group, "setup: event sessions started", not find_sql_errors(o), o[:300])
+        o = viewer("@session_name = N'" + ring_only + "', @target_type = N'event_file'")
+        R.check(group, "a target the session does not have is an error",
+                "has no event_file target" in o, o[-400:])
+        o = viewer("@session_name = N'" + counter_only + "'")
+        R.check(group, "a session with no readable target is an error",
+                "has no ring_buffer or event_file target" in o, o[-400:])
+
+        # --- a truncated ring buffer
+        event = _bv_event(10, 7000, 1, 9001, 61, "OBJECT: 1:1:0 ", "select 1;", 55, "sleeping",
+                          "", "", "select 0;").replace("{dbid}", "1").replace("{dbname}", "master")
+
+        def ring(events, truncated):
+            execute("SET NOCOUNT ON; DELETE dbo.bv_ring; INSERT dbo.bv_ring (x) SELECT CONVERT(xml, N'" +
+                    _esc('<RingBufferTarget truncated="%d">%s</RingBufferTarget>'
+                         % (truncated, "".join(events))) + "');")
+
+        ring_args = "@session_name = N'" + ring_only + "', @skip_execution_plans = 1"
+        ring([event], 1)
+        o = viewer(ring_args)
+        R.check(group, "truncated ring buffer: a warning is raised", "was truncated" in o, o[-400:])
+        R.check(group, "truncated ring buffer: the header finding says so",
+                "The ring buffer XML was truncated" in o, o[-600:])
+        ring([event], 0)
+        o = viewer(ring_args)
+        R.check(group, "complete ring buffer: no truncation warning",
+                "(1 total events" in o and "truncated" not in o, o[-400:])
+
+        # --- a login that cannot see the session
+        execute("SET NOCOUNT ON; CREATE LOGIN [" + login + "] WITH PASSWORD = N'" + login_password +
+                "', CHECK_POLICY = OFF; CREATE USER [" + login + "] FOR LOGIN [" + login + "]; "
+                "GRANT EXECUTE ON dbo.sp_HumanEventsBlockViewer TO [" + login + "];")
+        o = viewer(ring_args, "EXECUTE AS LOGIN = N'" + login + "'; ")
+        R.check(group, "no permission: the missing permission is named",
+                re.search(r"You do not have the VIEW SERVER (PERFORMANCE )?STATE permission", o) is not None
+                and "does not exist" not in o, o[-400:])
+
+        # --- system_health
+        def rows(output):
+            found = []
+            for line in output.splitlines():
+                m = re.match(r"\S+ \S+ (\S+) (blocked|blocking) (\d+) ", line)
+                if m:
+                    found.append((m.group(2), int(m.group(3))))
+            return sorted(found)
+
+        sh_args = "@session_name = N'system_health', @target_type = N'ring_buffer', @skip_execution_plans = 1"
+        ring([_bv_sh_event(30, [
+            (61, "KEY: 5:1:1 (a)", "dba", 55, "dba", "other"),
+            (62, "KEY: 5:1:1 (a)", "dba", None, "", "lock"),
+            (63, "", "dba", None, "", "idle"),
+            (64, "", "dba", 64, "dba", "self")])], 0)
+        o = viewer(sh_args)
+        R.check(group, "system_health: only real blocking is listed",
+                rows(o) == [("blocked", 61), ("blocked", 62), ("blocking", 55)], "rows=%s" % rows(o))
+        R.check(group, "system_health: the left out reports are counted",
+                "2 system_health reports were left out" in o, o[-600:])
+
+        ring([_bv_sh_event(30, [(61, "KEY: 5:1:1 (a)", "dba", 55, "dba", "old")]),
+              _bv_sh_event(20, []), _bv_sh_event(10, [])], 0)
+        o = viewer(sh_args + ", @max_blocking_events = 1")
+        R.check(group, "system_health ring buffer: events without blocking do not use up the limit",
+                rows(o) == [("blocked", 61), ("blocking", 55)], "rows=%s" % rows(o))
+
+        ring([_bv_sh_event(30, [
+            (61, "KEY: 5:1:1 (a)", "dba", 55, "dbb", "cross"),
+            (62, "KEY: 5:1:1 (a)", "dbc", 56, "dbc", "elsewhere")])], 0)
+        for name in ("dba", "dbb"):
+            o = viewer(sh_args + ", @database_name = N'" + name + "'")
+            R.check(group, "system_health: @database_name = " + name + " keeps both sides of the pair",
+                    rows(o) == [("blocked", 61), ("blocking", 55)], "rows=%s" % rows(o))
+    finally:
+        os.remove(patched)
+        out = execute("SET NOCOUNT ON; " + cleanup, "master")
+        R.check(group, "cleanup: database, sessions and login dropped", not find_sql_errors(out), out[:300])
 
 
 # ---------------------------------------------------------------- main
@@ -4322,6 +4536,7 @@ GROUPS = (
     (group_blockviewer_logging, 2),
     (group_blockviewer_results, 2),
     (group_blockviewer_dst, 2),
+    (group_blockviewer_sources, 2),
 )
 
 

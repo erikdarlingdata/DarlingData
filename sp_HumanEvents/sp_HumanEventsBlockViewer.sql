@@ -90,6 +90,8 @@ AS
 BEGIN
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
+/*A caller's SET ROWCOUNT would cut every internal insert. It comes back on exit.*/
+SET ROWCOUNT 0;
 SET XACT_ABORT OFF;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
@@ -120,9 +122,9 @@ BEGIN
                  WHEN N'@session_name' THEN 'name of the extended event session to pull from'
                  WHEN N'@target_type' THEN 'target type of the extended event session (ring_buffer, event_file) or ''table'' to read from a table; NULL detects it from the session'
                  WHEN N'@start_date' THEN 'filter by date'
-                 WHEN N'@end_date' THEN 'filter by date'
+                 WHEN N'@end_date' THEN 'filter by date; without @start_date, the 7 days before it'
                  WHEN N'@database_name' THEN 'filter by database name'
-                 WHEN N'@object_name' THEN 'filter by table name (ignored for the system_health session)'
+                 WHEN N'@object_name' THEN 'filter by schema.table name (ignored for the system_health session)'
                  WHEN N'@target_database' THEN 'database containing the table with blocked process report data'
                  WHEN N'@target_schema' THEN 'schema of the table containing blocked process report data'
                  WHEN N'@target_table' THEN 'table containing blocked process report data'
@@ -371,6 +373,10 @@ DECLARE
     @file_name_like nvarchar(4000),
     @is_system_health bit = 0,
     @is_system_health_msg nchar(1),
+    @ring_buffer_truncated bit = 0,
+    @target_found bit = 0,
+    @reports_left_out integer,
+    @missing_permission nvarchar(60),
     @lock_timeout_changed bit = 0,
     @inputbuf_bom nvarchar(1) =
         CONVERT(nvarchar(1), 0x0a00, 0),
@@ -454,6 +460,15 @@ END;
 IF @debug = 1
 BEGIN
     RAISERROR('Setting variables', 0, 1) WITH NOWAIT;
+END;
+
+/*With only @end_date given, look at the 7 days before it*/
+IF  @start_date IS NULL
+AND @end_date IS NOT NULL
+BEGIN
+    SELECT
+        @start_date =
+            DATEADD(DAY, -7, @end_date);
 END;
 
 /*
@@ -658,6 +673,12 @@ BEGIN
     FROM {table_check};
 END;';
 
+IF @start_date >= @end_date
+BEGIN
+    RAISERROR(N'@start_date must be before @end_date. Without @end_date, @start_date must be in the past.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
 /*
 Normalize @target_type: trim first, so trailing spaces are not turned
 into underscores, then convert inner spaces. The parameter comment and
@@ -696,6 +717,27 @@ IF  @database_name IS NOT NULL
 AND DB_ID(@database_name) IS NULL
 BEGIN
     RAISERROR(N'Warning: there is no database named %s on this server. Only blocked process reports recorded under that name (for example, from a database that was dropped) will match.', 10, 1, @database_name) WITH NOWAIT;
+END;
+
+/*
+Findings hold plain schema.object names, so take the brackets off a two-part
+name. A name with a dot inside a part is left as given.
+*/
+IF  @object_name LIKE N'%[[]%'
+AND PARSENAME(@object_name, 3) IS NULL
+AND PARSENAME(@object_name, 2) NOT LIKE N'%.%'
+AND PARSENAME(@object_name, 1) NOT LIKE N'%.%'
+BEGIN
+    SELECT
+        @object_name =
+            PARSENAME(@object_name, 2) + N'.' + PARSENAME(@object_name, 1);
+END;
+
+IF  @object_name NOT LIKE N'%.%'
+AND @object_name NOT LIKE N'Unresolved%'
+AND @session_name NOT LIKE N'system%health'
+BEGIN
+    RAISERROR(N'Warning: @object_name needs a schema, like dbo.%s, so nothing will match it.', 10, 1, @object_name) WITH NOWAIT;
 END;
 
 IF @debug = 1
@@ -925,7 +967,7 @@ BEGIN
             1/0
         FROM ' + QUOTENAME(@target_database) + N'.sys.columns AS c
         JOIN ' + QUOTENAME(@target_database) + N'.sys.types AS ty
-          ON c.user_type_id = ty.user_type_id
+          ON c.system_type_id = ty.user_type_id
         JOIN ' + QUOTENAME(@target_database) + N'.sys.tables AS t
           ON c.object_id = t.object_id
         JOIN ' + QUOTENAME(@target_database) + N'.sys.schemas AS s
@@ -933,10 +975,10 @@ BEGIN
         WHERE c.name = @timestamp_column
         AND   t.name = @table
         AND   s.name = @schema
-        AND   ty.name LIKE N''%date%''
+        AND   ty.name IN (N''datetime'', N''datetime2'', N''datetimeoffset'', N''smalldatetime'')
     )
     BEGIN
-        RAISERROR(N''The specified @timestamp_column %s must be of datetime data type.'', 11, 1, @timestamp_column) WITH NOWAIT;
+        RAISERROR(N''The specified @timestamp_column %s must be of datetime, datetime2, datetimeoffset, or smalldatetime data type.'', 11, 1, @timestamp_column) WITH NOWAIT;
         SET @validation_failed = 1;
         RETURN;
     END;';
@@ -1256,7 +1298,27 @@ BEGIN
         AND   dxs.create_time IS NOT NULL
     )
     BEGIN
-        RAISERROR('A session with the name %s does not exist or is not currently active.', 11, 1, @session_name) WITH NOWAIT;
+        IF ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE'), 0) = 0
+        AND ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER PERFORMANCE STATE'), 0) = 0
+        BEGIN
+            SELECT
+                @missing_permission =
+                    CASE
+                        WHEN @product_version >= 16
+                        THEN N'VIEW SERVER PERFORMANCE STATE'
+                        ELSE N'VIEW SERVER STATE'
+                    END;
+        END;
+
+        IF @missing_permission IS NOT NULL
+        BEGIN
+            RAISERROR(N'You do not have the %s permission, so the session %s is not visible to you.', 11, 1, @missing_permission, @session_name) WITH NOWAIT;
+        END;
+        ELSE
+        BEGIN
+            RAISERROR('A session with the name %s does not exist or is not currently active.', 11, 1, @session_name) WITH NOWAIT;
+        END;
+
         RETURN;
     END;
 END;
@@ -1274,7 +1336,21 @@ BEGIN
         AND   dxs.create_time IS NOT NULL
     )
     BEGIN
-        RAISERROR('A session with the name %s does not exist or is not currently active.', 11, 1, @session_name) WITH NOWAIT;
+        IF ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N'DATABASE', N'VIEW DATABASE STATE'), 0) = 0
+        BEGIN
+            SELECT
+                @missing_permission = N'VIEW DATABASE STATE';
+        END;
+
+        IF @missing_permission IS NOT NULL
+        BEGIN
+            RAISERROR(N'You do not have the %s permission, so the session %s is not visible to you.', 11, 1, @missing_permission, @session_name) WITH NOWAIT;
+        END;
+        ELSE
+        BEGIN
+            RAISERROR('A session with the name %s does not exist or is not currently active.', 11, 1, @session_name) WITH NOWAIT;
+        END;
+
         RETURN;
     END;
 END;
@@ -1336,6 +1412,61 @@ BEGIN
 END;
 
 /*
+A session without the target would read nothing and look like a server
+without blocking. The two checks are separate statements: the database
+scoped views do not exist on a box.
+*/
+IF @azure = 0
+BEGIN
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.dm_xe_sessions AS s
+        JOIN sys.dm_xe_session_targets AS t
+          ON s.address = t.event_session_address
+        WHERE s.name = @session_name
+        AND   t.target_name = @target_type
+    )
+    BEGIN
+        SELECT
+            @target_found = 1;
+    END;
+END;
+
+IF @azure = 1
+BEGIN
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.dm_xe_database_sessions AS s
+        JOIN sys.dm_xe_database_session_targets AS t
+          ON s.address = t.event_session_address
+        WHERE s.name = @session_name
+        AND   t.target_name = @target_type
+    )
+    BEGIN
+        SELECT
+            @target_found = 1;
+    END;
+END;
+
+IF @target_found = 0
+BEGIN
+    IF @target_type IS NULL
+    BEGIN
+        RAISERROR(N'The session %s has no ring_buffer or event_file target, so there is nothing to read.', 11, 1, @session_name) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'The session %s has no %s target. Leave @target_type NULL to use the target it has.', 11, 1, @session_name, @target_type) WITH NOWAIT;
+    END;
+
+    RETURN;
+END;
+
+/*
 Dump whatever we got into a temp table
 Note that system_health hits this branch if we use the ring_buffer target.
 */
@@ -1386,6 +1517,25 @@ BEGIN
         AND   t.target_name = N'ring_buffer'
         OPTION(RECOMPILE);
     END;
+END;
+
+/*
+SQL Server returns about 4 MB of ring buffer XML at most, oldest events
+first, and marks the rest as cut with truncated="1".
+*/
+IF  LOWER(@target_type) = N'ring_buffer'
+AND EXISTS
+(
+    SELECT
+        1/0
+    FROM #x AS x
+    WHERE x.x.exist('/RingBufferTarget[@truncated = "1"]') = 1
+)
+BEGIN
+    SELECT
+        @ring_buffer_truncated = 1;
+
+    RAISERROR(N'Warning: the ring buffer XML for session %s was truncated, so the newest events are missing and counts and totals are not complete. Use an event_file target.', 10, 1, @session_name) WITH NOWAIT;
 END;
 
 IF  LOWER(@target_type) = N'event_file'
@@ -1619,7 +1769,7 @@ BEGIN
         FROM #x AS xml
         CROSS APPLY xml.x.nodes('/RingBufferTarget/event') AS e(x)
         WHERE e.x.exist('@name[ .= "sp_server_diagnostics_component_result"]') = 1
-        AND   e.x.exist('//data[@name="data"]/value/queryProcessing/blockingTasks/blocked-process-report') = 1
+        AND   e.x.exist('data[@name="data"]/value/queryProcessing/blockingTasks/blocked-process-report') = 1
         AND   e.x.exist('@timestamp[. >= sql:variable("@start_date") and .< sql:variable("@end_date")]') = 1
         OPTION(RECOMPILE);
     END
@@ -1659,6 +1809,54 @@ BEGIN
         RAISERROR('Inserting to #blocking_xml_sh', 0, 1) WITH NOWAIT;
     END;
 
+    /*
+    system_health also reports a task that waits on nobody. Keep a report when
+    another spid is the blocker, or when the blocker is empty and the wait is
+    for a lock. The same rule as sp_HealthParser.
+    */
+    SELECT
+        event_timestamp = w.x.value('(//@timestamp)[1]', 'datetime2'),
+        report_count = w.x.value('count(data[@name="data"]/value/queryProcessing/blockingTasks/blocked-process-report)', 'integer'),
+        human_events_xml =
+            w.x.query
+            ('
+                for $r in data[@name="data"]/value/queryProcessing/blockingTasks/blocked-process-report
+                let $w := string(($r/blocked-process/process/@waitresource)[1])
+                where
+                (
+                    $r/blocking-process/process/@spid != $r/blocked-process/process/@spid
+                )
+                or
+                (
+                    empty($r/blocking-process/process/@spid)
+                and
+                (
+                    substring($w, 1, 4) = ("KEY:", "RID:", "OIB:") or
+                    substring($w, 1, 5) = ("PAGE:", "FILE:", "XACT:", "HOBT:") or
+                    substring($w, 1, 7) = ("OBJECT:", "EXTENT:") or
+                    substring($w, 1, 9) = ("DATABASE:", "METADATA:", "ROWGROUP:") or
+                    substring($w, 1, 10) = ("ROW_GROUP:") or
+                    substring($w, 1, 12) = ("APPLICATION:") or
+                    substring($w, 1, 16) = ("ALLOCATION_UNIT:")
+                ))
+                return $r
+            ')
+    INTO #blocking_reports_sh
+    FROM #sp_server_diagnostics_component_result AS wi
+    CROSS APPLY wi.sp_server_diagnostics_component_result.nodes('/event') AS w(x)
+    OPTION(RECOMPILE);
+
+    SELECT
+        @reports_left_out =
+            SUM(br.report_count - br.human_events_xml.value('count(blocked-process-report)', 'integer'))
+    FROM #blocking_reports_sh AS br
+    OPTION(RECOMPILE);
+
+    IF @reports_left_out > 0
+    BEGIN
+        RAISERROR(N'%d system_health reports were left out: they have no other session as the blocker and no lock wait.', 10, 1, @reports_left_out) WITH NOWAIT;
+    END;
+
     SELECT
         event_time,
         event_time_utc = event_timestamp,
@@ -1674,7 +1872,7 @@ BEGIN
                         CONVERT
                         (
                             datetime2(7),
-                            w.x.value('(//@timestamp)[1]', 'datetime2')
+                            br.event_timestamp
                             AT TIME ZONE 'UTC'
                             AT TIME ZONE @server_time_zone
                         )
@@ -1688,13 +1886,13 @@ BEGIN
                                 GETUTCDATE(),
                                 SYSDATETIME()
                             ),
-                            w.x.value('(//@timestamp)[1]', 'datetime2')
+                            br.event_timestamp
                         )
                 END,
-            human_events_xml = w.x.query('//data[@name="data"]/value/queryProcessing/blockingTasks/blocked-process-report'),
-            event_timestamp = w.x.value('(//@timestamp)[1]', 'datetime2')
-        FROM #sp_server_diagnostics_component_result AS wi
-        CROSS APPLY wi.sp_server_diagnostics_component_result.nodes('//event') AS w(x)
+            br.human_events_xml,
+            br.event_timestamp
+        FROM #blocking_reports_sh AS br
+        WHERE br.human_events_xml.exist('blocked-process-report') = 1
         ORDER BY
             event_timestamp DESC
     ) AS most_recent
@@ -1733,10 +1931,12 @@ BEGIN
         clientoption1 = pa.clientoption1,
         clientoption2 = pa.clientoption2,
         activity = 'blocked',
-        blocked_process_report = bd.query('.')
+        blocked_process_report = bd.query('.'),
+        pair_dbname = r.r.value('(blocking-process/process/@currentdbname)[1]', 'sysname')
     INTO #blocked_sh
     FROM #blocking_xml_sh AS bx
-    OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report/blocked-process') AS bd(bd)
+    OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report') AS r(r)
+    OUTER APPLY r.r.nodes('blocked-process') AS bd(bd)
     OUTER APPLY
     (
         /*
@@ -1851,10 +2051,12 @@ BEGIN
         clientoption1 = pa.clientoption1,
         clientoption2 = pa.clientoption2,
         activity = 'blocking',
-        blocked_process_report = bg.query('.')
+        blocked_process_report = bg.query('.'),
+        pair_dbname = r.r.value('(blocked-process/process/@currentdbname)[1]', 'sysname')
     INTO #blocking_sh
     FROM #blocking_xml_sh AS bx
-    OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report/blocking-process') AS bg(bg)
+    OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report') AS r(r)
+    OUTER APPLY r.r.nodes('blocking-process') AS bg(bg)
     OUTER APPLY
     (
         /*
@@ -2005,6 +2207,7 @@ BEGIN
             bg.*
         FROM #blocking_sh AS bg
         WHERE (bg.currentdbname = @database_name
+               OR bg.pair_dbname = @database_name
                OR @database_name IS NULL)
 
         UNION ALL
@@ -2013,6 +2216,7 @@ BEGIN
             bd.*
         FROM #blocked_sh AS bd
         WHERE (bd.currentdbname = @database_name
+               OR bd.pair_dbname = @database_name
                OR @database_name IS NULL)
     ) AS kheb
     OPTION(RECOMPILE);
@@ -2213,8 +2417,6 @@ BEGIN
                 ISNULL(n.c.value('@stmtend', 'integer'), -1)
         FROM #blocks_sh AS b
         CROSS APPLY b.blocked_process_report.nodes('/blocked-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]') AS n(c)
-        WHERE (b.currentdbname = @database_name
-                OR @database_name IS NULL)
 
         UNION ALL
 
@@ -2232,8 +2434,6 @@ BEGIN
                 ISNULL(n.c.value('@stmtend', 'integer'), -1)
         FROM #blocks_sh AS b
         CROSS APPLY b.blocked_process_report.nodes('/blocking-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]') AS n(c)
-        WHERE (b.currentdbname = @database_name
-                OR @database_name IS NULL)
     ) AS b
     OPTION(RECOMPILE);
 
@@ -2470,8 +2670,8 @@ BEGIN
         QUOTENAME(@target_schema) +
         N'.' +
         QUOTENAME(@target_table) +
-        N' AS x
-        CROSS APPLY x.' +
+        N' AS s
+        CROSS APPLY s.' +
         QUOTENAME(@target_column) +
         N'.nodes(''/event'') AS e(x)
         WHERE e.x.exist(''@name[ .= "blocked_process_report"]'') = 1';
@@ -2489,8 +2689,8 @@ BEGIN
     IF @timestamp_column IS NOT NULL
     BEGIN
             SET @extract_sql = @extract_sql + N'
-        AND   x.' + QUOTENAME(@timestamp_column) + N' >= @start_date
-        AND   x.' + QUOTENAME(@timestamp_column) + N' < @end_date';
+        AND   s.' + QUOTENAME(@timestamp_column) + N' >= @start_date
+        AND   s.' + QUOTENAME(@timestamp_column) + N' < @end_date';
     END;
 
     IF @timestamp_column IS NULL
@@ -2525,6 +2725,14 @@ BEGIN
         @end_date datetime2',
         @start_date,
         @end_date;
+END;
+
+/*The newest reports win the limit, and the next logging run starts after them*/
+IF  @log_to_table = 1
+AND @max_blocking_events > 0
+AND (SELECT COUNT_BIG(*) FROM #blocking_xml AS bx) >= @max_blocking_events
+BEGIN
+    RAISERROR(N'Warning: @max_blocking_events (%d) was reached, so older reports may have been skipped and will not be logged. Use a higher @max_blocking_events or run this more often.', 10, 1, @max_blocking_events) WITH NOWAIT;
 END;
 
 IF @debug = 1
@@ -4432,7 +4640,12 @@ BEGIN
                      N')'
                 ELSE N')'
             END +
-            N'.',
+            N'.' +
+            CASE
+                WHEN @ring_buffer_truncated = 1
+                THEN N' The ring buffer XML was truncated, so the newest events are missing. Use an event_file target.'
+                ELSE N''
+            END,
         1;
 
     IF @debug = 1
