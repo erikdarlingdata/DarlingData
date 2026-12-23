@@ -3054,7 +3054,7 @@ AND   ca.utc_timestamp < @end_date';
                             (
                                 SELECT
                                     [processing-instruction(query)] =
-                                        wq.query_text
+                                        REPLACE(wq.query_text, N''?>'', N''? >'')
                                 FOR XML
                                     PATH(N''''),
                                     TYPE
@@ -7100,7 +7100,7 @@ AND   ca.utc_timestamp < @end_date';
                                 the fallback text to 257 characters.
                                 */
                                 [processing-instruction(query)] =
-                                    COALESCE
+                                    REPLACE(COALESCE
                                     (
                                         OBJECT_SCHEMA_NAME
                                         (
@@ -7136,7 +7136,7 @@ AND   ca.utc_timestamp < @end_date';
                                              )
                                         ),
                                         kheb.query_text
-                                    )
+                                    ) COLLATE Latin1_General_BIN2, N'?>', N'? >')
                             FOR XML
                                 PATH(N''),
                                 TYPE
@@ -7145,7 +7145,7 @@ AND   ca.utc_timestamp < @end_date';
                         (
                             SELECT
                                 [processing-instruction(query)] =
-                                    kheb.query_text
+                                    REPLACE(kheb.query_text, N'?>', N'? >')
                             FOR XML
                                 PATH(N''),
                                 TYPE
@@ -7766,7 +7766,7 @@ AND   ca.utc_timestamp < @end_date';
                         (
                             SELECT
                                 [processing-instruction(query)] =
-                                    dp.query_text_resolved
+                                    REPLACE(dp.query_text_resolved COLLATE Latin1_General_BIN2, N''?>'', N''? >'')
                             FOR XML
                                 PATH(N''''),
                                 TYPE
@@ -8079,7 +8079,7 @@ AND   ca.utc_timestamp < @end_date';
                 (
                     SELECT
                         [processing-instruction(query)] =
-                            ap.query_text
+                            REPLACE(ap.query_text COLLATE Latin1_General_BIN2, N'?>', N'? >')
                     FOR XML
                         PATH(N''),
                         TYPE
