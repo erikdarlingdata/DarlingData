@@ -12,7 +12,7 @@ All you need to do is hit F5 to get information about:
 * Low memory indicators
 * Memory configuration and allocation
 * Current query memory grants, along with other execution details
-* CPU configuration and retained utilization details
+* CPU configuration and retained utilization details; SQL Server on Linux reports no idle time, so other process and total CPU are left empty there
 * Thread count and current usage 
 * Any current THREADPOOL waits (best observed with the DAC)
 * Currently executing queries, along with other execution details
