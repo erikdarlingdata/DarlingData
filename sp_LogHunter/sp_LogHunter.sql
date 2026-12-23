@@ -375,6 +375,7 @@ BEGIN
         @from nvarchar(30) /*start of the read*/,
         @to nvarchar(30) /*end of the read*/,
         @last_id integer = 0 /*highest #raw id before the current read*/,
+        @first_read_id integer = NULL /*highest #raw id after the first of two reads on Linux*/,
         @reads CURSOR,
         @is_linux bit =
             CASE
@@ -732,7 +733,9 @@ BEGIN
     The order must be ASC: with DESC, SQL Server on Linux leaves out the
     first line of each file, which is the version. But on Linux a line with an
     emoji in it can end a read early, with no error. So there a second read goes
-    from the end of the file back to the last line that the first one found.
+    from the end of the file back to the last line that the first one found. If
+    that one ends early too, the lines between the two reads are missing, and
+    #errors says so.
     */
     SET @reads =
         CURSOR
@@ -823,7 +826,8 @@ BEGIN
             IF @is_linux = 1
             BEGIN
                 SELECT
-                    @from = ISNULL(CONVERT(nvarchar(30), MAX(r.log_date), 121), @from)
+                    @from = ISNULL(CONVERT(nvarchar(30), MAX(r.log_date), 121), @from),
+                    @first_read_id = MAX(r.id)
                 FROM #raw AS r
                 WHERE r.id > @last_id;
 
@@ -863,10 +867,40 @@ BEGIN
                     WHERE r.id > @last_id
                     AND   r.log_date = t.log_date
                     AND   r.process_info = t.process_info
-                    AND   r.text = t.text
+                    /*Only the first read ends the last line of a log with a line feed*/
+                    AND   REPLACE(r.text, NCHAR(10), N'') = REPLACE(t.text, NCHAR(10), N'')
                 )
                 ORDER BY
                     t.id DESC
+                OPTION(RECOMPILE);
+
+                /*
+                The second read starts at the time of the last line of the first
+                one, so it finds that line again, unless it ended early too
+                */
+                INSERT
+                    #errors
+                (
+                    command,
+                    error_message
+                )
+                SELECT
+                    @c,
+                    N'Lines can be missing from ' +
+                    @from +
+                    N' to ' +
+                    CONVERT(nvarchar(30), MIN(t.log_date), 121) +
+                    N'. On Linux, a line with an emoji can end a read of the log early.'
+                FROM #tail AS t
+                HAVING
+                    MIN(t.log_date) >
+                    (
+                        SELECT
+                            MAX(r.log_date)
+                        FROM #raw AS r
+                        WHERE r.id > @last_id
+                        AND   r.id <= @first_read_id
+                    )
                 OPTION(RECOMPILE);
             END;
         END TRY
@@ -977,6 +1011,54 @@ BEGIN
     ) AS f
     WHERE f.is_custom = 1
     OR    f.is_canned = 1
+    OPTION(RECOMPILE);
+
+    /*
+    @custom_message finds one line of an error, and the other one belongs to it
+    */
+    UPDATE
+        el
+    SET
+        el.is_custom = 1
+    FROM #error_log AS el
+    JOIN #error_log AS p
+      ON p.id = el.pair_id
+    WHERE p.is_custom = 1
+    AND   el.is_custom = 0
+    OPTION(RECOMPILE);
+
+    INSERT
+        #error_log
+    (
+        id,
+        log_date,
+        process_info,
+        text,
+        is_custom,
+        is_canned,
+        severity,
+        pair_id
+    )
+    SELECT
+        r.id,
+        r.log_date,
+        r.process_info,
+        r.text,
+        is_custom = 1,
+        is_canned = 0,
+        r.severity,
+        pair_id = el.id
+    FROM #error_log AS el
+    JOIN #raw AS r
+      ON r.id = el.pair_id
+    WHERE el.is_custom = 1
+    AND   NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #error_log AS e
+        WHERE e.id = r.id
+    )
     OPTION(RECOMPILE);
 
     /*

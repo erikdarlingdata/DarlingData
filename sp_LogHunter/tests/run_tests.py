@@ -675,7 +675,8 @@ EXECUTE (N'CREATE PROCEDURE #fake_read @log integer, @type integer, @text nvarch
     @from nvarchar(30), @to nvarchar(30), @order nvarchar(10) AS
 IF EXISTS (SELECT 1/0 FROM #fake AS f WHERE f.text = N''FAIL'') RAISERROR(N''the fake read failed'', 16, 1);
 IF EXISTS (SELECT 1/0 FROM #fake AS f WHERE f.text = N''DOOM'') SELECT f.log_date, f.process_info, CONVERT(nvarchar(10), CONVERT(integer, f.text)) FROM #fake AS f;
-SELECT f.log_date, f.process_info, f.text FROM #fake AS f
+/*On Linux only a read from the start ends the last line with a line feed*/
+SELECT f.log_date, f.process_info, f.text + CASE WHEN @order = N''ASC'' AND f.text = N''corrupt last'' THEN NCHAR(10) ELSE N'''' END FROM #fake AS f
 WHERE @log = 0 AND (@text IS NULL OR CHARINDEX(@text, f.text) > 0) AND f.log_date >= @from AND f.log_date <= @to
 AND NOT EXISTS (SELECT 1/0 FROM #fake AS s WHERE s.text = N''STOP'' AND ((@order = N''ASC'' AND s.id <= f.id) OR (@order = N''DESC'' AND s.id >= f.id)))
 ORDER BY CASE WHEN @order = N''DESC'' THEN -f.id ELSE f.id END;');
@@ -786,19 +787,26 @@ def read_tests(server, password, R):
         ("newest first",
          [("s1", "corrupt 1", 1), ("s1", "corrupt 2", 2), ("s1", "corrupt 3", 2)], "",
          [("s1", "corrupt 3"), ("s1", "corrupt 2"), ("s1", "corrupt 1")]),
-        ("@custom_message finds noise, and it comes alone",
+        ("@custom_message finds noise, and it brings its Error line",
          [("s1", e(18456, 14)), ("s1", "Login failed for user 'x'.")], "@custom_message = N'login FAILED'",
-         [("s1", "Login failed for user 'x'.")]),
-        ("@custom_message finds an Error line, and it comes alone",
+         [("s1", "Login failed for user 'x'."), ("s1", e(18456, 14))]),
+        ("@custom_message finds a text that no other search does, and it brings its Error line",
+         [("s1", e(50000, 16)), ("s1", "zebra"), ("s2", e(50000, 16)), ("s2", "horse")], "@custom_message = N'zebra'",
+         [("s1", "zebra"), ("s1", e(50000, 16))]),
+        ("@custom_message finds a severe error that is noise",
+         [("s1", e(18056, 20)), ("s1", "The client was unable to reuse a session with SPID 51")], "@custom_message = N'SPID 51'",
+         [("s1", "The client was unable to reuse a session with SPID 51"), ("s1", e(18056, 20))]),
+        ("@custom_message finds an Error line, and it brings a text that no other search finds",
+         [("s1", e(50000, 16)), ("s1", "zebra")], "@custom_message = N'Error: 50000'",
+         [("s1", "zebra"), ("s1", e(50000, 16))]),
+        ("@custom_message finds an Error line, and it brings its text",
          [("s1", e(18456, 14)), ("s1", "Login failed for user 'x'.")], "@custom_message = N'Error: 18456'",
-         [("s1", e(18456, 14))]),
+         [("s1", "Login failed for user 'x'."), ("s1", e(18456, 14))]),
         ("@custom_message on a wanted text keeps the Error line",
          [("s1", e(3041, 16)), ("s1", "corrupt x")], "@custom_message = N'corrupt x'",
          [("s1", "corrupt x"), ("s1", e(3041, 16))]),
-        ("a read that ends early does not lose the lines after it",
-         [("s1", "corrupt 1", 1), ("s1", "STOP", 2), ("s1", e(824, 24), 3), ("s1", "text", 3),
-          ("s1", "corrupt 2", 4)], "",
-         [("s1", "corrupt 2"), ("s1", "text"), ("s1", e(824, 24)), ("s1", "corrupt 1")]),
+        ("the last line of a log can end with a line feed in the first read",
+         [("s1", "corrupt 1", 1), ("s1", "corrupt last", 2)], "", [("s1", "corrupt last"), ("s1", "corrupt 1")]),
         ("canary line from before the window",
          [("s1", "deadlock detected", -30 * 86400), ("s1", "corrupt", -30 * 86400)], "",
          [("s1", "deadlock detected")]),
@@ -808,6 +816,19 @@ def read_tests(server, password, R):
         rows = clean_run(R, grp, name, out, err)
         got = [(r[2], r[3]) for r in rows]
         R.check(grp, name, got == expected, "got %s" % str(got)[:300])
+
+    for name, lines, expected in (
+            ("one line ends both reads",
+             [("s1", "corrupt 1", 1), ("s1", "STOP", 2), ("s1", e(824, 24), 3), ("s1", "text", 3), ("s1", "corrupt 2", 4)],
+             ["corrupt 2", "text", e(824, 24), "corrupt 1"]),
+            ("two lines end a read each",
+             [("s1", "corrupt 1", 1), ("s1", "STOP", 2), ("s1", "corrupt lost", 3), ("s1", "STOP", 4), ("s1", "corrupt 2", 5)],
+             ["corrupt 2", "corrupt 1"])):
+        out, err = run_fake_log(server, password, lines)
+        got = [l.split("\t")[-1].strip() for l in out.splitlines() if l.startswith("#error_log\t")]
+        R.check(grp, name + ": the lines before and after it are there", got == expected, "got %s" % str(got)[:300])
+        R.check(grp, name + ": #errors says where lines can be missing",
+                len(failed_commands(out)) == 1 and "Lines can be missing from" in out, (out + err)[-400:])
 
     # ---- reads that fail -------------------------------------------------
     state = "SELECT state = CONCAT('tran ', @@TRANCOUNT, ' state ', XACT_STATE()); IF @@TRANCOUNT > 0 ROLLBACK;"
