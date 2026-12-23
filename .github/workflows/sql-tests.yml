@@ -29,7 +29,7 @@ on:
   #     in every matrix job. With no harness to run, the only part is other.
   #   - Each assertion harness has its own flag (perfcheck, humanevents,
   #     indexcleanup, queryreprobuilder, loghunter, quickiestore,
-  #     querystorecleanup, comparequeryvariants) and runs only when that proc's
+  #     querystorecleanup, comparequeryvariants, healthparser) and runs only when that proc's
   #     folder changed, or a
   #     shared input changed (this workflow, .github/sql/, Install-All/).
   #     sp_HumanEvents/ covers both sp_HumanEvents and sp_HumanEventsBlockViewer.
@@ -76,6 +76,7 @@ jobs:
       loghunter: ${{ steps.filter.outputs.loghunter }}
       querystorecleanup: ${{ steps.filter.outputs.querystorecleanup }}
       comparequeryvariants: ${{ steps.filter.outputs.comparequeryvariants }}
+      healthparser: ${{ steps.filter.outputs.healthparser }}
       parts: ${{ steps.parts.outputs.parts }}
     steps:
       # Full history (the diff below needs the merge base) but no file contents
@@ -108,6 +109,7 @@ jobs:
               echo "quickiestore=true"
               echo "querystorecleanup=true"
               echo "comparequeryvariants=true"
+              echo "healthparser=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -135,6 +137,7 @@ jobs:
           quickiestore=$start
           querystorecleanup=$start
           comparequeryvariants=$start
+          healthparser=$start
 
           sql=false
           while IFS= read -r f; do
@@ -162,6 +165,7 @@ jobs:
                 quickiestore=true
                 querystorecleanup=true
                 comparequeryvariants=true
+                healthparser=true
                 ;;
               sp_PerfCheck/*)
                 echo "Matched (perfcheck): $f"
@@ -203,6 +207,11 @@ jobs:
                 sql=true
                 comparequeryvariants=true
                 ;;
+              sp_HealthParser/*)
+                echo "Matched (healthparser): $f"
+                sql=true
+                healthparser=true
+                ;;
               # Any other SQL or test file runs the matrix and the always-on
               # steps, but no harness.
               *.sql | tests/* | */tests/*)
@@ -222,6 +231,7 @@ jobs:
             echo "quickiestore=$quickiestore"
             echo "querystorecleanup=$querystorecleanup"
             echo "comparequeryvariants=$comparequeryvariants"
+            echo "healthparser=$healthparser"
           } >> "$GITHUB_OUTPUT"
 
       # One entry for each matrix job to start on every SQL Server version. The
@@ -238,7 +248,8 @@ jobs:
             || steps.filter.outputs.queryreprobuilder == 'true'
             || steps.filter.outputs.loghunter == 'true'
             || steps.filter.outputs.querystorecleanup == 'true'
-            || steps.filter.outputs.comparequeryvariants == 'true' }}
+            || steps.filter.outputs.comparequeryvariants == 'true'
+            || steps.filter.outputs.healthparser == 'true' }}
         run: |
           set -euo pipefail
 
@@ -486,6 +497,18 @@ jobs:
           SQLCMD_CONN_ARGS: "-C -N disable"
         run: |
           python3 sp_LogHunter/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
+
+      # sp_HealthParser parses the system_health events. The harness runs a copy
+      # of the procedure that reads made-up events from a table, because the rare
+      # ones are not on a fresh server, and compares the values in the results.
+      - name: sp_HealthParser assertion harness
+        if: matrix.part == 'other' && needs.changes.outputs.healthparser == 'true'
+        env:
+          SA_PASSWORD: CI_Test#2026!
+          SQLCMD_BIN: /usr/local/bin/sqlcmd
+          SQLCMD_CONN_ARGS: "-C -N disable"
+        run: |
+          python3 sp_HealthParser/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
 
       # sp_QuickieStore is ~20k lines of dynamic SQL whose shape changes with
       # almost every parameter, so this is a parameter matrix: the 38 tested sort
