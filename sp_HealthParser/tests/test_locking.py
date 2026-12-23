@@ -93,6 +93,23 @@ def report_filter_tests(T, R):
             and "no blocking found between" in out, out[-600:])
 
 
+def blocking_flag_tests(T, R):
+    G = "didBlockingOccur in the CPU task details"
+    for name, one, want in [("a task that waits on nobody", report(process(51), process()), 0),
+                            ("a task that waits on itself", report(process(52), process(52)), 0),
+                            ("a wait on another spid", report(process(53), process(54)), 1),
+                            ("a lock wait with no blocker named",
+                             report(process(55, resource="KEY: 201:1"), process()), 1)]:
+        T.events([diagnostics_event(
+            "2026-11-10T01:00:00", "QUERY_PROCESSING", "WARNING",
+            '<queryProcessing pendingTasks="50"><blockingTasks>%s</blockingTasks></queryProcessing>' % one)])
+        found, out = T.run(DAY.replace("'locking'", "'cpu'"))
+        rows = found.get("cpu task details", [])
+        R.check(G, "%s gives %d" % (name, want),
+                [int(r["didBlockingOccur"]) for r in rows] == [want] and not find_sql_errors(out),
+                (rows, find_sql_errors(out)[:2]))
+
+
 def logging_tests(T, R):
     G = "Logging tables"
     T.events([blocking_event(report(process(80, resource="KEY: 201:1"), process(81))),
