@@ -77,6 +77,7 @@ BEGIN
     SET STATISTICS XML OFF;
     SET NOCOUNT ON;
     SET XACT_ABORT OFF;
+    SET ROWCOUNT 0; /*A caller's ROWCOUNT would cut the events that are collected*/
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
     SELECT
@@ -153,7 +154,7 @@ BEGIN
                 CASE
                     ap.name
                     WHEN N'@what_to_check' THEN N'all'
-                    WHEN N'@start_date' THEN N'seven days back'
+                    WHEN N'@start_date' THEN N'seven days before @end_date or now, whichever is earlier'
                     WHEN N'@end_date' THEN N'current date'
                     WHEN N'@warnings_only' THEN N'0'
                     WHEN N'@database_name' THEN N'NULL'
@@ -225,7 +226,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             N'',
         @params nvarchar(max) =
             N'@start_date datetimeoffset(7),
-              @end_date datetimeoffset(7)',
+              @end_date datetimeoffset(7),
+              @file_pattern nvarchar(4000)',
         @azure bit  =
             CASE
                 WHEN
@@ -307,7 +309,19 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @mdsql_execute nvarchar(max) = N'',
         @start_date_debug nvarchar(50),
         @end_date_debug nvarchar(50),
-        @server_time_zone sysname = NULL;
+        @server_time_zone sysname = NULL,
+        @start_date_local datetime2(7), /*The window in server local time, for messages*/
+        @end_date_local datetime2(7),
+        @file_pattern nvarchar(4000) = N'system_health*.xel',
+        @target_data nvarchar(max),
+        @target_file nvarchar(4000),
+        @target_file_start bigint,
+        @errorlog_folder nvarchar(4000),
+        @target_name sysname,
+        @session_running bit = 0,
+        @target_found bit = 0,
+        @read_error integer = 0,
+        @permission_name sysname;
 
     IF @azure = 1
     BEGIN
@@ -374,6 +388,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END;
     END;
 
+    /*The window starts seven days before @end_date, which needs that much room*/
+    IF  @start_date IS NULL
+    AND @end_date < '00010109'
+    BEGIN
+        RAISERROR('@end_date is too early to start the window seven days before it. Pass @start_date too.', 16, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
     /*
     Normalize dates to UTC offset for comparison with system_health events.
     When dates are NULL, use SYSUTCDATETIME(), which is already UTC.
@@ -397,32 +419,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     */
     SELECT
         @start_date =
-            ISNULL
+            SWITCHOFFSET
             (
-                SWITCHOFFSET
-                (
-                    CASE
-                        WHEN DATEPART(TZOFFSET, @start_date) = 0
-                        AND  @server_time_zone IS NOT NULL
-                        THEN
-                            CONVERT(datetime2(7), @start_date) AT TIME ZONE @server_time_zone
-                        WHEN DATEPART(TZOFFSET, @start_date) = 0
-                        THEN
-                            TODATETIMEOFFSET
-                            (
-                                CONVERT(datetime2(7), @start_date),
-                                DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
-                            )
-                        ELSE @start_date
-                    END,
-                    '+00:00'
-                ),
-                DATEADD
-                (
-                    DAY,
-                    -7,
-                    SYSUTCDATETIME()
-                )
+                CASE
+                    WHEN DATEPART(TZOFFSET, @start_date) = 0
+                    AND  @server_time_zone IS NOT NULL
+                    THEN
+                        CONVERT(datetime2(7), @start_date) AT TIME ZONE @server_time_zone
+                    WHEN DATEPART(TZOFFSET, @start_date) = 0
+                    THEN
+                        TODATETIMEOFFSET
+                        (
+                            CONVERT(datetime2(7), @start_date),
+                            DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+                        )
+                    ELSE @start_date
+                END,
+                '+00:00'
             ),
         @end_date =
             ISNULL
@@ -509,7 +522,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         SELECT
             {object_name} =
                 TRY_CAST(fx.event_data AS xml)
-        FROM sys.fn_xe_file_target_read_file(N''system_health*.xel'', NULL, NULL, NULL) AS fx
+        FROM sys.fn_xe_file_target_read_file(@file_pattern, NULL, NULL, NULL) AS fx
         WHERE fx.object_name = N''{object_name}'' {time_filter}
     ) AS xml
     {cross_apply}
@@ -581,6 +594,55 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 );
     END;
 ';
+
+    /*Without a start date, the window is the seven days before its end, or before now if the end is later*/
+    IF @start_date IS NULL
+    BEGIN
+        SELECT
+            @start_date =
+                DATEADD
+                (
+                    DAY,
+                    -7,
+                    CASE
+                        WHEN @end_date > SYSUTCDATETIME()
+                        THEN SYSUTCDATETIME()
+                        ELSE @end_date
+                    END
+                );
+    END;
+
+    SELECT
+        @start_date_local =
+            CONVERT
+            (
+                datetime2(7),
+                CASE
+                    WHEN @server_time_zone IS NOT NULL
+                    THEN @start_date AT TIME ZONE @server_time_zone
+                    ELSE SWITCHOFFSET(@start_date, DATEPART(TZOFFSET, SYSDATETIMEOFFSET()))
+                END
+            ),
+        @end_date_local =
+            CONVERT
+            (
+                datetime2(7),
+                CASE
+                    WHEN @server_time_zone IS NOT NULL
+                    THEN @end_date AT TIME ZONE @server_time_zone
+                    ELSE SWITCHOFFSET(@end_date, DATEPART(TZOFFSET, SYSDATETIMEOFFSET()))
+                END
+            );
+
+    IF @start_date > @end_date
+    BEGIN
+        SELECT
+            @start_date_debug = CONVERT(nvarchar(19), @start_date_local, 121),
+            @end_date_debug = CONVERT(nvarchar(19), @end_date_local, 121);
+
+        RAISERROR('@start_date (%s) is after @end_date (%s), both in server local time.', 16, 1, @start_date_debug, @end_date_debug) WITH NOWAIT;
+        RETURN;
+    END;
 
     SELECT
         @start_date_debug = @start_date,
@@ -669,7 +731,7 @@ AND   ca.utc_timestamp < @end_date';
             fx.object_name,
             event_data =
                 TRY_CAST(fx.event_data AS xml)
-        FROM sys.fn_xe_file_target_read_file(N''system_health*.xel'', NULL, NULL, NULL) AS fx
+        FROM sys.fn_xe_file_target_read_file(@file_pattern, NULL, NULL, NULL) AS fx
         WHERE fx.object_name IN ({object_list}) ' +
         @time_filter + N'
     ) AS xml
@@ -699,7 +761,7 @@ AND   ca.utc_timestamp < @end_date';
 
     /*If any parameters that expect non-NULL default values get passed in with NULLs, fix them*/
     SELECT
-        @what_to_check = LOWER(ISNULL(@what_to_check, 'all')),
+        @what_to_check = LOWER(ISNULL(@what_to_check, 'all') COLLATE Latin1_General_100_CI_AS),
         @warnings_only = ISNULL(@warnings_only, 0),
         @wait_duration_ms = ISNULL(@wait_duration_ms, 500),
         @wait_round_interval_minutes = ISNULL(@wait_round_interval_minutes, 60),
@@ -1980,6 +2042,122 @@ AND   ca.utc_timestamp < @end_date';
         memory_node_oom xml NOT NULL
     );
 
+    /*
+    Is system_health running, and does it have the target that is read?
+    This needs the same permission as reading the events.
+    */
+    SELECT
+        @target_name =
+            CASE
+                WHEN @mi = 1
+                OR   @use_ring_buffer = 1
+                THEN N'ring_buffer'
+                ELSE N'event_file'
+            END,
+        @permission_name =
+            CASE
+                WHEN @mi = 1
+                OR   CONVERT(integer, PARSENAME(CONVERT(sysname, SERVERPROPERTY('ProductVersion')), 4)) >= 16
+                THEN N'VIEW SERVER PERFORMANCE STATE'
+                ELSE N'VIEW SERVER STATE'
+            END;
+
+    BEGIN TRY
+        SELECT
+            @session_running = 1,
+            @target_found =
+                CASE
+                    WHEN t.target_name IS NULL
+                    THEN 0
+                    ELSE 1
+                END,
+            @target_data =
+                CASE
+                    WHEN t.target_name = N'event_file'
+                    THEN t.target_data
+                END
+        FROM sys.dm_xe_sessions AS s
+        LEFT JOIN sys.dm_xe_session_targets AS t
+          ON  t.event_session_address = s.address
+          AND t.target_name = @target_name
+        WHERE s.name = N'system_health'
+        OPTION(RECOMPILE);
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() IN (297, 300)
+        BEGIN
+            RAISERROR('This login cannot read the system_health session. It needs the %s permission.', 16, 1, @permission_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        THROW;
+    END CATCH;
+
+    /*
+    The current file name, taken as text: target_data does not escape & in
+    a path, so it is not always valid XML.
+    */
+    SELECT
+        @target_file_start =
+            NULLIF(CHARINDEX(N'File name="', @target_data), 0) + LEN(N'File name="');
+
+    SELECT
+        @target_file =
+            SUBSTRING
+            (
+                @target_data,
+                @target_file_start,
+                NULLIF(CHARINDEX(N'"', @target_data, @target_file_start), 0) - @target_file_start
+            );
+
+    /*
+    Read the files that the running session writes, wherever they are:
+    <folder and base name>_0_*, with the extension of the current file.
+    A URL, or a name without _0_ in its file part, keeps the default
+    pattern. _0_ reads the same reversed.
+    */
+    IF  @target_file NOT LIKE N'http%'
+    AND CHARINDEX(N'_0_', REVERSE(@target_file)) > 0
+    AND LEFT(REVERSE(@target_file), CHARINDEX(N'_0_', REVERSE(@target_file))) NOT LIKE N'%[\/]%'
+    BEGIN
+        SELECT
+            @file_pattern =
+                LEFT
+                (
+                    @target_file,
+                    LEN(@target_file) - CHARINDEX(N'_0_', REVERSE(@target_file)) + 1
+                ) + N'*' +
+                CASE
+                    WHEN CHARINDEX(N'.', REVERSE(@target_file)) BETWEEN 1 AND CHARINDEX(N'_0_', REVERSE(@target_file))
+                    THEN RIGHT(@target_file, CHARINDEX(N'.', REVERSE(@target_file)))
+                    ELSE N''
+                END;
+
+        /*Say so when the session does not write system_health files to the error log folder*/
+        SELECT
+            @errorlog_folder =
+                CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'));
+
+        SELECT
+            @errorlog_folder =
+                LEFT
+                (
+                    @errorlog_folder,
+                    LEN(@errorlog_folder) - PATINDEX(N'%[\/]%', REVERSE(@errorlog_folder)) + 1
+                );
+
+        IF LEFT(@target_file, LEN(@target_file) - CHARINDEX(N'_0_', REVERSE(@target_file)) + 1)
+             <> @errorlog_folder + N'system_health_0_' COLLATE Latin1_General_100_CI_AS
+        BEGIN
+            RAISERROR('The events are read from %s only, so events in older files elsewhere are not included.', 10, 1, @file_pattern) WITH NOWAIT;
+        END;
+    END;
+
+    IF @debug = 1
+    BEGIN
+        RAISERROR('system_health file pattern: %s', 0, 0, @file_pattern) WITH NOWAIT;
+    END;
+
     /*The more you ignore waits, the worser they get*/
     IF  @what_to_check IN ('all', 'waits')
     AND @skip_waits = 0
@@ -2138,11 +2316,21 @@ AND   ca.utc_timestamp < @end_date';
                 @collection_sql,
                 @params,
                 @start_date,
-                @end_date;
+                @end_date,
+                @file_pattern;
+
+            SELECT
+                @read_error = @@ERROR;
 
             IF @debug = 1
             BEGIN
                 SET STATISTICS XML OFF;
+            END;
+
+            IF @read_error IN (297, 300)
+            BEGIN
+                RAISERROR('This login cannot read the system_health session. It needs the %s permission.', 16, 1, @permission_name) WITH NOWAIT;
+                RETURN;
             END;
 
             /* The loop below now copies from #xe_events instead of reading the files */
@@ -2199,11 +2387,21 @@ AND   ca.utc_timestamp < @end_date';
                 @collection_sql,
                 @params,
                 @start_date,
-                @end_date;
+                @end_date,
+                @file_pattern;
+
+            SELECT
+                @read_error = @@ERROR;
 
             IF @debug = 1
             BEGIN
                 SET STATISTICS XML OFF;
+            END;
+
+            IF @read_error IN (297, 300)
+            BEGIN
+                RAISERROR('This login cannot read the system_health session. It needs the %s permission.', 16, 1, @permission_name) WITH NOWAIT;
+                RETURN;
             END;
 
             UPDATE
@@ -2512,6 +2710,44 @@ AND   ca.utc_timestamp < @end_date';
 
     END; /*End Managed Instance collection*/
 
+    /*Without a running session or its target, say so: "nothing found" would be wrong*/
+    IF  EXISTS
+        (
+            SELECT
+                1/0
+            FROM @collection_areas AS ca
+            WHERE ca.should_collect = 1
+        )
+    AND NOT EXISTS (SELECT 1/0 FROM #wait_info AS x)
+    AND NOT EXISTS (SELECT 1/0 FROM #sp_server_diagnostics_component_result AS x)
+    AND NOT EXISTS (SELECT 1/0 FROM #xml_deadlock_report AS x)
+    AND NOT EXISTS (SELECT 1/0 FROM #scheduler_monitor AS x)
+    AND NOT EXISTS (SELECT 1/0 FROM #error_reported AS x)
+    AND NOT EXISTS (SELECT 1/0 FROM #memory_broker AS x)
+    AND NOT EXISTS (SELECT 1/0 FROM #memory_node_oom AS x)
+    BEGIN
+        IF @session_running = 0
+        BEGIN
+            RAISERROR('No events were read, and the system_health session is not running or does not exist. Look for it in sys.server_event_sessions (defined) and sys.dm_xe_sessions (running).', 16, 1) WITH NOWAIT;
+            RETURN;
+        END;
+
+        IF @target_found = 0
+        BEGIN
+            RAISERROR('No events were read, and the system_health session has no %s target. Look at its targets in sys.dm_xe_session_targets, joined to sys.dm_xe_sessions.', 16, 1, @target_name) WITH NOWAIT;
+            RETURN;
+        END;
+    END;
+    ELSE IF @session_running = 0
+    BEGIN
+        RAISERROR('The system_health session is not running, so newer events are missing.', 10, 1) WITH NOWAIT;
+    END;
+    ELSE IF @target_found = 0
+    AND     @target_name = N'event_file'
+    BEGIN
+        RAISERROR('The system_health session has no event_file target, so newer events are missing.', 10, 1) WITH NOWAIT;
+    END;
+
     /*
     Each sp_server_diagnostics_component_result event belongs to one
     component (SYSTEM, RESOURCE, QUERY_PROCESSING, IO_SUBSYSTEM, EVENTS).
@@ -2698,9 +2934,9 @@ AND   ca.utc_timestamp < @end_date';
                             THEN 'waits skipped, @skip_waits set to 1'
                             WHEN @what_to_check IN ('all', 'waits')
                             THEN 'no queries with significant waits found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with a minimum duration of ' +
                                  RTRIM(@wait_duration_ms) +
                                  'ms.'
@@ -3001,9 +3237,9 @@ AND   ca.utc_timestamp < @end_date';
                             THEN 'waits skipped, @skip_waits set to 1'
                             WHEN @what_to_check IN ('all', 'waits')
                             THEN 'no significant waits found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  '.'
                             ELSE 'no significant waits found!'
                         END;
@@ -3384,9 +3620,9 @@ AND   ca.utc_timestamp < @end_date';
                             THEN 'waits skipped, @skip_waits set to 1'
                             WHEN @what_to_check IN ('all', 'waits')
                             THEN 'no significant waits found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with a minimum average duration of ' +
                                  RTRIM(@wait_duration_ms) +
                                  'ms.'
@@ -3730,9 +3966,9 @@ AND   ca.utc_timestamp < @end_date';
                                  @what_to_check
                             WHEN @what_to_check IN ('all', 'disk')
                             THEN 'no io issues found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
                                  '.'
@@ -4078,9 +4314,9 @@ AND   ca.utc_timestamp < @end_date';
                                  @what_to_check
                             WHEN @what_to_check IN ('all', 'cpu')
                             THEN 'no cpu issues found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
                                  '.'
@@ -4404,9 +4640,9 @@ AND   ca.utc_timestamp < @end_date';
                                  @what_to_check
                             WHEN @what_to_check IN ('all', 'memory')
                             THEN 'no memory issues found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
                                  '.'
@@ -4662,9 +4898,9 @@ AND   ca.utc_timestamp < @end_date';
                                  @what_to_check
                             WHEN @what_to_check IN ('all', 'memory')
                             THEN 'no memory pressure events found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
                                  '.'
@@ -4984,9 +5220,9 @@ AND   ca.utc_timestamp < @end_date';
                                  @what_to_check
                             WHEN @what_to_check IN ('all', 'memory')
                             THEN 'no memory node OOM events found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  '.'
                             ELSE 'no memory node OOM events found!'
                         END;
@@ -5408,9 +5644,9 @@ AND   ca.utc_timestamp < @end_date';
                                  @what_to_check
                             WHEN @what_to_check IN ('all', 'system')
                             THEN 'no system health issues found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
                                  '.'
@@ -5691,9 +5927,9 @@ AND   ca.utc_timestamp < @end_date';
                                  @what_to_check
                             WHEN @what_to_check IN ('all', 'system', 'cpu')
                             THEN 'no scheduler issues found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
                                  '.'
@@ -5937,9 +6173,9 @@ AND   ca.utc_timestamp < @end_date';
                                  @what_to_check
                             WHEN @what_to_check IN ('all', 'system')
                             THEN 'no severe errors found between ' +
-                                 RTRIM(CONVERT(date, @start_date)) +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
                                  ' and ' +
-                                 RTRIM(CONVERT(date, @end_date)) +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
                                  '.'
@@ -6944,9 +7180,9 @@ AND   ca.utc_timestamp < @end_date';
                         THEN 'blocking skipped, @skip_locks set to 1'
                         WHEN @what_to_check IN ('all', 'locking')
                         THEN 'no blocking found between ' +
-                             RTRIM(CONVERT(date, @start_date)) +
+                             RTRIM(CONVERT(date, @start_date_local)) +
                              ' and ' +
-                             RTRIM(CONVERT(date, @end_date))
+                             RTRIM(CONVERT(date, @end_date_local)) + ISNULL(N' in database ' + @database_name, N'')
                         ELSE 'no blocking found!'
                     END;
             END;
@@ -7430,9 +7666,9 @@ AND   ca.utc_timestamp < @end_date';
                         THEN 'deadlocks skipped, @skip_locks set to 1'
                         WHEN @what_to_check IN ('all', 'locking')
                         THEN 'no deadlocks found between ' +
-                             RTRIM(CONVERT(date, @start_date)) +
+                             RTRIM(CONVERT(date, @start_date_local)) +
                              ' and ' +
-                             RTRIM(CONVERT(date, @end_date))
+                             RTRIM(CONVERT(date, @end_date_local)) + ISNULL(N' in database ' + @database_name, N'')
                         ELSE 'no deadlocks found!'
                     END;
             END;
