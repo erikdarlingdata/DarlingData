@@ -1694,7 +1694,8 @@ CREATE TABLE
     statement_sql_handle varbinary(64) NULL,
     is_part_of_encrypted_module bit NOT NULL,
     has_restricted_text bit NOT NULL,
-    has_control_characters bit NOT NULL DEFAULT 0
+    has_control_characters bit NOT NULL DEFAULT 0,
+    has_end_mark bit NOT NULL DEFAULT 0
 );
 
 /*
@@ -5200,7 +5201,9 @@ CROSS APPLY
             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
             REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+            REPLACE(REPLACE(
                 qsqt.query_sql_text COLLATE Latin1_General_BIN2,
+            NCHAR(65534),N'?'),NCHAR(65535),N'?'),
             NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
             NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
             NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'')
@@ -5212,11 +5215,106 @@ the original ran all 29 REPLACEs over every text first.
 */
 WHERE PATINDEX
       (
-          N'%[' + NCHAR(1) + N'-' + NCHAR(8) + NCHAR(11) + NCHAR(12) + NCHAR(14) + N'-' + NCHAR(31) + N']%',
+          N'%[' + NCHAR(1) + N'-' + NCHAR(8) + NCHAR(11) + NCHAR(12) + NCHAR(14) + N'-' + NCHAR(31) + NCHAR(65534) + NCHAR(65535) + N']%',
           qsqt.query_sql_text COLLATE Latin1_General_BIN2
       ) > 0
 OR    CHARINDEX(NCHAR(0), qsqt.query_sql_text COLLATE Latin1_General_BIN2) > 0
 OPTION(RECOMPILE);
+
+/*
+Half of a surrogate pair (a text cut in the middle of an emoji) fails FOR XML
+the same way. A text that has one is rebuilt from the hex of its characters,
+with ? for the half. Whole pairs stay.
+*/
+UPDATE
+    qsqt
+SET
+    qsqt.query_sql_text =
+        CONVERT
+        (
+            nvarchar(max),
+            CONVERT
+            (
+                varbinary(max),
+                (
+                    SELECT
+                        CASE
+                            WHEN u.this_unit BETWEEN 55296 AND 56319
+                            AND  ISNULL(u.next_unit, 0) NOT BETWEEN 56320 AND 57343
+                            THEN '3F00'
+                            WHEN u.this_unit BETWEEN 56320 AND 57343
+                            AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
+                            THEN '3F00'
+                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(qsqt.query_sql_text, n.n, 1)), 2)
+                        END
+                    FROM
+                    (
+                        SELECT TOP (DATALENGTH(qsqt.query_sql_text) / 2)
+                            n =
+                                ROW_NUMBER() OVER
+                                (
+                                    ORDER BY
+                                        1/0
+                                )
+                        FROM sys.all_columns AS ac1
+                        CROSS JOIN sys.all_columns AS ac2
+                    ) AS n
+                    CROSS APPLY
+                    (
+                        SELECT
+                            previous_unit =
+                                UNICODE(SUBSTRING(qsqt.query_sql_text COLLATE Latin1_General_BIN2, n.n - 1, 1)),
+                            this_unit =
+                                UNICODE(SUBSTRING(qsqt.query_sql_text COLLATE Latin1_General_BIN2, n.n, 1)),
+                            next_unit =
+                                UNICODE(SUBSTRING(qsqt.query_sql_text COLLATE Latin1_General_BIN2, n.n + 1, 1))
+                    ) AS u
+                    ORDER BY
+                        n.n
+                    FOR
+                        XML
+                        PATH('')
+                ),
+                2
+            )
+        ),
+    qsqt.has_control_characters = 1
+FROM #query_store_query_text AS qsqt
+WHERE PATINDEX(N'%[' + NCHAR(55296) + N'-' + NCHAR(57343) + N']%', qsqt.query_sql_text COLLATE Latin1_General_BIN2) > 0
+AND
+(
+     PATINDEX(N'%[' + NCHAR(55296) + N'-' + NCHAR(56319) + N'][^' + NCHAR(56320) + N'-' + NCHAR(57343) + N']%', qsqt.query_sql_text COLLATE Latin1_General_BIN2) > 0
+  OR PATINDEX(N'%[^' + NCHAR(55296) + N'-' + NCHAR(56319) + N'][' + NCHAR(56320) + N'-' + NCHAR(57343) + N']%', qsqt.query_sql_text COLLATE Latin1_General_BIN2) > 0
+  OR PATINDEX(N'%[' + NCHAR(55296) + N'-' + NCHAR(56319) + N']', qsqt.query_sql_text COLLATE Latin1_General_BIN2) > 0
+  OR PATINDEX(N'[' + NCHAR(56320) + N'-' + NCHAR(57343) + N']%', qsqt.query_sql_text COLLATE Latin1_General_BIN2) > 0
+)
+OPTION(RECOMPILE);
+
+/*
+?> ends the processing instruction that makes the text clickable. Last, since
+the ? written above can make one.
+*/
+UPDATE
+    qsqt
+SET
+    qsqt.query_sql_text =
+        REPLACE(qsqt.query_sql_text COLLATE Latin1_General_BIN2, N'?>', N'? >'),
+    qsqt.has_end_mark = 1
+FROM #query_store_query_text AS qsqt
+WHERE CHARINDEX(N'?>', qsqt.query_sql_text COLLATE Latin1_General_BIN2) > 0
+OPTION(RECOMPILE);
+
+/*
+Positions in a @query_plan_xml statement are found in this variable, so it
+takes the same replacements as the stored text
+*/
+IF @query_plan_xml IS NOT NULL
+BEGIN
+    SELECT
+        @synthetic_query_text = qsqt.query_sql_text
+    FROM #query_store_query_text AS qsqt
+    OPTION(RECOMPILE);
+END;
 
 /*
 Populate the #query_context_settings table with context settings
@@ -5369,6 +5467,17 @@ SET
                     ) & 8192 = 8192
                 THEN ', NUMERIC_ROUNDABORT ON'
                 ELSE ', NUMERIC_ROUNDABORT OFF'
+            END +
+            /*Only when it was on: a session has it off*/
+            CASE
+                WHEN
+                    CONVERT
+                    (
+                        integer,
+                        qcs.set_options
+                    ) & 4 = 4
+                THEN ', FORCEPLAN ON'
+                ELSE ''
             END,
             2,
             256
@@ -7895,7 +8004,7 @@ SELECT DISTINCT
     qsp.plan_id,
     warning_type = N'control characters',
     warning_message =
-        N'Query text has control characters that XML cannot show. They were replaced with ? in the repro, ' +
+        N'Query text has control characters or other characters that XML cannot show. They were replaced with ? in the repro, ' +
         N'so a string literal that held one no longer matches the original.'
 FROM #query_store_plan AS qsp
 JOIN #query_store_query AS qsq
@@ -8613,6 +8722,557 @@ OR
 OPTION(RECOMPILE);
 
 /*
+Notes on what the script does not carry over
+*/
+SELECT
+    @current_table = N'checking for ?> in query text and SET ROWCOUNT';
+
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    qsp.plan_id,
+    warning_type = N'end mark',
+    warning_message =
+        N'The query text or a parameter value has a question mark followed by >, which would end the clickable XML. It was written as ? > in the repro, ' +
+        N'so a string literal that held one no longer matches the original.'
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+JOIN #query_store_query_text AS qsqt
+  ON qsq.query_text_id = qsqt.query_text_id
+WHERE qsqt.has_end_mark = 1
+/*A literal that simple parameterization took out of the text is a value here*/
+OR    EXISTS
+      (
+          SELECT
+              1/0
+          FROM #query_parameters AS qp
+          WHERE qp.plan_id = qsp.plan_id
+          AND   CHARINDEX(N'?>', qp.parameter_compiled_value COLLATE Latin1_General_BIN2) > 0
+      )
+OPTION(RECOMPILE);
+
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    qsp.plan_id,
+    warning_type = N'rowcount',
+    warning_message =
+        N'The query ran under SET ROWCOUNT. Query Store does not keep the number, so the repro returns all rows: ' +
+        N'add SET ROWCOUNT n before the query.'
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+JOIN #query_context_settings AS qcs
+  ON qsq.context_settings_id = qcs.context_settings_id
+WHERE CONVERT(integer, qcs.set_options) & 262144 = 262144
+OPTION(RECOMPILE);
+
+/*
+Query Store hints, plan guides, and forced plans
+*/
+SELECT
+    @current_table = N'checking for hints, plan guides, and forced plans';
+
+CREATE TABLE
+    #plan_extras
+(
+    plan_id bigint NOT NULL,
+    query_text_id bigint NOT NULL,
+    hint_text nvarchar(max) NULL,
+    guide_start bigint NOT NULL,
+    template_start bigint NOT NULL,
+    is_forced_plan bit NOT NULL
+);
+
+INSERT
+    #plan_extras
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    query_text_id,
+    hint_text,
+    guide_start,
+    template_start,
+    is_forced_plan
+)
+SELECT
+    qsp.plan_id,
+    qsq.query_text_id,
+    hint_text =
+        ISNULL
+        (
+            (
+                SELECT
+                    MAX(qsqh.query_hint_text)
+                FROM #query_store_query_hints AS qsqh
+                WHERE qsqh.query_id = qsp.query_id
+                AND   qsqh.database_id = qsp.database_id
+            ),
+            CASE
+                WHEN po.plan_is_one_statement = 1
+                AND  s.hint_start > 0
+                THEN
+                    CONVERT
+                    (
+                        xml,
+                        N'<a v="' +
+                        SUBSTRING
+                        (
+                            qsp.query_plan,
+                            s.hint_start + 30,
+                            CHARINDEX(N'"', qsp.query_plan, s.hint_start + 30) - s.hint_start - 30
+                        ) +
+                        N'"/>'
+                    ).value(N'(/a/@v)[1]', N'nvarchar(max)')
+            END
+        ),
+    guide_start =
+        CASE
+            WHEN po.plan_is_one_statement = 1
+            THEN s.guide_start
+            ELSE 0
+        END,
+    template_start =
+        CASE
+            WHEN po.plan_is_one_statement = 1
+            THEN s.template_start
+            ELSE 0
+        END,
+    qsp.is_forced_plan
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+CROSS APPLY
+(
+    /*The attributes of a @query_plan_xml with more statements may be another one's*/
+    SELECT
+        plan_is_one_statement =
+            CASE
+                WHEN @query_plan_xml IS NULL
+                OR   @synthetic_statement_count = 1
+                THEN 1
+                ELSE 0
+            END
+) AS po
+CROSS APPLY
+(
+    SELECT
+        hint_start =
+            CHARINDEX(N' QueryStoreStatementHintText="', qsp.query_plan COLLATE Latin1_General_100_BIN2),
+        guide_start =
+            CHARINDEX(N' PlanGuideName="', qsp.query_plan COLLATE Latin1_General_100_BIN2),
+        template_start =
+            CHARINDEX(N' TemplatePlanGuideName="', qsp.query_plan COLLATE Latin1_General_100_BIN2)
+) AS s
+WHERE qsp.is_forced_plan = 1
+OR    s.hint_start > 0
+OR    s.guide_start > 0
+OR    s.template_start > 0
+OR    EXISTS
+      (
+          SELECT
+              1/0
+          FROM #query_store_query_hints AS qsqh
+          WHERE qsqh.query_id = qsp.query_id
+          AND   qsqh.database_id = qsp.database_id
+      )
+OPTION(RECOMPILE);
+
+/*
+An ad hoc query whose repro is the same query to Query Store keeps its hint
+and forced plan: a plain statement, or one whose declaration list is the one
+the repro writes. A plan guide also matches on the batch, so only the
+sp_executesql form keeps it.
+*/
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT
+    pe.plan_id,
+    warning_type = N'hints and plan guides',
+    warning_message =
+        N'The repro is another query to SQL Server, so it does not get what the original had: ' +
+        STUFF
+        (
+            ISNULL
+            (
+                N'; the Query Store hint ' +
+                REPLACE(REPLACE(pe.hint_text, N'*/', N'* /'), N'?>', N'? >'),
+                N''
+            ) +
+            ISNULL
+            (
+                N'; the plan guide ' +
+                REPLACE(REPLACE(g.guide_name, N'*/', N'* /'), N'?>', N'? >'),
+                N''
+            ) +
+            ISNULL
+            (
+                N'; the template plan guide ' +
+                REPLACE(REPLACE(g.template_name, N'*/', N'* /'), N'?>', N'? >'),
+                N''
+            ) +
+            CASE
+                WHEN pe.is_forced_plan = 1
+                THEN N'; a plan forced in Query Store'
+                ELSE N''
+            END,
+            1,
+            2,
+            N''
+        ) +
+        N'. Add the hints by hand in an OPTION clause.'
+FROM #plan_extras AS pe
+JOIN #query_store_plan AS qsp
+  ON qsp.plan_id = pe.plan_id
+JOIN #query_store_query AS qsq
+  ON qsq.query_id = qsp.query_id
+JOIN #query_store_query_text AS qsqt
+  ON qsqt.query_text_id = pe.query_text_id
+CROSS APPLY
+(
+    SELECT
+        guide_name =
+            CASE
+                WHEN pe.guide_start > 0
+                THEN
+                    CONVERT
+                    (
+                        xml,
+                        N'<a v="' +
+                        SUBSTRING
+                        (
+                            qsp.query_plan,
+                            pe.guide_start + 16,
+                            CHARINDEX(N'"', qsp.query_plan, pe.guide_start + 16) - pe.guide_start - 16
+                        ) +
+                        N'"/>'
+                    ).value(N'(/a/@v)[1]', N'nvarchar(max)')
+            END,
+        template_name =
+            CASE
+                WHEN pe.template_start > 0
+                THEN
+                    CONVERT
+                    (
+                        xml,
+                        N'<a v="' +
+                        SUBSTRING
+                        (
+                            qsp.query_plan,
+                            pe.template_start + 24,
+                            CHARINDEX(N'"', qsp.query_plan, pe.template_start + 24) - pe.template_start - 24
+                        ) +
+                        N'"/>'
+                    ).value(N'(/a/@v)[1]', N'nvarchar(max)')
+            END
+) AS g
+CROSS APPLY
+(
+    SELECT
+        declaration_list =
+            STUFF
+            (
+                (
+                    SELECT
+                        N', ' +
+                        qp.parameter_name +
+                        N' ' +
+                        qp.parameter_data_type
+                    FROM #query_parameters AS qp
+                    WHERE qp.plan_id = pe.plan_id
+                    ORDER BY
+                        qp.parameter_name
+                    FOR XML
+                        PATH(N''),
+                        TYPE
+                ).value(N'./text()[1]', N'nvarchar(max)'),
+                1,
+                2,
+                N''
+            )
+) AS d
+CROSS APPLY
+(
+    SELECT
+        is_same_query =
+            CASE
+                WHEN @query_plan_xml IS NULL
+                AND  ISNULL(qsq.object_id, 0) = 0
+                AND  qsqt.has_control_characters = 0
+                AND  qsqt.has_end_mark = 0
+                AND  NOT EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #psp_hint_starts AS phs
+                         WHERE phs.query_text_id = pe.query_text_id
+                     )
+                AND  NOT EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #statement_leads AS sl
+                         WHERE sl.query_text_id = pe.query_text_id
+                         AND   sl.statement_kind IS NOT NULL
+                     )
+                AND
+                (
+                     (
+                           LEFT(qsqt.query_sql_text, DATALENGTH(d.declaration_list) / 2 + 2) COLLATE Latin1_General_100_BIN2 =
+                           N'(' + d.declaration_list + N')'
+                     )
+                  OR
+                     (
+                           d.declaration_list IS NULL
+                       AND pe.guide_start = 0
+                       AND NOT EXISTS
+                           (
+                               SELECT
+                                   1/0
+                               FROM #repro_text_starts AS rts
+                               WHERE rts.query_text_id = pe.query_text_id
+                               AND   rts.declaration_end IS NOT NULL
+                           )
+                     )
+                )
+                THEN 1
+                ELSE 0
+            END
+) AS sq
+WHERE
+(
+     pe.hint_text IS NOT NULL
+  OR pe.guide_start > 0
+  OR pe.template_start > 0
+  OR pe.is_forced_plan = 1
+)
+AND
+(
+     sq.is_same_query = 0
+  /*A template guide matches the text before parameterization*/
+  OR pe.template_start > 0
+)
+OPTION(RECOMPILE, MAXDOP 1);
+
+/*
+Names without a schema were read in the default schema of the query: that of
+the user, or of the object for a statement of a procedure (-2). Only plans
+where that is not dbo are read.
+*/
+SELECT
+    @current_table = N'checking for names without a schema';
+
+CREATE TABLE
+    #default_schemas
+(
+    plan_id bigint NOT NULL,
+    query_text_id bigint NOT NULL,
+    schema_id integer NOT NULL,
+    schema_name sysname NULL
+);
+
+INSERT
+    #default_schemas
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    query_text_id,
+    schema_id,
+    schema_name
+)
+SELECT DISTINCT
+    qsp.plan_id,
+    qsq.query_text_id,
+    qcs.default_schema_id,
+    schema_name =
+        CASE
+            WHEN qcs.default_schema_id = -2
+            THEN OBJECT_SCHEMA_NAME(qsq.object_id, qsq.database_id)
+        END
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+JOIN #query_context_settings AS qcs
+  ON qsq.context_settings_id = qcs.context_settings_id
+WHERE qcs.default_schema_id > 1
+OR    qcs.default_schema_id = -2
+OPTION(RECOMPILE);
+
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #default_schemas AS ds
+    WHERE ds.schema_id > 1
+)
+BEGIN
+    SELECT
+        @sql = @isolation_level;
+
+    SELECT
+        @sql += N'
+UPDATE
+    ds
+SET
+    ds.schema_name = s.name
+FROM #default_schemas AS ds
+JOIN ' + @database_name_quoted + N'.sys.schemas AS s
+  ON s.schema_id = ds.schema_id
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql;
+END;
+
+DELETE
+    ds
+FROM #default_schemas AS ds
+WHERE ds.schema_name IS NULL
+OR    ds.schema_name = N'dbo'
+OPTION(RECOMPILE);
+
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #default_schemas AS ds
+)
+BEGIN
+    /*
+    The tables each plan has in that schema, then each name searched once per
+    text, with brackets and quotes taken out of the text
+    */
+    WITH
+        plan_names AS
+    (
+        SELECT DISTINCT
+            ds.plan_id,
+            ds.query_text_id,
+            ds.schema_name,
+            table_name =
+                UPPER
+                (
+                    PARSENAME(o.n.value(N'@Table', N'nvarchar(258)'), 1)
+                ) COLLATE Latin1_General_100_BIN2
+        FROM #default_schemas AS ds
+        JOIN #query_plan_xml AS x
+          ON x.plan_id = ds.plan_id
+        CROSS APPLY
+        (
+            SELECT
+                quoted_schema =
+                    QUOTENAME(ds.schema_name)
+        ) AS qs
+        CROSS APPLY x.query_plan_xml.nodes
+        (
+            N'declare namespace p="http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+              //p:Object[@Table][@Schema=sql:column("qs.quoted_schema")]'
+        ) AS o (n)
+    ),
+        text_names AS
+    (
+        SELECT
+            pn.query_text_id,
+            pn.table_name
+        FROM plan_names AS pn
+        GROUP BY
+            pn.query_text_id,
+            pn.table_name
+    ),
+        unqualified AS
+    (
+        SELECT
+            tn.query_text_id,
+            tn.table_name
+        FROM text_names AS tn
+        JOIN #query_text_normalized AS qtn
+          ON qtn.query_text_id = tn.query_text_id
+        WHERE N' ' +
+              REPLACE
+              (
+                  REPLACE
+                  (
+                      REPLACE
+                      (
+                          REPLACE
+                          (
+                              REPLACE
+                              (
+                                  qtn.query_sql_text_normalized,
+                                  N'[',
+                                  N''
+                              ),
+                              N']',
+                              N''
+                          ),
+                          N'"',
+                          N''
+                      ),
+                      N' .',
+                      N'.'
+                  ),
+                  N'. ',
+                  N'.'
+              ) +
+              N' ' LIKE
+              N'%[^A-Z0-9_.#@$]' +
+              REPLACE(REPLACE(tn.table_name, N'_', N'[_]'), N'%', N'[%]') +
+              N'[^A-Z0-9_.#@$]%'
+    )
+    INSERT
+        #reproduction_warnings
+    WITH
+        (TABLOCK)
+    (
+        plan_id,
+        warning_type,
+        warning_message
+    )
+    SELECT DISTINCT
+        pn.plan_id,
+        warning_type = N'default schema',
+        warning_message =
+            N'Names without a schema were read in schema ' +
+            REPLACE(REPLACE(REPLACE(REPLACE(pn.schema_name, N'*/', N'* /'), N'?>', N'? >'), NCHAR(65534), N'?'), NCHAR(65535), N'?') +
+            N'. The repro does not set that: write the schema in front of them, or run it as a user with that default schema.'
+    FROM plan_names AS pn
+    JOIN unqualified AS u
+      ON  u.query_text_id = pn.query_text_id
+      AND u.table_name = pn.table_name
+    OPTION(RECOMPILE, MAXDOP 1);
+END;
+
+/*
 Note the plans whose declarations come from the plan, not the query text
 (see has_plan_parameters in the repro builder below)
 */
@@ -8893,6 +9553,11 @@ SELECT
                     ELSE
                         repro_text.query_text +
                         NCHAR(10)
+                END +
+                CASE
+                    WHEN CHARINDEX(N'FORCEPLAN ON', qsrs.context_settings) > 0
+                    THEN N';SET FORCEPLAN OFF;' + NCHAR(10)
+                    ELSE N''
                 END
         )
 FROM #query_store_plan AS qsp
@@ -9062,7 +9727,7 @@ SELECT
         (
             SELECT
                 [processing-instruction(_)] =
-                    rq.executable_query
+                    REPLACE(rq.executable_query COLLATE Latin1_General_BIN2, N'?>', N'? >')
             FOR XML
                 PATH(N''),
                 TYPE
