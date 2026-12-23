@@ -155,7 +155,7 @@ def find_sql_errors(text):
     """
     if not text:
         return []
-    return re.findall(r"Msg \d+, Level 1[2-9][^\n]*", text)
+    return re.findall(r"Msg \d+, Level (?:1[2-9]|2\d)[^\n]*", text)
 
 
 def _sqlcmd_prefix():

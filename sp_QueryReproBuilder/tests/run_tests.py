@@ -203,7 +203,7 @@ def find_sql_errors(text):
     catches Level 16 through 19 rather than only the literal 'Level 16'."""
     if not text:
         return []
-    return re.findall(r"Msg \d+, Level 1[6-9][^\n]*", text)
+    return re.findall(r"Msg \d+, Level (?:1[6-9]|2\d)[^\n]*", text)
 
 
 def generate(server, password, plan_text):

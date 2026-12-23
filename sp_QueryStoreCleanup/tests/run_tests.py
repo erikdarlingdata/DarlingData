@@ -191,7 +191,7 @@ def find_sql_errors(text):
     are only Level 11 but mean the batch never ran, so catch those too."""
     if not text:
         return []
-    return re.findall(r"Msg (?:\d+, Level 1[6-9]|4060|911)[^\n]*", text)
+    return re.findall(r"Msg (?:\d+, Level (?:1[6-9]|2\d)|4060|911)[^\n]*", text)
 
 
 def result_sets(stdout):
