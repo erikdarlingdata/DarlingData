@@ -2209,7 +2209,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         BEGIN
             SELECT
                 @waits_cleared = 1,
-                @wait_base_ms = @wait_collection_ms,
+                @wait_base_ms =
+                    /* Percentages of a few seconds mean nothing */
+                    CASE
+                        WHEN @wait_collection_ms < 60000
+                        THEN 60000
+                        ELSE @wait_collection_ms
+                    END,
                 @wait_base_text = N'the time since the wait statistics were cleared',
                 @waits_cleared_minutes = @wait_collection_ms / 60000.0;
 
@@ -2222,13 +2228,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             VALUES
             (
                 N'Wait Statistics Cleared',
-                N'About ' +
                 CASE
+                    WHEN @waits_cleared_minutes < 1
+                    THEN N'Less than 1 minute'
                     WHEN @waits_cleared_minutes >= 2880
-                    THEN CONVERT(nvarchar(20), CONVERT(decimal(18, 1), @waits_cleared_minutes / 1440.0)) + N' days'
+                    THEN N'About ' + CONVERT(nvarchar(20), CONVERT(decimal(18, 1), @waits_cleared_minutes / 1440.0)) + N' days'
                     WHEN @waits_cleared_minutes >= 120
-                    THEN CONVERT(nvarchar(20), CONVERT(decimal(18, 1), @waits_cleared_minutes / 60.0)) + N' hours'
-                    ELSE CONVERT(nvarchar(20), @waits_cleared_minutes) + N' minutes'
+                    THEN N'About ' + CONVERT(nvarchar(20), CONVERT(decimal(18, 1), @waits_cleared_minutes / 60.0)) + N' hours'
+                    ELSE N'About ' + CONVERT(nvarchar(20), @waits_cleared_minutes) + N' minutes'
                 END +
                 N' ago (wait percentages use this time, not server uptime)'
             );

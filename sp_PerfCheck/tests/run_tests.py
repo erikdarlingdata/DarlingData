@@ -962,6 +962,13 @@ def waits_tests(server, password, R):
         R.check(grp, "cleared: 2010 uses the time since then",
                 "2.00%% of %s)" % since in str(rows.get("2010")), str(rows.get("2010")))
 
+        # Cleared 3 seconds ago: 3 seconds of waits are 5% of a minute, not 100% of 3 seconds.
+        out, rows = run(background(3) + [("LCK_M_X", 10, 3000, 0)], 100 * hour)
+        R.check(grp, "just cleared: percentages use at least a minute",
+                (info(out, "Wait Statistics Cleared") or "").startswith("Less than 1 minute ago")
+                and not re.search(r"accounts for \d{3,}", str(rows.get("6001"))),
+                str(info(out, "Wait Statistics Cleared")) + str(rows.get("6001")))
+
         # Everything that must not look like a clear. The same waits are 1.5% of the uptime.
         for label, waits, wall, tick in (
                 ("waits as old as the server", background(100 * hour), 100 * hour, None),
