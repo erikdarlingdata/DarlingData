@@ -2306,19 +2306,27 @@ def group_blockviewer_results(server, password, R, caps):
         block("t2")
         state(sess_names[1:], "STOP")
         state(sess_names[:1], "START")
-        block("t1")
         # the session has to be running for the procedure to find it, and the
-        # event reaches the file a moment after the report
-        for _ in range(5):
-            time.sleep(3)
-            o = execute("SET NOCOUNT ON; EXECUTE master.dbo.sp_HumanEventsBlockViewer "
-                        "@session_name = N'" + sess + "', @target_type = N'event_file', "
-                        "@database_name = N'" + db + "', @skip_execution_plans = 1;")
-            objs = sorted(set(re.findall(r"dbo\.t[12]\b", "".join(c for _, _, c in details(o)))))
+        # event reaches the file a moment after the report. Once in CI no report
+        # was found (cause not known), so block again when none comes.
+        objs = []
+        reports = "not counted"
+        for _ in range(3):
+            block("t1")
+            for _ in range(4):
+                time.sleep(3)
+                o = execute("SET NOCOUNT ON; EXECUTE master.dbo.sp_HumanEventsBlockViewer "
+                            "@session_name = N'" + sess + "', @target_type = N'event_file', "
+                            "@database_name = N'" + db + "', @skip_execution_plans = 1;")
+                objs = sorted(set(re.findall(r"dbo\.t[12]\b", "".join(c for _, _, c in details(o)))))
+                if objs:
+                    break
             if objs:
                 break
+            reports = scalar("SELECT COUNT_BIG(*) FROM sys.fn_xe_file_target_read_file("
+                             "N'" + sess + "_0_1*.xel', NULL, NULL, NULL)")
         R.check(group, "file pattern: only the session's own blocking is read", objs == ["dbo.t1"],
-                "objects=%s errors=%s" % (objs, find_sql_errors(o)))
+                "objects=%s reports in the file=%s errors=%s" % (objs, reports, find_sql_errors(o)))
     finally:
         for p in holds:
             if p.poll() is None:
