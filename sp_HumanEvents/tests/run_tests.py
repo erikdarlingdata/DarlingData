@@ -4849,6 +4849,9 @@ def group_logging_fixes(server, password, R, caps):
         session(q)
         first = start("SET IMPLICIT_TRANSACTIONS ON; ", ", @delete_retention_days = 1000000")
         R.check(G, "a run with implicit transactions and a huge retention logs", logs(), "no row")
+        # logs() reads with NOLOCK, so its row can belong to a pass that has not
+        # committed yet. Stop the run between two passes, not in the middle of one.
+        _f1039_wait(asleep, 30, first[0])
         out = stop(first)
         R.check(G, "its rows stay after it is stopped, without Msg 517",
                 logged() > 0 and "Msg 517" not in out, out[-400:])
