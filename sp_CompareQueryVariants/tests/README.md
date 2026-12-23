@@ -37,6 +37,9 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | CPU time | non-zero for a CPU-heavy variant |
 | waits result | a second result set (`wait_ms_by_run` in the output) comes after the main one, and the main one still matches; `@check_waits = 0` returns no such result set |
 | database context | a variant that reads a table that exists only in the calling database runs, and `DB_NAME()` in a variant is the calling database |
+| level: a calling database at 120, with the procedure in `master` | variants and the original run and are described at 120: `STRING_SPLIT` is refused, and `datetime` against `datetime2` follows the old rule; a database at the server's level gets the server's |
+| level: other callers | `master`, `tempdb`, a database name with a space, a quote and `]`, the procedure in the database itself, a user without login, an application role (which gets a message, because it can't run `USE`) |
+| level: a variant with its own `USE`, and one that reads the caller's temp table | both run as written |
 | decimal 1.5 against an integer, a wider type, a different decimal scale | `results_match` is `types differ` (never `yes`), `types_match` is `NO`, and `type_differences` names the column and both types |
 | different values and different types | stays `NO` |
 | a variant that can't be described (it creates its own temp table) | `types_match` is `not checked`, the reason is in `type_differences`, and `results_match` keeps its answer from the values |

@@ -203,7 +203,7 @@ Notes on the waits:
 
 ## Notes
 
-* Every variant runs in the database you call the procedure from, even when the procedure is installed in `master`. Call it as `dbo.sp_CompareQueryVariants`. A call as `master.dbo.sp_CompareQueryVariants` runs every variant in `master`.
+* Every variant runs in the database you call the procedure from, at the compatibility level of that database, even when the procedure is installed in `master`. The exception is a session with an application role: it can't run `USE`, so its variants run at the level of the database that holds the procedure, and a message says so. Call it as `dbo.sp_CompareQueryVariants`. A call as `master.dbo.sp_CompareQueryVariants` runs every variant in `master`.
 * If the database you call it from has its own `dbo.sp_CompareQueryVariants`, that one runs, not the one in `master`. On a copy where other people or agents can create procedures, check for one before you trust the results.
 * Columns are compared by position, not by name, and the order of the rows does not count unless you set `@check_order = 1`.
 * A variant's columns are converted to the types of the original's columns when its rows are captured, so a narrower type could hide a difference (1.5 stored as 1). The procedure checks the types itself: see "The check on the types" above. A variant it can't describe is reported as `not checked`, and its answer comes from the values alone.
