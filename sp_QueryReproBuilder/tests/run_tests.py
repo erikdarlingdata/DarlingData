@@ -364,6 +364,9 @@ XT_NO_PLAN = "No statement in this plan document has a query plan"
 XT_VARIABLES = "The statement text has variables that the plan has no values for"
 
 
+XT_DISPATCHER = "parameter sensitive plan dispatcher"
+
+
 def build_cases():
     cases = []
 
@@ -424,6 +427,10 @@ def build_cases():
         ("variable", "SELECT c = 1 WHERE 1 = @x;"),
         ("variable_after_string", "SELECT c = 'a@b' WHERE 'it''s' = @x;"),
         ("declare_uses_another", "DECLARE @i int = @x;"),
+        ("name_of_a_digit", "SELECT c = 1 WHERE 1 = @0;"),
+        ("name_after_a_digit", "SELECT c = 1 WHERE 1 = @1x;"),
+        ("comma_in_parentheses", "DECLARE @i int = COALESCE(1, @x);"),
+        ("comma_after_the_declare", "DECLARE @i int; SELECT @i = 1, @x = 2;"),
     ):
         add("xmltext:%s_warns" % label, make_plan(stmt), {"repro_contains": XT_VARIABLES})
 
@@ -432,9 +439,34 @@ def build_cases():
         ("email_and_strings", "SELECT c = 1 WHERE 'a@b.com' LIKE '%@b.com' AND N'@x' <> N'';"),
         ("comments_and_names", "SELECT [@a] = 1, \"@b\" = 2 /* @c */ -- @d"),
         ("declare_own", "DECLARE @i int = 1;"),
+        ("declare_then_select", "DECLARE @x int; SELECT @x = COUNT(*) FROM sys.objects;"),
+        ("declare_then_set", "DECLARE @x int; SET @x = (SELECT COUNT(*) FROM sys.objects);"),
+        ("declare_table", "DECLARE @tv table (id int); INSERT @tv SELECT 1;"),
+        ("declare_two", "DECLARE @x int = (SELECT 1), @y int = (SELECT 2); SELECT @y, @x;"),
+        ("declare_later", "DECLARE @x int = 1;\r\nDECLARE /* a */ @y decimal(10, 2), -- b\r\n@0 int;\r\nSELECT @y, @0;"),
     ):
         add("xmltext:%s_no_warning" % label, make_plan(stmt),
             {"must_exec": True, "values_absent": [XT_VARIABLES]})
+
+    add("xmltext:nested_comment_removed",
+        make_plan("END /* a /* b */ c */ SELECT c = 1;"),
+        {"must_exec": True, "repro_contains": "SELECT c = 1;", "values_absent": ["c */ SELECT"]})
+    add("xmltext:header_with_more_spaces",
+        make_plan("CREATE   PROCEDURE dbo.p @a integer AS SELECT c = @a;"),
+        {"repro_contains": "header of a procedure", "values_absent": [XT_VARIABLES]})
+
+    dispatcher = ('<StmtSimple StatementText="SELECT c = 0;" StatementType="MULTIPLE PLAN">'
+                  '<Dispatcher/></StmtSimple>')
+    add("xmltext:dispatcher_before_warns",
+        make_plan("SELECT c = 1;", stmt_pre=dispatcher),
+        {"must_exec": True, "repro_contains": XT_DISPATCHER})
+    add("xmltext:dispatcher_after_no_warning",
+        make_plan("SELECT c = 1;", statements_extra=dispatcher),
+        {"must_exec": True, "values_absent": [XT_DISPATCHER]})
+    add("xmltext:dispatcher_alone_warns",
+        make_plan("SELECT 1;").split("<StmtSimple")[0] + dispatcher +
+        "</Statements></Batch></BatchSequence></ShowPlanXML>",
+        {"repro_contains": XT_DISPATCHER})
 
 
     # ---------- Parameterized, scaled/precision and edge types --------------
@@ -2567,8 +2599,17 @@ XR_SETUP = """\
 SET NOCOUNT ON;
 IF DB_ID(N'qrb_xmlrow_db') IS NULL CREATE DATABASE qrb_xmlrow_db;
 IF DB_ID(N'qrb_xmlrow_other') IS NULL CREATE DATABASE qrb_xmlrow_other;
+IF DB_ID(N'qrb_xmlrow_offline') IS NULL CREATE DATABASE qrb_xmlrow_offline;
+ALTER DATABASE qrb_xmlrow_offline SET OFFLINE WITH ROLLBACK IMMEDIATE;
+GO
+USE qrb_xmlrow_other;
+DROP TABLE IF EXISTS dbo.t;
+CREATE TABLE dbo.t (v integer NOT NULL, s varchar(10) NOT NULL);
+INSERT dbo.t (v, s) VALUES (5, 'other5');
 GO
 USE qrb_xmlrow_db;
+DROP SYNONYM IF EXISTS dbo.qrb_xmlrow_syn;
+CREATE SYNONYM dbo.qrb_xmlrow_syn FOR qrb_xmlrow_other.dbo.t;
 DROP TABLE IF EXISTS dbo.qrb_xmlrow_t;
 CREATE TABLE dbo.qrb_xmlrow_t (v integer NOT NULL, s varchar(10) NOT NULL);
 INSERT dbo.qrb_xmlrow_t (v, s) VALUES (5, 'row5');
@@ -2577,8 +2618,10 @@ INSERT dbo.qrb_xmlrow_t (v, s) VALUES (5, 'row5');
 XR_TEARDOWN = """\
 SET NOCOUNT ON;
 DECLARE @d sysname, @s nvarchar(max);
+/*A database dropped while offline leaves its files*/
+IF DATABASEPROPERTYEX(N'qrb_xmlrow_offline', 'Status') = 'OFFLINE' ALTER DATABASE qrb_xmlrow_offline SET ONLINE;
 DECLARE d CURSOR LOCAL STATIC FOR
-    SELECT name FROM sys.databases WHERE name IN (N'qrb_xmlrow_db', N'qrb_xmlrow_other');
+    SELECT name FROM sys.databases WHERE name IN (N'qrb_xmlrow_db', N'qrb_xmlrow_other', N'qrb_xmlrow_offline');
 OPEN d;
 FETCH NEXT FROM d INTO @d;
 WHILE @@FETCH_STATUS = 0
@@ -2591,6 +2634,8 @@ END;
 
 XR_RUN = """\
 SET NOCOUNT ON;
+USE {use};
+GO
 DECLARE @plan xml = CONVERT(xml, N'{plan}');
 EXECUTE dbo.sp_QueryReproBuilder @query_plan_xml = @plan{extra};
 """
@@ -2628,9 +2673,9 @@ def run_xmlrow_cases(server, password, only=None, verbose=False):
     def check(ok, label, detail=""):
         results.append((name, ok, label, detail))
 
-    def run(plan, extra=""):
+    def run(plan, extra="", use="master"):
         out = _run_pipe(server, password,
-                        XR_RUN.format(plan=plan.replace("'", "''"), extra=extra), "xr_run")
+                        XR_RUN.format(plan=plan.replace("'", "''"), extra=extra, use=use), "xr_run")
         start = out.find("results|")
         f = out[start:].split("|") if start >= 0 else []
         row = {}
@@ -2664,6 +2709,7 @@ def run_xmlrow_cases(server, password, only=None, verbose=False):
             ("no database", ("tempdb",), "names no user database"),
             ("two databases", (XR_DB, "qrb_xmlrow_other"), "names more than one database"),
             ("a database that is not here", ("qrb_xmlrow_nope",), "is not on this server"),
+            ("a database that is offline", ("qrb_xmlrow_offline",), "used here"),
         ):
             row, out = run(xr_plan(dbs))
             script = row.get("script", "")
@@ -2680,6 +2726,32 @@ def run_xmlrow_cases(server, password, only=None, verbose=False):
         script = row.get("script", "")
         check("USE [%s];" % XR_DB in script and warned not in script and missing not in script,
               "a given database wins, without a warning", out[:600])
+
+        other = "qrb_xmlrow_other"
+        note = "The plan is from database %s and the current database is %s. The script uses %s"
+        for label, text, use, chosen, expect_row in (
+            ("a synonym keeps the current database",
+             "SELECT s FROM dbo.qrb_xmlrow_syn WHERE v = 5", XR_DB, XR_DB, "other5"),
+            ("a named table takes the database of the plan",
+             "SELECT s FROM dbo.T WHERE v = 5", XR_DB, other, None),
+            ("a bracketed table takes the database of the plan",
+             "SELECT s FROM dbo.[t] WHERE v = 5", XR_DB, other, "other5"),
+            ("a system database takes the database of the plan",
+             "SELECT s FROM dbo.qrb_xmlrow_syn WHERE v = 5", "master", other, None),
+        ):
+            row, out = run(xr_plan((other,), text=text), use=use)
+            script = row.get("script", "")
+            check("USE [%s];" % chosen in script and note % (other, use, chosen) in script,
+                  label, out[:600])
+            if expect_row:
+                repro = script[script.find("<?_") + 3:script.rfind("?>")]
+                ran = execute(server, password, repro)
+                check(ran["exec_result"] == "PASS" and expect_row in ran["raw"],
+                      "%s: the script runs" % label, ran["raw"][:300])
+
+        row, out = run(xr_plan((other,)), use=other)
+        check("USE [%s];" % other in row.get("script", "") and "The plan is from database" not in out,
+              "no warning in the database of the plan", out[:600])
 
         second = ('<StmtSimple StatementText="SELECT 2"><QueryPlan><RelOp NodeId="0" '
                   'PhysicalOp="Table Scan"><TableScan><ScalarOperator><Const ConstValue="(4321)"/>'

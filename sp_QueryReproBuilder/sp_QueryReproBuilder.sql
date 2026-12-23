@@ -343,13 +343,20 @@ END;
 
 /*
 With @query_plan_xml and no @database_name, the database is the one the
-objects in the plan are in, when there is exactly one and it is here. Azure
-SQL Database cannot USE another database, so there it is only reported.
+objects in the plan are in, when there is exactly one, it can be used here,
+and the statement names one of its tables or the current database is a system
+database. Otherwise it is the current database: a synonym, view or function of
+it can read a table of another one. Azure SQL Database cannot USE another
+database, so there it is only reported.
 */
 DECLARE
     @xml_database sysname,
     @xml_database_count integer,
-    @xml_database_reason nvarchar(400);
+    @xml_database_reason nvarchar(400),
+    @xml_database_note nvarchar(1000),
+    @xml_database_text nvarchar(max),
+    @xml_database_named bit = 0,
+    @xml_current_is_system bit = 0;
 
 IF  @query_plan_xml IS NOT NULL
 AND @database_name IS NULL
@@ -380,17 +387,115 @@ BEGIN
                     AND  @xml_database = DB_NAME()
                     THEN NULL
                     WHEN @xml_database_count = 1
-                    THEN N'the plan is from database ' + REPLACE(@xml_database, N'*/', N'* /')
+                    THEN N'the plan is from database ' + REPLACE(@xml_database, N'*/', N'* /') +
+                         N' and the current database is ' + REPLACE(DB_NAME(), N'*/', N'* /')
                     WHEN @xml_database_count = 0
                     THEN N'the plan names no user database'
                     ELSE N'the plan names more than one database'
                 END;
     END;
     ELSE IF @xml_database_count = 1
-    AND     DB_ID(@xml_database) IS NOT NULL
+    AND     HAS_DBACCESS(@xml_database) = 1
     BEGIN
+        IF LOWER(DB_NAME()) IN
+           (
+               N'master',
+               N'model',
+               N'msdb',
+               N'tempdb',
+               N'dbatools',
+               N'dbadmin',
+               N'dbmaintenance',
+               N'rdsadmin',
+               N'other_memes'
+           )
+        BEGIN
+            SELECT
+                @xml_current_is_system = 1;
+        END;
+
+        IF  @xml_database <> DB_NAME()
+        AND @xml_current_is_system = 0
+        BEGIN
+            /*The statement of the repro, padded so a name at either end is a word*/
+            SELECT
+                @xml_database_text =
+                    N' ' +
+                    UPPER
+                    (
+                        ISNULL
+                        (
+                            @query_plan_xml.value
+                            (
+                                N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                                  (//StmtSimple[QueryPlan]/@StatementText)[1]',
+                                N'nvarchar(max)'
+                            ),
+                            @query_plan_xml.value
+                            (
+                                N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                                  (//StmtSimple/@StatementText)[1]',
+                                N'nvarchar(max)'
+                            )
+                        )
+                    ) +
+                    N' ';
+
+            /*A table of the plan as a whole word; brackets around it are not part of a word*/
+            SELECT
+                @xml_database_named = 1
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM
+                      (
+                          SELECT DISTINCT
+                              table_name =
+                                  UPPER(PARSENAME(o.n.value(N'@Table', N'nvarchar(258)'), 1))
+                          FROM @query_plan_xml.nodes
+                          (
+                              N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                                //Object[@Database][@Table]'
+                          ) AS o (n)
+                          WHERE PARSENAME(o.n.value(N'@Database', N'nvarchar(258)'), 1) = @xml_database
+                      ) AS t
+                      WHERE @xml_database_text COLLATE Latin1_General_100_BIN2 LIKE
+                            N'%[^A-Z0-9_@$#]' +
+                            REPLACE(REPLACE(REPLACE(t.table_name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') +
+                            N'[^A-Z0-9_@$#]%'
+                  )
+            OPTION(RECOMPILE, MAXDOP 1);
+        END;
+
         SELECT
-            @database_name = @xml_database;
+            @database_name =
+                CASE
+                    WHEN @xml_current_is_system = 1
+                    OR   @xml_database_named = 1
+                    THEN @xml_database
+                    ELSE DB_NAME()
+                END;
+
+        IF @xml_database <> DB_NAME()
+        BEGIN
+            SELECT
+                @xml_database_note =
+                    N'The plan is from database ' + REPLACE(@xml_database, N'*/', N'* /') +
+                    N' and the current database is ' + REPLACE(DB_NAME(), N'*/', N'* /') +
+                    CASE
+                        WHEN @xml_current_is_system = 1
+                        THEN N'. The script uses ' + REPLACE(@xml_database, N'*/', N'* /') +
+                             N', because the current database is a system database. Change the USE line if the statement is run in another database.'
+                        WHEN @xml_database_named = 1
+                        THEN N'. The script uses ' + REPLACE(@xml_database, N'*/', N'* /') +
+                             N', because the statement names a table of the plan. Change the USE line to ' + REPLACE(DB_NAME(), N'*/', N'* /') +
+                             N' if that name is an object there.'
+                        ELSE N'. The script uses ' + REPLACE(DB_NAME(), N'*/', N'* /') +
+                             N', because the statement names no table of the plan, as with a synonym, view or function. Change the USE line to ' +
+                             REPLACE(@xml_database, N'*/', N'* /') + N' if the objects that the statement names are there.'
+                    END;
+        END;
     END;
     ELSE
     BEGIN
@@ -400,7 +505,11 @@ BEGIN
                     WHEN @xml_database_count = 0
                     THEN N'the plan names no user database'
                     WHEN @xml_database_count = 1
+                    AND  DB_ID(@xml_database) IS NULL
                     THEN N'the database the plan names, ' + REPLACE(@xml_database, N'*/', N'* /') + N', is not on this server'
+                    WHEN @xml_database_count = 1
+                    THEN N'the database the plan names, ' + REPLACE(@xml_database, N'*/', N'* /') +
+                         N', can''t be used here (it is offline or restoring, or this login has no access to it)'
                     ELSE N'the plan names more than one database'
                 END;
     END;
@@ -1985,8 +2094,33 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         );
     END;
 
+    /*A dispatcher has no query plan, so the repro passes over it*/
+    IF @query_plan_xml.exist
+       (
+           N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+             (//StmtSimple[QueryPlan or Dispatcher])[1][not(QueryPlan)]'
+       ) = 1
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'dispatcher statement',
+            N'A statement of this plan became a parameter sensitive plan dispatcher, which has no query plan of its own, so the script is not of that statement. To reproduce it, pass the plan of one of its variants.'
+        );
+    END;
+
     /*The database of the script is a guess, or is not here*/
     IF @xml_database_reason IS NOT NULL
+    OR @xml_database_note IS NOT NULL
     OR (@database_name IS NOT NULL AND @database_id IS NULL)
     BEGIN
         INSERT
@@ -2003,6 +2137,8 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
             @synthetic_plan_id,
             N'database of the script',
             CASE
+                WHEN @xml_database_note IS NOT NULL
+                THEN @xml_database_note
                 WHEN @xml_database_reason IS NULL
                 THEN N'Database ' + @database_name + N' does not exist on this server. Change the USE line, or run the script in the right database.'
                 ELSE N'@database_name was not given, and ' + @xml_database_reason + N'. ' +
@@ -2063,6 +2199,21 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
                     NCHAR(9),
                     N' '
                 )
+            );
+
+    /*A plan of CREATE OR ALTER starts CREATE   PROCEDURE: one space between words*/
+    SELECT
+        @synthetic_header_text =
+            REPLACE
+            (
+                REPLACE
+                (
+                    REPLACE(@synthetic_header_text, N' ', N'<>'),
+                    N'><',
+                    N''
+                ),
+                N'<>',
+                N' '
             );
 
     IF @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE PROC%'
@@ -6556,6 +6707,12 @@ BEGIN
         @rest_length bigint,
         @skip bigint;
 
+    DECLARE
+        @comment_depth integer,
+        @comment_at bigint,
+        @comment_open bigint,
+        @comment_close bigint;
+
     SELECT
         @rest =
             SUBSTRING
@@ -6580,6 +6737,45 @@ BEGIN
 
     WHILE @skip > 0
     BEGIN
+        /*Comments nest: find where the outer one ends, 1 when it does not*/
+        IF @rest LIKE N'/*%'
+        BEGIN
+            SELECT
+                @comment_depth = 1,
+                @comment_at = 3;
+
+            WHILE @comment_depth > 0
+            BEGIN
+                SELECT
+                    @comment_open = CHARINDEX(N'/*', @rest, @comment_at),
+                    @comment_close = CHARINDEX(N'*/', @rest, @comment_at);
+
+                IF @comment_close = 0
+                BEGIN
+                    SELECT
+                        @comment_at = 1;
+
+                    BREAK;
+                END;
+
+                SELECT
+                    @comment_depth +=
+                        CASE
+                            WHEN @comment_open > 0
+                            AND  @comment_open < @comment_close
+                            THEN 1
+                            ELSE -1
+                        END,
+                    @comment_at =
+                        CASE
+                            WHEN @comment_open > 0
+                            AND  @comment_open < @comment_close
+                            THEN @comment_open + 2
+                            ELSE @comment_close + 2
+                        END;
+            END;
+        END;
+
         SELECT
             @skip =
                 CASE
@@ -6592,7 +6788,7 @@ BEGIN
                     WHEN @rest LIKE N'--%'
                     THEN ISNULL(NULLIF(CHARINDEX(NCHAR(10), @rest), 0), 0)
                     WHEN @rest LIKE N'/*%'
-                    THEN ISNULL(NULLIF(CHARINDEX(N'*/', @rest), 0) + 1, 0)
+                    THEN @comment_at - 1
                     ELSE 0
                 END;
 
@@ -7218,8 +7414,15 @@ BEGIN
         @xml_next bigint,
         @xml_close bigint,
         @xml_character nchar(1),
-        @xml_declare bit = 0,
-        @xml_variable bit = 0;
+        @xml_variable bit = 0,
+        /*The declared names, and what the variable check last read*/
+        @xml_declared nvarchar(max) = N'|',
+        @xml_declare_list bit = 0,
+        @xml_parentheses integer = 0,
+        @xml_after bigint = 1,
+        @xml_gap nvarchar(max),
+        @xml_before nvarchar(max) = N'',
+        @xml_name nvarchar(130);
 
     /*The statement of the repro, upper cased, without trailing blanks and semicolons*/
     SELECT
@@ -7257,13 +7460,7 @@ BEGIN
         @xml_hint_start =
             @xml_text_length -
             NULLIF(CHARINDEX(REVERSE(N'PLAN PER VALUE('), REVERSE(LEFT(@xml_text, @xml_text_length))), 0) -
-            LEN(N'PLAN PER VALUE(') + 2,
-        @xml_declare =
-            CASE
-                WHEN @xml_text LIKE N'DECLARE[^A-Z0-9_]%'
-                THEN 1
-                ELSE 0
-            END;
+            LEN(N'PLAN PER VALUE(') + 2;
 
     /*
     A variant: its plan says so, or its text ends in the hint. The words
@@ -7349,7 +7546,7 @@ BEGIN
                 @xml_next =
                     PATINDEX
                     (
-                        N'%[[''"@/-]%',
+                        N'%[[''"@/(),;-]%',
                         SUBSTRING(@xml_text, @xml_at, @xml_text_length)
                     );
 
@@ -7363,6 +7560,35 @@ BEGIN
 
             SELECT
                 @xml_character = SUBSTRING(@xml_text, @xml_at, 1);
+
+            /*The code before this position, comments and blanks left out*/
+            SELECT
+                @xml_gap =
+                    RTRIM
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                REPLACE
+                                (
+                                    SUBSTRING(@xml_text, @xml_after, @xml_at - @xml_after),
+                                    NCHAR(13),
+                                    N' '
+                                ),
+                                NCHAR(10),
+                                N' '
+                            ),
+                            NCHAR(9),
+                            N' '
+                        )
+                    );
+
+            IF @xml_gap <> N''
+            BEGIN
+                SELECT
+                    @xml_before = @xml_gap;
+            END;
 
             /*Where the string, name, comment or @name that starts here ends*/
             SELECT
@@ -7382,23 +7608,61 @@ BEGIN
                     END;
 
             IF  @xml_character = N'@'
-            AND SUBSTRING(@xml_text, @xml_at + 1, 1) LIKE N'[A-Z_#]'
+            AND SUBSTRING(@xml_text, @xml_at + 1, 1) LIKE N'[A-Z0-9_#]'
             AND
             (
                  @xml_at = 1
               OR SUBSTRING(@xml_text, @xml_at - 1, 1) NOT LIKE N'[A-Z0-9_@$#.]'
             )
             BEGIN
-                /*The variable that a DECLARE names is declared*/
                 SELECT
-                    @xml_variable =
-                        CASE
-                            WHEN @xml_declare = 1
-                            THEN 0
-                            ELSE 1
-                        END,
-                    @xml_declare = 0;
+                    @xml_name =
+                        LEFT
+                        (
+                            SUBSTRING(@xml_text, @xml_at, 129),
+                            PATINDEX(N'%[^A-Z0-9_@$#]%', SUBSTRING(@xml_text, @xml_at + 1, 128) + N' ')
+                        );
+
+                /*Declared: the name after DECLARE, or after a comma of its list*/
+                IF N' ' + @xml_before LIKE N'%[^A-Z0-9_@$#]DECLARE'
+                OR
+                (
+                      @xml_declare_list = 1
+                  AND @xml_parentheses = 0
+                  AND @xml_before LIKE N'%,'
+                )
+                BEGIN
+                    SELECT
+                        @xml_declared += @xml_name + N'|',
+                        @xml_declare_list = 1;
+                END;
+                ELSE IF CHARINDEX(N'|' + @xml_name + N'|', @xml_declared) = 0
+                BEGIN
+                    SELECT
+                        @xml_variable = 1;
+                END;
             END;
+
+            SELECT
+                @xml_parentheses +=
+                    CASE @xml_character
+                        WHEN N'(' THEN 1
+                        WHEN N')' THEN -1
+                        ELSE 0
+                    END,
+                @xml_declare_list =
+                    CASE
+                        WHEN @xml_character = N';'
+                        THEN 0
+                        ELSE @xml_declare_list
+                    END,
+                /*A comment does not change what comes before the next name*/
+                @xml_before =
+                    CASE
+                        WHEN SUBSTRING(@xml_text, @xml_at, 2) IN (N'--', N'/*')
+                        THEN @xml_before
+                        ELSE @xml_character
+                    END;
 
             /*An unclosed string or comment runs to the end*/
             IF ISNULL(@xml_close, 0) < @xml_at
@@ -7407,7 +7671,8 @@ BEGIN
             END;
 
             SELECT
-                @xml_at = @xml_close + 1;
+                @xml_at = @xml_close + 1,
+                @xml_after = @xml_close + 1;
         END;
 
         IF @xml_variable = 1
