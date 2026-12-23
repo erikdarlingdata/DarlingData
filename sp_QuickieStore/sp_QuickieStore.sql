@@ -122,6 +122,7 @@ BEGIN
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT OFF;
+SET ROWCOUNT 0; /*a caller's SET ROWCOUNT would cut every read and write here; theirs comes back on exit*/
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 BEGIN TRY
@@ -163,12 +164,12 @@ BEGIN
                 WHEN N'@sort_order' THEN 'the runtime metric you want to prioritize results by'
                 WHEN N'@top' THEN 'the number of queries you want to pull back'
                 WHEN N'@start_date' THEN 'the begin date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results'
+                WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; an end date at or before @start_date is replaced with one seven days after it, with a message'
+                WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results; without it they are in server local time, with the offset of each date on SQL Server 2022 and later and Azure, and with today''s offset on older versions'
                 WHEN N'@execution_count' THEN 'the minimum number of executions a query must have. All of its plans in the time period count (after @execution_type_desc and @workdays), not only the plans that pass the other filters'
                 WHEN N'@duration_ms' THEN 'a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period'
                 WHEN N'@execution_type_desc' THEN 'the type of execution you want to filter by (regular, aborted, exception, failed); failed bundles aborted and exception'
-                WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for'
+                WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for; without @procedure_name, all procedures in that schema'
                 WHEN N'@procedure_name' THEN 'the name of the programmable object you''re searching for'
                 WHEN N'@include_plan_ids' THEN 'a list of plan ids to search for; on 2022+ a dispatcher plan id covers the plans of its variants. With more than one include list, a plan that matches any of them is returned'
                 WHEN N'@include_query_ids' THEN 'a list of query ids to search for; on 2022+ a parent query id covers its variants. With more than one include list, a plan that matches any of them is returned'
@@ -194,15 +195,15 @@ BEGIN
                 WHEN N'@expert_mode' THEN 'returns additional columns and results'
                 WHEN N'@hide_help_table' THEN 'hides the "bottom table" that shows help and support information'
                 WHEN N'@format_output' THEN 'returns numbers formatted with commas and most decimals rounded away'
-                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped'
+                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped. The last result set names the skipped databases that have Query Store on'
                 WHEN N'@include_databases' THEN 'comma-separated (or one per line) list of databases to include (only when @get_all_databases = 1)'
                 WHEN N'@exclude_databases' THEN 'comma-separated (or one per line) list of databases to exclude (only when @get_all_databases = 1)'
                 WHEN N'@workdays' THEN 'use this to filter out weekends and after-hours queries'
                 WHEN N'@work_start' THEN 'use this to set a specific start of your work days'
                 WHEN N'@work_end' THEN 'use this to set a specific end of your work days'
                 WHEN N'@regression_baseline_start_date' THEN 'the begin date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@regression_comparator' THEN 'what difference to use (''relative'' or ''absolute'') when comparing @sort_order''s metric for the normal time period with any regression time period.'
+                WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; the baseline period cannot overlap the current period, and without @start_date the current period starts at this date if it is later than the default start'
+                WHEN N'@regression_comparator' THEN 'what difference to use (''relative'' or ''absolute'') when comparing @sort_order''s metric for the normal time period with any regression time period. With ''relative'', a change from 0 shows as NULL and ranks as the biggest regression, and 0 in both periods is 0.'
                 WHEN N'@regression_direction' THEN 'when comparing against any regression baseline, what do you want the results sorted by (''magnitude'', ''improved'', or ''regressed'')?'
                 WHEN N'@include_query_hash_totals' THEN N'will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides'
                 WHEN N'@include_maintenance' THEN N'Set this bit to 1 to add maintenance operations such as index creation to the result set'
@@ -234,7 +235,7 @@ BEGIN
                 WHEN N'@duration_ms' THEN 'a positive integer between 1 and 9,223,372,036,854,775,807'
                 WHEN N'@execution_type_desc' THEN 'regular, aborted, exception, failed'
                 WHEN N'@procedure_schema' THEN 'a valid schema in your database'
-                WHEN N'@procedure_name' THEN 'a valid programmable object in your database, can use wildcards'
+                WHEN N'@procedure_name' THEN 'a valid programmable object in your database, can use wildcards; an exact name wins over a wildcard match. With @get_all_databases = 1, a name whose only wildcard is _ is a plain name'
                 WHEN N'@include_plan_ids' THEN 'a string; comma separated for multiple ids'
                 WHEN N'@include_query_ids' THEN 'a string; comma separated for multiple ids'
                 WHEN N'@include_query_hashes' THEN 'a string; comma separated for multiple hashes'
@@ -245,8 +246,8 @@ BEGIN
                 WHEN N'@ignore_query_hashes' THEN 'a string; comma separated for multiple hashes'
                 WHEN N'@ignore_plan_hashes' THEN 'a string; comma separated for multiple hashes'
                 WHEN N'@ignore_sql_handles' THEN 'a string; comma separated for multiple handles'
-                WHEN N'@query_text_search' THEN 'a string; leading and trailing wildcards will be added if missing'
-                WHEN N'@query_text_search_not' THEN 'a string; leading and trailing wildcards will be added if missing'
+                WHEN N'@query_text_search' THEN 'a string; leading and trailing wildcards will be added if missing. At most 4000 characters with them and any escape characters'
+                WHEN N'@query_text_search_not' THEN 'a string; leading and trailing wildcards will be added if missing. At most 4000 characters with them and any escape characters'
                 WHEN N'@escape_brackets' THEN '0 or 1'
                 WHEN N'@escape_character' THEN 'some escape character, SQL standard is backslash (\)'
                 WHEN N'@only_queries_with_hints' THEN '0 or 1'
@@ -281,7 +282,7 @@ BEGIN
                 WHEN N'@log_to_table' THEN '0 or 1'
                 WHEN N'@log_database_name' THEN 'a valid database name'
                 WHEN N'@log_schema_name' THEN 'a valid schema name'
-                WHEN N'@log_table_name_prefix' THEN 'a valid identifier'
+                WHEN N'@log_table_name_prefix' THEN 'a valid identifier of up to 110 characters'
                 WHEN N'@log_retention_days' THEN 'a positive integer, or 0'
                 WHEN N'@version' THEN 'none; OUTPUT'
                 WHEN N'@version_date' THEN 'none; OUTPUT'
@@ -331,7 +332,7 @@ BEGIN
                 WHEN N'@work_start' THEN '9am'
                 WHEN N'@work_end' THEN '5pm'
                 WHEN N'@regression_baseline_start_date' THEN 'NULL'
-                WHEN N'@regression_baseline_end_date' THEN 'NULL; One week after @regression_baseline_start_date if that is specified'
+                WHEN N'@regression_baseline_end_date' THEN 'NULL; One week after @regression_baseline_start_date if that is specified, but no later than @start_date if the baseline starts before it'
                 WHEN N'@regression_comparator' THEN 'NULL; absolute if @regression_baseline_start_date is specified'
                 WHEN N'@regression_direction' THEN 'NULL; regressed if @regression_baseline_start_date is specified'
                 WHEN N'@include_query_hash_totals' THEN N'0'
@@ -674,13 +675,14 @@ The values below are checked against fixed lists of lowercase words.
 When the database that holds this procedure has a case sensitive
 collation, 'Duration' or 'Improved' would miss those lists and fall
 back to a different value, so lowercase them once before any check.
+The collation is named because a Turkish one lowercases I to a dotless i.
 */
 SELECT
-    @sort_order = LOWER(@sort_order),
-    @regression_comparator = LOWER(@regression_comparator),
-    @regression_direction = LOWER(@regression_direction),
-    @execution_type_desc = NULLIF(LOWER(@execution_type_desc), ''),
-    @wait_filter = LOWER(@wait_filter);
+    @sort_order = LOWER(@sort_order COLLATE Latin1_General_100_CI_AS),
+    @regression_comparator = LOWER(@regression_comparator COLLATE Latin1_General_100_CI_AS),
+    @regression_direction = LOWER(@regression_direction COLLATE Latin1_General_100_CI_AS),
+    @execution_type_desc = NULLIF(LOWER(@execution_type_desc COLLATE Latin1_General_100_CI_AS), ''),
+    @wait_filter = LOWER(@wait_filter COLLATE Latin1_General_100_CI_AS);
 
 
 /*
@@ -735,13 +737,13 @@ Normalize Sort Order.
 Allow avg/average prefix for backwards compatibility,
 e.g. 'avg cpu' or 'average cpu' maps to 'cpu'.
 */
-IF LOWER(@sort_order) LIKE 'average %'
+IF LOWER(@sort_order COLLATE Latin1_General_100_CI_AS) LIKE 'average %'
 BEGIN
     SELECT
         @sort_order = LTRIM(SUBSTRING(@sort_order, 9, LEN(@sort_order)));
 END;
 
-IF LOWER(@sort_order) LIKE 'avg %'
+IF LOWER(@sort_order COLLATE Latin1_General_100_CI_AS) LIKE 'avg %'
 BEGIN
     SELECT
         @sort_order = LTRIM(SUBSTRING(@sort_order, 5, LEN(@sort_order)));
@@ -806,7 +808,7 @@ DECLARE
 Checks if the sort order is for a wait.
 Cuts out a lot of repetition.
 */
-IF LOWER(@sort_order) IN
+IF LOWER(@sort_order COLLATE Latin1_General_100_CI_AS) IN
    (
        'cpu waits',
        'lock waits',
@@ -1094,9 +1096,9 @@ BEGIN
         RETURN;
     END;
 
-    IF  LOWER(@primary_window) NOT LIKE N'b%'
-    AND LOWER(@primary_window) NOT LIKE N'o%'
-    AND LOWER(@primary_window) NOT LIKE N'w%'
+    IF  LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) NOT LIKE N'b%'
+    AND LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) NOT LIKE N'o%'
+    AND LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) NOT LIKE N'w%'
     BEGIN
         RAISERROR('@primary_window must start with b (business), o (off-hours), or w (weekend).', 11, 1) WITH NOWAIT;
         RETURN;
@@ -1339,6 +1341,7 @@ CREATE TABLE
     plan_id bigint NOT NULL,
     query_hash binary(8) NOT NULL,
     change_since_regression_time_period float NULL,
+    current_metric_average float NULL,
     PRIMARY KEY CLUSTERED (database_id, plan_id, query_hash)
 );
 
@@ -2358,7 +2361,9 @@ CREATE TABLE
     total_num_physical_io_reads decimal(19,2) NULL,
     total_log_bytes_used_mb decimal(19,2) NULL,
     total_tempdb_space_used_mb decimal(19,2) NULL,
-    PRIMARY KEY CLUSTERED(query_hash, database_id)
+    /* 'No' is the current period, 'Yes' the regression baseline */
+    from_regression_baseline varchar(3) NOT NULL,
+    PRIMARY KEY CLUSTERED(query_hash, database_id, from_regression_baseline)
 );
 
 /*
@@ -2772,42 +2777,42 @@ FROM
         requires_secondary_processing
     )
 /*
-A blank list is the same as no list. The NULLIF cleanup further down
-runs after this table is filled, so skip blank values here: a blank
-include list would otherwise add an EXISTS against an empty table and
+A list with only commas and white space is blank, the same as no list.
+A blank include list would add an EXISTS against an empty table and
 hide every row.
 */
-WHERE NULLIF(v.parameter_value, N'') IS NOT NULL;
+WHERE PATINDEX(N'%[^, ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']%', v.parameter_value) > 0;
 
 /*
-Attempt at overloading procedure name so it can accept a schema.procedure or
-db.schema.procedure pasted from results from other executions of sp_QuickieStore.
-PARSENAME copes with bracketed ([dbo].[proc]) and unbracketed (dbo.proc) forms
-alike; the old LIKE '[[]%].[[]%]' pattern only matched the fully bracketed
-two-part form, so an unbracketed dbo.proc fell through and was later QUOTENAME'd
-whole into a single mangled [dbo.proc] identifier that could never resolve.
-This runs before the @database_name default below so a three-part paste can
-supply its own database.
+A schema without a name means every procedure in that schema,
+so the wildcard search does the rest.
 */
-IF  @procedure_name IS NOT NULL
-AND @procedure_schema IS NULL
-AND PARSENAME(@procedure_name, 2) IS NOT NULL
+IF  NULLIF(@procedure_schema, N'') IS NOT NULL
+AND NULLIF(@procedure_name, N'') IS NULL
 BEGIN
-    /*
-    A three-part db.schema.proc paste: adopt its database when the caller didn't
-    pass @database_name, rather than dropping it (which looked the procedure up
-    in the wrong database) or refusing to split it (a false 'not found').
-    */
-    IF  PARSENAME(@procedure_name, 3) IS NOT NULL
-    AND @database_name IS NULL
-    BEGIN
-        SELECT
-            @database_name = PARSENAME(@procedure_name, 3);
-    END;
-
     SELECT
-        @procedure_schema = PARSENAME(@procedure_name, 2),
-        @procedure_name   = PARSENAME(@procedure_name, 1);
+        @procedure_name = N'%';
+END;
+
+/*
+A three-part db.schema.proc paste: use its database when the caller
+didn't pass @database_name, unless the whole text is itself the name
+of an object. Schema and name are split further down, in each database.
+This runs before the @database_name default below so a three-part
+paste can supply its own database.
+*/
+IF  PARSENAME(@procedure_name, 3) IS NOT NULL
+AND PARSENAME(@procedure_name, 2) IS NOT NULL
+AND @database_name IS NULL
+AND OBJECT_ID
+    (
+        QUOTENAME(DB_NAME()) + N'.' +
+        QUOTENAME(ISNULL(NULLIF(@procedure_schema, N''), N'dbo')) + N'.' +
+        QUOTENAME(@procedure_name)
+    ) IS NULL
+BEGIN
+    SELECT
+        @database_name = PARSENAME(@procedure_name, 3);
 END;
 
 /*
@@ -2950,6 +2955,18 @@ BEGIN
          @query_text_search_not_original_value = @query_text_search_not;
 END;
 
+/*
+Each database splits and matches the procedure name again,
+so keep what the caller passed.
+*/
+DECLARE
+    @procedure_schema_original sysname = NULLIF(@procedure_schema, N''),
+    @procedure_name_original sysname = NULLIF(@procedure_name, N''),
+    @procedure_name_is_pattern bit,
+    @procedure_schema_named sysname,
+    @procedure_schema_differs bit,
+    @procedure_permission_note nvarchar(400);
+
 /* Validate logging parameters */
 IF @log_to_table = 1
 BEGIN
@@ -2975,6 +2992,19 @@ BEGIN
     )
     BEGIN
         RAISERROR('The specified logging database %s does not exist.', 11, 1, @log_database_name) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /*
+    QUOTENAME returns NULL for more than 128 characters, so a longer table
+    name would leave its statement NULL and log nothing
+    */
+    IF DATALENGTH(@log_table_name_prefix + N'_QueryStoreOptions') > 256
+    BEGIN
+        DECLARE
+            @log_prefix_max integer = 128 - LEN(N'_QueryStoreOptions'); /*the longest suffix*/
+
+        RAISERROR('@log_table_name_prefix is too long: the longest prefix that fits is %d characters.', 11, 1, @log_prefix_max) WITH NOWAIT;
         RETURN;
     END;
 
@@ -3815,6 +3845,14 @@ it after an older @end_date, and the window was then quietly moved to
 seven days after the default start. @start_date keeps the offset of
 @end_date, so both are read the same way in the UTC conversion below.
 */
+DECLARE
+    @start_date_given bit =
+        CASE
+            WHEN @start_date IS NULL
+            THEN 0
+            ELSE 1
+        END;
+
 IF
 (
     @start_date IS NULL
@@ -3877,6 +3915,24 @@ SELECT
         );
 
 /*
+Converting to UTC adds up to 14 hours, which fails at the end of 9999.
+Later dates move back to December 30th and keep their offset.
+*/
+SELECT
+    @start_date_original =
+        CASE
+            WHEN @start_date_original > '99991230'
+            THEN SWITCHOFFSET(CONVERT(datetimeoffset(7), '99991230'), DATEPART(TZOFFSET, @start_date_original))
+            ELSE @start_date_original
+        END,
+    @end_date_original =
+        CASE
+            WHEN @end_date_original > '99991230'
+            THEN SWITCHOFFSET(CONVERT(datetimeoffset(7), '99991230'), DATEPART(TZOFFSET, @end_date_original))
+            ELSE @end_date_original
+        END;
+
+/*
 Set the _original variables, as we have
 for other values that would break inside
 the loop without them.
@@ -3906,6 +3962,21 @@ SELECT
                 @regression_baseline_start_date
             )
         );
+
+/* The same limit as for @start_date and @end_date above */
+SELECT
+    @regression_baseline_start_date_original =
+        CASE
+            WHEN @regression_baseline_start_date_original > '99991230'
+            THEN SWITCHOFFSET(CONVERT(datetimeoffset(7), '99991230'), DATEPART(TZOFFSET, @regression_baseline_start_date_original))
+            ELSE @regression_baseline_start_date_original
+        END,
+    @regression_baseline_end_date_original =
+        CASE
+            WHEN @regression_baseline_end_date_original > '99991230'
+            THEN SWITCHOFFSET(CONVERT(datetimeoffset(7), '99991230'), DATEPART(TZOFFSET, @regression_baseline_end_date_original))
+            ELSE @regression_baseline_end_date_original
+        END;
 
 /*
 Error out if the @execution_type_desc value is invalid.
@@ -4139,9 +4210,8 @@ BEGIN
           )
     OPTION(RECOMPILE);
 
-    /* Track which requested databases were skipped */
-    IF  @include_databases IS NOT NULL
-    AND @get_all_databases = 1
+    /* Track which databases were skipped: the requested ones, or without an include list those with Query Store on */
+    IF  @get_all_databases = 1
     BEGIN
         INSERT
             #requested_but_skipped_databases
@@ -4152,7 +4222,7 @@ BEGIN
             reason
         )
         SELECT
-            id.database_name,
+            r.database_name,
             reason =
                 CASE
                     WHEN d.name IS NULL
@@ -4177,15 +4247,35 @@ BEGIN
                     THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
                 END
-        FROM #include_databases AS id
+        FROM
+        (
+            SELECT
+                id.database_name
+            FROM #include_databases AS id
+
+            UNION ALL
+
+            /* Without an include list: every database with Query Store on that could have been picked */
+            SELECT
+                database_name =
+                    d.name
+            FROM sys.databases AS d
+            WHERE @include_databases IS NULL
+            AND   d.is_query_store_on = 1
+            AND   d.database_id > 4
+            AND   (
+                    @exclude_databases IS NULL
+                    OR NOT EXISTS (SELECT 1/0 FROM #exclude_databases AS ed WHERE ed.database_name = d.name)
+                  )
+        ) AS r
         LEFT JOIN sys.databases AS d
-          ON id.database_name = d.name
+          ON r.database_name = d.name
         WHERE NOT EXISTS
               (
                   SELECT
                       1/0
                   FROM #databases AS db
-                  WHERE db.database_name = id.database_name
+                  WHERE db.database_name = r.database_name
               )
         OPTION(RECOMPILE);
     END;
@@ -4248,9 +4338,8 @@ BEGIN
           )
     OPTION(RECOMPILE);
 
-    /* Track which requested databases were skipped */
-    IF  @include_databases IS NOT NULL
-    AND @get_all_databases = 1
+    /* Track which databases were skipped: the requested ones, or without an include list those with Query Store on */
+    IF  @get_all_databases = 1
     BEGIN
         INSERT
             #requested_but_skipped_databases
@@ -4261,7 +4350,7 @@ BEGIN
             reason
         )
         SELECT
-            id.database_name,
+            r.database_name,
             reason =
                 CASE
                     WHEN d.name IS NULL THEN 'Database does not exist'
@@ -4279,15 +4368,35 @@ BEGIN
                     THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
                 END
-        FROM #include_databases AS id
+        FROM
+        (
+            SELECT
+                id.database_name
+            FROM #include_databases AS id
+
+            UNION ALL
+
+            /* Without an include list: every database with Query Store on that could have been picked */
+            SELECT
+                database_name =
+                    d.name
+            FROM sys.databases AS d
+            WHERE @include_databases IS NULL
+            AND   d.is_query_store_on = 1
+            AND   d.name NOT IN (N'master', N'model', N'msdb', N'tempdb', N'rdsadmin')
+            AND   (
+                    @exclude_databases IS NULL
+                    OR NOT EXISTS (SELECT 1/0 FROM #exclude_databases AS ed WHERE ed.database_name = d.name)
+                  )
+        ) AS r
         LEFT JOIN sys.databases AS d
-          ON id.database_name = d.name
+          ON r.database_name = d.name
         WHERE NOT EXISTS
               (
                   SELECT
                       1/0
                   FROM #databases AS db
-                  WHERE db.database_name = id.database_name
+                  WHERE db.database_name = r.database_name
               )
         OPTION(RECOMPILE);
     END;
@@ -4494,6 +4603,12 @@ BEGIN
                 CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date_original
             );
+
+    DECLARE
+        @replaced_start_date nvarchar(19) = CONVERT(nvarchar(19), @start_date, 121),
+        @replaced_end_date nvarchar(19) = CONVERT(nvarchar(19), @end_date, 121);
+
+    RAISERROR('@end_date is at or before @start_date (%s UTC). The end date used is %s UTC.', 10, 1, @replaced_start_date, @replaced_end_date) WITH NOWAIT;
 END;
 
 /*
@@ -4572,6 +4687,16 @@ Offsets work the same way as for @start_date and @end_date.
                     )
             END;
 
+    /* A filled-in end date stops at @start_date when the baseline starts before it */
+    IF  @regression_baseline_end_date_given = 0
+    AND @regression_baseline_start_date < @start_date
+    AND @regression_baseline_end_date > @start_date
+    BEGIN
+        SELECT
+            @regression_baseline_end_date = @start_date,
+            @regression_baseline_end_date_original = @start_date_original;
+    END;
+
     /*
     Error out if the @regression_baseline_start_date and
     @regression_baseline_end_date are incompatible.
@@ -4585,6 +4710,48 @@ Offsets work the same way as for @start_date and @end_date.
     BEGIN
         RAISERROR('@regression_baseline_start_date has been set greater than or equal to @regression_baseline_end_date.
 This does not make sense. Check that the values of both parameters are as you intended them to be.', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /*
+    A @start_date that was not given moves up to a baseline end that falls
+    inside the current period. The takeover modes ignore the baseline.
+    */
+    IF  @start_date_given = 0
+    AND @regression_baseline_end_date_given = 1
+    AND @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
+    AND @regression_baseline_end_date > @start_date
+    AND @regression_baseline_end_date < @end_date
+    BEGIN
+        SELECT
+            @start_date = @regression_baseline_end_date,
+            @start_date_original = @regression_baseline_end_date_original;
+
+        DECLARE
+            @moved_start_date nvarchar(19) = CONVERT(nvarchar(19), @start_date, 121);
+
+        RAISERROR('@start_date was not given, so the current period starts where the baseline ends: %s UTC.', 10, 1, @moved_start_date) WITH NOWAIT;
+    END;
+
+    /*
+    A row in both periods would count only for the current one, which makes
+    the baseline too small. We do not guess which of the two periods to cut:
+    either one could be the one that was meant. Touching periods are fine.
+    */
+    IF  @regression_baseline_start_date < @end_date
+    AND @regression_baseline_end_date > @start_date
+    AND @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
+    BEGIN
+        DECLARE
+            @overlap_baseline_start nvarchar(19) = CONVERT(nvarchar(19), @regression_baseline_start_date, 121),
+            @overlap_baseline_end nvarchar(19) = CONVERT(nvarchar(19), @regression_baseline_end_date, 121),
+            @overlap_start nvarchar(19) = CONVERT(nvarchar(19), @start_date, 121),
+            @overlap_end nvarchar(19) = CONVERT(nvarchar(19), @end_date, 121);
+
+        RAISERROR('The baseline period (%s to %s UTC) overlaps the current period (%s to %s UTC).
+Change @start_date or the baseline dates, so that the two periods do not overlap.', 11, 1, @overlap_baseline_start, @overlap_baseline_end, @overlap_start, @overlap_end) WITH NOWAIT;
         RETURN;
     END;
 END;
@@ -5241,6 +5408,17 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
     @work_end_utc = @work_end;
 
 /*
+With the server's time zone known and no @timezone, show each time with the
+offset in effect on its own date, not today's.
+*/
+IF  @timezone IS NULL
+AND @server_time_zone IS NOT NULL
+BEGIN
+    SELECT
+        @timezone = @server_time_zone;
+END;
+
+/*
 Some parameters can't be NULL,
 and some shouldn't be empty strings
 */
@@ -5253,26 +5431,10 @@ SELECT
         NULLIF(@procedure_schema, ''),
     @procedure_name =
         NULLIF(@procedure_name, ''),
-    @include_plan_ids =
-        NULLIF(@include_plan_ids, ''),
-    @include_query_ids =
-        NULLIF(@include_query_ids, ''),
-    @ignore_plan_ids =
-        NULLIF(@ignore_plan_ids, ''),
-    @ignore_query_ids =
-        NULLIF(@ignore_query_ids, ''),
-    @include_query_hashes =
-        NULLIF(@include_query_hashes, ''),
-    @include_plan_hashes =
-        NULLIF(@include_plan_hashes, ''),
-    @include_sql_handles =
-        NULLIF(@include_sql_handles, ''),
-    @ignore_query_hashes =
-        NULLIF(@ignore_query_hashes, ''),
-    @ignore_plan_hashes =
-        NULLIF(@ignore_plan_hashes, ''),
-    @ignore_sql_handles =
-        NULLIF(@ignore_sql_handles, ''),
+    @query_text_search =
+        NULLIF(@query_text_search, ''),
+    @query_text_search_not =
+        NULLIF(@query_text_search_not, ''),
     @escape_character =
         ISNULL(@escape_character, N'\'),
     @wait_filter =
@@ -5281,19 +5443,127 @@ SELECT
         NULLIF(@query_type, '');
 
 /*
+@FilterParameters holds only the lists that are not blank,
+so a blank list becomes NULL here too.
+*/
+SELECT
+    @include_plan_ids =
+        MAX(CASE WHEN fp.parameter_name = N'include_plan_ids' THEN fp.parameter_value END),
+    @include_query_ids =
+        MAX(CASE WHEN fp.parameter_name = N'include_query_ids' THEN fp.parameter_value END),
+    @include_query_hashes =
+        MAX(CASE WHEN fp.parameter_name = N'include_query_hashes' THEN fp.parameter_value END),
+    @include_plan_hashes =
+        MAX(CASE WHEN fp.parameter_name = N'include_plan_hashes' THEN fp.parameter_value END),
+    @include_sql_handles =
+        MAX(CASE WHEN fp.parameter_name = N'include_sql_handles' THEN fp.parameter_value END),
+    @ignore_plan_ids =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_plan_ids' THEN fp.parameter_value END),
+    @ignore_query_ids =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_query_ids' THEN fp.parameter_value END),
+    @ignore_query_hashes =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_query_hashes' THEN fp.parameter_value END),
+    @ignore_plan_hashes =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_plan_hashes' THEN fp.parameter_value END),
+    @ignore_sql_handles =
+        MAX(CASE WHEN fp.parameter_name = N'ignore_sql_handles' THEN fp.parameter_value END)
+FROM @FilterParameters AS fp;
+
+/*
 Let's make sure things will work
 */
 
 /*
 Database are you there?
+A database with no collation to report is not always a missing one: it can be
+offline, or closed by AUTO_CLOSE. sys.databases tells them apart. Azure SQL DB
+(engine 5) has only the two functions above to go on.
 */
-IF
-(
-   @database_id IS NULL
-OR @collation IS NULL
-)
+DECLARE
+    @database_state tinyint,
+    @database_state_desc nvarchar(60),
+    @database_skip_reason varchar(100);
+
+/* The variables keep their values from the database before this one */
+SELECT
+    @database_state = NULL,
+    @database_state_desc = NULL,
+    @database_skip_reason = NULL;
+
+IF @engine <> 5
 BEGIN
-    RAISERROR('Database %s does not exist', 10, 1, @database_name) WITH NOWAIT;
+    SELECT
+        @database_state = d.state,
+        @database_state_desc = d.state_desc,
+        @collation = ISNULL(@collation, d.collation_name)
+    FROM sys.databases AS d
+    WHERE d.name = @database_name
+    OPTION(RECOMPILE);
+
+    /*
+    A database that AUTO_CLOSE has closed has no collation until something
+    reads it. The collation is asked for in the batch that reads the database,
+    so it cannot close again in between.
+    */
+    IF  @database_state IN (0, 5)
+    AND @collation IS NULL
+    BEGIN
+        SELECT
+            @current_table = 'opening a closed database',
+            @sql = N'
+SELECT
+    @collation = d.collation_name
+FROM sys.databases AS d
+WHERE d.name = @database_name
+AND   EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.schemas AS s
+      )
+OPTION(RECOMPILE);' + @nc10;
+
+        IF @debug = 1
+        BEGIN
+            PRINT LEN(@sql);
+            PRINT @sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @sql,
+          N'@database_name sysname,
+            @collation sysname OUTPUT',
+            @database_name,
+            @collation OUTPUT;
+    END;
+END;
+
+/*
+EMERGENCY (5) stays in: its Query Store can be read
+*/
+SELECT
+    @database_skip_reason =
+        CASE
+            WHEN @engine = 5
+             AND (@database_id IS NULL OR @collation IS NULL)
+            THEN 'Database does not exist'
+            WHEN @engine <> 5
+             AND @database_state IS NULL
+            THEN 'Database does not exist'
+            WHEN @database_state NOT IN (0, 5)
+            THEN 'Database not online'
+        END;
+
+IF @database_skip_reason IS NOT NULL
+BEGIN
+    IF @database_skip_reason = 'Database not online'
+    BEGIN
+        RAISERROR('Database %s is not online: its state is %s', 10, 1, @database_name, @database_state_desc) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR('Database %s does not exist', 10, 1, @database_name) WITH NOWAIT;
+    END;
 
     IF @get_all_databases = 0
     BEGIN
@@ -5320,7 +5590,7 @@ BEGIN
         )
         SELECT
             database_name = @database_name,
-            reason = 'Database does not exist'
+            reason = @database_skip_reason
         WHERE NOT EXISTS
         (
             SELECT
@@ -5473,6 +5743,47 @@ BEGIN
         INTO @database_name;
 
         CONTINUE;
+    END;
+END;
+
+/*
+A runtime stats row covers a whole interval, and the date and @workdays
+filters test the time of its last execution.
+*/
+IF
+(
+    @workdays = 1
+ OR CONVERT(time(7), @start_date) <> '00:00'
+ OR CONVERT(time(7), @end_date) <> '00:00'
+ OR CONVERT(time(7), @regression_baseline_start_date) <> '00:00'
+ OR CONVERT(time(7), @regression_baseline_end_date) <> '00:00'
+)
+BEGIN
+    DECLARE
+        @interval_length_minutes integer;
+
+    SELECT
+        @sql = @isolation_level + N'
+SELECT
+    @interval_length_minutes =
+        MAX(dqso.interval_length_minutes)
+FROM ' + @database_name_quoted + N'.sys.database_query_store_options AS dqso
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@interval_length_minutes integer OUTPUT',
+        @interval_length_minutes OUTPUT;
+
+    IF @interval_length_minutes > 60
+    BEGIN
+        RAISERROR('Query Store in %s uses intervals of %d minutes. A runtime stats row covers its whole interval and counts for the time of its last execution, so results near the limits of @workdays and of the dates can be missing or too large.', 10, 1, @database_name_quoted, @interval_length_minutes) WITH NOWAIT;
     END;
 END;
 
@@ -5644,16 +5955,125 @@ If you specified a procedure name, we need to figure out if there are any plans 
 */
 IF @procedure_name IS NOT NULL
 BEGIN
-    IF @procedure_schema IS NULL
-    BEGIN
-        SELECT
-            @procedure_schema = N'dbo';
-    END;
+    /*
+    An object with exactly this name wins, also when the name has a dot,
+    an underscore or brackets in it. Otherwise the name is split into
+    schema and name, without brackets, and if that is not an object
+    either, a name with %, _ or [ is a LIKE pattern. With
+    @get_all_databases = 1 a name whose only wildcard is _ is a plain name.
+    */
     SELECT
         @current_table = 'checking procedure existence',
-        @sql = @isolation_level;
+        @sql = @isolation_level,
+        @procedure_schema = ISNULL(@procedure_schema_original, N'dbo'),
+        @procedure_name = @procedure_name_original,
+        @procedure_name_is_pattern = 0,
+        @procedure_schema_differs = 0;
 
-    IF CHARINDEX(N'%', @procedure_name) > 0
+    SELECT
+        @procedure_name_quoted =
+            @database_name_quoted + N'.' +
+            QUOTENAME(@procedure_schema) + N'.' +
+            QUOTENAME(@procedure_name);
+
+    IF OBJECT_ID(@procedure_name_quoted) IS NULL
+    BEGIN
+        IF  PARSENAME(@procedure_name_original, 2) IS NOT NULL
+        AND @procedure_schema_original IS NOT NULL
+        BEGIN
+            /* The two schemas are compared under the collation of the database searched */
+            SELECT
+                @sql = N'
+SELECT
+    @procedure_schema_differs =
+        CASE
+            WHEN @procedure_schema COLLATE ' + @collation + N' = @name_schema
+            THEN 0
+            ELSE 1
+        END;',
+                @procedure_schema_named = PARSENAME(@procedure_name_original, 2);
+
+            EXECUTE sys.sp_executesql
+                @sql,
+              N'@procedure_schema sysname,
+                @name_schema sysname,
+                @procedure_schema_differs bit OUTPUT',
+                @procedure_schema,
+                @procedure_schema_named,
+                @procedure_schema_differs OUTPUT;
+
+        END;
+
+        /*
+        Two different schemas: the name is not split. A wildcard is tried on
+        the whole name in @procedure_schema. In one database, finding nothing
+        is an error. With @get_all_databases = 1 the database is skipped.
+        */
+        IF @procedure_schema_differs = 1
+        BEGIN
+            IF @get_all_databases = 0
+            OR @procedure_name LIKE N'%[%[]%'
+            BEGIN
+                SELECT
+                    @procedure_name_is_pattern = 1;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* PARSENAME returns NULL for a name that it can't split, such as p[_]x */
+            IF PARSENAME(@procedure_name_original, 2) IS NOT NULL
+            OR PARSENAME(@procedure_name_original, 3) IS NULL
+            BEGIN
+                SELECT
+                    @procedure_schema = ISNULL(PARSENAME(@procedure_name_original, 2), @procedure_schema),
+                    @procedure_name = ISNULL(PARSENAME(@procedure_name_original, 1), @procedure_name_original);
+            END;
+
+            SELECT
+                @procedure_name_quoted =
+                    @database_name_quoted + N'.' +
+                    QUOTENAME(@procedure_schema) + N'.' +
+                    QUOTENAME(@procedure_name);
+
+            IF  OBJECT_ID(@procedure_name_quoted) IS NULL
+            AND @procedure_name LIKE N'%[%_[]%'
+            AND
+            (
+                 @get_all_databases = 0
+              OR @procedure_name LIKE N'%[%[]%'
+            )
+            BEGIN
+                SELECT
+                    @procedure_name_is_pattern = 1;
+            END;
+        END;
+    END;
+
+    /*
+    Without VIEW DEFINITION a procedure can be hidden from the login, so a
+    message about a name that matched no object has to say so
+    */
+    SELECT
+        @procedure_permission_note =
+            CASE
+                WHEN HAS_PERMS_BY_NAME(@database_name_quoted, N'DATABASE', N'VIEW DEFINITION') = 1
+                THEN N''
+                ELSE
+                    NCHAR(10) +
+                    N'This login may not be allowed to see the procedure. VIEW DEFINITION in database ' +
+                    @database_name +
+                    N' is needed.'
+            END;
+
+    IF  @procedure_name_is_pattern = 1
+    AND @get_all_databases = 0
+    AND @procedure_name LIKE N'%[_[]%'
+    AND @procedure_name NOT LIKE N'%[%]%'
+    BEGIN
+        RAISERROR('No procedure has exactly the name %s in schema %s, so it is searched for as a pattern.%s', 10, 1, @procedure_name, @procedure_schema, @procedure_permission_note) WITH NOWAIT;
+    END;
+
+    IF @procedure_name_is_pattern = 1
     BEGIN
         SELECT
             @current_table = 'getting procedure object ids for wildcard',
@@ -5708,7 +6128,15 @@ OPTION(RECOMPILE);' + @nc10;
         IF  ROWCOUNT_BIG() = 0
         AND @get_all_databases = 0
         BEGIN
-            RAISERROR('No object_ids were found for %s in schema %s', 10, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
+            IF @procedure_schema_differs = 1
+            BEGIN
+                RAISERROR('@procedure_schema is %s, but @procedure_name names the schema %s. Use the same schema in both, or leave @procedure_schema out.%s', 11, 1, @procedure_schema, @procedure_schema_named, @procedure_permission_note) WITH NOWAIT;
+            END;
+            ELSE
+            BEGIN
+                RAISERROR('No object_ids were found for %s in schema %s%s', 10, 1, @procedure_name, @procedure_schema, @procedure_permission_note) WITH NOWAIT;
+            END;
+
             RETURN;
         END;
 
@@ -5803,7 +6231,7 @@ OPTION(RECOMPILE);' + @nc10;
         END;
     END; /*End procedure object id check*/
 
-    IF CHARINDEX(N'%', @procedure_name) = 0
+    IF @procedure_name_is_pattern = 0
     BEGIN
         SELECT
             @current_table = 'checking single procedure existence',
@@ -5867,6 +6295,19 @@ OPTION(RECOMPILE);' + @nc10;
         END;
     END;
 
+    /* The note is only for a name or pattern that matched no object */
+    IF OBJECT_ID(@procedure_name_quoted) IS NOT NULL
+    OR EXISTS
+       (
+           SELECT
+               1/0
+           FROM #procedure_object_ids AS poi
+       )
+    BEGIN
+        SELECT
+            @procedure_permission_note = N'';
+    END;
+
     IF
     (
         @procedure_exists = 0
@@ -5875,8 +6316,8 @@ OPTION(RECOMPILE);' + @nc10;
     BEGIN
         RAISERROR('The stored procedure %s does not appear to have any entries in Query Store for database %s
 Check that you spelled everything correctly and you''re in the right database
-We will skip this database and continue',
-                       10, 1, @procedure_name, @database_name) WITH NOWAIT;
+We will skip this database and continue%s',
+                       10, 1, @procedure_name, @database_name, @procedure_permission_note) WITH NOWAIT;
         /* Skipped databases are listed as skipped in the results footer, not as processed */
         INSERT
             #requested_but_skipped_databases
@@ -5911,8 +6352,8 @@ We will skip this database and continue',
     )
         BEGIN
             RAISERROR('The stored procedure %s does not appear to have any entries in Query Store for database %s
-Check that you spelled everything correctly and you''re in the right database',
-                       10, 1, @procedure_name, @database_name) WITH NOWAIT;
+Check that you spelled everything correctly and you''re in the right database%s',
+                       10, 1, @procedure_name, @database_name, @procedure_permission_note) WITH NOWAIT;
 
         IF @get_all_databases = 0
         BEGIN
@@ -8383,11 +8824,11 @@ OPTION(RECOMPILE);' + @nc10;
         @primary_window IS NULL
      OR pw.primary_window LIKE
             CASE
-                WHEN LOWER(@primary_window) LIKE N'b%'
+                WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'b%'
                 THEN N'Business%'
-                WHEN LOWER(@primary_window) LIKE N'o%'
+                WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'o%'
                 THEN N'Off-hours%'
-                WHEN LOWER(@primary_window) LIKE N'w%'
+                WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'w%'
                 THEN N'Weekend%'
             END
     );
@@ -8633,7 +9074,7 @@ SELECT
                  TYPE
         ),
     query_plan =
-        TRY_CONVERT(xml, qp.query_plan),
+        TRY_CAST(qp.query_plan AS xml),
     ' +
     CASE
         WHEN @new = 1
@@ -8674,7 +9115,7 @@ LEFT JOIN #hi_plans AS qp
 ORDER BY
     o.impact_score DESC,
     ' +
-    CASE REPLACE(LOWER(@sort_order), N'total ', N'')
+    CASE REPLACE(LOWER(@sort_order COLLATE Latin1_General_100_CI_AS), N'total ', N'')
         WHEN 'duration'       THEN N'o.duration_share'
         WHEN 'physical reads' THEN N'o.physical_reads_share'
         WHEN 'writes'         THEN N'o.writes_share'
@@ -8721,6 +9162,40 @@ OPTION(RECOMPILE);' + @nc10;
             @current_table nvarchar(100)',
             @sql,
             @current_table;
+    END;
+
+    /*
+    This mode returns here, so it shows the Query Store trouble result itself
+    */
+    IF
+    (
+        @log_to_table = 0
+    AND EXISTS
+        (
+            SELECT
+                1/0
+            FROM #query_store_trouble AS qst
+        )
+    )
+    BEGIN
+        SELECT
+            query_store_trouble =
+                 'Query Store may be in a disagreeable state',
+            database_name =
+                DB_NAME(qst.database_id),
+            qst.desired_state_desc,
+            qst.actual_state_desc,
+            qst.readonly_reason,
+            qst.current_storage_size_mb,
+            qst.flush_interval_seconds,
+            qst.interval_length_minutes,
+            qst.max_storage_size_mb,
+            qst.stale_query_threshold_days,
+            qst.max_plans_per_query,
+            qst.query_capture_mode_desc,
+            qst.size_based_cleanup_mode_desc
+        FROM #query_store_trouble AS qst
+        OPTION(RECOMPILE);
     END;
 
     /*Exit: go to DEBUG dump or return*/
@@ -10719,7 +11194,7 @@ SELECT
                  TYPE
         ),
     query_plan =
-        TRY_CONVERT(xml, qp.query_plan),
+        TRY_CAST(qp.query_plan AS xml),
     ' +
     CASE
         WHEN @new = 1
@@ -10804,6 +11279,40 @@ OPTION(RECOMPILE);' + @nc10;
             @current_table nvarchar(100)',
             @sql,
             @current_table;
+    END;
+
+    /*
+    This mode returns here, so it shows the Query Store trouble result itself
+    */
+    IF
+    (
+        @log_to_table = 0
+    AND EXISTS
+        (
+            SELECT
+                1/0
+            FROM #query_store_trouble AS qst
+        )
+    )
+    BEGIN
+        SELECT
+            query_store_trouble =
+                 'Query Store may be in a disagreeable state',
+            database_name =
+                DB_NAME(qst.database_id),
+            qst.desired_state_desc,
+            qst.actual_state_desc,
+            qst.readonly_reason,
+            qst.current_storage_size_mb,
+            qst.flush_interval_seconds,
+            qst.interval_length_minutes,
+            qst.max_storage_size_mb,
+            qst.stale_query_threshold_days,
+            qst.max_plans_per_query,
+            qst.query_capture_mode_desc,
+            qst.size_based_cleanup_mode_desc
+        FROM #query_store_trouble AS qst
+        OPTION(RECOMPILE);
     END;
 
     /*Exit: go to DEBUG dump or return*/
@@ -11169,7 +11678,7 @@ BEGIN
     SELECT
         @procedure_filter =
             CASE
-                WHEN CHARINDEX(N'%', @procedure_name) = 0
+                WHEN @procedure_name_is_pattern = 0
                 THEN N'qsq.object_id = OBJECT_ID(@procedure_name_quoted)'
                 ELSE N'EXISTS
     (
@@ -11302,7 +11811,7 @@ WHERE ISNULL(qsq_parent.object_id, qsq.object_id) '
 WHERE qsq.object_id '
     END +
 CASE
-    WHEN LOWER(@query_type) LIKE 'a%'
+    WHEN LOWER(@query_type COLLATE Latin1_General_100_CI_AS) LIKE 'a%'
     THEN N'= 0'
     ELSE N'<> 0'
 END
@@ -12174,6 +12683,11 @@ first so the matches stay the same, and the search text is upper-cased
 under the column's collation, because a Turkish collation would turn
 i into a dotted capital I that the binary match can't find.
 */
+DECLARE
+    /* nvarchar(max), so nothing is cut before the length is checked */
+    @text_search_pattern nvarchar(max),
+    @text_search_length integer;
+
 IF
 (
     @query_text_search IS NOT NULL
@@ -12197,18 +12711,21 @@ END;
 
 IF @query_text_search IS NOT NULL
 BEGIN
+    SELECT
+        @text_search_pattern = @query_text_search;
+
     IF
     (
         LEFT
         (
-            @query_text_search,
+            @text_search_pattern,
             1
         ) <> N'%'
     )
     BEGIN
         SELECT
-            @query_text_search =
-                N'%' + @query_text_search;
+            @text_search_pattern =
+                N'%' + @text_search_pattern;
     END;
 
     IF
@@ -12217,15 +12734,15 @@ BEGIN
         (
             REVERSE
             (
-                @query_text_search
+                @text_search_pattern
             ),
             1
         ) <> N'%'
     )
     BEGIN
         SELECT
-            @query_text_search =
-                @query_text_search + N'%';
+            @text_search_pattern =
+                @text_search_pattern + N'%';
     END;
 
     /* If our query texts contains square brackets (common in Entity Framework queries), add a leading escape character to each bracket character */
@@ -12233,14 +12750,26 @@ BEGIN
     IF @escape_brackets = 1
     BEGIN
         SELECT
-            @query_text_search =
+            @text_search_pattern =
                 REPLACE(REPLACE(REPLACE(REPLACE(
-                    @query_text_search,
+                    @text_search_pattern,
                 @escape_character, @escape_character + @escape_character),
                 N'[', CASE WHEN @escape_character = N'[' THEN N'[' ELSE @escape_character + N'[' END),
                 N']', CASE WHEN @escape_character = N']' THEN N']' ELSE @escape_character + N']' END),
                 N'_', CASE WHEN @escape_character = N'_' THEN N'_' ELSE @escape_character + N'_' END);
     END;
+
+    SELECT
+        @text_search_length = DATALENGTH(@text_search_pattern) / 2;
+
+    IF @text_search_length > 4000
+    BEGIN
+        RAISERROR('@query_text_search is %i characters long with its wildcards and escape characters, and LIKE takes at most 4000. Use a shorter piece of the text.', 11, 1, @text_search_length) WITH NOWAIT;
+        RETURN;
+    END;
+
+    SELECT
+        @query_text_search = @text_search_pattern;
 
     SELECT
         @current_table = 'inserting #query_text_search',
@@ -12348,18 +12877,21 @@ END;
 
 IF @query_text_search_not IS NOT NULL
 BEGIN
+    SELECT
+        @text_search_pattern = @query_text_search_not;
+
     IF
     (
         LEFT
         (
-            @query_text_search_not,
+            @text_search_pattern,
             1
         ) <> N'%'
     )
     BEGIN
         SELECT
-            @query_text_search_not =
-                N'%' + @query_text_search_not;
+            @text_search_pattern =
+                N'%' + @text_search_pattern;
     END;
 
     IF
@@ -12368,15 +12900,15 @@ BEGIN
         (
             REVERSE
             (
-                @query_text_search_not
+                @text_search_pattern
             ),
             1
         ) <> N'%'
     )
     BEGIN
         SELECT
-            @query_text_search_not =
-                @query_text_search_not + N'%';
+            @text_search_pattern =
+                @text_search_pattern + N'%';
     END;
 
     /* If our query texts contains square brackets (common in Entity Framework queries), add a leading escape character to each bracket character */
@@ -12384,14 +12916,26 @@ BEGIN
     IF @escape_brackets = 1
     BEGIN
         SELECT
-            @query_text_search_not =
+            @text_search_pattern =
                 REPLACE(REPLACE(REPLACE(REPLACE(
-                    @query_text_search_not,
+                    @text_search_pattern,
                 @escape_character, @escape_character + @escape_character),
                 N'[', CASE WHEN @escape_character = N'[' THEN N'[' ELSE @escape_character + N'[' END),
                 N']', CASE WHEN @escape_character = N']' THEN N']' ELSE @escape_character + N']' END),
                 N'_', CASE WHEN @escape_character = N'_' THEN N'_' ELSE @escape_character + N'_' END);
     END;
+
+    SELECT
+        @text_search_length = DATALENGTH(@text_search_pattern) / 2;
+
+    IF @text_search_length > 4000
+    BEGIN
+        RAISERROR('@query_text_search_not is %i characters long with its wildcards and escape characters, and LIKE takes at most 4000. Use a shorter piece of the text.', 11, 1, @text_search_length) WITH NOWAIT;
+        RETURN;
+    END;
+
+    SELECT
+        @query_text_search_not = @text_search_pattern;
 
     SELECT
         @current_table = 'inserting #query_text_search_not',
@@ -12704,9 +13248,11 @@ LEFT JOIN
     WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
     OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
     OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
-    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS%''
+    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS[^A-Z0-9_@#$]%''
     OR    u.query_sql_text_start LIKE N''DBCC%''
     OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
+    /* The internal query of DBCC CHECKCONSTRAINTS */
+    OR    u.query_sql_text_start LIKE N''(@PRIV[_]CC[_]%''
     OR    u.query_sql_text_start LIKE N''WAITFOR%''
     OR
     (
@@ -12719,7 +13265,7 @@ LEFT JOIN
           u.query_sql_text_start LIKE N''(@SAMPLEPERCENT %''
       AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''(@SAMPLEPERCENT %)CREATE%INDEX%''
     )
-    OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
+    OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN[^A-Z0-9_@#$]%''
 ) AS maintenance_texts
   ON maintenance_texts.query_text_id = qsq.query_text_id
 WHERE qsp.is_online_index_plan = 1
@@ -13948,8 +14494,8 @@ BEGIN
                      WHEN 'memory' THEN N'SUM(qsrs.avg_query_max_used_memory * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
-                     /* count_executions per interval is meaningful as a plain mean — it''s a count, not an average-of-averages. */
-                     WHEN 'executions' THEN N'AVG(CONVERT(float, qsrs.count_executions))'
+                     /* executions compares the period''s total for the query hash, like the count_executions column beside it */
+                     WHEN 'executions' THEN N'SUM(CONVERT(float, qsrs.count_executions))'
                      WHEN 'rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'total cpu' THEN N'SUM(qsrs.avg_cpu_time * qsrs.count_executions)'
                      WHEN 'total logical reads' THEN N'SUM(qsrs.avg_logical_io_reads * qsrs.count_executions)'
@@ -14086,9 +14632,9 @@ BEGIN
     SELECT
         qsq.query_hash,
         /* All of these but count_executions are already floats.
-           Weighted by count_executions so the current-window average
-           matches the baseline-window computation (see baseline block
-           above) and regression percentages compare like with like. */
+           Averages are weighted by count_executions, and executions and
+           the totals are sums, the same as the baseline block above, so
+           the two periods compare like with like. */
         current_metric_average =
             CONVERT
             (
@@ -14103,7 +14649,7 @@ BEGIN
                      WHEN 'memory' THEN N'SUM(qsrs.avg_query_max_used_memory * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
-                     WHEN 'executions' THEN N'AVG(CONVERT(float, qsrs.count_executions))'
+                     WHEN 'executions' THEN N'SUM(CONVERT(float, qsrs.count_executions))'
                      WHEN 'rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'total cpu' THEN N'SUM(qsrs.avg_cpu_time * qsrs.count_executions)'
                      WHEN 'total logical reads' THEN N'SUM(qsrs.avg_logical_io_reads * qsrs.count_executions)'
@@ -14248,7 +14794,10 @@ BEGIN
     we used for #plan_ids_with_query_hashes.
     */
     SELECT
-        @sql += N'
+        @sql +=
+    /* nvarchar(max) first, or this statement's right side is cut at 4,000 characters */
+    CONVERT(nvarchar(max), N'') +
+    N'
     SELECT
         @database_id,
         plans_for_hashes.plan_id,
@@ -14291,24 +14840,56 @@ BEGIN
                      ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'hashes_with_changes.change_since_regression_time_period' ELSE N'hashes_with_changes.change_since_regression_time_period / 1000.' END
                 END
             ELSE N'hashes_with_changes.change_since_regression_time_period' END
-        + N'
+        + N',
+        hashes_with_changes.current_metric_average
     FROM
     (
         SELECT TOP (@top)
             compared_stats.query_hash,
-            compared_stats.change_since_regression_time_period
+            compared_stats.change_since_regression_time_period,
+            compared_stats.current_metric_average
         FROM
         (
             SELECT
                 current_stats.query_hash,
+                current_stats.current_metric_average,
                 change_since_regression_time_period =
                 '
                 + CASE @regression_comparator
                       WHEN 'relative'
+                      /*
+                      0 before and 0 now is no change. 0 before and more now has
+                      no percentage: the change stays NULL, and from_zero ranks it
+                      as the biggest regression. A wait with no row is 0.
+                      */
                       THEN CASE
                                WHEN @sort_order_is_a_wait = 1
-                               THEN N'((ISNULL(current_stats.current_metric_average, 0.0) / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)'
-                               ELSE N'((current_stats.current_metric_average / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)'
+                               THEN N'CASE
+                    WHEN ISNULL(current_stats.current_metric_average, 0.0) = 0.0
+                    AND  ISNULL(baseline.regression_metric_average, 0.0) = 0.0
+                    THEN 0.0
+                    ELSE ((ISNULL(current_stats.current_metric_average, 0.0) / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)
+                END,
+                from_zero =
+                CASE
+                    WHEN ISNULL(baseline.regression_metric_average, 0.0) = 0.0
+                    AND  current_stats.current_metric_average > 0.0
+                    THEN 1
+                    ELSE 0
+                END'
+                               ELSE N'CASE
+                    WHEN current_stats.current_metric_average = 0.0
+                    AND  baseline.regression_metric_average = 0.0
+                    THEN 0.0
+                    ELSE ((current_stats.current_metric_average / NULLIF(baseline.regression_metric_average, 0.0)) - 1.0)
+                END,
+                from_zero =
+                CASE
+                    WHEN baseline.regression_metric_average = 0.0
+                    AND  current_stats.current_metric_average > 0.0
+                    THEN 1
+                    ELSE 0
+                END'
                            END
                       WHEN 'absolute'
                       THEN CASE
@@ -14343,6 +14924,13 @@ BEGIN
             need to account for this. We could use dynamic SQL,
             but mathematics has given us better tools.
             */
+            + CASE
+                  WHEN @regression_comparator = 'relative'
+                  AND  @regression_direction IN ('regressed', 'worse')
+                  THEN N'compared_stats.from_zero DESC,
+            '
+                  ELSE N''
+              END
             + CASE @regression_direction
                    WHEN 'regressed' THEN N'change_since_regression_time_period'
                    WHEN 'worse' THEN N'change_since_regression_time_period'
@@ -14360,7 +14948,15 @@ BEGIN
                    WHEN 'absolute' THEN N'ABS(change_since_regression_time_period)'
               END
             + N' DESC,
-            compared_stats.query_hash
+            '
+            /* The changes from 0 are all NULL: the largest current metric first */
+            + CASE
+                  WHEN @regression_comparator = 'relative'
+                  THEN N'CASE WHEN compared_stats.from_zero = 1 THEN compared_stats.current_metric_average END DESC,
+            '
+                  ELSE N''
+              END
+            + N'compared_stats.query_hash
     ) AS hashes_with_changes
     JOIN
     (
@@ -14403,7 +14999,8 @@ BEGIN
         database_id,
         plan_id,
         query_hash,
-        change_since_regression_time_period
+        change_since_regression_time_period,
+        current_metric_average
     )
     EXECUTE sys.sp_executesql
         @sql,
@@ -15645,7 +16242,8 @@ BEGIN
         NULL,
         NULL'
   END +
-  N'
+  N',
+        @from_regression_baseline
     FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
     JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
       ON qsrs.plan_id = qsp.plan_id
@@ -15696,16 +16294,55 @@ BEGIN
         total_rowcount,
         total_num_physical_io_reads,
         total_log_bytes_used_mb,
-        total_tempdb_space_used_mb
+        total_tempdb_space_used_mb,
+        from_regression_baseline
     )
     EXECUTE sys.sp_executesql
         @sql,
       N'@database_id integer,
         @start_date datetimeoffset(7),
-        @end_date datetimeoffset(7)',
+        @end_date datetimeoffset(7),
+        @from_regression_baseline varchar(3)',
         @database_id,
         @start_date,
-        @end_date;
+        @end_date,
+        'No';
+
+    /* The baseline rows get their own totals, from the baseline's dates */
+    IF @regression_mode = 1
+    BEGIN
+        INSERT INTO
+            #query_hash_totals
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            query_hash,
+            total_executions,
+            total_duration_ms,
+            total_cpu_time_ms,
+            total_logical_reads_mb,
+            total_physical_reads_mb,
+            total_logical_writes_mb,
+            total_clr_time_ms,
+            total_memory_mb,
+            total_rowcount,
+            total_num_physical_io_reads,
+            total_log_bytes_used_mb,
+            total_tempdb_space_used_mb,
+            from_regression_baseline
+        )
+        EXECUTE sys.sp_executesql
+            @sql,
+          N'@database_id integer,
+            @start_date datetimeoffset(7),
+            @end_date datetimeoffset(7),
+            @from_regression_baseline varchar(3)',
+            @database_id,
+            @regression_baseline_start_date,
+            @regression_baseline_end_date,
+            'Yes';
+    END;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -17760,8 +18397,34 @@ SELECT
             @sql += N'
     JOIN #query_hash_totals AS qht
       ON  qsq.query_hash = qht.query_hash
-      AND qsq.database_id = qht.database_id';
+      AND qsq.database_id = qht.database_id' +
+            CASE
+                WHEN @regression_mode = 1
+                THEN N'
+      AND qsrs.from_regression_baseline = qht.from_regression_baseline'
+                ELSE N''
+            END;
     END;
+
+    /* The changes from 0 are all NULL: the largest current metric first, as in the TOP */
+    DECLARE
+        @from_zero_order nvarchar(max) =
+            CASE
+                WHEN @regression_comparator = 'relative'
+                THEN N'CASE
+        WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL
+        THEN
+        (
+            SELECT
+                MAX(rc.current_metric_average)
+            FROM #regression_changes AS rc
+            WHERE rc.database_id = DB_ID(x.database_name)
+            AND   rc.query_hash = x.query_hash_from_regression_checking
+        )
+    END DESC,
+    '
+                ELSE N''
+            END;
 
     SELECT
         @sql +=
@@ -17779,13 +18442,24 @@ ORDER BY
          THEN
              CASE WHEN @regression_mode = 1
              AND @regression_direction IN ('improved', 'better')
-             THEN 'x.change_in_average_for_query_hash_since_regression_time_period ASC,
-                   x.query_hash_from_regression_checking,
+             /* A NULL relative change is a change from 0: last here, first for regressed */
+             THEN CASE
+                      WHEN @regression_comparator = 'relative'
+                      THEN 'CASE WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL THEN 1 ELSE 0 END,
+                   '
+                      ELSE ''
+                  END + 'x.change_in_average_for_query_hash_since_regression_time_period ASC,
+                   ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                    x.from_regression_baseline_time_period'
              WHEN @regression_mode = 1
              AND @regression_direction IN ('regressed', 'worse')
-             THEN 'x.change_in_average_for_query_hash_since_regression_time_period DESC,
-                   x.query_hash_from_regression_checking,
+             THEN CASE
+                      WHEN @regression_comparator = 'relative'
+                      THEN 'CASE WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL THEN 0 ELSE 1 END,
+                   '
+                      ELSE ''
+                  END + 'x.change_in_average_for_query_hash_since_regression_time_period DESC,
+                   ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                    x.from_regression_baseline_time_period'
              WHEN @regression_mode = 1
              AND @regression_direction IN ('magnitude', 'absolute')
@@ -17826,13 +18500,23 @@ ORDER BY
          THEN
              CASE WHEN @regression_mode = 1
                   AND @regression_direction IN ('improved', 'better')
-                  THEN 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) ASC,
-                        x.query_hash_from_regression_checking,
+                  THEN CASE
+                           WHEN @regression_comparator = 'relative'
+                           THEN 'CASE WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL THEN 1 ELSE 0 END,
+                        '
+                           ELSE ''
+                       END + 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) ASC,
+                        ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                         x.from_regression_baseline_time_period'
                   WHEN @regression_mode = 1
                   AND @regression_direction IN ('regressed', 'worse')
-                  THEN 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) DESC,
-                        x.query_hash_from_regression_checking,
+                  THEN CASE
+                           WHEN @regression_comparator = 'relative'
+                           THEN 'CASE WHEN x.change_in_average_for_query_hash_since_regression_time_period IS NULL THEN 0 ELSE 1 END,
+                        '
+                           ELSE ''
+                       END + 'TRY_PARSE(REPLACE(x.change_in_average_for_query_hash_since_regression_time_period, ''%'', '''') AS decimal(19,2)) DESC,
+                        ' + @from_zero_order + N'x.query_hash_from_regression_checking,
                         x.from_regression_baseline_time_period'
                   WHEN @regression_mode = 1
                   AND @regression_direction IN ('magnitude', 'absolute')
@@ -24438,6 +25122,30 @@ IF
 AND @log_to_table = 0
 )
 BEGIN
+    /*
+    The dates the queries used, shown with their offset the way the high
+    impact results show start_date
+    */
+    DECLARE
+        @period_start datetimeoffset(7) =
+            SWITCHOFFSET(@start_date, ISNULL(@utc_offset_string, RIGHT(SYSDATETIMEOFFSET(), 6))),
+        @period_end datetimeoffset(7) =
+            SWITCHOFFSET(@end_date, ISNULL(@utc_offset_string, RIGHT(SYSDATETIMEOFFSET(), 6)));
+
+    /* An invalid @timezone gets here when every database was skipped */
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.time_zone_info AS tzi
+        WHERE tzi.name = @timezone
+    )
+    BEGIN
+        SELECT
+            @period_start = @start_date AT TIME ZONE @timezone,
+            @period_end = @end_date AT TIME ZONE @timezone;
+    END;
+
     SELECT
         x.all_done,
         x.period,
@@ -24455,37 +25163,13 @@ BEGIN
                 1,
             period =
                 N'query store data for period ' +
-                CONVERT
-                (
-                    nvarchar(19),
-                    ISNULL
-                    (
-                        @start_date_original,
-                        DATEADD
-                        (
-                            DAY,
-                            -7,
-                            DATEDIFF
-                            (
-                                DAY,
-                                '19000101',
-                                SYSDATETIME()
-                            )
-                        )
-                    ),
-                    21
-                ) +
+                CONVERT(nvarchar(19), @period_start, 21) +
+                N' ' +
+                DATENAME(TZOFFSET, @period_start) +
                 N' through ' +
-                CONVERT
-                (
-                    nvarchar(19),
-                    ISNULL
-                    (
-                        @end_date_original,
-                        SYSDATETIME()
-                    ),
-                    21
-                ),
+                CONVERT(nvarchar(19), @period_end, 21) +
+                N' ' +
+                DATENAME(TZOFFSET, @period_end),
             all_done =
                 'brought to you by darling data!',
             databases =
@@ -24544,37 +25228,13 @@ BEGIN
                 2,
             period =
                 N'query store data for period ' +
-                CONVERT
-                (
-                    nvarchar(19),
-                    ISNULL
-                    (
-                        @start_date_original,
-                        DATEADD
-                        (
-                            DAY,
-                            -7,
-                            DATEDIFF
-                            (
-                                DAY,
-                                '19000101',
-                                SYSDATETIME()
-                            )
-                        )
-                    ),
-                    21
-                ) +
+                CONVERT(nvarchar(19), @period_start, 21) +
+                N' ' +
+                DATENAME(TZOFFSET, @period_start) +
                 N' through ' +
-                CONVERT
-                (
-                    nvarchar(19),
-                    ISNULL
-                    (
-                        @end_date_original,
-                        SYSDATETIME()
-                    ),
-                    21
-                ),
+                CONVERT(nvarchar(19), @period_end, 21) +
+                N' ' +
+                DATENAME(TZOFFSET, @period_end),
             all_done =
                 'https://www.erikdarling.com/',
             databases =

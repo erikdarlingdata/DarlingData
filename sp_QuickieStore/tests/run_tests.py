@@ -35,6 +35,7 @@ Exits 1 if any assertion fails.
 
 import argparse
 import calendar
+import datetime
 import math
 import os
 import re
@@ -1356,6 +1357,350 @@ def multi_database_tests(server, password, R):
         md_odd_cleanup(server, password)
 
 
+AS_PREFIX = "fix_dd_1096_"
+AS_DATA = AS_PREFIX + "data"            # healthy, with queries in Query Store
+AS_AUTO = AS_PREFIX + "auto"            # AUTO_CLOSE ON
+AS_RO = AS_PREFIX + "ro"                # read-only, so Query Store is in trouble
+AS_EMERGENCY = AS_PREFIX + "emergency"
+AS_OFFLINE = AS_PREFIX + "offline"      # Query Store on
+AS_QSOFF = AS_PREFIX + "qsoff"          # offline, Query Store off
+AS_RESTORING = AS_PREFIX + "restoring"
+AS_STANDBY = AS_PREFIX + "standby"
+AS_DENIED = AS_PREFIX + "denied"        # the login is denied Query Store
+AS_HOME = AS_PREFIX + "home"            # holds the procedure: Turkish, level 100
+AS_LOGIN = AS_PREFIX + "login"
+
+AS_LOADED = (AS_DATA, AS_AUTO, AS_RO, AS_EMERGENCY)
+AS_ALL = AS_LOADED + (AS_OFFLINE, AS_RESTORING, AS_STANDBY, AS_DENIED,
+                      AS_QSOFF, AS_HOME)
+AS_NAMES = ", ".join("(N'%s')" % d for d in AS_ALL)
+
+AS_CLEANUP_SQL = """
+SET NOCOUNT ON;
+DECLARE @d sysname, @s nvarchar(max), @p nvarchar(500);
+DECLARE c CURSOR LOCAL STATIC FOR
+    SELECT d.name FROM sys.databases AS d
+    JOIN (VALUES {names}) AS v (name) ON v.name = d.name;
+OPEN c;
+FETCH NEXT FROM c INTO @d;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    /* an offline or emergency database keeps files when it is dropped, and a
+    standby database its undo file */
+    IF DATABASEPROPERTYEX(@d, 'Status') IN (N'OFFLINE', N'EMERGENCY')
+    BEGIN
+        SET @s = N'ALTER DATABASE ' + QUOTENAME(@d) + N' SET ONLINE;';
+        EXECUTE (@s);
+    END;
+    IF EXISTS (SELECT 1/0 FROM sys.databases AS d WHERE d.name = @d AND d.is_in_standby = 1)
+    BEGIN
+        SET @s = N'RESTORE DATABASE ' + QUOTENAME(@d) + N' WITH RECOVERY;';
+        EXECUTE (@s);
+    END;
+    IF EXISTS (SELECT 1/0 FROM sys.databases AS d WHERE d.name = @d AND d.state = 0 AND d.is_in_standby = 0)
+    BEGIN
+        SET @s = N'ALTER DATABASE ' + QUOTENAME(@d) + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE;';
+        EXECUTE (@s);
+    END;
+    SET @s = N'DROP DATABASE ' + QUOTENAME(@d) + N';';
+    EXECUTE (@s);
+    FETCH NEXT FROM c INTO @d;
+END;
+IF EXISTS (SELECT 1/0 FROM sys.database_principals AS dp WHERE dp.name = N'{login}')
+BEGIN
+    DROP USER {login};
+END;
+IF EXISTS (SELECT 1/0 FROM sys.server_principals AS sp WHERE sp.name = N'{login}')
+BEGIN
+    DROP LOGIN {login};
+END;
+/* the backup that made the restoring and standby databases */
+SET @p = CONVERT(nvarchar(500), SERVERPROPERTY('InstanceDefaultDataPath')) + N'fix_dd_1096.bak';
+BEGIN TRY
+    EXECUTE master.sys.xp_delete_file 0, @p;
+END TRY
+BEGIN CATCH
+END CATCH;
+""".format(names=AS_NAMES, login=AS_LOGIN)
+
+AS_CREATE_SQL = """
+SET NOCOUNT ON;
+DECLARE @d sysname, @s nvarchar(max);
+DECLARE c CURSOR LOCAL STATIC FOR
+    SELECT v.name FROM (VALUES {names}) AS v (name);
+OPEN c;
+FETCH NEXT FROM c INTO @d;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @s = N'CREATE DATABASE ' + QUOTENAME(@d) +
+        CASE WHEN @d = N'{home}' THEN N' COLLATE Turkish_CI_AS;' ELSE N';' END;
+    EXECUTE (@s);
+    SET @s = N'ALTER DATABASE ' + QUOTENAME(@d) + N' SET RECOVERY SIMPLE; ALTER DATABASE ' + QUOTENAME(@d) +
+        CASE
+            WHEN @d IN (N'{qsoff}', N'{home}')
+            THEN N' SET QUERY_STORE = OFF;'
+            ELSE N' SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);'
+        END;
+    EXECUTE (@s);
+    FETCH NEXT FROM c INTO @d;
+END;
+""".format(names=AS_NAMES, home=AS_HOME, qsoff=AS_QSOFF)
+
+AS_WORKLOAD_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.as_t (id integer NOT NULL PRIMARY KEY, v integer NOT NULL);
+INSERT dbo.as_t (id, v)
+SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_columns;
+DECLARE @i integer = 0, @n bigint;
+WHILE @i < 5
+BEGIN
+    EXECUTE sys.sp_executesql N'SELECT /*as_q1*/ @n = COUNT_BIG(*) FROM dbo.as_t AS t WHERE t.v > 0;', N'@n bigint OUTPUT', @n OUTPUT;
+    EXECUTE sys.sp_executesql N'SELECT /*as_q2*/ @n = SUM(t.v) FROM dbo.as_t AS t;', N'@n bigint OUTPUT', @n OUTPUT;
+    EXECUTE sys.sp_executesql N'SELECT /*as_q3*/ @n = MAX(t.id) FROM dbo.as_t AS t WHERE t.id % 3 = 0;', N'@n bigint OUTPUT', @n OUTPUT;
+    SET @i += 1;
+END;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+AS_STATES_SQL = """
+SET NOCOUNT ON;
+DECLARE @p nvarchar(500) = CONVERT(nvarchar(500), SERVERPROPERTY('InstanceDefaultDataPath')),
+    @b nvarchar(600), @u nvarchar(600);
+SET @b = @p + N'fix_dd_1096.bak';
+SET @u = @p + N'fix_dd_1096_standby.tuf';
+BACKUP DATABASE {restoring} TO DISK = @b WITH INIT, FORMAT;
+RESTORE DATABASE {restoring} FROM DISK = @b WITH REPLACE, NORECOVERY;
+BACKUP DATABASE {standby} TO DISK = @b WITH INIT, FORMAT;
+RESTORE DATABASE {standby} FROM DISK = @b WITH REPLACE, STANDBY = @u;
+ALTER DATABASE {ro} SET READ_ONLY WITH ROLLBACK IMMEDIATE;
+ALTER DATABASE {emergency} SET EMERGENCY WITH ROLLBACK IMMEDIATE;
+ALTER DATABASE {offline} SET OFFLINE WITH ROLLBACK IMMEDIATE;
+ALTER DATABASE {qsoff} SET OFFLINE WITH ROLLBACK IMMEDIATE;
+ALTER DATABASE {auto} SET AUTO_CLOSE ON;
+ALTER DATABASE {home} SET COMPATIBILITY_LEVEL = 100;
+CREATE LOGIN {login} WITH PASSWORD = N'Qs!perm_0123_Test', CHECK_POLICY = OFF;
+CREATE USER {login} FOR LOGIN {login};
+GRANT EXECUTE ON dbo.sp_QuickieStore TO {login};
+GRANT VIEW SERVER STATE TO {login};
+EXECUTE {data}.sys.sp_executesql N'CREATE USER {login} FOR LOGIN {login};';
+EXECUTE {denied}.sys.sp_executesql N'CREATE USER {login} FOR LOGIN {login}; DENY VIEW DATABASE STATE TO {login};';
+""".format(restoring=AS_RESTORING, standby=AS_STANDBY, ro=AS_RO,
+           emergency=AS_EMERGENCY, offline=AS_OFFLINE, qsoff=AS_QSOFF, auto=AS_AUTO,
+           home=AS_HOME, login=AS_LOGIN, data=AS_DATA, denied=AS_DENIED)
+
+# @get_all_databases without an include list reads every database with Query
+# Store on, so everything that is not this group's own goes in the excludes.
+AS_ALL_DATABASES_SQL = """
+SET NOCOUNT ON;
+DECLARE @x nvarchar(max) = N'{excluded}';
+SELECT @x += N',' + d.name
+FROM sys.databases AS d
+WHERE d.is_query_store_on = 1
+AND   d.name NOT LIKE N'fix[_]dd[_]1096[_]%';
+{before}
+EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, @exclude_databases = @x, @top = 50;
+{after}
+"""
+
+
+def as_wait_closed(server, password):
+    """True once AUTO_CLOSE has closed the database, which is when it has no
+    collation to report. The question does not open it."""
+    for _ in range(40):
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT CASE WHEN DATABASEPROPERTYEX(N'%s', "
+                         "'Collation') IS NULL THEN 'AS_CLOSED' ELSE 'AS_OPEN' END;" % AS_AUTO)
+        if "AS_CLOSED" in out:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def as_messages(text):
+    return re.findall(r"Msg \d+, Level \d+[^\n]*", text)[:2]
+
+
+def as_trouble_is_last(stdout, mode_marker):
+    """(mode results present, trouble result sets, trouble result is last)."""
+    headers = [h[0] for h, _ in result_sets(stdout)]
+    trouble = headers.count("query_store_trouble")
+    return (mode_marker in stdout, trouble,
+            bool(headers) and headers[-1] == "query_store_trouble")
+
+
+def access_state_tests(server, password, R):
+    """Issue #1096: database states, the calling session and option values.
+    A closed or offline database is not "does not exist", the two takeover
+    modes report Query Store trouble and run at compatibility level 100, the
+    footer names what @get_all_databases left out, SET ROWCOUNT does not reach
+    the queries, capitals work under a Turkish collation and a log table prefix
+    that is too long is refused."""
+    group = "AccessState"
+    try:
+        _sqlcmd(server, password, AS_CLEANUP_SQL)
+        out, err = _sqlcmd(server, password, AS_CREATE_SQL)
+        errs = find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, "".join(
+            "EXECUTE %s.sys.sp_executesql N'%s';" % (db, _esc(AS_WORKLOAD_SQL))
+            for db in AS_LOADED))
+        errs += find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, CS_HOME_SQL, database=AS_HOME)
+        errs += find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, AS_STATES_SQL)
+        errs += find_sql_errors(out + "\n" + err)
+        R.check(group, "scratch databases and login created", not errs, str(errs[:2]))
+        if errs:
+            return
+
+        # A database that is there but not open or not online.
+        out, combined = run_qs(server, password, database_name=AS_PREFIX + "nothere")
+        R.check(group, "a database that is not there does not exist",
+                "does not exist" in combined, combined[:200])
+        for db, state in ((AS_OFFLINE, "OFFLINE"), (AS_RESTORING, "RESTORING")):
+            out, combined = run_qs(server, password, database_name=db)
+            R.check(group, "%s database: the message names the state" % state.lower(),
+                    "is not online" in combined and state in combined
+                    and "does not exist" not in combined and not as_messages(combined),
+                    combined.strip()[:200])
+        closed = as_wait_closed(server, password)
+        out, combined = run_qs(server, password, database_name=AS_AUTO)
+        R.check(group, "a closed AUTO_CLOSE database is read",
+                closed and completed(out) and "as_q1" in out
+                and "does not exist" not in combined,
+                "closed=%s completed=%s %s" % (closed, completed(out),
+                                               combined.strip()[:200]))
+        closed = as_wait_closed(server, password)
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+            "@include_databases = N'%s';" % AS_AUTO)
+        R.check(group, "a closed AUTO_CLOSE database is in @get_all_databases",
+                closed and completed(out) and "as_q1" in out
+                and "skipped: None" in out and "does not exist" not in out + err,
+                "closed=%s completed=%s %s" % (closed, completed(out),
+                                               (out + err).strip()[:200]))
+        out, combined = run_qs(server, password, database_name=AS_EMERGENCY)
+        R.check(group, "an emergency database is still read",
+                completed(out) and "as_q1" in out and "is not online" not in combined,
+                combined.strip()[:200])
+
+        # The footer of @get_all_databases without an include list.
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT 'QSON:' + d.name FROM sys.databases AS d "
+                         "WHERE d.is_query_store_on = 1;")
+        qs_on = set(re.findall(r"QSON:(\S+)", out))
+        out, err = _sqlcmd(server, password,
+                           AS_ALL_DATABASES_SQL.format(excluded=AS_PREFIX, before="", after=""),
+                           width=4000)
+        footer = out[out.find("skipped: "):].split("\t")[0]
+        R.check(group, "@get_all_databases with databases to skip completes",
+                completed(out) and not find_sql_errors(out + err), str(as_messages(out + err)))
+        wanted = [(AS_RO, "Database is read-only")]
+        wanted += [(db, reason) for db, reason in (
+            (AS_OFFLINE, "Database not online"),
+            (AS_RESTORING, "Database not online"),
+            (AS_EMERGENCY, "Database not online"),
+            (AS_STANDBY, "Database is in standby")) if db in qs_on]
+        for db, reason in wanted:
+            R.check(group, "skipped without an include list: %s" % db,
+                    "%s (%s)" % (db, reason) in footer, footer[:300])
+        unlisted = (AS_DATA, AS_AUTO, AS_QSOFF, AS_HOME,
+                    "master", "tempdb", "model", "msdb")
+        R.check(group, "read, system and Query Store off databases are not skipped",
+                footer and not any("%s (" % db in footer for db in unlisted), footer[:300])
+        out, err = _sqlcmd(server, password,
+                           AS_ALL_DATABASES_SQL.format(
+                               excluded=AS_RO,
+                               before="EXECUTE AS LOGIN = N'%s';" % AS_LOGIN,
+                               after="REVERT;"),
+                           width=4000)
+        footer = out[out.find("skipped: "):].split("\t")[0]
+        for db, reason in ((AS_DENIED, "No permission to read Query Store"),
+                           (AS_AUTO, "No database access")):
+            R.check(group, "skipped without an include list: %s" % db,
+                    "%s (%s)" % (db, reason) in footer,
+                    footer[:300] or str(as_messages(out + err)))
+        R.check(group, "an excluded database is not listed as skipped",
+                footer and "%s (" % AS_RO not in footer, footer[:300])
+
+        # The two takeover modes show Query Store trouble after their results.
+        for extra, marker in ((", @find_high_impact = 1", HI_SUMMARY_MARKER),
+                              (", @find_parameter_sensitive = 1", PS_SUMMARY_MARKER)):
+            mode = extra.split("@")[1].split()[0]
+            out, combined = run_qs(server, password, extra, database_name=AS_RO)
+            found, sets, last = as_trouble_is_last(out, marker)
+            R.check(group, "@%s shows Query Store trouble after its results" % mode,
+                    found and sets == 1 and last and not find_sql_errors(combined),
+                    "results=%s trouble_sets=%d last=%s" % (found, sets, last))
+            out, combined = run_qs(server, password, extra, database_name=AS_DATA,
+                                   home=AS_HOME)
+            _, sets, _ = as_trouble_is_last(out, marker)
+            R.check(group, "@%s runs from a database at compatibility level 100" % mode,
+                    marker in out and "query_plan" in out
+                    and not as_messages(combined), str(as_messages(combined)))
+            R.check(group, "@%s has no trouble result when there is none" % mode,
+                    marker in out and sets == 0, "trouble_sets=%d" % sets)
+
+        # SET ROWCOUNT in the calling session.
+        def rows(stdout):
+            return sum(1 for line in stdout.splitlines()
+                       if line.startswith(AS_DATA + "\t"))
+
+        def summary(stdout):
+            return [r for header, r in result_sets(stdout) if "total_query_hashes" in header]
+
+        plain, _ = run_qs(server, password, ", @find_high_impact = 1", database_name=AS_DATA)
+        call = ("SET NOCOUNT ON; SET ROWCOUNT 1; EXECUTE dbo.sp_QuickieStore "
+                "@database_name = N'%s'%s; SELECT c.column_id FROM sys.all_columns AS c; "
+                "SELECT 'AS_AFTER:' + CONVERT(varchar(10), @@ROWCOUNT);")
+        out, err = _sqlcmd(server, password, call % (AS_DATA, ", @find_high_impact = 1"))
+        R.check(group, "SET ROWCOUNT 1 does not cut @find_high_impact",
+                rows(plain) > 0 and rows(out) == rows(plain)
+                and summary(out) == summary(plain),
+                "without=%d with=%d" % (rows(plain), rows(out)))
+        out, err = _sqlcmd(server, password, call % (AS_DATA, ""))
+        R.check(group, "SET ROWCOUNT 1 does not break the normal mode",
+                completed(out) and "as_q1" in out and "as_q3" in out
+                and not as_messages(out + err), str(as_messages(out + err)))
+        R.check(group, "the session gets its SET ROWCOUNT back",
+                re.search(r"AS_AFTER:1\s*$", out, re.M), "rowcount after the call was not 1")
+
+        # Option values in capitals with the procedure in a Turkish database.
+        bad = ("so out of this world", "is invalid", "can only take one of")
+        out, combined = run_qs(
+            server, password,
+            ", @sort_order = 'AVG DURATION', @regression_baseline_start_date = '20000101', "
+            "@regression_baseline_end_date = '20000102', "
+            "@regression_comparator = 'RELATIVE', @regression_direction = 'IMPROVED', "
+            "@execution_type_desc = 'FAILED', @wait_filter = 'PARALLELISM'",
+            database_name=AS_DATA, home=AS_HOME)
+        said = [b for b in bad if b in combined]
+        R.check(group, "capitals are understood under a Turkish collation",
+                not said and not find_sql_errors(combined),
+                "%s %s" % (said, as_messages(combined)))
+
+        # A log table prefix that leaves no room for the longest suffix.
+        log_call = ("SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @database_name = N'%s', "
+                    "@log_to_table = 1, @log_database_name = N'%s', "
+                    "@log_table_name_prefix = N'%s';")
+        count_sql = ("SET NOCOUNT ON; SELECT 'AS_TABLES:' + CONVERT(varchar(10), COUNT(*)) "
+                     "FROM sys.tables AS t;")
+        out, err = _sqlcmd(server, password, log_call % (AS_DATA, AS_HOME, "p" * 111))
+        said = out + err
+        out, _ = _sqlcmd(server, password, count_sql, database=AS_HOME)
+        R.check(group, "a prefix of 111 characters is refused with the longest that fits",
+                "@log_table_name_prefix" in said and "110" in said and "AS_TABLES:0" in out,
+                "%s %s" % (said.strip()[:200], out.strip()))
+        out, err = _sqlcmd(server, password, log_call % (AS_DATA, AS_HOME, "p" * 110))
+        said = out + err
+        out, _ = _sqlcmd(server, password, count_sql, database=AS_HOME)
+        R.check(group, "a prefix of 110 characters logs to all nine tables",
+                not find_sql_errors(said) and "AS_TABLES:9" in out,
+                "%s %s" % (as_messages(said), out.strip()))
+    finally:
+        _sqlcmd(server, password, AS_CLEANUP_SQL)
+
+
 def id_list_tests(server, password, R):
     """Id lists split on commas, spaces and line breaks, and may run past 4000
     characters once the splitter has expanded them."""
@@ -1414,6 +1759,363 @@ def id_list_tests(server, password, R):
             and result_rows(out) == baseline,
             "rows=%d expected=%d errors=%s"
             % (result_rows(out), baseline, find_sql_errors(combined)))
+
+
+SF_DB = "fix_dd_1090_filters"
+SF_DB2 = "fix_dd_1090_other"
+SF_LOGIN = "fix_dd_1090_login"
+
+SF_CREATE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db} COLLATE {collation};
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+"""
+
+SF_DROP_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+"""
+
+# Each procedure holds one statement with its own marker.
+SF_PROCS = (
+    ("dbo.usp_get_x", "get_x"), ("dbo.usp1get_x", "get1"),
+    ("dbo.p_same", "same"), ("dbo.p_sam1", "sam1"), ("dbo.[my.proc]", "dotted"),
+    ("dbo.[v.1.x]", "two_dots"), ("s2.p_same", "s2_same"), ("s2.other", "s2_other"),
+)
+
+# Query Store starts asynchronously, and compiles that happen before it is
+# READ_WRITE are lost.
+SF_WAIT_SQL = """
+SET NOCOUNT ON;
+DECLARE @tries integer = 0;
+WHILE @tries < 30
+AND   NOT EXISTS (SELECT 1/0 FROM sys.database_query_store_options AS dqso
+                  WHERE dqso.actual_state_desc = N'READ_WRITE')
+BEGIN
+    WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+"""
+
+
+# Query Store can miss the first executions after it starts, so run again what
+# it does not have yet.
+SF_CAPTURE_SQL = """
+DECLARE @again nvarchar(max), @missing nvarchar(2000),
+    @stop datetime2 = DATEADD(SECOND, 20, SYSUTCDATETIME());
+WHILE 1 = 1
+BEGIN
+    SELECT @again = NULL, @missing = NULL;
+    SELECT
+        @again = CONCAT(@again, N'EXECUTE ', n.name, N' WITH RECOMPILE;'),
+        @missing = CONCAT(@missing, n.name, N' (', n.marker, N') ')
+    FROM @need AS n
+    WHERE NOT EXISTS
+    (
+        SELECT 1/0
+        FROM sys.query_store_query AS q
+        JOIN sys.query_store_query_text AS t
+          ON t.query_text_id = q.query_text_id
+        JOIN sys.query_store_plan AS p
+          ON p.query_id = q.query_id
+        JOIN sys.query_store_runtime_stats AS r
+          ON r.plan_id = p.plan_id
+        WHERE q.object_id = OBJECT_ID(n.name)
+        AND   CHARINDEX(N'm1090_' + n.marker + N'*' COLLATE DATABASE_DEFAULT,
+                      t.query_sql_text COLLATE DATABASE_DEFAULT) > 0
+    );
+    IF @missing IS NULL BREAK;
+    IF SYSUTCDATETIME() > @stop
+    BEGIN
+        RAISERROR(N'Query Store did not capture: %s', 16, 1, @missing);
+        BREAK;
+    END;
+    EXECUTE sys.sp_executesql @again;
+    EXECUTE sys.sp_query_store_flush_db;
+    WAITFOR DELAY '00:00:00.500';
+END;
+"""
+
+
+def sf_workload(procs, maintenance):
+    sql = SF_WAIT_SQL + """
+CREATE TABLE dbo.t (id integer NOT NULL);
+INSERT dbo.t (id) VALUES (1), (2), (3);
+"""
+    if any(name.startswith("s2.") for name, _ in procs):
+        sql += "EXECUTE (N'CREATE SCHEMA s2;');\n"
+    for name, marker in procs:
+        sql += ("EXECUTE (N'CREATE PROCEDURE %s AS BEGIN SELECT /*m1090_%s*/ "
+                "c = COUNT_BIG(*) FROM dbo.t AS t; END;');\n" % (name, marker))
+        sql += "EXECUTE %s;\n" % name
+    if maintenance:
+        # Two statements that only look like maintenance, then real ones.
+        sql += """
+CREATE TABLE dbo.StatisticsDaily (n integer NOT NULL);
+CREATE TABLE dbo.StatManager (n integer NOT NULL);
+CREATE TABLE dbo.parent (id integer NOT NULL PRIMARY KEY);
+CREATE TABLE dbo.child (parent_id integer NOT NULL
+    CONSTRAINT fk_child REFERENCES dbo.parent (id));
+EXECUTE (N'CREATE PROCEDURE dbo.sf_maintenance AS BEGIN
+UPDATE StatisticsDaily SET /*m1090_update*/ n = n;
+SELECT StatManager.n /*m1090_statman*/ FROM dbo.StatManager;
+END;');
+EXECUTE dbo.sf_maintenance;
+CREATE STATISTICS st_t ON dbo.t (id);
+UPDATE STATISTICS dbo.t WITH FULLSCAN;
+DBCC CHECKCONSTRAINTS (N'dbo.child') WITH ALL_CONSTRAINTS, NO_INFOMSGS;
+"""
+    need = list(procs)
+    if maintenance:
+        need += [("dbo.sf_maintenance", "update"), ("dbo.sf_maintenance", "statman")]
+    return (sql + "EXECUTE sys.sp_query_store_flush_db;\n"
+            + "DECLARE @need table (name nvarchar(300), marker varchar(50));\n"
+            + "".join("INSERT @need VALUES (N'%s', '%s');\n" % pair for pair in need)
+            + SF_CAPTURE_SQL)
+
+
+def sf_run(server, password, extra, database=SF_DB, home="master", before=""):
+    """Run the procedure and return (markers of the result rows, stdout,
+    both streams, result rows)."""
+    named = "" if database is None else "@database_name = '%s', " % database
+    sql = ("SET NOCOUNT ON; %sEXECUTE dbo.sp_QuickieStore %s@top = 100%s;"
+           % (before, named, extra))
+    out, err = _sqlcmd(server, password, sql, database=home, timeout=120)
+    rows = [l for l in out.splitlines() if l.startswith("runtime_stats")]
+    return (set(re.findall(r"m1090_([a-z0-9_]+)", "\n".join(rows))),
+            out, out + "\n" + err, rows)
+
+
+def search_filter_tests(server, password, R):
+    """The procedure name, schema, text and list filters, and which texts
+    count as maintenance (issue #1090)."""
+    try:
+        for db, collation, procs, maintenance in (
+                (SF_DB, "Latin1_General_100_CI_AS", SF_PROCS, True),
+                (SF_DB2, "Latin1_General_100_CS_AS",
+                 (("dbo.usp1get_x", "other_get1"),), False)):
+            out, err = _sqlcmd(server, password,
+                               SF_CREATE_SQL.format(db=db, collation=collation))
+            errs = find_sql_errors(out + "\n" + err)
+            if not errs:
+                out, err = _sqlcmd(server, password,
+                                   sf_workload(procs, maintenance), database=db)
+                errs = find_sql_errors(out + "\n" + err)
+            R.check("SearchFilter", "%s is built" % db, not errs, str(errs))
+            if errs:
+                return
+        search_filter_checks(server, password, R)
+        search_filter_permission_checks(server, password, R)
+    finally:
+        _sqlcmd(server, password, MD_PERM_CLEANUP_SQL.format(login=SF_LOGIN))
+        for db in (SF_DB, SF_DB2):
+            _sqlcmd(server, password, SF_DROP_SQL.format(db=db))
+
+
+def search_filter_permission_checks(server, password, R):
+    """A login without VIEW DEFINITION can't see a procedure, and the message
+    about a name that matched nothing says so (issue #1096, item 3)."""
+    out, err = _sqlcmd(server, password,
+                       MD_PERM_LOGIN_SQL.format(login=SF_LOGIN,
+                                                server_permission="VIEW SERVER STATE"))
+    errs = find_sql_errors(out + "\n" + err)
+    out, err = _sqlcmd(
+        server, password,
+        MD_PERM_USER_SQL.format(
+            login=SF_LOGIN,
+            extra="EXECUTE (N'CREATE PROCEDURE dbo.neverrun AS RETURN;');\n"
+                  "GRANT VIEW DEFINITION ON dbo.neverrun TO %s;" % SF_LOGIN),
+        database=SF_DB)
+    errs += find_sql_errors(out + "\n" + err)
+    R.check("SearchFilter", "%s created" % SF_LOGIN, not errs, str(errs))
+    if errs:
+        return
+
+    as_login = "EXECUTE AS LOGIN = N'%s'; " % SF_LOGIN
+    hidden = "VIEW DEFINITION in database %s is needed" % SF_DB
+    no_entries = "does not appear to have any entries"
+    no_match = "No object_ids were found"
+    for label, extra, message, noted, before, database in (
+            ("a hidden procedure", "@procedure_schema = 's2', @procedure_name = 'other'",
+             no_entries, True, as_login, SF_DB),
+            ("a hidden schema", "@procedure_schema = 's2'",
+             no_match, True, as_login, SF_DB),
+            ("a hidden procedure with @get_all_databases",
+             "@procedure_schema = 's2', @procedure_name = 'other', "
+             "@get_all_databases = 1, @include_databases = '%s'" % SF_DB,
+             no_entries, True, as_login, None),
+            ("a visible procedure without entries", "@procedure_name = 'neverrun'",
+             no_entries, False, as_login, SF_DB),
+            ("a visible match without entries", "@procedure_name = 'neverr%'",
+             no_entries, False, as_login, SF_DB),
+            ("a name that does not exist, with the permission",
+             "@procedure_name = 'nothere'", no_entries, False, "", SF_DB),
+            ("a pattern without a match, with the permission",
+             "@procedure_name = 'nothere%'", no_match, False, "", SF_DB)):
+        _, out, combined, rows = sf_run(server, password, ", " + extra,
+                                        before=before, database=database)
+        R.check("SearchFilter",
+                "%s %s VIEW DEFINITION" % (label, "names" if noted else "does not name"),
+                message in combined and (hidden in combined) == noted
+                and not rows and not find_sql_errors(combined),
+                combined[-400:])
+
+    for label, extra, message in (
+            ("the schema error", "@procedure_name = 's2.p_same', @procedure_schema = 'dbo'",
+             "names the schema s2"),
+            ("the pattern message", "@procedure_name = 'p_sam_'",
+             "has exactly the name")):
+        _, _, combined, _ = sf_run(server, password, ", " + extra, before=as_login)
+        line = combined[combined.find(message):]
+        R.check("SearchFilter", "%s names VIEW DEFINITION" % label,
+                message in combined and hidden in line[:400], combined[-400:])
+
+
+def search_filter_checks(server, password, R):
+    everything = set(m for _, m in SF_PROCS) | {"update", "statman"}
+
+    def expect(name, extra, markers, **kwargs):
+        got, out, combined, _ = sf_run(server, password, extra, **kwargs)
+        R.check("SearchFilter", name, completed(out) and got == set(markers),
+                "got=%s expected=%s errors=%s"
+                % (sorted(got), sorted(markers), find_sql_errors(combined)))
+
+    # Maintenance filter
+    baseline, out, combined, rows = sf_run(server, password, "")
+    R.check("SearchFilter",
+            "UPDATE StatisticsDaily and StatManager are not maintenance",
+            completed(out) and baseline == everything,
+            "got=%s errors=%s" % (sorted(baseline), find_sql_errors(combined)))
+    hidden = [w for w in ("priv_cc_selstr", "statman(")
+              if any(w in l.lower() for l in rows)]
+    _, _, _, rows = sf_run(server, password, ", @include_maintenance = 1")
+    shown = [w for w in ("priv_cc_selstr", "statman(")
+             if any(w in l.lower() for l in rows)]
+    R.check("SearchFilter",
+            "StatMan and the DBCC CHECKCONSTRAINTS query are maintenance",
+            not hidden and shown == ["priv_cc_selstr", "statman("],
+            "hidden but seen=%s seen with @include_maintenance=%s" % (hidden, shown))
+
+    # Procedure names
+    for label, value, markers in (
+            ("an existing name with _ brings only itself", "usp_get_x", ["get_x"]),
+            ("a pattern with only _ is a LIKE pattern", "p_sam_", ["same", "sam1"]),
+            ("a pattern with [_] is a LIKE pattern", "p[_]same", ["same"]),
+            ("a bracketed name is found", "[p_same]", ["same"]),
+            ("a name with a dot is found", "my.proc", ["dotted"]),
+            ("schema.name is split", "s2.p_same", ["s2_same"])):
+        expect(label, ", @procedure_name = '%s'" % value, markers)
+    expect("the same schema twice is fine, by the database's collation",
+           ", @procedure_name = '[s2].[p_same]', @procedure_schema = 'S2'", ["s2_same"])
+    got, out, combined, _ = sf_run(
+        server, password, ", @procedure_name = 's2.p_same', @procedure_schema = 'dbo'")
+    R.check("SearchFilter", "two different schemas are an error that names both",
+            "@procedure_schema is dbo" in combined
+            and "names the schema s2" in combined and not got,
+            combined[-300:])
+    expect("a three-part name brings its database",
+           ", @procedure_name = '%s.s2.p_same', @procedure_schema = 's2'" % SF_DB,
+           ["s2_same"], database=None)
+    expect("a name with two dots is found in the current database",
+           ", @procedure_name = 'v.1.x'", ["two_dots"], database=None, home=SF_DB)
+    both = ", @get_all_databases = 1, @include_databases = '%s,%s'" % (SF_DB, SF_DB2)
+    expect("with @get_all_databases a name with only _ is a plain name",
+           both + ", @procedure_name = 'usp_get_x'", ["get_x"], database=None)
+    expect("with @get_all_databases a name with % is a pattern",
+           both + ", @procedure_name = 'usp%get_x'",
+           ["get_x", "get1", "other_get1"], database=None)
+
+    # A name with a dot, and a schema
+    for label, value in (("a dotted name", "my.proc"),
+                         ("a dotted name with %", "%my.proc%")):
+        got, _, combined, _ = sf_run(
+            server, password,
+            both + ", @procedure_schema = 'dbo', @procedure_name = '%s'" % value,
+            database=None)
+        R.check("SearchFilter",
+                "with @get_all_databases %s in one database is not an error" % label,
+                got == {"dotted"} and not find_sql_errors(combined),
+                "got=%s errors=%s" % (sorted(got), find_sql_errors(combined)))
+    for value in ("%my.proc%", "my.pr%"):
+        expect("%s is found in the given schema" % value,
+               ", @procedure_schema = 'dbo', @procedure_name = '%s'" % value,
+               ["dotted"])
+
+    # Saying that a name is searched for as a pattern
+    for label, extra, said in (
+            ("a name with _ that no object has", "@procedure_name = 'p_sam_'", True),
+            ("an existing name with _", "@procedure_name = 'usp_get_x'", False),
+            ("a name with %", "@procedure_name = 'p_sam%'", False),
+            ("@get_all_databases", "@procedure_name = 'p[_]same', @get_all_databases = 1, "
+             "@include_databases = '%s'" % SF_DB, False)):
+        _, _, combined, _ = sf_run(server, password, ", " + extra,
+                                   database=None if said is False and "get_all" in extra
+                                   else SF_DB)
+        R.check("SearchFilter",
+                "%s: the pattern message is %s" % (label, "shown" if said else "not shown"),
+                combined.count("has exactly the name") == int(said)
+                and not find_sql_errors(combined), combined[-300:])
+
+    # A schema alone
+    expect("@procedure_schema alone means all procedures of the schema",
+           ", @procedure_schema = 's2'", ["s2_same", "s2_other"])
+    got, out, combined, _ = sf_run(server, password,
+                                   ", @procedure_schema = 'no_such'")
+    R.check("SearchFilter", "a schema without procedures gives the no match message",
+            "No object_ids were found for % in schema no_such" in combined and not got,
+            "got=%s" % sorted(got))
+
+    # Blank filters
+    expect("a blank @query_text_search_not is not set",
+           ", @query_text_search_not = N''", everything)
+    blank_list = ("DECLARE @l nvarchar(4000) = N' ,' + NCHAR(9) + NCHAR(13) "
+                  "+ NCHAR(10) + N', '; ")
+    lists = "".join(
+        ", @%s_%s = @l" % (kind, what)
+        for kind in ("include", "ignore")
+        for what in ("plan_ids", "query_ids", "query_hashes", "plan_hashes",
+                     "sql_handles"))
+    expect("lists of only commas and white space are not set",
+           lists, everything, before=blank_list)
+    _, out, _, _ = sf_run(server, password, ", @find_high_impact = 1")
+    wanted = set(re.findall(r"m1090_([a-z0-9_]+)", out))
+    _, out, combined, _ = sf_run(
+        server, password, ", @find_high_impact = 1, @include_query_hashes = @l",
+        before=blank_list)
+    got = set(re.findall(r"m1090_([a-z0-9_]+)", out))
+    R.check("SearchFilter", "@find_high_impact ignores a list of only commas",
+            wanted and got == wanted,
+            "got=%s expected=%s errors=%s"
+            % (sorted(got), sorted(wanted), find_sql_errors(combined)))
+
+    # LIKE takes 4,000 characters
+    for label, text, length, extra in (
+            ("2,000 brackets are too long once escaped",
+             "REPLICATE(N'[', 2000)", 4002, "@query_text_search = @s, @escape_brackets = 1"),
+            ("2,000 brackets to exclude are too long once escaped",
+             "REPLICATE(N'[', 2000)", 4002, "@query_text_search_not = @s, @escape_brackets = 1"),
+            ("3,999 characters are too long with their wildcards",
+             "REPLICATE(N'a', 3999)", 4001, "@query_text_search = @s"),
+            ("4,000 characters to exclude are too long with their wildcards",
+             "REPLICATE(N'a', 4000)", 4002, "@query_text_search_not = @s")):
+        _, out, combined, _ = sf_run(server, password, ", " + extra,
+                                     before="DECLARE @s nvarchar(4000) = %s; " % text)
+        R.check("SearchFilter", label,
+                "Level 11" in combined and "%d characters" % length in combined
+                and "4000" in combined and "shorter piece" in combined,
+                combined[-300:])
+    expect("3,998 characters are searched for", ", @query_text_search_not = @s",
+           everything, before="DECLARE @s nvarchar(4000) = REPLICATE(N'a', 3998); ")
 
 
 PS_SUMMARY_MARKER = "multi_shape_query_hashes"
@@ -4471,9 +5173,273 @@ def end_date_tests(server, password, R):
     R.check(G, "a database with Query Store data runs to the end with only an old @end_date",
             completed(out) and not find_sql_errors(combined),
             str(find_sql_errors(combined)[:2]))
-    R.check(G, "the period line shows the same window",
-            "query store data for period 2020-09-24 12:00:00 through 2020-10-01 12:00:00" in out,
-            "period line not found")
+    # The line is in server local time with its offset, so compare the instants
+    line = re.search(r"query store data for period (.{19}) (.{6}) through (.{19}) (.{6})", out)
+    shown = [datetime.datetime.fromisoformat(line.group(i) + line.group(i + 1))
+             for i in (1, 3)] if line else []
+    wanted = [datetime.datetime(2020, m, d, 17, tzinfo=datetime.timezone.utc)
+              for m, d in ((9, 24), (10, 1))]
+    R.check(G, "the period line shows the same window", shown == wanted,
+            str(line and line.groups()))
+
+
+# Regression comparison and date handling
+RD_DB = "fix_dd_1092_reg"
+RD_DAY_DB = "fix_dd_1092_day"
+
+RD_DROP_SQL = """
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+"""
+
+# The flush interval is long, so the baseline runs stay in their own runtime
+# stats rows: they are flushed, and the current runs after them are not.
+RD_CREATE_SQL = RD_DROP_SQL + """
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET RECOVERY SIMPLE;
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL,
+     DATA_FLUSH_INTERVAL_SECONDS = 3600, INTERVAL_LENGTH_MINUTES = {minutes});
+"""
+
+RD_SCHEMA_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.w (n integer NOT NULL PRIMARY KEY);
+/* One table for each proc, so that each has its own query hash */
+DECLARE @p nvarchar(10), @s nvarchar(max);
+DECLARE p CURSOR LOCAL FAST_FORWARD FOR SELECT v.p FROM (VALUES (N'new'), (N'new2'), (N'grow'), (N'fall')) AS v (p);
+OPEN p;
+FETCH NEXT FROM p INTO @p;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @s = N'CREATE TABLE dbo.w_' + @p + N' (n integer NOT NULL PRIMARY KEY, pad char(200) NOT NULL);
+INSERT dbo.w_' + @p + N' (n, pad)
+SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), ''x''
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;';
+    EXECUTE (@s);
+    SET @s = N'CREATE PROCEDURE dbo.rd_' + @p + N' @m integer AS UPDATE /*rd_' + @p + N'*/ w SET w.pad = CONVERT(char(200), NEWID()) FROM dbo.w_' + @p + N' AS w WHERE w.n <= @m;';
+    EXECUTE (@s);
+    FETCH NEXT FROM p INTO @p;
+END;
+"""
+
+# One run of each proc, and {count} ad hoc queries with one query hash. Each
+# update starts from clean pages, so its writes are counted.
+RD_RUN_SQL = """
+SET NOCOUNT ON;
+CHECKPOINT; EXECUTE dbo.rd_new {new};
+CHECKPOINT; EXECUTE dbo.rd_new2 {new2};
+CHECKPOINT; EXECUTE dbo.rd_grow {grow};
+CHECKPOINT; EXECUTE dbo.rd_fall {fall};
+DECLARE @i integer = 0, @s nvarchar(500);
+WHILE @i < {count}
+BEGIN
+    SET @s = N'SELECT /*rd_exec*/ c = COUNT_BIG(*) FROM dbo.w AS w WHERE w.n = ' + CONVERT(nvarchar(10), {count} * 100 + @i) + N' AND w.n > (SELECT -1);';
+    EXECUTE (@s);
+    SET @i += 1;
+END;
+"""
+
+
+def regression_date_tests(server, password, R):
+    """Regression comparisons (executions, relative change from 0, overlapping
+    periods, hash totals per period) and the dates (long intervals, a replaced
+    @end_date, offsets, dates at the end of 9999)."""
+    G = "RegressionDates"
+    change = "change_in_average_for_query_hash_since_regression_time_period"
+    period = "from_regression_baseline_time_period"
+
+    def run(extra, database=RD_DB):
+        out, combined = run_qs(server, password, extra, database_name=database)
+        return out, combined, source_rows(out, "runtime_stats")
+
+    def mark(row):
+        found = re.search(r"/\*(rd_\w+)\*/", row.get("query_sql_text", ""))
+        return found.group(1) if found else ""
+
+    def value(sql, database="master"):
+        out, _ = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        found = re.search(r"RD\|([^\r\n\t]+)", out)
+        return found.group(1).strip() if found else ""
+
+    try:
+        errs = []
+        for db, minutes in ((RD_DB, 60), (RD_DAY_DB, 1440)):
+            out, err = _sqlcmd(server, password, RD_CREATE_SQL.format(db=db, minutes=minutes))
+            errs += find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, RD_SCHEMA_SQL, database=RD_DB)
+        errs += find_sql_errors(out + "\n" + err)
+        now = "SELECT 'RD|' + CONVERT(varchar(40), SYSDATETIMEOFFSET(), 121);"
+        begin = value(now)
+        out, err = _sqlcmd(server, password,
+                           RD_RUN_SQL.format(new=0, new2=0, grow=200, fall=1600, count=3)
+                           + "EXECUTE sys.sp_query_store_flush_db;", database=RD_DB)
+        errs += find_sql_errors(out + "\n" + err)
+        # Of the two changes from 0, the larger goes to the larger query_hash
+        big = value("SELECT TOP (1) 'RD|' + OBJECT_NAME(q.object_id) FROM sys.query_store_query AS q "
+                    "WHERE q.object_id IN (OBJECT_ID(N'dbo.rd_new'), OBJECT_ID(N'dbo.rd_new2')) "
+                    "ORDER BY q.query_hash DESC;", database=RD_DB)
+        small = "rd_new" if big == "rd_new2" else "rd_new2"
+        sizes = {"new": 200, "new2": 200}
+        sizes[big[3:] or "new"] = 1600
+        split = value("WAITFOR DELAY '00:00:00.100'; " + now)
+        out, err = _sqlcmd(server, password,
+                           "WAITFOR DELAY '00:00:00.100';"
+                           + RD_RUN_SQL.format(grow=400, fall=200, count=60, **sizes),
+                           database=RD_DB)
+        errs += find_sql_errors(out + "\n" + err)
+        end = value("SELECT 'RD|' + CONVERT(varchar(40), DATEADD(MINUTE, 5, SYSDATETIMEOFFSET()), 121);")
+        R.check(G, "fixture built", not errs and bool(begin and split and end and big), str(errs[:2]))
+        if errs:
+            return
+
+        current = (", @start_date = '%s', @end_date = '%s', @format_output = 0"
+                   ", @query_text_search = 'rd_'" % (split, end))
+        baseline = ", @regression_baseline_start_date = '%s'" % begin
+        both = baseline + ", @regression_baseline_end_date = '%s'" % split + current
+
+        out, combined, rows = run(both + ", @sort_order = 'executions', @top = 10"
+                                  ", @include_query_hash_totals = 1")
+        execs = [r for r in rows if mark(r) == "rd_exec"]
+        changes = sorted(set(number(r.get(change)) for r in execs), key=str)
+        R.check(G, "'executions' compares the total executions of the query hash",
+                changes == [57.0], "%s %s" % (changes, find_sql_errors(combined)[:2]))
+        totals = sorted(set((r.get(period), r.get("count_executions_by_query_hash"))
+                            for r in execs))
+        R.check(G, "each period has its own query hash totals",
+                totals == [("No", "60"), ("Yes", "3")], str(totals))
+
+        relative = both + ", @sort_order = 'writes', @regression_comparator = 'relative'"
+        out, combined, rows = run(relative + ", @top = 1")
+        picked = sorted(set(mark(r) for r in rows))
+        R.check(G, "relative: the largest change from 0 is first in the TOP",
+                picked == [big], "%s %s" % (picked, find_sql_errors(combined)[:2]))
+        for direction, fmt in (("regressed", 0), ("regressed", 1),
+                               ("improved", 0), ("improved", 1)):
+            out, combined, rows = run(
+                relative.replace("@format_output = 0", "@format_output = %d" % fmt)
+                + ", @top = 10, @regression_direction = '%s'" % direction)
+            order = [mark(r) for r in rows]
+            new = [r.get(change) for r in rows if mark(r) in (big, small)]
+            expected = (order[:4] if direction == "regressed" else order[-4:])
+            R.check(G, "relative %s, @format_output = %d: changes from 0 sort %s, largest first"
+                    % (direction, fmt, "first" if direction == "regressed" else "last"),
+                    expected == [big, big, small, small] and new == ["NULL"] * 4,
+                    "%s %s %s" % (order[:3] + order[-3:], new, find_sql_errors(combined)[:2]))
+            if direction == "regressed" and fmt == 0:
+                zero = sorted(set(r.get(change) for r in rows if mark(r) == "rd_exec"))
+                R.check(G, "relative: 0 before and 0 now is a change of 0",
+                        [number(z) for z in zero] == [0.0], str(zero))
+
+        out, combined, rows = run(baseline + current + ", @top = 10, @sort_order = 'executions'")
+        changes = sorted(set(number(r.get(change)) for r in rows
+                             if mark(r) == "rd_exec"), key=str)
+        R.check(G, "a filled-in baseline end stops at @start_date",
+                changes == [57.0], "%s %s" % (changes, find_sql_errors(combined)[:2]))
+        out, combined, rows = run(baseline + ", @regression_baseline_end_date = '%s'" % end
+                                  + current)
+        R.check(G, "overlapping periods are an error",
+                "overlaps the current period" in combined and not completed(out),
+                combined[-300:])
+
+        for mode in ("@find_high_impact", "@find_parameter_sensitive"):
+            out, combined, rows = run(baseline + ", @regression_baseline_end_date = '%s'" % end
+                                      + current + ", %s = 1" % mode)
+            R.check(G, "%s ignores an overlapping baseline" % mode,
+                    "are ignored with" in combined and "overlaps the current" not in combined
+                    and not find_sql_errors(combined), combined[-300:])
+
+        def day(ago):
+            return value("SELECT 'RD|' + CONVERT(char(10), "
+                         "DATEADD(DAY, -%d, SYSUTCDATETIME()), 23);" % ago)
+
+        moved = "starts where the baseline ends"
+        west = value("SELECT 'RD|' + CONVERT(varchar(11), "
+                     "DATEDIFF(MINUTE, SYSDATETIME(), SYSUTCDATETIME()));")
+        week = (", @regression_baseline_start_date = '%s'"
+                ", @regression_baseline_end_date = '%s'")
+        out, combined, rows = run(week % (day(14), day(7)))
+        # West of UTC the local end of the baseline is after the default start
+        R.check(G, "the week before, without @start_date, runs",
+                completed(out) and not find_sql_errors(combined)
+                and (moved in combined) == (int(west or 0) > 0), combined[-300:])
+        ago = day(3)
+        out, combined, rows = run(week % (day(10), ago))
+        line = re.search(r"query store data for period (.{19})", out)
+        R.check(G, "without @start_date the current period starts at the baseline end",
+                completed(out) and moved in combined
+                and bool(line) and line.group(1) == ago + " 00:00:00",
+                "%s %s" % (line and line.group(1), combined[-300:]))
+        out, combined, rows = run(baseline + ", @regression_baseline_end_date = '%s'" % split
+                                  + ", @format_output = 0, @query_text_search = 'rd_'"
+                                  ", @top = 10, @sort_order = 'executions'")
+        changes = sorted(set(number(r.get(change)) for r in rows
+                             if mark(r) == "rd_exec"), key=str)
+        R.check(G, "the moved start filters the current period",
+                moved in combined and changes == [57.0],
+                "%s %s" % (changes, combined[-300:]))
+        out, combined, rows = run(week % (day(10), ago) + ", @start_date = '%s'" % day(7))
+        R.check(G, "with @start_date given, an overlap is still an error",
+                "overlaps the current period" in combined and moved not in combined
+                and not completed(out), combined[-300:])
+
+        long_interval = "uses intervals of 1440 minutes"
+        for label, extra, database, said in (
+            ("@workdays with a 1440 minute interval", ", @workdays = 1", RD_DAY_DB, True),
+            ("a time of day with a 1440 minute interval",
+             ", @start_date = '20200101 12:00'", RD_DAY_DB, True),
+            ("the default dates", "", RD_DAY_DB, False),
+            ("@workdays with a 60 minute interval", ", @workdays = 1", RD_DB, False),
+        ):
+            out, combined, rows = run(extra, database)
+            R.check(G, "%s: %s message" % (label, "a" if said else "no"),
+                    (long_interval in combined or "uses intervals of" in combined) == said
+                    and not find_sql_errors(combined), combined[-300:])
+
+        out, combined, rows = run(", @start_date = '20200110', @end_date = '20200101'")
+        R.check(G, "a replaced @end_date is reported with the date used",
+                "is at or before @start_date" in combined
+                and "The end date used is 2020-01-17" in combined, combined[:400])
+
+        # 2022 and later show each date with its own offset, older with today's
+        offset = value(
+            "DECLARE @o varchar(6) = DATENAME(TZOFFSET, SYSDATETIMEOFFSET()); "
+            "IF CONVERT(integer, SERVERPROPERTY('ProductMajorVersion')) >= 16 "
+            "EXECUTE sys.sp_executesql N'SELECT @o = DATENAME(TZOFFSET, "
+            "CONVERT(datetime2(0), ''20260701'') AT TIME ZONE CURRENT_TIMEZONE_ID());', "
+            "N'@o varchar(6) OUTPUT', @o OUTPUT; SELECT 'RD|' + @o;")
+        out, combined, rows = run(", @start_date = '20260701'")
+        line = re.search(r"query store data for period (.{26}) through (.{26})", out)
+        R.check(G, "the last result set shows the dates with their offset",
+                bool(line) and line.group(1) == "2026-07-01 00:00:00 " + offset
+                and bool(re.match(r"\d{4}-\d\d-\d\d \d\d:00:00 [+-]\d\d:\d\d", line.group(2))),
+                str(line and line.groups()))
+        out, combined, rows = run(", @start_date = '20260701', @find_high_impact = 1")
+        # start_date of the high impact rows has seven decimals, the last result set none
+        shown = re.findall(r"2026-(?:06-30|07-01) \d\d:\d\d:\d\d\.\d{7} [+-]\d\d:\d\d", out)
+        R.check(G, "a date across a clock change is shown with its own offset",
+                set(shown) == {"2026-07-01 00:00:00.0000000 " + offset},
+                "%s expected offset %s %s" % (shown[:2], offset, find_sql_errors(combined)[:2]))
+
+        last = "'99991231 23:59:59'"
+        for label, extra in (
+            ("@end_date", ", @end_date = " + last),
+            ("@start_date", ", @start_date = " + last),
+            ("baseline dates", ", @regression_baseline_start_date = " + last),
+            ("@regression_baseline_end_date",
+             ", @regression_baseline_start_date = '20200101', @regression_baseline_end_date = "
+             + last + ", @start_date = '20190101', @end_date = '20190102'"),
+        ):
+            out, combined, rows = run(extra)
+            R.check(G, "%s at the end of 9999 runs to the end" % label,
+                    completed(out) and not find_sql_errors(combined),
+                    str(find_sql_errors(combined)[:2]))
+    finally:
+        for db in (RD_DB, RD_DAY_DB):
+            _sqlcmd(server, password, RD_DROP_SQL.format(db=db))
 
 
 # Plan rule fixes and error handling in debug mode
@@ -4727,7 +5693,8 @@ def setup_tests(server, password, R):
          ", @regression_baseline_start_date = '99991231'"),
         ("@regression_baseline_end_date of 9999-12-31",
          ", @regression_baseline_start_date = '20200101', "
-         "@regression_baseline_end_date = '99991231'"),
+         "@regression_baseline_end_date = '99991231', "
+         "@start_date = '20190101', @end_date = '20190102'"),
         ("a blank @execution_type_desc", ", @execution_type_desc = ''"),
     ):
         out, combined = run_qs(server, password, extra, database_name=SU_DB)
@@ -4796,7 +5763,9 @@ def setup_parameter_tests(server, password, R, G):
     if base:
         # The start has no offset (server local time) and the end has one
         start, later, earlier = base.groups()
-        dates = ", @regression_baseline_start_date = '%s', @regression_baseline_end_date = '%s'"
+        # The current period is put before the baseline: the two cannot overlap
+        dates = (", @regression_baseline_start_date = '%s', @regression_baseline_end_date = '%s'"
+                 ", @start_date = '20190101', @end_date = '20190102'")
         out, combined = run_qs(server, password, dates % (start, later), database_name=SU_DB)
         R.check(G, "a baseline end after the start in UTC is accepted",
                 completed(out) and refused not in combined,
@@ -5483,8 +6452,11 @@ GROUPS = (
     # The next groups create databases and run many procedure calls, so they
     # go after the regression window tests, which read plan cache data.
     (multi_database_tests, 2, True),
+    (access_state_tests, 2, True),
     (id_list_tests, 2, True),
+    (search_filter_tests, 2, True),
     (end_date_tests, 2, True),
+    (regression_date_tests, 2, False),
     (last_values_tests, 2, False),
     (misc_fix_tests, 2, False),
     (plan_parsing_tests, 1, False),
