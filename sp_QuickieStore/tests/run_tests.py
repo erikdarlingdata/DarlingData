@@ -7744,8 +7744,43 @@ def waits_forcing_tests(server, password, R):
 # regression_window_setup runs first in the part that has
 # regression_window_tests, so keep other groups ahead of it in that part.
 PART_COUNT = 2
+def end_mark_tests(server, password, R):
+    """?> in a query text becomes ? > (#1147)."""
+    G = "EndMark"
+    db = "sp_QuickieStore_test_xml"
+    drop = ("IF DB_ID(N'" + db + "') IS NOT NULL BEGIN ALTER DATABASE [" + db +
+            "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [" + db + "]; END;")
+    _sqlcmd(server, password, drop)
+    try:
+        _sqlcmd(server, password, "CREATE DATABASE [%s]; ALTER DATABASE [%s] SET QUERY_STORE = ON "
+                "(OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);" % (db, db))
+        for sql in ("CREATE TABLE dbo.t (i integer NOT NULL);",
+                    "SELECT /*qs_end?> ?>>*/ COUNT_BIG(*) FROM dbo.t AS t;",
+                    "EXECUTE sys.sp_query_store_flush_db;"):
+            _sqlcmd(server, password, sql, database=db)
+        for name, extra in (("main result", ""), ("high impact", ", @find_high_impact = 1")):
+            out, combined = run_qs(server, password, extra, database_name=db)
+            R.check(G, name + ": no errors", not find_sql_errors(combined),
+                    str(find_sql_errors(combined))[:300])
+            R.check(G, name + ": ?> in a query text becomes ? >",
+                    "qs_end? > ? >>" in out and "qs_end?>" not in out,
+                    "shown %d, raw %d" % (out.count("qs_end? > ? >>"), out.count("qs_end?>")))
+        for name, extra in (("debug", ", @debug = 1"),
+                            ("troubleshoot", ", @troubleshoot_performance = 1")):
+            out, combined = run_qs(server, password, extra, database_name=db)
+            R.check(G, name + ": no errors", not find_sql_errors(combined),
+                    str(find_sql_errors(combined))[:300])
+            # only the XML cells: PRINT has the SQL as it runs
+            shown = [line for line in out.splitlines() if "<?" in line and "N'? >'" in line]
+            R.check(G, name + ": the shown SQL holds no ?> from its own literals",
+                    "N'? >', N'? >'" in out, "%d xml lines" % len(shown))
+    finally:
+        _sqlcmd(server, password, drop)
+
+
 GROUPS = (
     (smoke_tests, 2, True),
+    (end_mark_tests, 2, True),
     (sort_order_matrix, 2, True),
     (mode_matrix, 2, True),
     (filter_matrix, 2, True),
