@@ -620,7 +620,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         CROSS APPLY
         (
             SELECT TOP (1)
-                value = pa.value
+                value = CONVERT(integer, pa.value)
             FROM sys.dm_exec_plan_attributes(cp.plan_handle) AS pa
             WHERE pa.attribute = N'dbid'
         ) AS pa
@@ -984,7 +984,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             CROSS APPLY
             (
                 SELECT TOP (1)
-                    value = pa.value
+                    value = CONVERT(integer, pa.value)
                 FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa
                 WHERE pa.attribute = N'dbid'
             ) AS pa
@@ -1242,7 +1242,7 @@ FROM sys.dm_exec_query_stats AS qs
 CROSS APPLY
 (
     SELECT TOP (1)
-        value = pa.value
+        value = CONVERT(integer, pa.value)
     FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa
     WHERE pa.attribute = N''dbid''
 ) AS pa
@@ -1373,7 +1373,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     CROSS APPLY
     (
         SELECT TOP (1)
-            value = pa.value
+            value = CONVERT(integer, pa.value)
         FROM sys.dm_exec_plan_attributes(cp.plan_handle) AS pa
         WHERE pa.attribute = N'dbid'
     ) AS pa
@@ -1690,7 +1690,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     CROSS APPLY
     (
         SELECT TOP (1)
-            value = pa.value
+            value = CONVERT(integer, pa.value)
         FROM sys.dm_exec_plan_attributes(cp.plan_handle) AS pa
         WHERE pa.attribute = N'dbid'
     ) AS pa
@@ -3342,21 +3342,35 @@ OPTION(RECOMPILE, MAXDOP 1);';
             elapsed_time = SUM(w.elapsed_time),
             physical_reads = SUM(w.physical_reads),
             logical_writes = SUM(w.logical_writes),
-            all_worker_time = SUM(SUM(w.worker_time)) OVER (),
-            all_elapsed_time = SUM(SUM(w.elapsed_time)) OVER (),
-            all_physical_reads = SUM(SUM(w.physical_reads)) OVER (),
-            all_logical_writes = SUM(SUM(w.logical_writes)) OVER ()
+            a.all_worker_time,
+            a.all_elapsed_time,
+            a.all_physical_reads,
+            a.all_logical_writes
         FROM #statement_work AS w
+        CROSS JOIN
+        (
+            /* Totals over every statement, read apart so only objects are grouped */
+            SELECT
+                all_worker_time = SUM(w.worker_time),
+                all_elapsed_time = SUM(w.elapsed_time),
+                all_physical_reads = SUM(w.physical_reads),
+                all_logical_writes = SUM(w.logical_writes)
+            FROM #statement_work AS w
+        ) AS a
+        WHERE SUBSTRING(w.sql_handle, 1, 1) = 0x03
         GROUP BY
-            w.sql_handle
+            w.sql_handle,
+            a.all_worker_time,
+            a.all_elapsed_time,
+            a.all_physical_reads,
+            a.all_logical_writes
     ),
         large_objects AS
     (
         SELECT TOP (20)
             h.*
         FROM handles AS h
-        WHERE SUBSTRING(h.sql_handle, 1, 1) = 0x03
-        AND
+        WHERE
         (
              (h.worker_time > 0 AND h.worker_time >= h.all_worker_time / 100.0)
           OR (h.elapsed_time > 0 AND h.elapsed_time >= h.all_elapsed_time / 100.0)
@@ -4041,7 +4055,155 @@ OPTION(RECOMPILE, MAXDOP 1);';
         sample_statement_end integer NULL
     );
 
+    /*
+    The percentile is PERCENT_RANK over every row in #query_stats:
+    (rows with a smaller value) / (rows - 1). Only rows with 0.1% or more of a
+    measure's total get one, and every other row has a smaller value than all
+    of those, so the other rows are counted rather than sorted. That keeps the
+    sort, and its memory grant, small.
+    */
+    DECLARE
+        @ranked_rows bigint;
+
+    SELECT
+        @ranked_rows = COUNT_BIG(*)
+    FROM #query_stats AS qs
+    OPTION(RECOMPILE);
+
     WITH
+        qualified AS
+    (
+        SELECT
+            qs.id,
+            measure = 1,
+            value = CONVERT(decimal(38, 2), qs.total_cpu_ms)
+        FROM #query_stats AS qs
+        WHERE @total_cpu_ms > 0
+        AND   qs.total_cpu_ms >= @total_cpu_ms * 0.0009
+        AND   qs.total_cpu_ms * 1.0 / NULLIF(@total_cpu_ms, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 2,
+            value = CONVERT(decimal(38, 2), qs.total_duration_ms)
+        FROM #query_stats AS qs
+        WHERE @total_duration_ms > 0
+        AND   qs.total_duration_ms >= @total_duration_ms * 0.0009
+        AND   qs.total_duration_ms * 1.0 / NULLIF(@total_duration_ms, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 3,
+            value = CONVERT(decimal(38, 2), qs.total_physical_reads)
+        FROM #query_stats AS qs
+        WHERE @total_physical_reads > 0
+        AND   qs.total_physical_reads >= @total_physical_reads * 0.0009
+        AND   qs.total_physical_reads * 1.0 / NULLIF(@total_physical_reads, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 4,
+            value = CONVERT(decimal(38, 2), qs.total_logical_writes)
+        FROM #query_stats AS qs
+        WHERE @total_logical_writes > 0
+        AND   qs.total_logical_writes >= @total_logical_writes * 0.0009
+        AND   qs.total_logical_writes * 1.0 / NULLIF(@total_logical_writes, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 5,
+            value = CONVERT(decimal(38, 2), qs.total_grant_mb)
+        FROM #query_stats AS qs
+        WHERE @total_grant_mb > 0
+        AND   qs.total_grant_mb >= @total_grant_mb * 0.0009
+        AND   qs.total_grant_mb * 1.0 / NULLIF(@total_grant_mb, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 6,
+            value = CONVERT(decimal(38, 2), qs.total_spills)
+        FROM #query_stats AS qs
+        WHERE @total_spills > 0
+        AND   qs.total_spills >= @total_spills * 0.0009
+        AND   qs.total_spills * 1.0 / NULLIF(@total_spills, 0) >= 0.001
+
+        UNION ALL
+
+        SELECT
+            qs.id,
+            measure = 7,
+            value = CONVERT(decimal(38, 2), qs.total_executions)
+        FROM #query_stats AS qs
+        WHERE @total_executions > 0
+        AND   qs.total_executions >= @total_executions * 0.0009
+        AND   qs.total_executions * 1.0 / NULLIF(@total_executions, 0) >= 0.001
+    ),
+        measure_ranks AS
+    (
+        SELECT
+            q.id,
+            q.measure,
+            pctl =
+                CASE
+                    WHEN @total_entries = 1
+                    THEN 1
+                    ELSE
+                        ISNULL
+                        (
+                            CONVERT
+                            (
+                                float,
+                                @ranked_rows -
+                                COUNT_BIG(*) OVER
+                                (
+                                    PARTITION BY
+                                        q.measure
+                                ) +
+                                RANK() OVER
+                                (
+                                    PARTITION BY
+                                        q.measure
+                                    ORDER BY
+                                        q.value
+                                ) - 1
+                            ) / NULLIF(@ranked_rows - 1, 0),
+                            0
+                        )
+                END
+        FROM qualified AS q
+    ),
+        percentiles AS
+    (
+        SELECT
+            r.id,
+            cpu_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 1 THEN r.pctl ELSE -1 END), -1),
+            duration_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 2 THEN r.pctl ELSE -1 END), -1),
+            reads_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 3 THEN r.pctl ELSE -1 END), -1),
+            writes_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 4 THEN r.pctl ELSE -1 END), -1),
+            grant_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 5 THEN r.pctl ELSE -1 END), -1),
+            spills_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 6 THEN r.pctl ELSE -1 END), -1),
+            executions_pctl =
+                NULLIF(MAX(CASE WHEN r.measure = 7 THEN r.pctl ELSE -1 END), -1)
+        FROM measure_ranks AS r
+        GROUP BY
+            r.id
+    ),
         ranked AS
     (
         SELECT
@@ -4053,133 +4215,16 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     WHEN 'Trigger' THEN @has_trigger_spills
                     ELSE 0
                 END,
-            cpu_pctl =
-                CASE
-                    WHEN @total_cpu_ms > 0
-                    AND  qs.total_cpu_ms * 1.0 / @total_cpu_ms >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_cpu_ms
-                                )
-                        END
-                    ELSE NULL
-                END,
-            duration_pctl =
-                CASE
-                    WHEN @total_duration_ms > 0
-                    AND  qs.total_duration_ms * 1.0 / @total_duration_ms >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_duration_ms
-                                )
-                        END
-                    ELSE NULL
-                END,
-            reads_pctl =
-                CASE
-                    WHEN @total_physical_reads > 0
-                    AND  qs.total_physical_reads * 1.0 / @total_physical_reads >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_physical_reads
-                                )
-                        END
-                    ELSE NULL
-                END,
-            writes_pctl =
-                CASE
-                    WHEN @total_logical_writes > 0
-                    AND  qs.total_logical_writes * 1.0 / @total_logical_writes >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_logical_writes
-                                )
-                        END
-                    ELSE NULL
-                END,
-            grant_pctl =
-                CASE
-                    WHEN @total_grant_mb > 0
-                    AND  qs.total_grant_mb * 1.0 / @total_grant_mb >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_grant_mb
-                                )
-                        END
-                    ELSE NULL
-                END,
-            spills_pctl =
-                CASE
-                    WHEN @total_spills > 0
-                    AND  qs.total_spills * 1.0 / @total_spills >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_spills
-                                )
-                        END
-                    ELSE NULL
-                END,
-            executions_pctl =
-                CASE
-                    WHEN @total_executions > 0
-                    AND  qs.total_executions * 1.0 / @total_executions >= 0.001
-                    THEN
-                        CASE
-                            WHEN @total_entries = 1
-                            THEN 1
-                            ELSE
-                                PERCENT_RANK() OVER
-                                (
-                                    ORDER BY
-                                        qs.total_executions
-                                )
-                        END
-                    ELSE NULL
-                END
-        /*
-        PERCENT_RANK has to run here, over every row in #query_stats, before
-        the #candidates filter below narrows the rows down. Computing it
-        after that filter ranked candidates only against each other, not
-        against the full workload the comment below always said this was
-        measuring.
-        */
+            p.cpu_pctl,
+            p.duration_pctl,
+            p.reads_pctl,
+            p.writes_pctl,
+            p.grant_pctl,
+            p.spills_pctl,
+            p.executions_pctl
         FROM #query_stats AS qs
+        LEFT JOIN percentiles AS p
+          ON p.id = qs.id
     )
     INSERT
         #scored
