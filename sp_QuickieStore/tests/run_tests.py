@@ -7741,6 +7741,160 @@ def waits_forcing_tests(server, password, R):
         R.check(G, "scratch database dropped", not find_sql_errors(out + "\n" + err), "cleanup failed")
 
 
+WN_DB = "fix_dd_1161_window"
+
+# Daily intervals, so all the runs of a plan share one runtime stats row. The
+# three procedures hold the same text, so they share a query hash.
+WN_PROC = (
+    "EXECUTE (N'CREATE PROCEDURE dbo.{name} AS BEGIN SELECT c = COUNT_BIG(*) "
+    "FROM sys.all_columns AS a CROSS JOIN (SELECT TOP (300) x.column_id "
+    "FROM sys.all_columns AS x) AS b; END;');\n")
+
+WN_TRUTH_SQL = """
+SET NOCOUNT ON;
+SELECT marker = 'WN|' + OBJECT_NAME(q.object_id) + '|' +
+    CONVERT(varchar(20), SUM(rs.count_executions)) + '|' +
+    CASE WHEN SUM(CASE WHEN rs.last_execution_time >= CONVERT(datetimeoffset(7), '{cs}', 127)
+                        AND rs.first_execution_time < CONVERT(datetimeoffset(7), '{ce}', 127)
+                       THEN 1 ELSE 0 END) > 0 THEN 'No'
+         WHEN SUM(CASE WHEN rs.last_execution_time >= CONVERT(datetimeoffset(7), '{bs}', 127)
+                        AND rs.first_execution_time < CONVERT(datetimeoffset(7), '{be}', 127)
+                       THEN 1 ELSE 0 END) > 0 THEN 'Yes'
+         ELSE 'out' END
+FROM sys.query_store_runtime_stats AS rs
+JOIN sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+JOIN sys.query_store_query AS q ON q.query_id = p.query_id
+WHERE q.object_id <> 0
+GROUP BY q.object_id;
+"""
+
+WN_OWN_SQL = """
+SET NOCOUNT ON;
+SELECT marker = 'WNOWN|' + CONVERT(varchar(20), q.query_id)
+FROM sys.query_store_query AS q
+JOIN sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+WHERE CHARINDEX(N'sp_QuickieStore own ' + N'statement', t.query_sql_text) > 0;
+"""
+
+
+def window_tests(server, password, R):
+    """A runtime stats row counts when it overlaps the dates, a row never
+    counts in both regression periods, and the procedure leaves out its own
+    statements (issue #1161)."""
+    G = "Window"
+    try:
+        out, err = _sqlcmd(server, password, SF_CREATE_SQL.format(
+            db=WN_DB, collation="Latin1_General_100_CI_AS"))
+        errs = find_sql_errors(out + "\n" + err)
+        if not errs:
+            out, err = _sqlcmd(server, password, SF_WAIT_SQL
+                               + "ALTER DATABASE CURRENT SET QUERY_STORE (INTERVAL_LENGTH_MINUTES = 1440);\n"
+                               + "".join(WN_PROC.format(name=n) for n in ("wn_a", "wn_b", "wn_c", "wn_warm"))
+                               + "EXECUTE dbo.wn_warm; EXECUTE dbo.wn_warm; EXECUTE dbo.wn_warm;\n"
+                               + "EXECUTE sys.sp_query_store_flush_db;\n", database=WN_DB)
+            errs = find_sql_errors(out + "\n" + err)
+        R.check(G, "%s is built" % WN_DB, not errs, str(errs))
+        if errs:
+            return
+
+        def run(name):
+            _sqlcmd(server, password, "SET NOCOUNT ON; EXECUTE dbo.%s;" % name,
+                    database=WN_DB)
+
+        def mark():
+            time.sleep(2)
+            now = rm_now(server, password)
+            time.sleep(2)
+            return now
+
+        # wn_c, then wn_a on both sides of m1, then wn_b after m2
+        start = rm_now(server, password)
+        run("wn_c")
+        run("wn_a")
+        m1 = mark()
+        run("wn_a")
+        m2 = mark()
+        for _ in range(3):
+            run("wn_b")
+        end = mark()
+        _sqlcmd(server, password, "EXECUTE sys.sp_query_store_flush_db;",
+                database=WN_DB)
+
+        def shown(stdout):
+            """{(procedure, baseline flag): executions} of the result rows."""
+            found = {}
+            for row in source_rows(stdout, "runtime_stats"):
+                name = row.get("object_name", "").split(".")[-1].strip("[]")
+                if name in ("wn_a", "wn_b", "wn_c"):
+                    key = (name, row.get("from_regression_baseline_time_period", "No"))
+                    found[key] = found.get(key, 0) + int(row["count_executions"])
+            return found
+
+        def call(extra):
+            out, combined = run_qs(server, password, extra, database_name=WN_DB)
+            errs = find_sql_errors(combined)
+            return out, errs
+
+        for label, extra in (("default", ""), ("@duration_ms", ", @duration_ms = 1")):
+            out, errs = call(", @start_date = '%s', @end_date = '%s'%s"
+                             % (start[0], m1[0], extra))
+            got = shown(out)
+            R.check(G, "%s: a plan that ran on both sides of @end_date is listed" % label,
+                    not errs and got == {("wn_a", "No"): 2, ("wn_c", "No"): 1},
+                    "errors=%s rows=%s" % (errs[:2], got))
+
+        for label, base, current in (
+                ("the baseline ends inside a row", (start, m1), (m2, end)),
+                ("the baseline starts inside a row", (m1, m2), (m2, end)),
+                ("a row overlaps both periods", (start, m1), (m1, end))):
+            out, _ = _sqlcmd(server, password, WN_TRUTH_SQL.format(
+                bs=base[0][1], be=base[1][1], cs=current[0][1], ce=current[1][1]),
+                database=WN_DB)
+            truth = {(n, f): int(c) for n, c, f in
+                     re.findall(r"WN\|(wn_[abc])\|(\d+)\|(Yes|No)", out)}
+            out, errs = call(
+                ", @regression_baseline_start_date = '%s', @regression_baseline_end_date = '%s'"
+                ", @start_date = '%s', @end_date = '%s', @include_query_hash_totals = 1"
+                % (base[0][0], base[1][0], current[0][0], current[1][0]))
+            got = shown(out)
+            # The start of the baseline has no row of its own to compare
+            # with when only one period has rows, so both must have some.
+            both = {f for _, f in truth} == {"Yes", "No"}
+            R.check(G, "regression, %s: each period counts what Query Store holds" % label,
+                    not errs and both and got == truth,
+                    "errors=%s rows=%s Query Store=%s" % (errs[:2], got, truth))
+            totals = {r.get("from_regression_baseline_time_period"): r.get("count_executions_by_query_hash")
+                      for r in source_rows(out, "runtime_stats")}
+            want = {f: str(sum(c for (_, g), c in truth.items() if g == f))
+                    for f in ("Yes", "No")}
+            R.check(G, "regression, %s: the query hash totals split the same way" % label,
+                    totals == want, "totals=%s want=%s" % (totals, want))
+
+        # Its own statements, run from inside the database
+        for sort in ("cpu", "duration", "recent"):
+            sql = "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @sort_order = '%s';" % sort
+            for _ in range(3):
+                _sqlcmd(server, password, sql, database=WN_DB)
+            _sqlcmd(server, password, "EXECUTE sys.sp_query_store_flush_db;",
+                    database=WN_DB)
+            out, err = _sqlcmd(server, password, sql, database=WN_DB)
+            listed = {r.get("query_id") for r in source_rows(out, "runtime_stats")}
+            truth_out, _ = _sqlcmd(server, password, WN_OWN_SQL, database=WN_DB)
+            own = set(re.findall(r"WNOWN\|(\d+)", truth_out))
+            R.check(G, "own statements are left out, sorted by %s" % sort,
+                    not find_sql_errors(out + "\n" + err) and own and listed
+                    and not (listed & own),
+                    "own=%d listed=%d both=%d" % (len(own), len(listed), len(listed & own)))
+        out, err = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @sort_order = 'recent', "
+                           "@include_maintenance = 1;", database=WN_DB)
+        listed = {r.get("query_id") for r in source_rows(out, "runtime_stats")}
+        R.check(G, "@include_maintenance = 1 lists own statements",
+                bool(listed & own), "listed=%d own=%d" % (len(listed), len(own)))
+    finally:
+        _sqlcmd(server, password, SF_DROP_SQL.format(db=WN_DB))
+
+
 # Every group, in run order: (function, CI part, needs build_fixture to pass).
 # CI runs each part (--part k/PART_COUNT) on its own server, so balance the
 # parts by the seconds in the [timing] lines, not by the number of groups.
@@ -7777,6 +7931,7 @@ GROUPS = (
     (setup_tests, 1, False),
     (special_modes_tests, 2, False),
     (waits_forcing_tests, 1, False),
+    (window_tests, 2, False),
 )
 # Test functions that a group above calls.
 SUBTESTS = ("md_permission_tests", "md_odd_name_tests", "md_skipped_last_tests",

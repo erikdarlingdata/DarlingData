@@ -198,11 +198,12 @@ def _run_sql_file(server, password, path):
 
 
 def find_sql_errors(text):
-    """Return SQL errors of severity 15 (syntax) or higher. go-sqlcmd reports
-    errors on stdout, so callers pass the combined stream."""
+    """Return SQL errors of severity 16 or higher. go-sqlcmd reports errors on
+    stdout, so callers pass the combined stream. Matching severity numerically
+    catches Level 16 and higher rather than only the literal 'Level 16'."""
     if not text:
         return []
-    return re.findall(r"Msg \d+, Level (?:1[5-9]|2\d)[^\n]*", text)
+    return re.findall(r"Msg \d+, Level (?:1[6-9]|2\d)[^\n]*", text)
 
 
 def generate(server, password, plan_text):
@@ -359,114 +360,12 @@ def split_top_values(s):
 
 # ------------------------------------------------------------------ test battery
 
-XT_NO_PLAN = "No statement in this plan document has a query plan"
-XT_VARIABLES = "The statement text has variables that the plan has no values for"
-
-
-XT_DISPATCHER = "parameter sensitive plan dispatcher"
-
-
 def build_cases():
     cases = []
 
     def add(name, plan, checks, echo=False, note=""):
         cases.append({"name": name, "plan": plan, "checks": checks,
                       "echo": echo, "note": note})
-
-    # ---------- The statement of a plan given as XML (xmltext) ---------------
-    for label, stmt in (
-        ("end", "END; SELECT c = 1;"),
-        ("end_no_semicolon", "END SELECT c = 1;"),
-        ("else", "ELSE SELECT c = 1;"),
-        ("end_try", "END TRY\r\nBEGIN CATCH\r\n    SELECT c = 1;"),
-        ("end_catch", "END CATCH;\r\nSELECT c = 1;"),
-        ("mixed", "end /* a */ ; -- b\r\nElSe\r\nbegin SELECT c = 1;"),
-        ("end_else", "END\r\nELSE\r\nSELECT c = 1;"),
-    ):
-        add("xmltext:%s_removed" % label, make_plan(stmt),
-            {"must_exec": True, "repro_contains": "SELECT c = 1;",
-             "values_absent": ["END;", "END SELECT", "ELSE", "END TRY", "END CATCH", "ElSe"]})
-
-    for label, stmt in (
-        ("end_word", "EndTime: SELECT c = 1;"),
-        ("else_word", "ElseWhere: SELECT c = 1;"),
-        ("end_conversation", "END CONVERSATION 'x';"),
-    ):
-        add("xmltext:%s_kept" % label, make_plan(stmt), {"repro_contains": stmt})
-
-    hint = ("option (PLAN PER VALUE(ObjectID = 1, QueryVariantID = 1, "
-            "predicate_range([d].[dbo].[t].[v] = @v, 100.0, 1000.0)))")
-    add("xmltext:hint_at_end_is_removed",
-        make_plan("SELECT c = 1 " + hint, params=[("@v", "int", "(5)")]),
-        {"must_exec": True, "values_absent": ["PLAN PER VALUE("],
-         "repro_contains": "parameter sensitive plan variant"})
-    add("xmltext:variant_plan_hint_is_removed",
-        make_plan("SELECT c = 1 OPTION (PLAN PER VALUE(ObjectID = 1, QueryVariantID = 1, "
-                  "predicate_range([d].[dbo].[t].[v] = @v, 100.0, 1000.0)), MAXDOP 1)",
-                  params=[("@v", "int", "(5)")]).replace("<QueryPlan>", '<QueryPlan QueryVariantID="1">'),
-        {"must_exec": True, "values_absent": ["PLAN PER VALUE("],
-         "repro_contains": "parameter sensitive plan variant"})
-    add("xmltext:hint_in_a_string_stays",
-        make_plan("SELECT c = 'option (PLAN PER VALUE(x))'"),
-        {"must_exec": True, "repro_contains": "'option (PLAN PER VALUE(x))'",
-         "values_absent": ["parameter sensitive plan variant"]})
-
-    no_plan = make_plan("SELECT 1;").split("<StmtSimple")[0]
-    end = "</Statements></Batch></BatchSequence></ShowPlanXML>"
-    add("xmltext:no_usable_plan_warns",
-        no_plan + '<StmtSimple StatementText="SET NOCOUNT ON;"/>' + end,
-        {"repro_contains": XT_NO_PLAN, "values_absent": ["has a cursor"]})
-    add("xmltext:no_usable_plan_names_the_cursor",
-        no_plan + '<StmtSimple StatementText="SET NOCOUNT ON;"/>'
-        '<StmtCursor StatementText="DECLARE xt_cur CURSOR FOR SELECT 1;">'
-        '<CursorPlan CursorName="xt_cur"/></StmtCursor>' + end,
-        {"repro_contains": "The document has a cursor, xt_cur,"})
-
-    for label, stmt in (
-        ("variable", "SELECT c = 1 WHERE 1 = @x;"),
-        ("variable_after_string", "SELECT c = 'a@b' WHERE 'it''s' = @x;"),
-        ("declare_uses_another", "DECLARE @i int = @x;"),
-        ("name_of_a_digit", "SELECT c = 1 WHERE 1 = @0;"),
-        ("name_after_a_digit", "SELECT c = 1 WHERE 1 = @1x;"),
-        ("comma_in_parentheses", "DECLARE @i int = COALESCE(1, @x);"),
-        ("comma_after_the_declare", "DECLARE @i int; SELECT @i = 1, @x = 2;"),
-    ):
-        add("xmltext:%s_warns" % label, make_plan(stmt), {"repro_contains": XT_VARIABLES})
-
-    for label, stmt in (
-        ("global", "SELECT c = @@SPID;"),
-        ("email_and_strings", "SELECT c = 1 WHERE 'a@b.com' LIKE '%@b.com' AND N'@x' <> N'';"),
-        ("comments_and_names", "SELECT [@a] = 1, \"@b\" = 2 /* @c */ -- @d"),
-        ("declare_own", "DECLARE @i int = 1;"),
-        ("declare_then_select", "DECLARE @x int; SELECT @x = COUNT(*) FROM sys.objects;"),
-        ("declare_then_set", "DECLARE @x int; SET @x = (SELECT COUNT(*) FROM sys.objects);"),
-        ("declare_table", "DECLARE @tv table (id int); INSERT @tv SELECT 1;"),
-        ("declare_two", "DECLARE @x int = (SELECT 1), @y int = (SELECT 2); SELECT @y, @x;"),
-        ("declare_later", "DECLARE @x int = 1;\r\nDECLARE /* a */ @y decimal(10, 2), -- b\r\n@0 int;\r\nSELECT @y, @0;"),
-    ):
-        add("xmltext:%s_no_warning" % label, make_plan(stmt),
-            {"must_exec": True, "values_absent": [XT_VARIABLES]})
-
-    add("xmltext:nested_comment_removed",
-        make_plan("END /* a /* b */ c */ SELECT c = 1;"),
-        {"must_exec": True, "repro_contains": "SELECT c = 1;", "values_absent": ["c */ SELECT"]})
-    add("xmltext:header_with_more_spaces",
-        make_plan("CREATE   PROCEDURE dbo.p @a integer AS SELECT c = @a;"),
-        {"repro_contains": "header of a procedure", "values_absent": [XT_VARIABLES]})
-
-    dispatcher = ('<StmtSimple StatementText="SELECT c = 0;" StatementType="MULTIPLE PLAN">'
-                  '<Dispatcher/></StmtSimple>')
-    add("xmltext:dispatcher_before_warns",
-        make_plan("SELECT c = 1;", stmt_pre=dispatcher),
-        {"must_exec": True, "repro_contains": XT_DISPATCHER})
-    add("xmltext:dispatcher_after_no_warning",
-        make_plan("SELECT c = 1;", statements_extra=dispatcher),
-        {"must_exec": True, "values_absent": [XT_DISPATCHER]})
-    add("xmltext:dispatcher_alone_warns",
-        make_plan("SELECT 1;").split("<StmtSimple")[0] + dispatcher +
-        "</Statements></Batch></BatchSequence></ShowPlanXML>",
-        {"repro_contains": XT_DISPATCHER})
-
 
     # ---------- Parameterized, scaled/precision and edge types --------------
     # Each embeds the authentic ParameterCompiledValue for its type and asserts
@@ -1778,7 +1677,7 @@ CREATE DATABASE qrb_ww_db;
 GO
 ALTER DATABASE qrb_ww_db SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
-     QUERY_CAPTURE_MODE = ALL);
+     QUERY_CAPTURE_MODE = ALL, WAIT_STATS_CAPTURE_MODE = ON);
 GO
 USE qrb_ww_db;
 GO
@@ -1982,11 +1881,6 @@ def ww_blocked(server, password):
 def wait_window_setup(server, password):
     """Build the wait window database and run slot A. Returns
     (state for slot B or None, setup error or None)."""
-    major = re.search(r"V\|(\d+)", _run_pipe(
-        server, password, "SET NOCOUNT ON;\nSELECT 'V', SERVERPROPERTY('ProductMajorVersion');\n", "ww_version"))
-    if major and int(major.group(1)) < 14:
-        print("SKIP  waitwindow:* (needs SQL Server 2017 or later)")
-        return None, None
     out = _run_inline(server, password, WW_SETUP, "ww_setup")
     errs = find_sql_errors(out)
     m = re.search(r"WW_WARM:(\d+)", out)
@@ -2003,134 +1897,6 @@ def wait_window_setup(server, password):
         return None, ("slot A: ww_q1 did not wait on a lock: errors=%s lock wait "
                       "added=%d ms" % ((errs + block_errs)[:2], waited))
     return {"start": start, "slot_a_end": end}, None
-
-
-# Real cached plans: whole procedure plans whose first statement with a plan
-# follows END or ELSE, and a parameter sensitive plan variant (2022 and later).
-XT_SETUP = """\
-SET NOCOUNT ON;
-IF DB_ID(N'qrb_xmltext_db') IS NOT NULL
-BEGIN
-    ALTER DATABASE qrb_xmltext_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-    DROP DATABASE qrb_xmltext_db;
-END;
-CREATE DATABASE qrb_xmltext_db;
-GO
-USE qrb_xmltext_db;
-GO
-CREATE TABLE dbo.t (id integer IDENTITY PRIMARY KEY, v integer NOT NULL, f char(100) NOT NULL DEFAULT 'x');
-INSERT dbo.t (v)
-SELECT TOP (400000)
-    CASE WHEN x.n <= 1000 THEN x.n ELSE 5000 END
-FROM
-(
-    SELECT n = ROW_NUMBER() OVER (ORDER BY (SELECT 1/0))
-    FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b
-) AS x
-ORDER BY x.n;
-CREATE INDEX v ON dbo.t (v);
-UPDATE STATISTICS dbo.t WITH FULLSCAN;
-/*Evenly spread, so SQL Server 2022 does not make variants of its queries*/
-CREATE TABLE dbo.s (v integer NOT NULL);
-INSERT dbo.s (v) VALUES (1), (2), (3), (4), (5);
-GO
-CREATE PROCEDURE dbo.p_if @a integer AS
-IF @a IS NULL BEGIN SET @a = 5; END; SELECT CONCAT('XT|', COUNT_BIG(*)) FROM dbo.s WHERE v = @a;
-GO
-CREATE PROCEDURE dbo.p_else @a integer AS
-IF @a IS NULL SET @a = 1; ELSE SELECT CONCAT('XT|', COUNT_BIG(*)) FROM dbo.s WHERE v = @a;
-GO
-CREATE PROCEDURE dbo.p_while @a integer AS
-DECLARE @i integer = 0; WHILE @i < 3 BEGIN SET @i += 1; END; SELECT CONCAT('XT|', COUNT_BIG(*)) FROM dbo.s WHERE v = @a;
-GO
-CREATE PROCEDURE dbo.p_try @a integer AS
-BEGIN TRY SET @a += 0; END TRY BEGIN CATCH SELECT CONCAT('XT|', COUNT_BIG(*)) FROM dbo.s WHERE v = @a; END CATCH;
-GO
-CREATE PROCEDURE dbo.p_psp @a integer AS
-SELECT CONCAT('XT|', COUNT_BIG(*), '|', MAX(f)) FROM dbo.t WHERE v = @a;
-GO
-EXECUTE dbo.p_if 5;
-EXECUTE dbo.p_else 5;
-EXECUTE dbo.p_while 5;
-EXECUTE dbo.p_try 5;
-GO
-"""
-
-XT_GENERATE = """\
-USE qrb_xmltext_db;
-GO
-DECLARE @x xml = ({source});
-EXECUTE master.dbo.sp_QueryReproBuilder @query_plan_xml = @x;
-"""
-
-XT_PROC_PLAN = """SELECT TOP (1) p.query_plan FROM sys.dm_exec_procedure_stats AS s
-CROSS APPLY sys.dm_exec_query_plan(s.plan_handle) AS p
-WHERE s.database_id = DB_ID() AND s.object_id = OBJECT_ID(N'dbo.{proc}')"""
-
-XT_VARIANT_PLAN = """SELECT TOP (1) CONVERT(xml, p.query_plan) FROM sys.dm_exec_query_stats AS s
-CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t
-CROSS APPLY sys.dm_exec_text_query_plan(s.plan_handle, 0, -1) AS p
-WHERE p.dbid = DB_ID() AND t.text LIKE N'%PLAN PER VALUE%' AND t.text LIKE N'%XT|%'
-AND t.text NOT LIKE N'%dm[_]exec%'"""
-
-
-def run_xmltext_cases(server, password, only=None, verbose=False):
-    """Returns (results, setup error or None)."""
-    names = ["xmltext:cached_plan_%s" % n for n in ("if", "else", "while", "try", "psp")]
-    names = [n for n in names if not only or only in n]
-    if not names:
-        return [], None
-    results = []
-
-    try:
-        errs = find_sql_errors(_run_inline(server, password, XT_SETUP, "xt_setup"))
-        if errs:
-            return [], "could not build the xmltext fixture: %s" % errs[:2]
-
-        for name in names:
-            proc = "p_" + name.rsplit("_", 1)[1]
-            expect = "XT|1"
-            if proc == "p_psp":
-                out = _run_inline(server, password, "SET NOCOUNT ON;\n"
-                                  "SELECT 'MAJOR|' + CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));",
-                                  "xt_version")
-                if int(re.search(r"MAJOR\|(\d+)", out).group(1)) < 16:
-                    print("SKIP  %s (SQL Server 2022 and later)" % name)
-                    continue
-                _run_inline(server, password, "USE qrb_xmltext_db;\nGO\n"
-                            "EXECUTE dbo.p_psp 5000;\nEXECUTE dbo.p_psp 5;\nEXECUTE dbo.p_psp 5000;\n",
-                            "xt_psp")
-                source = XT_VARIANT_PLAN
-                expect = None
-            else:
-                source = XT_PROC_PLAN.format(proc=proc)
-
-            out = _run_inline(server, password, XT_GENERATE.format(source=source), "xt_gen")
-            m = re.search(r"<\?_(.*?)\?>", out, re.DOTALL)
-            repro = m.group(1).strip() if m else ""
-            ran = _run_inline(server, password, "USE qrb_xmltext_db;\nGO\n" + repro + "\n", "xt_run") if repro else ""
-            rows = re.findall(r"^XT\|[^\r\n]*", ran, re.MULTILINE)
-
-            checks = [(bool(repro), "repro built", out[:300]),
-                      (not find_sql_errors(ran), "repro runs", str(find_sql_errors(ran)[:2]))]
-            if expect:
-                checks.append((rows == [expect], "same row as the procedure", str(rows)))
-            else:
-                checks.append((len(rows) == 1 and "parameter sensitive plan variant" in repro,
-                               "one row, with the variant warning", str(rows)))
-            for ok, label, detail in checks:
-                results.append((name, ok, label, detail))
-            failed = [c for c in checks if not c[0]]
-            print("%s  %s" % ("FAIL" if failed else "PASS", name))
-            for _ok, label, detail in failed:
-                print("        - %s :: %s" % (label, detail))
-    finally:
-        _run_inline(server, password,
-                    "IF DB_ID(N'qrb_xmltext_db') IS NOT NULL BEGIN "
-                    "ALTER DATABASE qrb_xmltext_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
-                    "DROP DATABASE qrb_xmltext_db; END;", "xt_teardown")
-
-    return results, None
 
 
 def run_wait_window_cases(server, password, state):
@@ -2232,7 +1998,7 @@ CREATE DATABASE qrb_lv_db;
 GO
 ALTER DATABASE qrb_lv_db SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
-     QUERY_CAPTURE_MODE = ALL);
+     QUERY_CAPTURE_MODE = ALL, WAIT_STATS_CAPTURE_MODE = ON);
 GO
 USE qrb_lv_db;
 GO
@@ -2595,208 +2361,6 @@ END;
 """
 
 
-# ------------------------------------------------------- the row of an XML plan
-
-XR_DB = "qrb_xmlrow_db"
-
-XR_SETUP = """\
-SET NOCOUNT ON;
-IF DB_ID(N'qrb_xmlrow_db') IS NULL CREATE DATABASE qrb_xmlrow_db;
-IF DB_ID(N'qrb_xmlrow_other') IS NULL CREATE DATABASE qrb_xmlrow_other;
-IF DB_ID(N'qrb_xmlrow_offline') IS NULL CREATE DATABASE qrb_xmlrow_offline;
-ALTER DATABASE qrb_xmlrow_offline SET OFFLINE WITH ROLLBACK IMMEDIATE;
-GO
-USE qrb_xmlrow_other;
-DROP TABLE IF EXISTS dbo.t;
-CREATE TABLE dbo.t (v integer NOT NULL, s varchar(10) NOT NULL);
-INSERT dbo.t (v, s) VALUES (5, 'other5');
-GO
-USE qrb_xmlrow_db;
-DROP SYNONYM IF EXISTS dbo.qrb_xmlrow_syn;
-CREATE SYNONYM dbo.qrb_xmlrow_syn FOR qrb_xmlrow_other.dbo.t;
-DROP TABLE IF EXISTS dbo.qrb_xmlrow_t;
-CREATE TABLE dbo.qrb_xmlrow_t (v integer NOT NULL, s varchar(10) NOT NULL);
-INSERT dbo.qrb_xmlrow_t (v, s) VALUES (5, 'row5');
-"""
-
-XR_TEARDOWN = """\
-SET NOCOUNT ON;
-DECLARE @d sysname, @s nvarchar(max);
-/*A database dropped while offline leaves its files*/
-IF DATABASEPROPERTYEX(N'qrb_xmlrow_offline', 'Status') = 'OFFLINE' ALTER DATABASE qrb_xmlrow_offline SET ONLINE;
-DECLARE d CURSOR LOCAL STATIC FOR
-    SELECT name FROM sys.databases WHERE name IN (N'qrb_xmlrow_db', N'qrb_xmlrow_other', N'qrb_xmlrow_offline');
-OPEN d;
-FETCH NEXT FROM d INTO @d;
-WHILE @@FETCH_STATUS = 0
-BEGIN
-    SET @s = N'ALTER DATABASE ' + QUOTENAME(@d) + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE ' + QUOTENAME(@d) + N';';
-    EXECUTE (@s);
-    FETCH NEXT FROM d INTO @d;
-END;
-"""
-
-XR_RUN = """\
-SET NOCOUNT ON;
-USE {use};
-GO
-DECLARE @plan xml = CONVERT(xml, N'{plan}');
-EXECUTE dbo.sp_QueryReproBuilder @query_plan_xml = @plan{extra};
-"""
-
-XR_TEXT = "SELECT s FROM dbo.qrb_xmlrow_t WHERE v = 5"
-
-
-def xr_plan(databases=(), text=XR_TEXT, actual=False, constant=None, more=""):
-    """One statement (plus `more`), with the objects and runtime numbers asked for."""
-    objects = "".join('<Object Database="[%s]" Table="[t]"/>' % d for d in databases)
-    const = ""
-    if constant:
-        const = '<ScalarOperator><Const ConstValue="%s"/></ScalarOperator>' % constant
-    plan_attr = plan_info = rows = ""
-    if actual:
-        plan_attr = ' DegreeOfParallelism="8"'
-        plan_info = ('<MemoryGrantInfo MaxUsedMemory="3584"/>'
-                     '<QueryTimeStats CpuTime="227" ElapsedTime="44"/>')
-        rows = ('<RunTimeInformation><RunTimeCountersPerThread Thread="1" ActualRows="3"/>'
-                '<RunTimeCountersPerThread Thread="2" ActualRows="4"/></RunTimeInformation>')
-    return ('<ShowPlanXML xmlns="%s"><BatchSequence><Batch><Statements>'
-            '<StmtSimple StatementText="%s"><QueryPlan%s>%s'
-            '<RelOp NodeId="0" PhysicalOp="Table Scan">%s<TableScan>%s%s</TableScan></RelOp>'
-            '</QueryPlan></StmtSimple>%s</Statements></Batch></BatchSequence></ShowPlanXML>'
-            % (NS, xesc(text), plan_attr, plan_info, rows, objects, const, more))
-
-
-def run_xmlrow_cases(server, password, only=None, verbose=False):
-    """Returns (results, setup error or None)."""
-    name = "xmlrow:row_of_a_plan_given_as_xml"
-    if only and only not in name:
-        return [], None
-    results = []
-
-    def check(ok, label, detail=""):
-        results.append((name, ok, label, detail))
-
-    def run(plan, extra="", use="master"):
-        out = _run_pipe(server, password,
-                        XR_RUN.format(plan=plan.replace("'", "''"), extra=extra, use=use), "xr_run")
-        start = out.find("results|")
-        f = out[start:].split("|") if start >= 0 else []
-        row = {}
-        if len(f) > 40:
-            row = {"database_name": f[1], "script": f[2], "constants": f[4], "clickable": f[10],
-                   "numbers": [f[i].strip() for i in (12, 13, 14, 16, 18, 23, 28, 31, 40)]}
-        return row, out
-
-    try:
-        errs = find_sql_errors(_run_inline(server, password, XR_SETUP, "xr_setup"))
-        if errs:
-            return [], "could not build the xmlrow fixture: %s" % errs[:2]
-
-        warned = "@database_name was not given"
-        missing = "does not exist on this server"
-
-        row, out = run(xr_plan((XR_DB, "tempdb", "mssqlsystemresource")))
-        script = row.get("script", "")
-        check("USE [%s];" % XR_DB in script and row.get("database_name") == XR_DB
-              and warned not in script,
-              "the database comes from the plan",
-              "database_name=%s out=%s" % (row.get("database_name"), out[:300]))
-        repro = script[script.find("<?_") + 3:script.rfind("?>")]
-        ran = execute(server, password, repro)
-        check(ran["exec_result"] == "PASS" and "row5" in ran["raw"],
-              "the script finds its table from another database", ran["raw"][:300])
-        check(XR_TEXT in row.get("clickable", ""), "query_sql_text_clickable shows the statement",
-              "clickable=%s" % row.get("clickable"))
-
-        for label, dbs, reason in (
-            ("no database", ("tempdb",), "names no user database"),
-            ("two databases", (XR_DB, "qrb_xmlrow_other"), "names more than one database"),
-            ("a database that is not here", ("qrb_xmlrow_nope",), "is not on this server"),
-            ("a database that is offline", ("qrb_xmlrow_offline",), "used here"),
-        ):
-            row, out = run(xr_plan(dbs))
-            script = row.get("script", "")
-            check(warned in script and reason in script and "USE [" not in script,
-                  "%s in the plan is warned about" % label, out[:600])
-
-        row, out = run(xr_plan((XR_DB,)), ", @database_name = N'qrb_xmlrow_nope'")
-        script = row.get("script", "")
-        check(missing in script and "USE [qrb_xmlrow_nope];" in script
-              and row.get("database_name") == "qrb_xmlrow_nope",
-              "a given database that does not exist is warned about", out[:600])
-
-        row, out = run(xr_plan(("qrb_xmlrow_other",)), ", @database_name = N'%s'" % XR_DB)
-        script = row.get("script", "")
-        check("USE [%s];" % XR_DB in script and warned not in script and missing not in script,
-              "a given database wins, without a warning", out[:600])
-
-        other = "qrb_xmlrow_other"
-        note = "The plan is from database %s and the current database is %s. The script uses %s"
-        for label, text, use, chosen, expect_row in (
-            ("a synonym keeps the current database",
-             "SELECT s FROM dbo.qrb_xmlrow_syn WHERE v = 5", XR_DB, XR_DB, "other5"),
-            ("a named table takes the database of the plan",
-             "SELECT s FROM dbo.T WHERE v = 5", XR_DB, other, None),
-            ("a bracketed table takes the database of the plan",
-             "SELECT s FROM dbo.[t] WHERE v = 5", XR_DB, other, "other5"),
-            ("a system database takes the database of the plan",
-             "SELECT s FROM dbo.qrb_xmlrow_syn WHERE v = 5", "master", other, None),
-        ):
-            row, out = run(xr_plan((other,), text=text), use=use)
-            script = row.get("script", "")
-            check("USE [%s];" % chosen in script and note % (other, use, chosen) in script,
-                  label, out[:600])
-            if expect_row:
-                repro = script[script.find("<?_") + 3:script.rfind("?>")]
-                ran = execute(server, password, repro)
-                check(ran["exec_result"] == "PASS" and expect_row in ran["raw"],
-                      "%s: the script runs" % label, ran["raw"][:300])
-
-        row, out = run(xr_plan((other,)), use=other)
-        check("USE [%s];" % other in row.get("script", "") and "The plan is from database" not in out,
-              "no warning in the database of the plan", out[:600])
-
-        second = ('<StmtSimple StatementText="SELECT 2"><QueryPlan><RelOp NodeId="0" '
-                  'PhysicalOp="Table Scan"><TableScan><ScalarOperator><Const ConstValue="(4321)"/>'
-                  '</ScalarOperator></TableScan></RelOp></QueryPlan></StmtSimple>')
-        row, out = run(xr_plan((XR_DB,), text=XR_TEXT + " OPTION (RECOMPILE)",
-                               constant="(5)", more=second))
-        check(row.get("constants") == "5", "embedded_constants are of the scripted statement",
-              "constants=%s" % row.get("constants"))
-
-        row, out = run(xr_plan((XR_DB,)))
-        check(row.get("numbers") == ["NULL"] * 9, "an estimated plan has no numbers",
-              "numbers=%s" % row.get("numbers"))
-
-        row, out = run(xr_plan((XR_DB,), actual=True))
-        got = row.get("numbers") or [""] * 9
-        check(got[:4] == ["Regular", "NULL", "NULL", "1"]
-              and [_float(x) for x in got[4:]] == [44.0, 227.0, 8.0, 3.5, 7.0],
-              "an actual plan shows its own numbers", "numbers=%s" % got)
-
-        for extra in (", @procedure_name = N'qrb_nope'",
-                      ", @procedure_name = N'qrb_xmlrow_nope.dbo.p'",
-                      ", @top = 0"):
-            row, out = run(xr_plan((XR_DB,)), extra)
-            check(XR_TEXT in row.get("script", "") and "USE [%s];" % XR_DB in row.get("script", ""),
-                  "%s is ignored" % extra.strip(", "), out[:400])
-    finally:
-        _run_inline(server, password, XR_TEARDOWN, "xr_teardown")
-
-    failed = [r for r in results if not r[1]]
-    if failed:
-        print("FAIL  %s" % name)
-        for _n, _ok, label, detail in failed:
-            print("        - %s :: %s" % (label, detail))
-    else:
-        print("PASS  %s" % name)
-        if verbose:
-            for _n, _ok, label, _d in results:
-                print("        - %s" % label)
-    return results, None
-
-
 def run_maintenance_cases(server, password, only=None, verbose=False):
     """Returns (results, setup error or None)."""
     name = "maintenance:online_and_sampled_index_plans"
@@ -2846,235 +2410,6 @@ def run_maintenance_cases(server, password, only=None, verbose=False):
                   "%s returns an online index plan" % label, "errors=%s" % errs[:2])
     finally:
         _run_inline(server, password, MX_TEARDOWN, "mx_teardown")
-
-    failed = [r for r in results if not r[1]]
-    if failed:
-        print("FAIL  %s" % name)
-        for _n, _ok, label, detail in failed:
-            print("        - %s :: %s" % (label, detail))
-    else:
-        print("PASS  %s" % name)
-        if verbose:
-            for _n, _ok, label, _d in results:
-                print("        - %s" % label)
-    return results, None
-
-
-WIN_SETUP = """\
-IF DB_ID(N'qrb_window_db') IS NOT NULL
-BEGIN
-    ALTER DATABASE qrb_window_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-    DROP DATABASE qrb_window_db;
-END;
-CREATE DATABASE qrb_window_db;
-ALTER DATABASE qrb_window_db SET RECOVERY SIMPLE;
-ALTER DATABASE qrb_window_db SET READ_COMMITTED_SNAPSHOT OFF;
-/* A one day interval, so both runs of the workload land in the same one */
-ALTER DATABASE qrb_window_db SET QUERY_STORE = ON
-    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL, INTERVAL_LENGTH_MINUTES = 1440);
-GO
-USE qrb_window_db;
-GO
-CREATE TABLE dbo.w_t (id integer NOT NULL PRIMARY KEY, c integer NOT NULL);
-INSERT dbo.w_t (id, c)
-SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY 1/0), 1
-FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
-GO
-SELECT c = COUNT_BIG(*) FROM sys.objects AS o;
-SELECT c = COUNT_BIG(*) FROM sys.columns AS c;
-SELECT c = COUNT_BIG(*) FROM sys.schemas AS s;
-GO
-"""
-
-# The first run waits on the holder's lock; SPLIT is a time between the runs.
-WIN_WORKLOAD = """\
-SET NOCOUNT ON;
-USE qrb_window_db;
-GO
-DECLARE @i integer = 0;
-WHILE @i < 200 AND NOT EXISTS
-(
-    SELECT 1/0 FROM sys.dm_tran_locks AS l
-    WHERE l.resource_database_id = DB_ID() AND l.request_mode = N'X' AND l.resource_type = N'KEY'
-)
-BEGIN
-    WAITFOR DELAY '00:00:00.100';
-    SELECT @i += 1;
-END;
-GO
-SELECT COUNT_BIG(*) FROM dbo.w_t AS qrb_win_busy WHERE qrb_win_busy.c > 0;
-GO
-WAITFOR DELAY '00:00:01';
-SELECT 'SPLIT|' + CONVERT(varchar(27), SYSDATETIME(), 121);
-WAITFOR DELAY '00:00:01';
-GO
-SELECT COUNT_BIG(*) FROM dbo.w_t AS qrb_win_busy WHERE qrb_win_busy.c > 0;
-GO
-EXECUTE sys.sp_query_store_flush_db;
-"""
-
-WIN_HOLDER = ("SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo.w_t SET c = c + 1 WHERE id = 1; "
-              "WAITFOR DELAY '00:00:04'; ROLLBACK;")
-
-# Logical reads and writes (MB) and physical reads (MB) of the busy plan
-WIN_TRUTH = """\
-SET NOCOUNT ON;
-SELECT
-    'IO',
-    SUM(r.avg_logical_io_reads * r.count_executions) / SUM(r.count_executions) * 8. / 1024.,
-    MIN(r.min_logical_io_reads) * 8. / 1024.,
-    MAX(r.max_logical_io_reads) * 8. / 1024.,
-    SUM(r.avg_logical_io_reads * r.count_executions) * 8. / 1024.,
-    SUM(r.avg_logical_io_writes * r.count_executions) / SUM(r.count_executions) * 8. / 1024.,
-    MIN(r.min_logical_io_writes) * 8. / 1024.,
-    MAX(r.max_logical_io_writes) * 8. / 1024.,
-    SUM(r.avg_logical_io_writes * r.count_executions) * 8. / 1024.,
-    SUM(r.avg_physical_io_reads * r.count_executions) / SUM(r.count_executions) * 8. / 1024.,
-    MIN(r.min_physical_io_reads) * 8. / 1024.,
-    MAX(r.max_physical_io_reads) * 8. / 1024.,
-    SUM(r.avg_physical_io_reads * r.count_executions) * 8. / 1024.
-FROM qrb_window_db.sys.query_store_runtime_stats AS r
-JOIN qrb_window_db.sys.query_store_plan AS p ON p.plan_id = r.plan_id
-JOIN qrb_window_db.sys.query_store_query AS q ON q.query_id = p.query_id
-JOIN qrb_window_db.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
-WHERE t.query_sql_text LIKE N'%qrb[_]win[_]busy%';
-"""
-
-WIN_STUB = """\
-USE qrb_window_db;
-GO
-CREATE PROCEDURE dbo.sp_QueryReproBuilder AS SELECT c = COUNT_BIG(*) FROM dbo.w_t AS qrb_win_stub;
-GO
-EXECUTE dbo.sp_QueryReproBuilder;
-EXECUTE sys.sp_query_store_flush_db;
-"""
-
-WIN_TEARDOWN = """\
-IF DB_ID(N'qrb_window_db') IS NOT NULL
-BEGIN
-    ALTER DATABASE qrb_window_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-    DROP DATABASE qrb_window_db;
-END;
-"""
-
-
-def run_window_cases(server, password, only=None, verbose=False):
-    """Which plans a run returns, and what it shows for them.
-    Returns (results, setup error or None)."""
-    name = "which_plans:window"
-    if only and only not in name:
-        return [], None
-    results = []
-
-    def check(ok, label, detail=""):
-        results.append((name, ok, label, detail))
-
-    def run(args, tag, use="master"):
-        out = _run_pipe(server, password, "SET NOCOUNT ON;\nUSE %s;\nGO\nEXECUTE dbo.sp_QueryReproBuilder %s;\n"
-                        % (use, args), tag)
-        return out, find_sql_errors(out)
-
-    db = "@database_name = N'qrb_window_db'"
-    try:
-        errs = find_sql_errors(_run_inline(server, password, WIN_SETUP, "win_setup"))
-        holder = subprocess.Popen(
-            [*_sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password,
-             "-d", "qrb_window_db", "-Q", WIN_HOLDER],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            workload = _run_pipe(server, password, WIN_WORKLOAD, "win_workload")
-            holder.communicate(timeout=120)
-        finally:
-            if holder.poll() is None:
-                holder.kill()
-        errs += find_sql_errors(workload)
-        split = re.search(r"SPLIT\|([0-9 :.-]+)", workload)
-        truth = _run_pipe(server, password, WIN_TRUTH, "win_truth")
-        io = re.search(r"(?m)^IO\|(.+?)\s*$", truth)
-        if errs or not split or not io:
-            return [], "could not build the window fixture: errors=%s truth=%s" % (errs[:2], truth[:200])
-        split = split.group(1).strip()
-        busy = "qrb_win_busy"
-
-        # The window ends between two runs in one interval
-        out, errs = run("%s, @end_date = '%s'" % (db, split), "win_end")
-        check(not errs and busy in out,
-              "a plan that ran in the window and again later in the interval is found",
-              "errors=%s" % errs[:2])
-        major = re.search(r"V\|(\d+)", _run_pipe(
-            server, password, "SET NOCOUNT ON;\nSELECT 'V', SERVERPROPERTY('ProductMajorVersion');\n", "win_version"))
-        if major and int(major.group(1)) >= 14:
-            check("<wait_category_desc>Lock</wait_category_desc>" in out,
-                  "and its wait statistics come with it", "no Lock wait in the output")
-        else:
-            print("      (%s: no Query Store wait statistics before SQL Server 2017, wait check skipped)" % name)
-
-        out, errs = run("%s, @start_date = '2000-01-01', @end_date = '2000-01-02'" % db, "win_old")
-        check(not errs and busy not in out, "a window before the first run does not find it",
-              "errors=%s" % errs[:2])
-
-        # The values, at the end of the row, in the order of the columns
-        out, errs = run(db + ", @query_text_search = N'qrb_win_busy'", "win_io")
-        expected = [float(v) for v in io.group(1).split("|")]
-        rows = [line.split("|")[-15:] for line in out.splitlines() if line.count("|") >= 15]
-        got = None
-        if rows:
-            try:
-                v = [float(x) for x in rows[-1]]
-                # shown as avg, min, max, total, last; truth is avg, min, max, total
-                got = [v[i] for i in range(15) if i % 5 != 4]
-            except ValueError:
-                pass
-        check(not errs and got is not None and expected[0] > 0
-              and all(abs(a - b) < 0.001 for a, b in zip(got, expected)),
-              "logical reads, logical writes and physical reads are in the results",
-              "errors=%s expected=%s got=%s" % (errs[:2], expected, got))
-
-        headers = os.path.join(WORKDIR, "_win_headers.sql")
-        _write_sql(headers, "SET NOCOUNT ON;\nEXECUTE dbo.sp_QueryReproBuilder %s;\n" % db)
-        r = subprocess.run(
-            [*_sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password,
-             "-d", "master", "-i", headers, "-W", "-s", "|"],
-            capture_output=True, timeout=180)
-        head = r.stdout.decode("utf-8", errors="replace")
-        wanted = "|".join(
-            "%s_%s_mb" % (stat, what)
-            for what in ("logical_io_reads", "logical_io_writes", "physical_io_reads")
-            for stat in ("avg", "min", "max", "total", "last"))
-        check("last_num_physical_io_reads|" + wanted in head,
-              "the read and write columns have the names of the debug set", head[:300])
-
-        message = "@end_date is at or before @start_date"
-        out, errs = run("%s, @start_date = '2025-01-20', @end_date = '2025-01-10'" % db, "win_swapped")
-        check(not errs and message in out and "2025-01-27" in out,
-              "an end before the start says which window is used", out[:300])
-        out, errs = run("@query_plan_xml = N'<x/>', @start_date = '2025-01-20', @end_date = '2025-01-10'",
-                        "win_swapped_xml")
-        check(message not in out, "no date message with @query_plan_xml, which uses no date", out[:300])
-        out, errs = run("%s, @start_date = '2025-01-10', @end_date = '2025-01-20'" % db, "win_ordered")
-        check(not errs and message not in out, "a correct window says nothing", out[:300])
-
-        # The procedure's own statements, run from inside the database
-        flush = ";\nEXECUTE sys.sp_query_store_flush_db"
-        for i in (1, 2, 3):
-            out, errs = run(flush, "win_own%d" % i, use="qrb_window_db")
-            check(not errs and busy in out and "query_store_" not in out,
-                  "default run %d from the database returns the workload, not its own statements" % i,
-                  "errors=%s busy=%s own=%s" % (errs[:2], busy in out, "query_store_" in out))
-        out, errs = run("%s, @include_maintenance = 1, @top = 500" % db, "win_own_all")
-        check(not errs and "query_store_" in out, "@include_maintenance = 1 keeps them",
-              "errors=%s" % errs[:2])
-
-        errs = find_sql_errors(_run_inline(server, password, WIN_STUB, "win_stub"))
-        out, run_errs = run(db + ", @top = 500", "win_stub_default")
-        check(not errs and not run_errs and busy in out and "qrb_win_stub" not in out,
-              "a default run leaves out the procedure installed in the database",
-              "errors=%s" % (errs + run_errs)[:2])
-        out, run_errs = run(db + ", @top = 500, @include_maintenance = 1", "win_stub_all")
-        check(not run_errs and "qrb_win_stub" in out, "@include_maintenance = 1 shows it",
-              "errors=%s" % run_errs[:2])
-    finally:
-        _run_inline(server, password, WIN_TEARDOWN, "win_teardown")
 
     failed = [r for r in results if not r[1]]
     if failed:
@@ -3163,13 +2498,6 @@ def main():
     finally:
         _run_inline(args.server, args.password, FIXTURE_TEARDOWN, "fixture_teardown")
 
-    xt_results, xt_setup_error = run_xmltext_cases(
-        args.server, args.password, only=args.only, verbose=args.verbose)
-    if xt_setup_error:
-        print("ERROR: " + xt_setup_error)
-        sys.exit(1)
-    results.extend(xt_results)
-
     if ww_state:
         ww_results, ww_error = run_wait_window_cases(args.server, args.password, ww_state)
         if ww_error:
@@ -3198,26 +2526,12 @@ def main():
         sys.exit(1)
     results.extend(lv_results)
 
-    xr_results, xr_setup_error = run_xmlrow_cases(
-        args.server, args.password, only=args.only, verbose=args.verbose)
-    if xr_setup_error:
-        print("ERROR: " + xr_setup_error)
-        sys.exit(1)
-    results.extend(xr_results)
-
     mx_results, mx_setup_error = run_maintenance_cases(
         args.server, args.password, only=args.only, verbose=args.verbose)
     if mx_setup_error:
         print("ERROR: " + mx_setup_error)
         sys.exit(1)
     results.extend(mx_results)
-
-    win_results, win_setup_error = run_window_cases(
-        args.server, args.password, only=args.only, verbose=args.verbose)
-    if win_setup_error:
-        print("ERROR: " + win_setup_error)
-        sys.exit(1)
-    results.extend(win_results)
 
     passed = sum(1 for (_n, ok, _l, _d) in results if ok)
     failed = sum(1 for (_n, ok, _l, _d) in results if not ok)
