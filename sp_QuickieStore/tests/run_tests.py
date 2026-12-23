@@ -2615,16 +2615,19 @@ def high_impact_fix_tests(server, password, R):
         errs += hf_blocked_workload(
             server, password, HF_WORK_DB,
             "select blocked_1093 = l.v from dbo.lock_t as l where l.id = 1;", 30)
-        # Offline and online empties the cache of this database only.
+        # Offline and online empties the cache of this database only. Query
+        # Store can lose what runs right after it, so wait until it records.
         errs += hf_batches(server, password, "master", [
             "ALTER DATABASE {db} SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE {db} SET ONLINE;".format(
                 db=HF_WORK_DB)])
+        errs += qs_warm_up(server, password, HF_WORK_DB)
         errs += hf_batches(server, password, HF_WORK_DB, [
             "select scan_1093 = count_big(*) from dbo.big as b where b.filler like '%q%' option (maxdop 1);"]
             )
         errs += hf_batches(server, password, "master", [
             "ALTER DATABASE {db} SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE {db} SET ONLINE;".format(
                 db=HF_WORK_DB)])
+        errs += qs_warm_up(server, password, HF_WORK_DB)
         errs += hf_batches(server, password, HF_WORK_DB, [
             "select id_1093 = b.id, b.filler into #into_1093 from dbo.big as b option (maxdop 1);"]
             + HF_FREEZE_SQL)
