@@ -8,13 +8,19 @@ The problem is that it's hard to know *what* to look for, and what else was goin
 
 It's another notoriously bad Microsoft GUI, just like Query Store and Extended Events.
 
-I created sp_LogHunter to search through your error logs for the important stuff, with some configurability for you, and return everything ordered by log entry time.
+I created sp_LogHunter to search through your error logs for the important stuff, with some configurability for you, and return everything ordered by log entry time, newest first. When SQL Server writes an error on two lines (`Error: n, Severity: s, State: t.` and its text), the two lines stay together, with the text on top. If `@custom_message` finds one of them, you get both. The exception is `@custom_message_only = 1`, which returns only the lines with your text in them.
+
+On Linux, a line with an emoji in it can end a read of the log early. sp_LogHunter then reads the log from the other end too. If lines can still be missing, the `#errors` result says between which times.
 
 It helps you give you a fuller, better picture of any bad stuff happening.
 
 ## Requirements
 
-sp_LogHunter needs EXECUTE permission on `master.dbo.xp_readerrorlog`, or `rdsadmin.dbo.rds_read_error_log` if that procedure exists. It does not need sysadmin. To read archived error logs, the login must be a member of the securityadmin fixed server role. Without it, sp_LogHunter reads only the current error log and prints a message. It does not run on Azure SQL Database.
+sp_LogHunter needs EXECUTE permission on `master.dbo.xp_readerrorlog`, or `rdsadmin.dbo.rds_read_error_log` if that procedure exists. It does not need sysadmin. To read archived error logs, the login needs `VIEW SERVER STATE`, or membership in the securityadmin fixed server role. On SQL Server 2022 and later, `VIEW ANY ERROR LOG` is enough. Without one of these, sp_LogHunter reads only the current error log and prints a message. It does not run on Azure SQL Database.
+
+## Deadlocks
+
+If trace flag 1204 or 1222 writes deadlocks to the error log, sp_LogHunter returns the lines that show that a deadlock happened, and not most of its details. Search for those with `@custom_message`.
 
 ## Parameters
 
