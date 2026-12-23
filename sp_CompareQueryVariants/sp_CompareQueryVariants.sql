@@ -136,6 +136,12 @@ BEGIN
     SELECT 'so with a large result duration_vs_original is closer to 1 than it would be for the queries alone' UNION ALL
     SELECT 'do not call me inside a transaction: a variant that errors rolls back the open transaction, and my work tables with it, so i refuse to run' UNION ALL
     SELECT '' UNION ALL
+    SELECT 'to test queries that use parameters, create two more tables:' UNION ALL
+    SELECT '#parameters: parameter_name sysname, data_type nvarchar(256), with a row for each parameter that the variants use' UNION ALL
+    SELECT '#parameter_sets: set_id integer, parameter_name sysname, parameter_value nvarchar(max), with a value for every parameter in every set' UNION ALL
+    SELECT 'values are text that converts to the data type: dates like 2026-12-31 23:59:59.123, binary like 0x01AB' UNION ALL
+    SELECT 'every set is a complete test of its own, and every variant gets a new plan for it, compiled for the values of that set' UNION ALL
+    SELECT '' UNION ALL
     SELECT 'how i compare results:' UNION ALL
     SELECT 'every variant''s rows are compared to the original''s with EXCEPT in both directions, plus a count of each distinct row, so duplicates count' UNION ALL
     SELECT 'strings are compared in a binary collation with their length in bytes, so case, accents and trailing spaces count' UNION ALL
@@ -258,6 +264,7 @@ BEGIN
         VALUES
             ('variant_id', 'the variant_id from #variants'),
             ('variant_name', 'the variant_name from #variants'),
+            ('set_id, parameter_set', 'only with #parameters: the number of the set of values, in the order they ran, and its name and values, each cut to 100 characters'),
             ('results_match', 'original for the original; yes if the results and their types are identical to the original''s; types differ if the values match but the types do not (see type_differences); order differs if the rows match but not in order (only with @check_order = 1; see order_matches); NO if the values differ; error if the variant failed, or its rows do not fit the original''s columns (see type_differences for the second); untrusted if the comparison check failed (see control_caught)'),
             ('types_match', 'original for the original; yes if the variant''s result column types are the same as the original''s; NO if they differ; not checked if the variant could not be described or failed (see type_differences); if it was not described, results_match comes from the values alone'),
             ('type_differences', 'the columns whose types differ, e.g. c2: int in the original, decimal(10,2) here; or why the types were not checked, or that the original''s own types were not'),
@@ -265,6 +272,7 @@ BEGIN
             ('control_caught', 'yes if the comparison reported a removed row, an added row, and a changed value as different (and, with @check_order = 1, a changed order); NO if it did not, and no match can be trusted; could not run if the original returned no rows, only NULLs, or (with @check_order = 1) only identical rows'),
             ('original_repeats', 'yes if the original returned the same rows in its last timed run as in its untimed one; NO if it did not, so a NO for a rewrite may not be the rewrite''s fault; not checked if the comparison failed (a message says why); the order of the rows is not part of it, also with @check_order = 1'),
             ('result_rows', 'rows the untimed run returned'),
+            ('estimated_rows', 'only with #parameters: how many rows the optimizer expected the statement to return, from the plan of the last timed run; NULL when there is no plan, or the variant has more than one statement'),
             ('missing_rows', 'distinct rows in the original that are not in the variant'),
             ('extra_rows', 'distinct rows in the variant that are not in the original'),
             ('counts_differ', 'distinct rows of the original that appear a different number of times in the variant, or not at all, which finds duplicates that EXCEPT cannot; a row that only the variant has is in extra_rows'),
@@ -286,6 +294,7 @@ BEGIN
             ('plan_type', 'actual, estimated, or why there is no plan'),
             ('error_message', 'the error, when results_match is error'),
             ('runs: variant_id, variant_name, run', 'second result set: one row for each timed run of each variant that did not fail'),
+            ('runs: set_id', 'only with #parameters: the set of values'),
             ('runs: run_order', 'when it ran: 1 is the first timed run of the whole test'),
             ('runs: cpu_ms, duration_ms', 'CPU and elapsed time of the run'),
             ('runs: memory_granted_mb, memory_used_mb, dop, threads', 'the same as above, for the run'),
@@ -315,6 +324,14 @@ BEGIN
     SELECT N'if the original uses a temp table, the columns of its results can''t be worked out, so list them' UNION ALL
     SELECT REPLICATE(N'-', 100) UNION ALL
     SELECT N'EXECUTE dbo.sp_CompareQueryVariants @result_columns = N''Id integer NULL, DisplayName nvarchar(40) NULL'';' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'to test variants that use @owner with two values, create these before the call' UNION ALL
+    SELECT REPLICATE(N'-', 100) UNION ALL
+    SELECT N'CREATE TABLE #parameters (parameter_name sysname NOT NULL, data_type nvarchar(256) NOT NULL);' UNION ALL
+    SELECT N'INSERT #parameters VALUES (N''@owner'', N''integer'');' UNION ALL
+    SELECT N'CREATE TABLE #parameter_sets (set_id integer NOT NULL, parameter_name sysname NOT NULL, parameter_value nvarchar(max) NULL);' UNION ALL
+    SELECT N'INSERT #parameter_sets VALUES (1, N''@owner'', N''22656''), (2, N''@owner'', N''0'');' UNION ALL
+    SELECT N'EXECUTE dbo.sp_CompareQueryVariants;' UNION ALL
     SELECT REPLICATE(N'-', 100);
 
     /*
@@ -555,6 +572,591 @@ BEGIN CATCH
     RAISERROR(N'The variants run at the compatibility level of the database I am installed in, because this session can''t run USE: %s', 0, 1, @use_error) WITH NOWAIT;
 END CATCH;
 
+/*
+Parameters. #parameters lists what the variants use, and #parameter_sets the
+values to test them with. Everything is checked here, before anything runs.
+*/
+DECLARE
+    @has_parameters bit =
+        CASE
+            WHEN OBJECT_ID(N'tempdb..#parameters') IS NULL
+            THEN 0
+            ELSE 1
+        END,
+    @parameter_declaration nvarchar(max) = N'',
+    @describe_parameters nvarchar(max) = N'NULL',
+    @parameter_count integer = 0,
+    @parameter_ordinal integer = 0,
+    @parameter_name sysname = NULL,
+    @parameter_type nvarchar(256) = NULL,
+    @parameter_base_type nvarchar(256) = NULL,
+    @parameter_value nvarchar(max) = NULL,
+    @parameter_error nvarchar(1500) = NULL,
+    @parameter_fits bit = 1,
+    @parameter_set nvarchar(max) = N'',
+    @parameter_variables nvarchar(max) = N'',
+    @parameter_arguments nvarchar(max) = N'',
+    @value_start nvarchar(300) = NULL,
+    @value_end nvarchar(10) = NULL,
+    @value_sql nvarchar(max) = N'',
+    @supplied_id integer = NULL,
+    @set_id integer = 0,
+    @set_count integer = 0,
+    @original_failed bit = 0;
+
+/*
+value_start and value_end go around the text of a value, and make an
+expression of the parameter's type
+*/
+CREATE TABLE
+    #cqv_parameters
+(
+    parameter_ordinal integer NOT NULL,
+    parameter_name sysname NULL,
+    data_type nvarchar(256) NULL,
+    find_values_in nvarchar(1000) NULL,
+    base_type nvarchar(256) NULL,
+    value_start nvarchar(300) NULL,
+    value_end nvarchar(10) NULL
+);
+
+CREATE TABLE
+    #cqv_supplied
+(
+    set_id integer NULL,
+    parameter_name sysname NULL,
+    parameter_value nvarchar(max) NULL
+);
+
+/*
+The sets that run, numbered 1, 2, 3, and a value in each for every parameter.
+Dates are style 121 text, binary is style 1, float and real are style 3.
+*/
+CREATE TABLE
+    #cqv_sets
+(
+    set_id integer NOT NULL PRIMARY KEY,
+    set_name nvarchar(400) NOT NULL
+);
+
+CREATE TABLE
+    #cqv_set_values
+(
+    set_id integer NOT NULL,
+    parameter_name sysname NOT NULL,
+    parameter_value nvarchar(max) NULL
+);
+
+CREATE TABLE
+    #cqv_set_labels
+(
+    set_id integer NOT NULL,
+    parameter_set nvarchar(max) NOT NULL
+);
+
+IF @has_parameters = 0
+BEGIN
+    INSERT INTO
+        #cqv_sets
+    WITH
+        (TABLOCK)
+    (
+        set_id,
+        set_name
+    )
+    VALUES
+    (
+        1,
+        N''
+    );
+END;
+ELSE
+BEGIN
+    IF
+    (
+        SELECT
+            COUNT_BIG(*)
+        FROM tempdb.sys.columns AS c
+        WHERE c.object_id = OBJECT_ID(N'tempdb..#parameters')
+        AND   c.name IN (N'parameter_name', N'data_type')
+    ) <> 2
+    BEGIN
+        RAISERROR(N'#parameters needs the columns parameter_name sysname and data_type nvarchar(256). find_values_in nvarchar(1000) is optional.', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /*
+    find_values_in can be left out, so this has to be dynamic
+    */
+    SET @sql = N'
+SELECT
+    parameter_ordinal =
+        ROW_NUMBER() OVER
+        (
+            ORDER BY
+                p.parameter_name
+        ),
+    p.parameter_name,
+    p.data_type,
+    find_values_in = ' +
+        CASE
+            WHEN EXISTS
+            (
+                SELECT
+                    1/0
+                FROM tempdb.sys.columns AS c
+                WHERE c.object_id = OBJECT_ID(N'tempdb..#parameters')
+                AND   c.name = N'find_values_in'
+            )
+            THEN N'p.find_values_in'
+            ELSE N'NULL'
+        END + N'
+FROM #parameters AS p;';
+
+    INSERT INTO
+        #cqv_parameters
+    WITH
+        (TABLOCK)
+    (
+        parameter_ordinal,
+        parameter_name,
+        data_type,
+        find_values_in
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    SELECT
+        @parameter_count = COUNT_BIG(*)
+    FROM #cqv_parameters AS p;
+
+    IF @parameter_count = 0
+    BEGIN
+        RAISERROR(N'#parameters is empty. Add a row for each parameter that the variants use, or drop the table.', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #cqv_parameters AS p
+        WHERE p.parameter_name IS NULL
+        OR    p.data_type IS NULL
+    )
+    BEGIN
+        RAISERROR(N'Every row in #parameters needs a parameter_name and a data_type, and at least one is NULL.', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /*
+    Only a plain name gets into the declaration
+    */
+    SELECT TOP (1)
+        @parameter_name = p.parameter_name
+    FROM #cqv_parameters AS p
+    WHERE p.parameter_name NOT LIKE N'@_%'
+    OR    p.parameter_name LIKE N'@@%'
+    OR    p.parameter_name LIKE N'%]%'
+    OR    p.parameter_name COLLATE Latin1_General_100_BIN2 LIKE
+              N'%[- ,;:()=''"/*+.[' + NCHAR(9) + NCHAR(10) + NCHAR(13) + NCHAR(160) + N']%'
+    ORDER BY
+        p.parameter_ordinal;
+
+    IF @parameter_name IS NOT NULL
+    BEGIN
+        RAISERROR(N'%s in #parameters is not a parameter name. It has to start with one @, like @owner.', 11, 1, @parameter_name) WITH NOWAIT;
+        RETURN;
+    END;
+
+    SELECT TOP (1)
+        @parameter_name = p.parameter_name
+    FROM #cqv_parameters AS p
+    GROUP BY
+        p.parameter_name
+    HAVING
+        COUNT_BIG(*) > 1;
+
+    IF @parameter_name IS NOT NULL
+    BEGIN
+        RAISERROR(N'%s is in #parameters more than once.', 11, 1, @parameter_name) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /*
+    Types. SQL Server describes a variable of the type, in the calling database,
+    which also gives the type behind an alias type.
+    */
+    WHILE @parameter_ordinal < @parameter_count
+    BEGIN
+        SET @parameter_ordinal += 1;
+
+        SELECT
+            @parameter_name = p.parameter_name,
+            @parameter_type = p.data_type,
+            @parameter_base_type = NULL,
+            @parameter_error = NULL
+        FROM #cqv_parameters AS p
+        WHERE p.parameter_ordinal = @parameter_ordinal;
+
+        IF @parameter_type LIKE N'%[-=;@''"/*]%'
+        BEGIN
+            SET @parameter_error = N'It has to be the name of a type and nothing else.';
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                @sql = @use_sql + N'
+SELECT TOP (1)
+    @base_type = d.system_type_name,
+    @error = LEFT(d.error_message, 1500)
+FROM sys.dm_exec_describe_first_result_set(@declare_sql, NULL, 0) AS d;',
+                @value_sql = N'DECLARE ' + @parameter_name + N' ' + @parameter_type + N'; SELECT c = ' + @parameter_name + N';';
+
+            EXECUTE sys.sp_executesql
+                @sql,
+                N'@declare_sql nvarchar(max), @base_type nvarchar(256) OUTPUT, @error nvarchar(1500) OUTPUT',
+                @value_sql,
+                @parameter_base_type OUTPUT,
+                @parameter_error OUTPUT;
+        END;
+
+        IF @parameter_error IS NOT NULL
+        BEGIN
+            RAISERROR(N'Can''t use the data type %s of %s. Table types, OUTPUT and cursor parameters are not supported. %s', 11, 1, @parameter_type, @parameter_name, @parameter_error) WITH NOWAIT;
+            RETURN;
+        END;
+
+        /*
+        A CLR type has no name here, and takes its text without CONVERT
+        */
+        UPDATE
+            p
+        SET
+            p.base_type = @parameter_base_type,
+            p.value_start =
+                CASE
+                    WHEN @parameter_base_type IS NULL
+                    THEN N'N'''
+                    WHEN @parameter_base_type = N'timestamp'
+                    THEN N'CONVERT(binary(8), N'''
+                    ELSE N'CONVERT(' + @parameter_base_type + N', N'''
+                END,
+            p.value_end =
+                CASE
+                    WHEN @parameter_base_type IS NULL
+                    THEN N''''
+                    WHEN @parameter_base_type LIKE N'%date%'
+                    OR   @parameter_base_type LIKE N'time(%'
+                    THEN N''', 121)'
+                    WHEN @parameter_base_type LIKE N'%binary%'
+                    OR   @parameter_base_type = N'timestamp'
+                    THEN N''', 1)'
+                    ELSE N''')'
+                END
+        FROM #cqv_parameters AS p
+        WHERE p.parameter_ordinal = @parameter_ordinal;
+
+        SET @parameter_declaration +=
+            CASE
+                WHEN @parameter_ordinal > 1
+                THEN N', '
+                ELSE N''
+            END +
+            @parameter_name +
+            N' ' +
+            @parameter_type;
+    END;
+
+    SET @describe_parameters = N'N''' + @parameter_declaration + N'''';
+
+    /*
+    The caller's sets
+    */
+    IF OBJECT_ID(N'tempdb..#parameter_sets') IS NOT NULL
+    BEGIN
+        IF
+        (
+            SELECT
+                COUNT_BIG(*)
+            FROM tempdb.sys.columns AS c
+            WHERE c.object_id = OBJECT_ID(N'tempdb..#parameter_sets')
+            AND   c.name IN (N'set_id', N'parameter_name', N'parameter_value')
+        ) <> 3
+        BEGIN
+            RAISERROR(N'#parameter_sets needs the columns set_id integer, parameter_name sysname, and parameter_value nvarchar(max).', 11, 1) WITH NOWAIT;
+            RETURN;
+        END;
+
+        /*
+        Dynamic, so that a table without these columns gets the message above
+        */
+        INSERT INTO
+            #cqv_supplied
+        WITH
+            (TABLOCK)
+        (
+            set_id,
+            parameter_name,
+            parameter_value
+        )
+        EXECUTE sys.sp_executesql
+            N'
+SELECT
+    TRY_CONVERT(integer, ps.set_id),
+    ps.parameter_name,
+    ps.parameter_value
+FROM #parameter_sets AS ps;';
+
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM #cqv_supplied AS cs
+            WHERE cs.set_id IS NULL
+            OR    cs.parameter_name IS NULL
+        )
+        BEGIN
+            RAISERROR(N'Every row in #parameter_sets needs a set_id that is an integer, and a parameter_name.', 11, 1) WITH NOWAIT;
+            RETURN;
+        END;
+
+        SELECT
+            @parameter_name = NULL,
+            @supplied_id = NULL;
+
+        SELECT TOP (1)
+            @supplied_id = cs.set_id,
+            @parameter_name = cs.parameter_name
+        FROM #cqv_supplied AS cs
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #cqv_parameters AS p
+            WHERE p.parameter_name = cs.parameter_name
+        )
+        ORDER BY
+            cs.set_id,
+            cs.parameter_name;
+
+        IF @supplied_id IS NOT NULL
+        BEGIN
+            RAISERROR(N'Set %i in #parameter_sets has a value for %s, which is not in #parameters.', 11, 1, @supplied_id, @parameter_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        SELECT TOP (1)
+            @supplied_id = cs.set_id,
+            @parameter_name = cs.parameter_name
+        FROM #cqv_supplied AS cs
+        GROUP BY
+            cs.set_id,
+            cs.parameter_name
+        HAVING
+            COUNT_BIG(*) > 1
+        ORDER BY
+            cs.set_id,
+            cs.parameter_name;
+
+        IF @supplied_id IS NOT NULL
+        BEGIN
+            RAISERROR(N'Set %i in #parameter_sets has more than one value for %s.', 11, 1, @supplied_id, @parameter_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        SELECT TOP (1)
+            @supplied_id = s.set_id,
+            @parameter_name = p.parameter_name
+        FROM
+        (
+            SELECT DISTINCT
+                cs.set_id
+            FROM #cqv_supplied AS cs
+        ) AS s
+        CROSS JOIN #cqv_parameters AS p
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #cqv_supplied AS cs
+            WHERE cs.set_id = s.set_id
+            AND   cs.parameter_name = p.parameter_name
+        )
+        ORDER BY
+            s.set_id,
+            p.parameter_ordinal;
+
+        IF @supplied_id IS NOT NULL
+        BEGIN
+            RAISERROR(N'Set %i in #parameter_sets has no value for %s. Add a row for it; its value can be NULL.', 11, 1, @supplied_id, @parameter_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        /*
+        Values. A number or a date from an empty string would be 0 or 1900, and
+        text or binary that is too long would be cut, so both are refused.
+        */
+        SET @variant_cursor =
+            CURSOR
+            LOCAL
+            STATIC
+            READ_ONLY
+            FORWARD_ONLY
+        FOR
+        SELECT
+            cs.set_id,
+            p.parameter_name,
+            p.data_type,
+            p.base_type,
+            p.value_start,
+            p.value_end,
+            cs.parameter_value
+        FROM #cqv_supplied AS cs
+        JOIN #cqv_parameters AS p
+          ON p.parameter_name = cs.parameter_name
+        WHERE cs.parameter_value IS NOT NULL
+        ORDER BY
+            cs.set_id,
+            p.parameter_ordinal;
+
+        OPEN @variant_cursor;
+
+        WHILE 1 = 1
+        BEGIN
+            FETCH NEXT
+            FROM @variant_cursor
+            INTO
+                @supplied_id,
+                @parameter_name,
+                @parameter_type,
+                @parameter_base_type,
+                @value_start,
+                @value_end,
+                @parameter_value;
+
+            IF @@FETCH_STATUS <> 0
+            BEGIN
+                BREAK;
+            END;
+
+            SELECT
+                @parameter_fits = 1,
+                @parameter_error = NULL;
+
+            IF  @parameter_value = N''
+            AND @parameter_base_type NOT LIKE N'%char%'
+            AND @parameter_base_type NOT IN (N'xml', N'sql_variant')
+            BEGIN
+                SET @parameter_error = N'It is an empty string.';
+            END;
+            ELSE
+            BEGIN
+                SET @sql = @use_sql + N'
+DECLARE
+    @converted ' + @parameter_type + N' = ' + @value_start + REPLACE(@parameter_value, N'''', N'''''') + @value_end + N';' +
+                    CASE
+                        WHEN @parameter_base_type LIKE N'%char(%'
+                        AND  @parameter_base_type NOT LIKE N'%(max)'
+                        THEN N'
+IF CONVERT(nvarchar(max), @converted) COLLATE Latin1_General_100_BIN2 <> @value
+BEGIN
+    SET @fits = 0;
+END;'
+                        WHEN @parameter_base_type LIKE N'%binary(%'
+                        THEN N'
+IF CONVERT(varbinary(max), @converted) <> CONVERT(varbinary(max), @value, 1)
+BEGIN
+    SET @fits = 0;
+END;'
+                        ELSE N''
+                    END;
+
+                BEGIN TRY
+                    EXECUTE sys.sp_executesql
+                        @sql,
+                        N'@value nvarchar(max), @fits bit OUTPUT',
+                        @parameter_value,
+                        @parameter_fits OUTPUT;
+
+                    IF @parameter_fits = 0
+                    BEGIN
+                        SET @parameter_error = N'It does not fit, or has characters that the type does not have.';
+                    END;
+                END TRY
+                BEGIN CATCH
+                    SET @parameter_error = LEFT(ERROR_MESSAGE(), 1500);
+                END CATCH;
+            END;
+
+            IF @parameter_error IS NOT NULL
+            BEGIN
+                RAISERROR(N'The value of %s in set %i of #parameter_sets does not convert to %s. %s', 11, 1, @parameter_name, @supplied_id, @parameter_type, @parameter_error) WITH NOWAIT;
+                RETURN;
+            END;
+        END;
+
+        INSERT INTO
+            #cqv_sets
+        WITH
+            (TABLOCK)
+        (
+            set_id,
+            set_name
+        )
+        SELECT
+            set_id =
+                ROW_NUMBER() OVER
+                (
+                    ORDER BY
+                        cs.set_id
+                ),
+            set_name = N'supplied ' + CONVERT(nvarchar(11), cs.set_id)
+        FROM #cqv_supplied AS cs
+        GROUP BY
+            cs.set_id;
+
+        INSERT INTO
+            #cqv_set_values
+        WITH
+            (TABLOCK)
+        (
+            set_id,
+            parameter_name,
+            parameter_value
+        )
+        SELECT
+            set_id =
+                DENSE_RANK() OVER
+                (
+                    ORDER BY
+                        cs.set_id
+                ),
+            p.parameter_name,
+            cs.parameter_value
+        FROM #cqv_supplied AS cs
+        JOIN #cqv_parameters AS p
+          ON p.parameter_name = cs.parameter_name;
+    END;
+
+    /*The sets found from find_values_in go here: they are added to #cqv_sets and #cqv_set_values, after the caller's*/
+
+    IF NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #cqv_sets AS s
+    )
+    BEGIN
+        RAISERROR(N'There are no values to test. Put them in #parameter_sets: set_id integer, parameter_name sysname, parameter_value nvarchar(max).', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
+END;
+
+SELECT
+    @set_count = COUNT_BIG(*)
+FROM #cqv_sets AS s;
+
 SET @run_sql = @use_sql + N'
 EXECUTE sys.sp_executesql
     @variant_sql;';
@@ -581,7 +1183,7 @@ SELECT
     d.system_type_name,
     d.collation_name,
     d.error_message
-FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d;';
+FROM sys.dm_exec_describe_first_result_set(@variant_sql, ' + @describe_parameters + N', 0) AS d;';
 
 CREATE TABLE
     #cqv_described
@@ -1645,6 +2247,7 @@ END;
 CREATE TABLE
     #cqv_results
 (
+    set_id integer NOT NULL,
     variant_id integer NOT NULL,
     variant_name nvarchar(100) NOT NULL,
     results_match varchar(15) NULL,
@@ -1657,7 +2260,9 @@ CREATE TABLE
     difference_summary nvarchar(4000) NULL,
     difference_sample nvarchar(max) NULL,
     order_matches varchar(11) NULL,
-    error_message nvarchar(4000) NULL
+    error_message nvarchar(4000) NULL,
+    control_caught varchar(15) NULL,
+    original_repeats varchar(11) NULL
 );
 
 /*
@@ -1746,6 +2351,7 @@ AND   d.column_ordinal IS NOT NULL;
 CREATE TABLE
     #cqv_timings
 (
+    set_id integer NOT NULL,
     variant_id integer NOT NULL,
     run integer NOT NULL,
     cpu_ms bigint NOT NULL,
@@ -1787,6 +2393,7 @@ CREATE TABLE
 CREATE TABLE
     #cqv_waits
 (
+    set_id integer NOT NULL,
     variant_id integer NOT NULL,
     run integer NOT NULL,
     wait_type nvarchar(60) NOT NULL,
@@ -1897,7 +2504,7 @@ DECLARE
     @tag_sql nvarchar(max) = @use_sql + N'
 SELECT
     @syntax_error = COUNT_BIG(*)
-FROM sys.dm_exec_describe_first_result_set(@variant_sql, NULL, 0) AS d
+FROM sys.dm_exec_describe_first_result_set(@variant_sql, ' + @describe_parameters + N', 0) AS d
 WHERE d.error_severity = 15;
 
 SELECT
@@ -1948,6 +2555,7 @@ END CATCH;
 CREATE TABLE
     #cqv_tagged
 (
+    set_id integer NOT NULL,
     variant_id integer NOT NULL,
     variant_name nvarchar(100) NOT NULL,
     variant_sql nvarchar(max) NULL,
@@ -1960,7 +2568,8 @@ CREATE TABLE
     is_recompile bit NOT NULL,
     has_plan_guide bit NOT NULL,
     query_plan xml NULL,
-    plan_type varchar(40) NULL
+    plan_type varchar(40) NULL,
+    estimated_rows float NULL
 );
 
 CREATE TABLE
@@ -2017,6 +2626,109 @@ DECLARE
     @repeat_counts_differ bigint = NULL,
     @repeat_error nvarchar(2000) = NULL;
 
+/*
+Every set of values is a complete test of its own, with its own tags, so with
+its own plans. Without #parameters there is one set, and it has no values.
+Everything down to the end of the timed rounds is in this loop, not indented.
+*/
+WHILE @set_id < @set_count
+BEGIN
+SET @set_id += 1;
+
+TRUNCATE TABLE #cqv_original_results;
+TRUNCATE TABLE #cqv_statements_before;
+
+SELECT
+    @original_failed = 0,
+    @original_rows = NULL,
+    @control_caught = 'NO',
+    @control_removed_caught = 0,
+    @control_added_caught = 0,
+    @control_changed = 0,
+    @control_changed_caught = NULL,
+    @control_order_caught = NULL,
+    @control_error = NULL,
+    @order_distinct = NULL,
+    @original_repeats = 'not checked',
+    @repeat_rows = NULL,
+    @repeat_missing_rows = NULL,
+    @repeat_extra_rows = NULL,
+    @repeat_counts_differ = NULL,
+    @repeat_error = NULL;
+
+/*
+The values are variables of the batch around the variant, so the variant gets
+real parameters, and the optimizer sees what is in them
+*/
+IF @has_parameters = 1
+BEGIN
+    SELECT
+        @parameter_ordinal = 0,
+        @parameter_variables = N'',
+        @parameter_arguments = N'';
+
+    SELECT
+        @parameter_set = s.set_name + N': '
+    FROM #cqv_sets AS s
+    WHERE s.set_id = @set_id;
+
+    WHILE @parameter_ordinal < @parameter_count
+    BEGIN
+        SET @parameter_ordinal += 1;
+
+        SELECT
+            @parameter_variables +=
+                CASE
+                    WHEN @parameter_ordinal > 1
+                    THEN N','
+                    ELSE N''
+                END + N'
+    @cqv_p' + CONVERT(nvarchar(10), @parameter_ordinal) + N' ' + p.data_type + N' = ' +
+                ISNULL(p.value_start + REPLACE(sv.parameter_value, N'''', N'''''') + p.value_end, N'NULL'),
+            @parameter_arguments += N',
+    @cqv_p' + CONVERT(nvarchar(10), @parameter_ordinal),
+            @parameter_set +=
+                CASE
+                    WHEN @parameter_ordinal > 1
+                    THEN N', '
+                    ELSE N''
+                END +
+                p.parameter_name +
+                N' = ' +
+                ISNULL(LEFT(sv.parameter_value, 100), N'NULL')
+        FROM #cqv_parameters AS p
+        JOIN #cqv_set_values AS sv
+          ON  sv.parameter_name = p.parameter_name
+          AND sv.set_id = @set_id
+        WHERE p.parameter_ordinal = @parameter_ordinal;
+    END;
+
+    SET @run_sql = @use_sql + N'
+DECLARE' + @parameter_variables + N';
+
+EXECUTE sys.sp_executesql
+    @variant_sql,
+    N''' + @parameter_declaration + N'''' + @parameter_arguments + N';';
+
+    INSERT INTO
+        #cqv_set_labels
+    WITH
+        (TABLOCK)
+    (
+        set_id,
+        parameter_set
+    )
+    VALUES
+    (
+        @set_id,
+        @parameter_set
+    );
+
+    SET @parameter_set = LEFT(@parameter_set, 1500);
+
+    RAISERROR(N'Set %i of %i, %s', 0, 1, @set_id, @set_count, @parameter_set) WITH NOWAIT;
+END;
+
 SET @variant_cursor =
     CURSOR
     LOCAL
@@ -2060,6 +2772,17 @@ BEGIN
         @syntax_error OUTPUT,
         @plan_guides OUTPUT;
 
+    /*
+    Without a tag the sets would share a plan, so there a plan guide is not used
+    */
+    IF  @has_parameters = 1
+    AND @plan_guides > 0
+    BEGIN
+        SET @plan_guides = 0;
+
+        RAISERROR(N'Variant %i has a plan guide, and it is not used: every set needs a plan of its own, and that changes the text.', 0, 1, @variant_id) WITH NOWAIT;
+    END;
+
     SET @tag = N'/*cqv ' + CONVERT(nvarchar(36), NEWID()) + N'*/';
 
     SET @tagged_sql =
@@ -2076,6 +2799,7 @@ BEGIN
     WITH
         (TABLOCK)
     (
+        set_id,
         variant_id,
         variant_name,
         variant_sql,
@@ -2086,6 +2810,7 @@ BEGIN
     )
     VALUES
     (
+        @set_id,
         @variant_id,
         @variant_name,
         @tagged_sql,
@@ -2574,6 +3299,7 @@ ORDER BY
         WITH
             (TABLOCK)
         (
+            set_id,
             variant_id,
             variant_name,
             results_match,
@@ -2587,6 +3313,7 @@ ORDER BY
         )
         VALUES
         (
+            @set_id,
             @variant_id,
             @variant_name,
             CASE
@@ -2642,7 +3369,8 @@ ORDER BY
         SELECT
             @difference_verdict = r.results_match
         FROM #cqv_results AS r
-        WHERE r.variant_id = @variant_id
+        WHERE r.set_id = @set_id
+        AND   r.variant_id = @variant_id
         AND   r.results_match IN ('NO', 'order differs');
 
         IF @difference_verdict IS NOT NULL
@@ -3507,7 +4235,8 @@ SET @difference_sample =
                 r.difference_summary = @difference_summary,
                 r.difference_sample = @difference_sample
             FROM #cqv_results AS r
-            WHERE r.variant_id = @variant_id;
+            WHERE r.set_id = @set_id
+            AND   r.variant_id = @variant_id;
 
             TRUNCATE TABLE #cqv_diff;
         END;
@@ -3540,29 +4269,40 @@ SET @difference_sample =
                 RETURN;
             END;
 
-            THROW;
+            IF @has_parameters = 0
+            BEGIN
+                THROW;
+            END;
+
+            SELECT
+                @original_failed = 1,
+                @control_caught = 'could not run';
         END;
 
         DELETE
             r
         FROM #cqv_results AS r
-        WHERE r.variant_id = @variant_id;
+        WHERE r.set_id = @set_id
+        AND   r.variant_id = @variant_id;
 
         DELETE
             t
         FROM #cqv_timings AS t
-        WHERE t.variant_id = @variant_id;
+        WHERE t.set_id = @set_id
+        AND   t.variant_id = @variant_id;
 
         DELETE
             w
         FROM #cqv_waits AS w
-        WHERE w.variant_id = @variant_id;
+        WHERE w.set_id = @set_id
+        AND   w.variant_id = @variant_id;
 
         INSERT INTO
             #cqv_results
         WITH
             (TABLOCK)
         (
+            set_id,
             variant_id,
             variant_name,
             results_match,
@@ -3573,6 +4313,7 @@ SET @difference_sample =
         )
         VALUES
         (
+            @set_id,
             @variant_id,
             @variant_name,
             'error',
@@ -3590,6 +4331,11 @@ SET @difference_sample =
             ERROR_MESSAGE()
         );
     END CATCH;
+
+    IF @original_failed = 1
+    BEGIN
+        BREAK;
+    END;
 
     FETCH NEXT
     FROM @variant_cursor
@@ -3621,16 +4367,27 @@ JOIN
                     r.variant_id
             )
     FROM #cqv_results AS r
-    WHERE r.results_match <> 'error'
+    WHERE r.set_id = @set_id
+    AND   r.results_match <> 'error'
 ) AS x
-  ON x.variant_id = ct.variant_id;
+  ON x.variant_id = ct.variant_id
+WHERE ct.set_id = @set_id;
 
 SELECT
     @runnable = COUNT_BIG(*)
 FROM #cqv_tagged AS ct
-WHERE ct.run_position IS NOT NULL;
+WHERE ct.set_id = @set_id
+AND   ct.run_position IS NOT NULL;
 
-SET @run = 0;
+/*
+No rounds for a set that the original failed for
+*/
+SET @run =
+    CASE
+        WHEN @original_failed = 1
+        THEN @runs + 1
+        ELSE 0
+    END;
 
 WHILE @run <= @runs
 BEGIN
@@ -3655,13 +4412,15 @@ BEGIN
             @shell_searched = ct.shell_searched,
             @searched_since = ct.started
         FROM #cqv_tagged AS ct
-        WHERE ct.run_position = (@run + @runnable - 1 + @position) % @runnable + 1
+        WHERE ct.set_id = @set_id
+        AND   ct.run_position = (@run + @runnable - 1 + @position) % @runnable + 1
         AND   NOT EXISTS
         (
             SELECT
                 1/0
             FROM #cqv_results AS r
-            WHERE r.variant_id = ct.variant_id
+            WHERE r.set_id = ct.set_id
+            AND   r.variant_id = ct.variant_id
             AND   r.results_match = 'error'
         );
 
@@ -3823,6 +4582,7 @@ BEGIN
                     WITH
                         (TABLOCK)
                     (
+                        set_id,
                         variant_id,
                         run,
                         wait_type,
@@ -3831,6 +4591,7 @@ BEGIN
                         signal_wait_time_ms
                     )
                     SELECT
+                        @set_id,
                         @variant_id,
                         @run,
                         wa.wait_type,
@@ -3855,6 +4616,7 @@ BEGIN
                 WITH
                     (TABLOCK)
                 (
+                    set_id,
                     variant_id,
                     run,
                     cpu_ms,
@@ -3864,6 +4626,7 @@ BEGIN
                 )
                 VALUES
                 (
+                    @set_id,
                     @variant_id,
                     @run,
                     @cpu_after - @cpu_before,
@@ -4111,7 +4874,8 @@ BEGIN
                         ct.is_parameterized = @is_parameterized,
                         ct.shell_searched = @shell_searched
                     FROM #cqv_tagged AS ct
-                    WHERE ct.variant_id = @variant_id;
+                    WHERE ct.set_id = @set_id
+                    AND   ct.variant_id = @variant_id;
 
                     IF @run > 0
                     BEGIN
@@ -4137,7 +4901,8 @@ BEGIN
                             FROM #cqv_statements_after AS sa
                             WHERE sa.is_new = 1
                         ) AS x
-                        WHERE t.variant_id = @variant_id
+                        WHERE t.set_id = @set_id
+                        AND   t.variant_id = @variant_id
                         AND   t.run = @run;
 
                         /*
@@ -4188,6 +4953,14 @@ BEGIN
                                 );
                         END;
 
+                        /*
+                        The text starts with the declaration, and a parameter can be named @index_id
+                        */
+                        IF @has_parameters = 1
+                        BEGIN
+                            SET @batch_text = STUFF(@batch_text, 1, DATALENGTH(@parameter_declaration) / 2 + 2, N' ');
+                        END;
+
                         WHILE @batch_text LIKE N'%/*%*/%'
                         OR    @batch_text LIKE N'%--%'
                         BEGIN
@@ -4218,7 +4991,8 @@ BEGIN
                         SET
                             t.is_partial = 1
                         FROM #cqv_timings AS t
-                        WHERE t.variant_id = @variant_id
+                        WHERE t.set_id = @set_id
+                        AND   t.variant_id = @variant_id
                         AND   t.run = @run
                         AND
                         (
@@ -4357,7 +5131,8 @@ FROM sys.dm_exec_query_plan_stats(@plan_handle) AS deqps;',
                     ct.query_plan = @query_plan,
                     ct.plan_type = @plan_type
                 FROM #cqv_tagged AS ct
-                WHERE ct.variant_id = @variant_id;
+                WHERE ct.set_id = @set_id
+                AND   ct.variant_id = @variant_id;
             END;
 
             /*
@@ -4431,35 +5206,51 @@ FROM sys.dm_exec_query_plan_stats(@plan_handle) AS deqps;',
             */
             IF @variant_id = @original_id
             BEGIN
-                THROW;
+                IF @has_parameters = 0
+                BEGIN
+                    THROW;
+                END;
+
+                /*
+                These values end both loops of the rounds
+                */
+                SELECT
+                    @original_failed = 1,
+                    @position = @runnable,
+                    @run = @runs;
             END;
 
             SELECT
                 @types_match = r.types_match,
                 @type_differences = r.type_differences
             FROM #cqv_results AS r
-            WHERE r.variant_id = @variant_id;
+            WHERE r.set_id = @set_id
+            AND   r.variant_id = @variant_id;
 
             DELETE
                 r
             FROM #cqv_results AS r
-            WHERE r.variant_id = @variant_id;
+            WHERE r.set_id = @set_id
+            AND   r.variant_id = @variant_id;
 
             DELETE
                 t
             FROM #cqv_timings AS t
-            WHERE t.variant_id = @variant_id;
+            WHERE t.set_id = @set_id
+            AND   t.variant_id = @variant_id;
 
             DELETE
                 w
             FROM #cqv_waits AS w
-            WHERE w.variant_id = @variant_id;
+            WHERE w.set_id = @set_id
+            AND   w.variant_id = @variant_id;
 
             INSERT INTO
                 #cqv_results
             WITH
                 (TABLOCK)
             (
+                set_id,
                 variant_id,
                 variant_name,
                 results_match,
@@ -4470,6 +5261,7 @@ FROM sys.dm_exec_query_plan_stats(@plan_handle) AS deqps;',
             )
             VALUES
             (
+                @set_id,
                 @variant_id,
                 @variant_name,
                 'error',
@@ -4490,6 +5282,73 @@ FROM sys.dm_exec_query_plan_stats(@plan_handle) AS deqps;',
     END;
 
     SET @run += 1;
+END;
+
+/*
+An original that failed for this set: nothing in the set can be compared
+*/
+IF @original_failed = 1
+BEGIN
+    DELETE
+        r
+    FROM #cqv_results AS r
+    WHERE r.set_id = @set_id
+    AND   r.variant_id <> @original_id;
+
+    DELETE
+        t
+    FROM #cqv_timings AS t
+    WHERE t.set_id = @set_id;
+
+    DELETE
+        w
+    FROM #cqv_waits AS w
+    WHERE w.set_id = @set_id;
+
+    INSERT INTO
+        #cqv_results
+    WITH
+        (TABLOCK)
+    (
+        set_id,
+        variant_id,
+        variant_name,
+        results_match,
+        types_match,
+        type_differences,
+        order_matches,
+        error_message
+    )
+    SELECT
+        @set_id,
+        TRY_CONVERT(integer, v.variant_id),
+        ISNULL(v.variant_name, N''),
+        'error',
+        'not checked',
+        N'the variant was not compared, see error_message',
+        'not checked',
+        N'The original failed for this set, so there is nothing to compare to.'
+    FROM #variants AS v
+    WHERE TRY_CONVERT(integer, v.variant_id) <> @original_id;
+END;
+
+UPDATE
+    r
+SET
+    r.control_caught = @control_caught,
+    r.original_repeats = @original_repeats
+FROM #cqv_results AS r
+WHERE r.set_id = @set_id;
+END; /*Every set of values*/
+
+IF @has_parameters = 1
+BEGIN
+    UPDATE
+        ct
+    SET
+        ct.estimated_rows = ct.query_plan.value('(/*:ShowPlanXML/*:BatchSequence/*:Batch/*:Statements/*/@StatementEstRows)[1]', 'float')
+    FROM #cqv_tagged AS ct
+    WHERE ct.query_plan.value('count(/*:ShowPlanXML/*:BatchSequence/*:Batch/*:Statements/*)', 'integer') = 1;
 END;
 
 /*
@@ -4566,10 +5425,12 @@ BEGIN
             END
     FROM #cqv_timings AS t
     JOIN #cqv_tagged AS ct
-      ON ct.variant_id = t.variant_id
+      ON  ct.variant_id = t.variant_id
+      AND ct.set_id = t.set_id
     WHERE t.cache_duration_ms IS NULL
     OR    t.is_partial = 1
     ORDER BY
+        t.set_id,
         t.variant_id,
         t.run;
 
@@ -4589,11 +5450,13 @@ BEGIN
 END;
 
 /*
-The table you actually read
+The table you actually read. It goes through a temp table, because the columns
+about the sets are only there with #parameters.
 */
 WITH
     timing_summary
 (
+    set_id,
     variant_id,
     cpu_ms_avg,
     cpu_ms_min,
@@ -4604,6 +5467,7 @@ WITH
 ) AS
 (
     SELECT
+        set_id = t.set_id,
         variant_id = t.variant_id,
         cpu_ms_avg = CONVERT(decimal(19, 2), AVG(t.cpu_ms * 1.0)),
         cpu_ms_min = MIN(t.cpu_ms),
@@ -4613,16 +5477,19 @@ WITH
         duration_ms_max = MAX(t.duration_ms)
     FROM #cqv_timings AS t
     GROUP BY
+        t.set_id,
         t.variant_id
 ),
     timing_median
 (
+    set_id,
     variant_id,
     cpu_ms_median,
     duration_ms_median
 ) AS
 (
     SELECT DISTINCT
+        set_id = t.set_id,
         variant_id = t.variant_id,
         cpu_ms_median =
             CONVERT
@@ -4635,6 +5502,7 @@ WITH
                 ) OVER
                 (
                     PARTITION BY
+                        t.set_id,
                         t.variant_id
                 )
             ),
@@ -4649,6 +5517,7 @@ WITH
                 ) OVER
                 (
                     PARTITION BY
+                        t.set_id,
                         t.variant_id
                 )
             )
@@ -4657,12 +5526,19 @@ WITH
 SELECT
     r.variant_id,
     r.variant_name,
+    r.set_id,
+    sl.parameter_set,
     r.results_match,
     r.types_match,
     r.type_differences,
-    control_caught = @control_caught,
-    original_repeats = @original_repeats,
+    r.control_caught,
+    r.original_repeats,
     r.result_rows,
+    estimated_rows =
+        CASE
+            WHEN r.results_match <> 'error'
+            THEN ct.estimated_rows
+        END,
     r.missing_rows,
     r.extra_rows,
     r.counts_differ,
@@ -4699,7 +5575,8 @@ SELECT
                     CONVERT(nvarchar(20), CONVERT(bigint, ROUND(SUM(w.wait_time_ms) * 1.0 / @runs, 0))) +
                     N' ms'
                 FROM #cqv_waits AS w
-                WHERE w.variant_id = r.variant_id
+                WHERE w.set_id = r.set_id
+                AND   w.variant_id = r.variant_id
                 GROUP BY
                     w.wait_type
                 HAVING
@@ -4727,15 +5604,22 @@ SELECT
             THEN ct.plan_type
         END,
     r.error_message
+INTO #cqv_report
 FROM #cqv_results AS r
+LEFT JOIN #cqv_set_labels AS sl
+  ON sl.set_id = r.set_id
 LEFT JOIN timing_summary AS ts
-  ON ts.variant_id = r.variant_id
+  ON  ts.variant_id = r.variant_id
+  AND ts.set_id = r.set_id
 LEFT JOIN timing_median AS tm
-  ON tm.variant_id = r.variant_id
+  ON  tm.variant_id = r.variant_id
+  AND tm.set_id = r.set_id
 LEFT JOIN timing_summary AS o
-  ON o.variant_id = @original_id
+  ON  o.variant_id = @original_id
+  AND o.set_id = r.set_id
 LEFT JOIN #cqv_tagged AS ct
-  ON ct.variant_id = r.variant_id
+  ON  ct.variant_id = r.variant_id
+  AND ct.set_id = r.set_id
 OUTER APPLY
 (
     SELECT
@@ -4745,11 +5629,64 @@ OUTER APPLY
         dop = NULLIF(MAX(ISNULL(t.dop, -1)), -1),
         threads = NULLIF(MAX(ISNULL(t.threads, -1)), -1)
     FROM #cqv_timings AS t
-    WHERE t.variant_id = r.variant_id
+    WHERE t.set_id = r.set_id
+    AND   t.variant_id = r.variant_id
 ) AS rs
-ORDER BY
-    r.variant_id
 OPTION(RECOMPILE);
+
+SET @sql = N'
+SELECT
+    r.variant_id,
+    r.variant_name,' +
+    CASE
+        WHEN @has_parameters = 1
+        THEN N'
+    r.set_id,
+    r.parameter_set,'
+        ELSE N''
+    END + N'
+    r.results_match,
+    r.types_match,
+    r.type_differences,
+    r.control_caught,
+    r.original_repeats,
+    r.result_rows,' +
+    CASE
+        WHEN @has_parameters = 1
+        THEN N'
+    r.estimated_rows,'
+        ELSE N''
+    END + N'
+    r.missing_rows,
+    r.extra_rows,
+    r.counts_differ,
+    r.difference_summary,
+    r.difference_sample,
+    r.order_matches,
+    r.cpu_ms_avg,
+    r.cpu_ms_min,
+    r.cpu_ms_median,
+    r.cpu_ms_max,
+    r.duration_ms_avg,
+    r.duration_ms_min,
+    r.duration_ms_median,
+    r.duration_ms_max,
+    r.duration_vs_original,
+    r.memory_granted_mb,
+    r.memory_used_mb,
+    r.dop,
+    r.threads,
+    r.top_waits,
+    r.query_plan,
+    r.plan_type,
+    r.error_message
+FROM #cqv_report AS r
+ORDER BY
+    r.variant_id,
+    r.set_id;';
+
+EXECUTE sys.sp_executesql
+    @sql;
 
 /*
 The second result set: one row for each timed run of each variant. A lock
@@ -4759,6 +5696,7 @@ it means that another session was in the way.
 SELECT
     r.variant_id,
     r.variant_name,
+    r.set_id,
     t.run,
     t.run_order,
     t.cpu_ms,
@@ -4790,7 +5728,8 @@ SELECT
                                     wr.wait_type
                             )
                     FROM #cqv_waits AS wr
-                    WHERE wr.variant_id = t.variant_id
+                    WHERE wr.set_id = t.set_id
+                    AND   wr.variant_id = t.variant_id
                     AND   wr.run = t.run
                 ) AS w
                 WHERE w.n <= 3
@@ -4806,13 +5745,200 @@ SELECT
             2,
             N''
         )
+INTO #cqv_report_runs
 FROM #cqv_timings AS t
 JOIN #cqv_results AS r
-  ON r.variant_id = t.variant_id
+  ON  r.variant_id = t.variant_id
+  AND r.set_id = t.set_id
+OPTION(RECOMPILE);
+
+SET @sql = N'
+SELECT
+    r.variant_id,
+    r.variant_name,' +
+    CASE
+        WHEN @has_parameters = 1
+        THEN N'
+    r.set_id,'
+        ELSE N''
+    END + N'
+    r.run,
+    r.run_order,
+    r.cpu_ms,
+    r.duration_ms,
+    r.memory_granted_mb,
+    r.memory_used_mb,
+    r.dop,
+    r.threads,
+    r.top_waits
+FROM #cqv_report_runs AS r
 ORDER BY
     r.variant_id,
-    t.run
-OPTION(RECOMPILE);
+    r.set_id,
+    r.run;';
+
+EXECUTE sys.sp_executesql
+    @sql;
+
+IF @has_parameters = 0
+BEGIN
+    RETURN;
+END;
+
+/*
+One message for each rewrite, about all sets. A set that the original failed
+for, or that the check on the comparison failed for, says nothing about it.
+*/
+DECLARE
+    @compared_sets integer = 0,
+    @same_sets integer = 0,
+    @type_sets integer = 0,
+    @order_sets integer = 0,
+    @set_message nvarchar(2000) = N'';
+
+CREATE TABLE
+    #cqv_set_answers
+(
+    variant_id integer NOT NULL,
+    set_id integer NOT NULL,
+    answer varchar(12) NOT NULL
+);
+
+INSERT INTO
+    #cqv_set_answers
+WITH
+    (TABLOCK)
+(
+    variant_id,
+    set_id,
+    answer
+)
+SELECT
+    r.variant_id,
+    r.set_id,
+    answer =
+        CASE
+            WHEN r.results_match = 'untrusted'
+            OR   o.results_match = 'error'
+            THEN 'not compared'
+            WHEN r.results_match IN ('yes', 'types differ', 'order differs')
+            THEN 'same'
+            ELSE 'not the same'
+        END
+FROM #cqv_results AS r
+JOIN #cqv_results AS o
+  ON  o.set_id = r.set_id
+  AND o.variant_id = @original_id
+WHERE r.variant_id <> @original_id;
+
+SET @variant_id = NULL;
+
+WHILE 1 = 1
+BEGIN
+    SELECT
+        @variant_id = MIN(sa.variant_id)
+    FROM #cqv_set_answers AS sa
+    WHERE sa.variant_id > @variant_id
+    OR    @variant_id IS NULL;
+
+    IF @variant_id IS NULL
+    BEGIN
+        BREAK;
+    END;
+
+    SELECT
+        @compared_sets = COUNT_BIG(CASE WHEN sa.answer <> 'not compared' THEN 1 END),
+        @same_sets = COUNT_BIG(CASE WHEN sa.answer = 'same' THEN 1 END)
+    FROM #cqv_set_answers AS sa
+    WHERE sa.variant_id = @variant_id;
+
+    SELECT
+        @type_sets = COUNT_BIG(CASE WHEN r.results_match = 'types differ' THEN 1 END),
+        @order_sets = COUNT_BIG(CASE WHEN r.results_match = 'order differs' THEN 1 END)
+    FROM #cqv_results AS r
+    WHERE r.variant_id = @variant_id;
+
+    SET @set_message =
+        N'Variant ' +
+        CONVERT(nvarchar(11), @variant_id) +
+        CASE
+            WHEN @compared_sets = 0
+            THEN N' was not compared for any set.'
+            WHEN @same_sets = @compared_sets
+            AND  @compared_sets = 1
+            THEN N' returned the same rows for 1 set.'
+            WHEN @same_sets = @compared_sets
+            THEN N' returned the same rows for all ' + CONVERT(nvarchar(11), @compared_sets) + N' sets.'
+            ELSE N' did not return the same rows for ' +
+                 CONVERT(nvarchar(11), @compared_sets - @same_sets) +
+                 N' of ' +
+                 CONVERT(nvarchar(11), @compared_sets) +
+                 N' sets: ' +
+                 LEFT
+                 (
+                     STUFF
+                     (
+                         (
+                             SELECT
+                                 N', ' + CONVERT(nvarchar(11), sa.set_id)
+                             FROM #cqv_set_answers AS sa
+                             WHERE sa.variant_id = @variant_id
+                             AND   sa.answer = 'not the same'
+                             ORDER BY
+                                 sa.set_id
+                             FOR
+                                 XML
+                                 PATH(N'')
+                         ),
+                         1,
+                         2,
+                         N''
+                     ),
+                     700
+                 ) +
+                 N'.'
+        END +
+        CASE
+            WHEN @type_sets > 0
+            THEN N' The types differ, see type_differences.'
+            ELSE N''
+        END +
+        CASE
+            WHEN @order_sets > 0
+            THEN N' The order differs, see order_matches.'
+            ELSE N''
+        END +
+        CASE
+            WHEN @compared_sets BETWEEN 1 AND @set_count - 1
+            THEN N' Not compared: ' +
+                 LEFT
+                 (
+                     STUFF
+                     (
+                         (
+                             SELECT
+                                 N', ' + CONVERT(nvarchar(11), sa.set_id)
+                             FROM #cqv_set_answers AS sa
+                             WHERE sa.variant_id = @variant_id
+                             AND   sa.answer = 'not compared'
+                             ORDER BY
+                                 sa.set_id
+                             FOR
+                                 XML
+                                 PATH(N'')
+                         ),
+                         1,
+                         2,
+                         N''
+                     ),
+                     700
+                 ) +
+                 N'.'
+            ELSE N''
+        END;
+
+    RAISERROR(N'%s', 0, 1, @set_message) WITH NOWAIT;
+END;
 
 END; /*Final end*/
 GO

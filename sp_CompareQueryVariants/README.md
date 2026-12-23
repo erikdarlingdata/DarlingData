@@ -113,6 +113,69 @@ The server tells a client that does not know the `json` or `vector` type that su
 | variant_name | nvarchar(100) | a label for the result                                            |
 | variant_sql  | nvarchar(max) | the query to run, as a single statement that returns one result set |
 
+## Queries with parameters
+
+To test variants that use parameters, create two more temp tables before the call. Without `#parameters` nothing in this section applies.
+
+* `#parameters (parameter_name sysname, data_type nvarchar(256))`: one row for each parameter that the variants use.
+* `#parameter_sets (set_id integer, parameter_name sysname, parameter_value nvarchar(max))`: the values to test with. Every set needs a row for every parameter. The value can be NULL.
+
+```sql
+CREATE TABLE
+    #parameters
+(
+    parameter_name sysname NOT NULL,
+    data_type nvarchar(256) NOT NULL
+);
+
+INSERT INTO
+    #parameters
+(
+    parameter_name,
+    data_type
+)
+VALUES
+    (N'@owner', N'integer'),
+    (N'@since', N'date');
+
+CREATE TABLE
+    #parameter_sets
+(
+    set_id integer NOT NULL,
+    parameter_name sysname NOT NULL,
+    parameter_value nvarchar(max) NULL
+);
+
+INSERT INTO
+    #parameter_sets
+(
+    set_id,
+    parameter_name,
+    parameter_value
+)
+VALUES
+    (1, N'@owner', N'22656'),
+    (1, N'@since', N'2013-01-01'),
+    (2, N'@owner', N'0'),
+    (2, N'@since', NULL);
+```
+
+* The variants get real parameters, through `sys.sp_executesql`, so the optimizer sees the values.
+* Every set is a complete test of its own: the untimed runs, the comparison, the check on the comparison, and the timed runs. Every variant gets a new plan for every set, so a plan that was compiled for one value is never used for another. That does not go for a stored procedure that a variant calls: it uses the plan that it has in the cache.
+* Values are text that converts to the data type. Write dates and times as `2026-12-31 23:59:59.123`, and binary as `0x01AB`. Text and binary that do not fit in the type are refused. A number with too many decimals is rounded, as SQL Server does.
+* An alias type of the calling database works. Table types, `OUTPUT` and cursor parameters are not supported.
+* A variant that fails for one set still runs for the others. If the original fails for a set, every variant has `error` for that set, and the other sets still run.
+* A plan guide for the text of a variant is not used, because every set needs a text of its own, and a message says so.
+* At the end there is a message for each rewrite: `Variant 2 returned the same rows for all 7 sets.` or `Variant 2 did not return the same rows for 2 of 7 sets: 3, 5.` The numbers are the ones in the `set_id` column. Sets that could not be compared are not counted, and are listed.
+
+The first result set then has one row for each variant and set, ordered by `variant_id` and `set_id`, and three more columns. The second one has `set_id` after `variant_name`.
+
+| Column | What it is |
+| --- | --- |
+| set_id | the number of the set: 1, 2, 3, in the order of the `set_id` in `#parameter_sets` |
+| parameter_set | the name and the values of the set, each value cut to 100 characters: `supplied 1: @owner = 22656, @since = NULL` |
+| estimated_rows | after `result_rows`: how many rows the optimizer expected the statement to return, from the plan of the last timed run; NULL when there is no plan, or the variant has more than one statement |
+
 ## Example
 
 Does the rewrite of a `NOT IN` into a `NOT EXISTS` return the same rows, and is it faster? Run this in the database you want to test, with the procedure installed in `master` (or in that database):
