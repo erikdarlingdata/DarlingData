@@ -79,6 +79,11 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | session: `@help = 1` from another database, and with the procedure in two schemas (in `cqv_test_session`) | each parameter is listed once |
 | runs: text that is not closed, or ends in a comment | the error message does not have the tag, and the comment does not hide it |
 | runs: the rest (in `cqv_test_runs`, with a table of its own) | a parallel and a serial variant have times from the plan cache, a grant, DOP, threads and a plan (an actual one on SQL Server 2019 and later); every pass of a loop counts; `OPTION(RECOMPILE)` and `WAITFOR` send all times to the clock with a message; a lock of another session is in the run that had it; a variant that fails in its second timed run is an error and the others go on; 3 variants in 4 rounds run in the right order; a one-row lookup and a query under `PARAMETERIZATION FORCED` get their times from the parameterized plan, but not when another session runs it at the same moment; a plan too deep for xml; a plan guide still applies; `@check_waits = 0`; a login without `VIEW SERVER STATE` |
+| find: the picked values (in `cqv_test_find`), for `integer`, `bigint`, `decimal`, `date`, `datetime2`, `varchar`, `nvarchar` and `uniqueidentifier` columns | the value above the last step and the one below the first, with their estimated and real rows; a made-up value when there are no rows above; the most common one, a rare one, and NULL only when the column allows it |
+| find: the sets | the second parameter comes from the row that has the first value, or is its most common value; equal sets are one set; the caller's sets come first |
+| find: no statistics, only filtered ones, an empty table, another database, a name with a space, a dot, a quote and a bracket | values from the table and a message, or a message and no run |
+| find: a wrong name or type, a login that may not read the table, the column, the database or the plan cache | the procedure stops with a message; without the plan cache only `estimated_rows` is NULL |
+| find: statistics that SQL Server updates during the test | a message says so |
 | `@help = 1` and the version outputs | help works and describes the result columns, `@version` comes back |
 | no cache clearing | the procedure source has no `DBCC DROPCLEANBUFFERS`, `FREEPROCCACHE` and the like |
 

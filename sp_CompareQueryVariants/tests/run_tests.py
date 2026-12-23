@@ -24,6 +24,7 @@ Exits 1 if any assertion fails.
 
 import argparse
 import atexit
+import datetime
 import json
 import os
 import re
@@ -2000,6 +2001,293 @@ CREATE SEQUENCE dbo.calls AS integer START WITH 1;
         run_sql(server, password, drop, "runs_drop.sql")
 
 
+FOUND_COLUMNS = [
+    "set_id", "parameter_name", "parameter_value", "picked", "column_name",
+    "statistics_name", "statistics_updated", "rows_modified_since",
+    "first_histogram_step", "last_histogram_step", "estimated_rows",
+    "actual_rows",
+]
+
+
+def find_tests(server, password, res):
+    """Values for #parameters from the statistics. Every table has statistics
+    WITH FULLSCAN, NORECOMPUTE, so rows that come later are not in them."""
+    db, other, login = "cqv_test_find", "cqv_test_find o]t.r", "cqv_test_find_login"
+    above, below = "above the last histogram step", "below the first histogram step"
+    made_up = above + ", not in the table"
+    order = [above, made_up, below, "most common", "rare", "NULL"]
+    # Column, type, and its value for the number n.
+    types = [
+        ("c_int", "integer", "{n}", lambda n: str(n)),
+        ("c_bigint", "bigint", "{n} + 5000000000", lambda n: str(n + 5000000000)),
+        ("c_decimal", "decimal(9, 2)", "{n} + 0.25", lambda n: str(n) + ".25"),
+        ("c_date", "date", "DATEADD(DAY, {n}, CONVERT(date, '20000101'))", None),
+        ("c_datetime2", "datetime2(3)", "DATEADD(DAY, {n}, CONVERT(datetime2(3), '2000-01-01T10:11:12.123'))", None),
+        ("c_varchar", "varchar(20)", "'m' + RIGHT('0000' + CONVERT(varchar(10), {n}), 5)", lambda n: "m%05d" % n),
+        ("c_nvarchar", "nvarchar(20)", "NCHAR(1078) + RIGHT(N'0000' + CONVERT(nvarchar(10), {n}), 5)", lambda n: "\u0436%05d" % n),
+        ("c_guid", "uniqueidentifier",
+         "CONVERT(uniqueidentifier, '00000000-0000-0000-0000-' + RIGHT('00000000000' + CONVERT(varchar(12), {n}), 12))",
+         lambda n: "00000000-0000-0000-0000-%012d" % n),
+    ]
+
+    def day(n):
+        return (datetime.date(2000, 1, 1) + datetime.timedelta(days=n)).isoformat()
+
+    def text(column, n):
+        make = [t[3] for t in types if t[0] == column][0]
+        if make:
+            return make(n)
+        return day(n) + (" 10:11:12.123" if column == "c_datetime2" else "")
+
+    def bracket(name):
+        return "[" + name.replace("]", "]]") + "]"
+
+    def drop(name):
+        return ("IF DB_ID({0}) IS NOT NULL BEGIN ALTER DATABASE {1} SET "
+                "SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {1}; END;\n"
+                .format(q(name), bracket(name)))
+
+    def rows_of(table, numbers):
+        return "INSERT {} SELECT {} FROM ({}) AS x;\n".format(
+            table, ", ".join(t[2].format(n="x.n") for t in types), numbers)
+
+    def repeat(n, times):
+        return "SELECT TOP ({}) n = {} FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b".format(times, n)
+
+    def typed_table(table):
+        # 500 rows of 5000, and one row each of 5001 to 5500.
+        return ("CREATE TABLE {} ({});\n".format(table, ", ".join(
+                    "{} {} {}NULL".format(t[0], t[1], "NOT " if t[0] == "c_int" else "") for t in types))
+                + rows_of(table, repeat(5000, 500))
+                + rows_of(table, "SELECT TOP (500) n = 5000 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) "
+                          "FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b")
+                + "".join("CREATE STATISTICS s_{1} ON {0} ({1}) WITH FULLSCAN, NORECOMPUTE;\n".format(table, t[0])
+                          for t in types))
+
+    def script(parameters, supplied="", before="", after="", columns=True):
+        text = """/* {} */
+SET NOCOUNT ON;
+CREATE TABLE #variants (variant_id integer NOT NULL, variant_name nvarchar(100) NULL, variant_sql nvarchar(max) NOT NULL);
+INSERT #variants VALUES (1, N'original', N'SELECT a = 1');
+""".format(uuid.uuid4())
+        if columns:
+            text += ("CREATE TABLE #parameters (parameter_name sysname, data_type nvarchar(256), find_values_in nvarchar(1000) NULL);\n"
+                     "INSERT #parameters VALUES {};\n".format(", ".join(
+                         "({}, {}, {})".format(q(n), q(t), "NULL" if f is None else q(f)) for n, t, f in parameters)))
+        else:
+            text += ("CREATE TABLE #parameters (parameter_name sysname, data_type nvarchar(256));\n"
+                     "INSERT #parameters VALUES (N'@a', N'integer');\n")
+        if supplied:
+            text += ("CREATE TABLE #parameter_sets (set_id integer, parameter_name sysname, parameter_value nvarchar(max) NULL);\n"
+                     "INSERT #parameter_sets VALUES {};\n".format(supplied))
+        return text + before + "\nEXECUTE dbo.sp_CompareQueryVariants @runs = 1, @debug = 1;\n" + after
+
+    def call(*args, **kwargs):
+        """The output, the last result by (parameter, picked), and the values
+        and names of the sets by set_id."""
+        out = run_sql(server, password, script(*args, **kwargs), "find.sql", db)
+        found = {(r["parameter_name"], r["picked"]): r for r in parse_result(out, FOUND_COLUMNS)
+                 if r["set_id"].isdigit()}
+        names = {int(r["id"]): r["name"] for r in parse_result(out, ["id", "name"]) if r["id"].isdigit()}
+        sets = {}
+        for r in parse_result(out, ["id", "name", "value"]):
+            if r["id"].isdigit() and r["name"].startswith("@"):
+                sets.setdefault(int(r["id"]), {})[r["name"]] = r["value"]
+        return out, found, names, sets
+
+    def picks(found, parameter):
+        return [p for p in order if (parameter, p) in found]
+
+    try:
+        run_sql(server, password, drop(db) + drop(other) + "CREATE DATABASE {};\nCREATE DATABASE {};".format(
+            bracket(db), bracket(other)), "find_create.sql")
+        run_sql(server, password, "SET NOCOUNT ON;\n" + typed_table("dbo.later") + typed_table("dbo.same") + """
+{later}
+CREATE TABLE dbo.pair (a integer NOT NULL, b varchar(10) NULL, c integer NOT NULL, x xml NULL, small tinyint NOT NULL);
+INSERT dbo.pair (a, b, c, small) SELECT TOP (300) 10, 'ten', 1, 255 FROM sys.all_columns;
+INSERT dbo.pair (a, b, c, small) SELECT TOP (100) 20, 'twenty', 2, 254 FROM sys.all_columns;
+CREATE STATISTICS a ON dbo.pair (a) WITH FULLSCAN, NORECOMPUTE;
+CREATE STATISTICS b ON dbo.pair (b) WITH FULLSCAN, NORECOMPUTE;
+CREATE STATISTICS small ON dbo.pair (small) WITH FULLSCAN, NORECOMPUTE;
+CREATE STATISTICS c_filtered ON dbo.pair (c) WHERE c = 1 WITH FULLSCAN, NORECOMPUTE;
+INSERT dbo.pair (a, b, c, small) SELECT TOP (50) 30, 'thirty', 3, 254 FROM sys.all_columns;
+CREATE TABLE dbo.nothing (a integer NOT NULL, b integer NULL);
+CREATE STATISTICS a ON dbo.nothing (a) WITH FULLSCAN, NORECOMPUTE;
+CREATE TABLE dbo.stale (a integer NOT NULL);
+INSERT dbo.stale SELECT TOP (1000) 1 FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+CREATE STATISTICS a ON dbo.stale (a) WITH FULLSCAN;
+INSERT dbo.stale SELECT TOP (3000) 2 FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+""".format(later=rows_of("dbo.later", repeat(9000, 300)) + rows_of("dbo.later", repeat(9500, 10))
+           + rows_of("dbo.later", repeat(100, 40))), "find_tables.sql", db)
+        run_sql(server, password, """SET NOCOUNT ON;
+CREATE TABLE dbo.[odd t.a]]b'c] ([c]]d. e] integer NOT NULL);
+INSERT dbo.[odd t.a]]b'c] SELECT TOP (100) 1 FROM sys.all_columns;
+CREATE STATISTICS s ON dbo.[odd t.a]]b'c] ([c]]d. e]) WITH FULLSCAN, NORECOMPUTE;
+INSERT dbo.[odd t.a]]b'c] SELECT TOP (60) 2 FROM sys.all_columns;
+""", "find_other.sql", other)
+
+        for column, data_type, _, _ in types:
+            print("case: find: " + column)
+            nullable = [] if column == "c_int" else ["NULL"]
+            out, found, names, _ = call([("@p", data_type, "dbo.later." + column)])
+            top = found.get(("@p", above), {})
+            res.check(column + ": the value above the last step with the most rows, with an estimate far off",
+                      top.get("parameter_value") == text(column, 9000) and top.get("actual_rows") == "300"
+                      and top.get("set_id") == "1" and (number(top.get("estimated_rows")) or 300) < 100,
+                      repr(top) + out[-600:])
+            low = found.get(("@p", below), {})
+            res.check(column + ": the value below the first step", low.get("parameter_value") == text(column, 100)
+                      and low.get("actual_rows") == "40", repr(low))
+            common, rare = found.get(("@p", "most common"), {}), found.get(("@p", "rare"), {})
+            res.check(column + ": the most common value, with a good estimate",
+                      common.get("parameter_value") == text(column, 5000) and common.get("actual_rows") == "500"
+                      and 400 < (number(common.get("estimated_rows")) or 0) < 800, repr(common))
+            res.check(column + ": a rare value", rare.get("actual_rows") == "1", repr(rare))
+            res.check(column + ": these values and no others",
+                      picks(found, "@p") == [above, below, "most common", "rare"] + nullable
+                      and names.get(1) == "@p: " + above, repr(sorted(found)) + repr(names))
+            res.check(column + ": the statistics and the steps", common.get("statistics_name") == "s_" + column
+                      and common.get("rows_modified_since") == "350"
+                      and common.get("first_histogram_step") == text(column, 5000)
+                      and common.get("last_histogram_step") == text(column, 5500), repr(common))
+
+            out, found, _, _ = call([("@p", data_type, "dbo.same." + column)])
+            top = found.get(("@p", made_up), {})
+            if column == "c_guid":
+                res.check(column + ": nothing is made up", picks(found, "@p") == ["most common", "rare", "NULL"],
+                          repr(sorted(found)) + out[-600:])
+            else:
+                value = text(column, 5500) + "z" if "char" in column else text(column, 5501)
+                res.check(column + ": a made-up value just above the last step",
+                          top.get("parameter_value") == value and top.get("actual_rows") == "0"
+                          and picks(found, "@p") == [made_up, "most common", "rare"] + nullable,
+                          repr(sorted(found)) + repr(top) + out[-600:])
+
+        print("case: find: a parameter of another type than the column")
+        out, found, _, _ = call([("@p", "varchar(5)", "dbo.later.c_varchar"), ("@d", "date", "dbo.later.c_datetime2"),
+                                 ("@s", "tinyint", "dbo.pair.small")])
+        res.check("values that do not fit are left out, with a message", "I left out 4 of the values for @p" in out
+                  and picks(found, "@p") == ["NULL"], out[-900:])
+        res.check("a datetime2 column gives a date", found.get(("@d", above), {}).get("parameter_value") == day(9000),
+                  repr(found.get(("@d", above))))
+        res.check("nothing above the highest value of the type", picks(found, "@s") == ["most common", "rare"],
+                  repr(sorted(found)))
+
+        print("case: find: two parameters on one table")
+        out, found, names, sets = call([("@a", "integer", "dbo.pair.a"), ("@b", "varchar(10)", "dbo.pair.b")])
+        first = sets.get(int(found.get(("@a", above), {}).get("set_id", 0)), {})
+        res.check("the second value comes from the row that has the first", first == {"@a": "30", "@b": "thirty"},
+                  repr(sets) + out[-900:])
+        same = found.get(("@a", "most common"), {}).get("set_id")
+        res.check("two equal sets are one set", same is not None
+                  and same == found.get(("@b", "most common"), {}).get("set_id")
+                  and len(set(tuple(sorted(s.items())) for s in sets.values())) == len(sets) == len(names),
+                  repr(sets) + repr(names))
+        # 'thirty' is below 'twenty' and above 'ten', so it is inside the histogram.
+        res.check("a value that no row has goes with the most common one",
+                  sets.get(int(found.get(("@b", made_up), {}).get("set_id", 0))) == {"@a": "10", "@b": "twentyz"},
+                  repr(sets))
+
+        print("case: find: two parameters on two tables")
+        out, found, _, sets = call([("@a", "integer", "dbo.pair.a"), ("@b", "integer", "dbo.later.c_int")])
+        res.check("the other table gives its most common value",
+                  sets.get(int(found.get(("@a", above), {}).get("set_id", 0))) == {"@a": "30", "@b": "5000"}
+                  and sets.get(int(found.get(("@b", above), {}).get("set_id", 0))) == {"@a": "10", "@b": "9000"},
+                  repr(sets) + out[-900:])
+
+        print("case: find: no statistics without a filter")
+        out, found, _, _ = call([("@p", "integer", "dbo.pair.c")])
+        res.check("only filtered statistics: a message, and values from the table",
+                  "the column has only filtered statistics" in out and picks(found, "@p") == ["most common", "rare"]
+                  and found[("@p", "most common")]["parameter_value"] == "1"
+                  and found[("@p", "rare")]["parameter_value"] == "3"
+                  and found[("@p", "rare")]["statistics_name"] == "NULL", repr(found) + out[-900:])
+        run_sql(server, password, "SELECT a = CONVERT(integer, CASE WHEN x.n < 4 THEN x.n ELSE 4 END) INTO dbo.bare FROM "
+                "(SELECT TOP (20) n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_columns AS a) AS x;",
+                "find_bare.sql", db)
+        out, found, _, _ = call([("@p", "integer", "bare.a")])
+        res.check("no statistics: a message, and values from the table", "the column has no statistics" in out
+                  and found.get(("@p", "most common"), {}).get("actual_rows") == "17"
+                  and found.get(("@p", "rare"), {}).get("actual_rows") == "1", repr(found) + out[-900:])
+
+        print("case: find: another database, and a name with a space, a dot, a quote and a bracket")
+        out, found, _, _ = call([("@p", "integer", "{}.dbo.[odd t.a]]b'c].[c]]d. e]".format(bracket(other)))])
+        res.check("the value above the last step", found.get(("@p", above), {}).get("parameter_value") == "2"
+                  and found.get(("@p", above), {}).get("actual_rows") == "60", repr(found) + out[-900:])
+
+        print("case: find: an empty table")
+        out, found, _, _ = call([("@p", "integer", "dbo.nothing.a")])
+        res.check("no values: the procedure stops and says so", "I found no values for @p" in out
+                  and "There are no parameter values to test with" in out and not parse_rows(out), out[-900:])
+        out, found, _, sets = call([("@p", "integer", "dbo.nothing.b")])
+        res.check("a column that allows NULL gives NULL", sets == {1: {"@p": "NULL"}}
+                  and found.get(("@p", "NULL"), {}).get("actual_rows") == "0", repr(found) + out[-900:])
+        out, found, _, sets = call([("@p", "integer", "dbo.nothing.a")], supplied="(7, N'@p', N'3')")
+        res.check("the caller's sets still run", sets == {1: {"@p": "3"}} and len(parse_rows(out)) == 1, out[-900:])
+
+        print("case: find: with the caller's sets")
+        out, found, names, sets = call(
+            [("@a", "integer", "dbo.pair.a"), ("@z", "integer", None)],
+            supplied="(5, N'@a', N'1'), (5, N'@z', N'42'), (9, N'@a', N'10'), (9, N'@z', N'42')")
+        res.check("they come first, and a found set that equals one is that set",
+                  names.get(1) == "supplied 5" and names.get(2) == "supplied 9"
+                  and names.get(3) == "@a: " + above and found.get(("@a", "most common"), {}).get("set_id") == "2"
+                  and len(sets) == len(names), repr(names) + repr(sets) + out[-900:])
+        res.check("a parameter with nothing to look in has the value of the first set",
+                  sets.get(3) == {"@a": "30", "@z": "42"}, repr(sets))
+        out, _, _, _ = call([("@a", "integer", "dbo.pair.a"), ("@z", "integer", None)])
+        res.check("without a first set, the procedure stops and names it", "I have no value for @z" in out
+                  and not parse_rows(out), out[-900:])
+
+        print("case: find: nothing to find")
+        for label, out in (("no find_values_in column", call([], columns=False)[0]),
+                           ("only NULL in it", call([("@a", "integer", None)])[0])):
+            res.check(label + ": the same results as without #parameters", len(parse_rows(out)) == 1
+                      and "Finding parameter values" not in out and not parse_result(out, FOUND_COLUMNS), out[-900:])
+
+        print("case: find: names and types that do not work")
+        for value, data_type, message in (
+                ("dbo.pair.nope", "integer", "there is no such table and column"),
+                ("nope.dbo.pair.a", "integer", "I can't find values for @p in nope.dbo.pair.a"),
+                ("a", "integer", "has to name a table and a column"),
+                ("dbo.pair.x", "integer", "I can't look for values in a column of type xml"),
+                ("dbo.pair.a", "nope", "I don't know the type nope")):
+            out = call([("@p", data_type, value)])[0]
+            res.check(value + " as " + data_type + ": the procedure stops with a message",
+                      message in out and not parse_rows(out), out[-900:])
+
+        print("case: find: statistics that are updated during the test")
+        out, found, _, _ = call([("@p", "integer", "dbo.stale.a")])
+        res.check("the value is picked from the old ones, and a message says so",
+                  found.get(("@p", above), {}).get("parameter_value") == "2"
+                  and "The statistics a on [cqv_test_find].[dbo].[stale] changed during the test" in out,
+                  repr(found) + out[-900:])
+        out = call([("@p", "integer", "dbo.later.c_int")])[0]
+        res.check("no message when they were not", "changed during the test" not in out, out[-900:])
+
+        print("case: find: a login that may not read everything")
+        run_file(server, password, PROC_FILE, db)
+        run_sql(server, password, "CREATE LOGIN [{0}] WITH PASSWORD = '{1}', CHECK_POLICY = OFF;\n"
+                "CREATE USER [{0}] FOR LOGIN [{0}];\nGRANT SELECT ON dbo.pair (a) TO [{0}];\n"
+                "GRANT EXECUTE ON dbo.sp_CompareQueryVariants TO [{0}];".format(login, "Cqv!" + os.urandom(12).hex()),
+                "find_login.sql", db)
+        as_login = {"before": "EXECUTE AS LOGIN = N'{}';".format(login), "after": "REVERT;"}
+        out = call([("@p", "integer", "dbo.later.c_int")], **as_login)[0]
+        res.check("a table it can't see", "or you may not see it" in out and not parse_rows(out), out[-900:])
+        out = call([("@p", "varchar(10)", "dbo.pair.b")], **as_login)[0]
+        res.check("a column it may not read", "you may not read that column" in out and not parse_rows(out), out[-900:])
+        out = call([("@p", "integer", "{}.dbo.[odd t.a]]b'c].[c]]d. e]".format(bracket(other)))], **as_login)[0]
+        res.check("a database it can't use", "I can't find values for @p" in out and not parse_rows(out), out[-900:])
+        out, found, _, _ = call([("@p", "integer", "dbo.pair.a")], **as_login)
+        res.check("a column it may read: the values, without an estimate, and one message",
+                  found.get(("@p", "most common"), {}).get("actual_rows") == "300"
+                  and found[("@p", "most common")]["estimated_rows"] == "NULL"
+                  and out.count("estimated_rows is NULL for the found values") == 1, repr(found) + out[-900:])
+    finally:
+        run_sql(server, password, drop(db) + drop(other)
+                + "IF SUSER_ID(N'{0}') IS NOT NULL DROP LOGIN [{0}];".format(login), "find_drop.sql")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -2046,6 +2334,8 @@ def main():
             run_help_and_source(server, password, res)
         if not args.only or args.only.lower() in "runs":
             runs_tests(server, password, res)
+        if not args.only or args.only.lower() in "find":
+            find_tests(server, password, res)
         if not args.only or args.only.lower() in "session":
             session_tests(server, password, res)
         if not args.only or args.only.lower() in "level":

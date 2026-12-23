@@ -247,6 +247,60 @@ Notes on the waits:
 * Microsoft documents `VIEW SERVER STATE` (`VIEW SERVER PERFORMANCE STATE` on SQL Server 2022 and later) for `sys.dm_exec_session_wait_stats`. The read is wrapped in `TRY ... CATCH`: if it fails, `top_waits` is NULL, a message says why, and the comparison and the timings are not affected. (On SQL Server 2016 and 2022 a login with that permission denied could still read its own session's waits, which is all the procedure reads, so in practice the message is a safety net.)
 * `@check_waits = 0` skips the reads, and `top_waits` is NULL.
 
+## Finding parameter values
+
+A rewrite can be right and fast for one value of a parameter, and slow for another. The procedure can look for the values that are worth a test. Create a `#parameters` table before the call, and name a column in `find_values_in`:
+
+```sql
+CREATE TABLE
+    #parameters
+(
+    parameter_name sysname NOT NULL,
+    data_type nvarchar(256) NOT NULL,
+    find_values_in nvarchar(1000) NULL
+);
+
+INSERT INTO
+    #parameters
+(
+    parameter_name,
+    data_type,
+    find_values_in
+)
+VALUES
+    (N'@owner', N'integer', N'StackOverflow2013.dbo.Posts.OwnerUserId');
+```
+
+The name is `table.column`, with a schema and a database in front if you want. Put brackets around a part that has a dot or a space in it. The procedure reads the statistics that start with that column (the ones without a filter, with the highest sample) and picks these values, each one once:
+
+| picked | value |
+|--------|-------|
+| above the last histogram step | the value over the highest one in the histogram that has the most rows. New rows in a table with an ascending key are here, and the optimizer often expects far fewer rows than there are |
+| above the last histogram step, not in the table | when the table has no such rows: a made-up value just above it. Not for `uniqueidentifier`, `time` and `binary` columns, or when the type has no higher value |
+| below the first histogram step | the same at the other end, only when the table has such rows |
+| most common | the histogram step with the most equal rows |
+| rare | the step with the fewest, whose value is still in the table |
+| NULL | when the column allows NULL |
+
+Each value makes a set with a value for every parameter. The other parameters get theirs from a real row that has the picked value, when their columns are in the same table. Otherwise they get their most common value. A parameter without a `find_values_in` gets its value from your first set in `#parameter_sets`. Sets with the same values are one set.
+
+The last result set shows what was found, and is only there when a parameter has a `find_values_in`:
+
+| column | description |
+|--------|-------------|
+| set_id | the set that the value is in; two values can share one |
+| parameter_name, parameter_value, picked | the value, as text, and why it was picked |
+| column_name | the `find_values_in` of the parameter |
+| statistics_name, statistics_updated, rows_modified_since | the statistics that were read, when they were updated, and the changes to the column since then |
+| first_histogram_step, last_histogram_step | the lowest and the highest value in the histogram |
+| estimated_rows | the rows that the optimizer expects for `column = value`, from a plan that was compiled for this value; NULL when the login can't read the plan cache |
+| actual_rows | the rows there are |
+
+* A column with no statistics, or only filtered ones, gets its most common and a rare value from the table itself, and a message says so. For a table of over a million rows they come from a sample. The same goes for SQL Server 2016 before SP1 CU2, which has no `sys.dm_db_stats_histogram`.
+* The procedure never updates or creates statistics itself, but SQL Server can: the first query that filters on a column with stale statistics updates them, when auto update is on. The histogram is read before that. The estimates and your variants can then use the new statistics, and a message says that they changed. To keep them, create the statistics with `NORECOMPUTE` on your test copy.
+* Without an index on the column, each parameter takes several scans of its table.
+* You need `SELECT` permission on the columns.
+
 ## Notes
 
 * Every variant runs in the database you call the procedure from, at the compatibility level of that database, even when the procedure is installed in `master`. The exception is a session with an application role: it can't run `USE`, so its variants run at the level of the database that holds the procedure, and a message says so. Call it as `dbo.sp_CompareQueryVariants`. A call as `master.dbo.sp_CompareQueryVariants` runs every variant in `master`.
