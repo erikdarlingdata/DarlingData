@@ -2204,6 +2204,7 @@ def high_impact_fix_tests(server, password, R):
         for db, tables in ((HF_DB, HF_SCORE_TABLES_SQL), (HF_WORK_DB, HF_WORK_TABLES_SQL)):
             errs += hf_batches(server, password, "master", [HF_CREATE_SQL.format(db=db)])
             errs += hf_batches(server, password, db, [tables, HF_QS_SQL])
+            errs += qs_warm_up(server, password, db)
         errs += hf_batches(server, password, HF_DB, hf_score_workload())
         # A query that waits longer than the heavy query runs, so the heavy
         # query is not first for duration.
@@ -2310,6 +2311,7 @@ def high_impact_fix_tests(server, password, R):
         # A flat store: the INSERT has 100% of the writes, but only a few KB.
         errs = hf_batches(server, password, "master", [HF_CREATE_SQL.format(db=HF_FLAT_DB)])
         errs += hf_batches(server, password, HF_FLAT_DB, [HF_FLAT_TABLES_SQL, HF_QS_SQL])
+        errs += qs_warm_up(server, password, HF_FLAT_DB)
         errs += hf_batches(server, password, HF_FLAT_DB, HF_FLAT_SQL + HF_FREEZE_SQL)
         out, combined = sm_run(server, password, HF_FLAT_DB, ", @find_high_impact = 1")
         errs += find_sql_errors(combined)
