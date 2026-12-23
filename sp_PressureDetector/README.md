@@ -19,6 +19,8 @@ All you need to do is hit F5 to get information about:
 * Blocking chains with lead blockers (@troubleshoot_blocking = 1)
 * Optional logging to permanent tables (@log_to_table = 1)
 
+Permissions: VIEW SERVER STATE (on SQL Server 2022 and later, VIEW SERVER PERFORMANCE STATE is enough), and VIEW ANY DEFINITION for file names and database size.
+
 ## Install with sqlcmd
 
 You can install the procedure with sqlcmd instead of opening the .sql file. The target database must already exist. Run this from this folder:
