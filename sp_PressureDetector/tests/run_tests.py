@@ -477,14 +477,14 @@ def group_grants(server, password, R):
         out, info, rows = blocker(session_id, made)
         check("3 connections give 1 blocker row, with the query read last",
               len(rows) == 1 and "pd_mars" in rows[0], (out.errors[:2], ascii(rows[:2] or info[:200])))
-        # A lone high surrogate, a NUL and a whole pair. From a table, so that no cached plan has them.
+        # A lone high surrogate, a NUL, a whole pair and U+FFFE. From a table, so that no cached plan has them.
         T.sql("DROP TABLE IF EXISTS dbo.made_text;\nCREATE TABLE dbo.made_text (text nvarchar(max));\n"
               "INSERT dbo.made_text SELECT N'pd_half ' + NCHAR(55357) + N'| ' + NCHAR(0) + N'| ' + "
-              "NCHAR(55357) + NCHAR(56832) + N'|';")
+              "NCHAR(55357) + NCHAR(56832) + N'|' + NCHAR(65534) + N'|';")
         half = T.install("pd_half", {"sys.dm_exec_sql_text(vsbr.sql_handle)": "(SELECT mt.text FROM dbo.made_text AS mt)"})
         out, info, rows = blocker(session_id, half)
-        check("half a surrogate pair and NUL in last_query become ?",
-              not out.errors and len(rows) == 1 and "pd_half ?| ?| \U0001F600|" in rows[0],
+        check("half a surrogate pair, NUL and U+FFFE in last_query become ?",
+              not out.errors and len(rows) == 1 and "pd_half ?| ?| \U0001F600|?|" in rows[0],
               (out.errors[:2], ascii(rows[:1] or info[:200])))
         T.sql("DROP PROCEDURE IF EXISTS %s;" % half)
     T.sql("".join("DROP PROCEDURE IF EXISTS %s;\n" % p for p in (proc, windows, linux, made)))
