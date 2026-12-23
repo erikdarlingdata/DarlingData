@@ -1533,6 +1533,363 @@ def id_list_tests(server, password, R):
             % (result_rows(out), baseline, find_sql_errors(combined)))
 
 
+SF_DB = "fix_dd_1090_filters"
+SF_DB2 = "fix_dd_1090_other"
+SF_LOGIN = "fix_dd_1090_login"
+
+SF_CREATE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db} COLLATE {collation};
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+"""
+
+SF_DROP_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+"""
+
+# Each procedure holds one statement with its own marker.
+SF_PROCS = (
+    ("dbo.usp_get_x", "get_x"), ("dbo.usp1get_x", "get1"),
+    ("dbo.p_same", "same"), ("dbo.p_sam1", "sam1"), ("dbo.[my.proc]", "dotted"),
+    ("dbo.[v.1.x]", "two_dots"), ("s2.p_same", "s2_same"), ("s2.other", "s2_other"),
+)
+
+# Query Store starts asynchronously, and compiles that happen before it is
+# READ_WRITE are lost.
+SF_WAIT_SQL = """
+SET NOCOUNT ON;
+DECLARE @tries integer = 0;
+WHILE @tries < 30
+AND   NOT EXISTS (SELECT 1/0 FROM sys.database_query_store_options AS dqso
+                  WHERE dqso.actual_state_desc = N'READ_WRITE')
+BEGIN
+    WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+"""
+
+
+# Query Store can miss the first executions after it starts, so run again what
+# it does not have yet.
+SF_CAPTURE_SQL = """
+DECLARE @again nvarchar(max), @missing nvarchar(2000),
+    @stop datetime2 = DATEADD(SECOND, 20, SYSUTCDATETIME());
+WHILE 1 = 1
+BEGIN
+    SELECT @again = NULL, @missing = NULL;
+    SELECT
+        @again = CONCAT(@again, N'EXECUTE ', n.name, N' WITH RECOMPILE;'),
+        @missing = CONCAT(@missing, n.name, N' (', n.marker, N') ')
+    FROM @need AS n
+    WHERE NOT EXISTS
+    (
+        SELECT 1/0
+        FROM sys.query_store_query AS q
+        JOIN sys.query_store_query_text AS t
+          ON t.query_text_id = q.query_text_id
+        JOIN sys.query_store_plan AS p
+          ON p.query_id = q.query_id
+        JOIN sys.query_store_runtime_stats AS r
+          ON r.plan_id = p.plan_id
+        WHERE q.object_id = OBJECT_ID(n.name)
+        AND   CHARINDEX(N'm1090_' + n.marker + N'*' COLLATE DATABASE_DEFAULT,
+                      t.query_sql_text COLLATE DATABASE_DEFAULT) > 0
+    );
+    IF @missing IS NULL BREAK;
+    IF SYSUTCDATETIME() > @stop
+    BEGIN
+        RAISERROR(N'Query Store did not capture: %s', 16, 1, @missing);
+        BREAK;
+    END;
+    EXECUTE sys.sp_executesql @again;
+    EXECUTE sys.sp_query_store_flush_db;
+    WAITFOR DELAY '00:00:00.500';
+END;
+"""
+
+
+def sf_workload(procs, maintenance):
+    sql = SF_WAIT_SQL + """
+CREATE TABLE dbo.t (id integer NOT NULL);
+INSERT dbo.t (id) VALUES (1), (2), (3);
+"""
+    if any(name.startswith("s2.") for name, _ in procs):
+        sql += "EXECUTE (N'CREATE SCHEMA s2;');\n"
+    for name, marker in procs:
+        sql += ("EXECUTE (N'CREATE PROCEDURE %s AS BEGIN SELECT /*m1090_%s*/ "
+                "c = COUNT_BIG(*) FROM dbo.t AS t; END;');\n" % (name, marker))
+        sql += "EXECUTE %s;\n" % name
+    if maintenance:
+        # Two statements that only look like maintenance, then real ones.
+        sql += """
+CREATE TABLE dbo.StatisticsDaily (n integer NOT NULL);
+CREATE TABLE dbo.StatManager (n integer NOT NULL);
+CREATE TABLE dbo.parent (id integer NOT NULL PRIMARY KEY);
+CREATE TABLE dbo.child (parent_id integer NOT NULL
+    CONSTRAINT fk_child REFERENCES dbo.parent (id));
+EXECUTE (N'CREATE PROCEDURE dbo.sf_maintenance AS BEGIN
+UPDATE StatisticsDaily SET /*m1090_update*/ n = n;
+SELECT StatManager.n /*m1090_statman*/ FROM dbo.StatManager;
+END;');
+EXECUTE dbo.sf_maintenance;
+CREATE STATISTICS st_t ON dbo.t (id);
+UPDATE STATISTICS dbo.t WITH FULLSCAN;
+DBCC CHECKCONSTRAINTS (N'dbo.child') WITH ALL_CONSTRAINTS, NO_INFOMSGS;
+"""
+    need = list(procs)
+    if maintenance:
+        need += [("dbo.sf_maintenance", "update"), ("dbo.sf_maintenance", "statman")]
+    return (sql + "EXECUTE sys.sp_query_store_flush_db;\n"
+            + "DECLARE @need table (name nvarchar(300), marker varchar(50));\n"
+            + "".join("INSERT @need VALUES (N'%s', '%s');\n" % pair for pair in need)
+            + SF_CAPTURE_SQL)
+
+
+def sf_run(server, password, extra, database=SF_DB, home="master", before=""):
+    """Run the procedure and return (markers of the result rows, stdout,
+    both streams, result rows)."""
+    named = "" if database is None else "@database_name = '%s', " % database
+    sql = ("SET NOCOUNT ON; %sEXECUTE dbo.sp_QuickieStore %s@top = 100%s;"
+           % (before, named, extra))
+    out, err = _sqlcmd(server, password, sql, database=home, timeout=120)
+    rows = [l for l in out.splitlines() if l.startswith("runtime_stats")]
+    return (set(re.findall(r"m1090_([a-z0-9_]+)", "\n".join(rows))),
+            out, out + "\n" + err, rows)
+
+
+def search_filter_tests(server, password, R):
+    """The procedure name, schema, text and list filters, and which texts
+    count as maintenance (issue #1090)."""
+    try:
+        for db, collation, procs, maintenance in (
+                (SF_DB, "Latin1_General_100_CI_AS", SF_PROCS, True),
+                (SF_DB2, "Latin1_General_100_CS_AS",
+                 (("dbo.usp1get_x", "other_get1"),), False)):
+            out, err = _sqlcmd(server, password,
+                               SF_CREATE_SQL.format(db=db, collation=collation))
+            errs = find_sql_errors(out + "\n" + err)
+            if not errs:
+                out, err = _sqlcmd(server, password,
+                                   sf_workload(procs, maintenance), database=db)
+                errs = find_sql_errors(out + "\n" + err)
+            R.check("SearchFilter", "%s is built" % db, not errs, str(errs))
+            if errs:
+                return
+        search_filter_checks(server, password, R)
+        search_filter_permission_checks(server, password, R)
+    finally:
+        _sqlcmd(server, password, MD_PERM_CLEANUP_SQL.format(login=SF_LOGIN))
+        for db in (SF_DB, SF_DB2):
+            _sqlcmd(server, password, SF_DROP_SQL.format(db=db))
+
+
+def search_filter_permission_checks(server, password, R):
+    """A login without VIEW DEFINITION can't see a procedure, and the message
+    about a name that matched nothing says so (issue #1096, item 3)."""
+    out, err = _sqlcmd(server, password,
+                       MD_PERM_LOGIN_SQL.format(login=SF_LOGIN,
+                                                server_permission="VIEW SERVER STATE"))
+    errs = find_sql_errors(out + "\n" + err)
+    out, err = _sqlcmd(
+        server, password,
+        MD_PERM_USER_SQL.format(
+            login=SF_LOGIN,
+            extra="EXECUTE (N'CREATE PROCEDURE dbo.neverrun AS RETURN;');\n"
+                  "GRANT VIEW DEFINITION ON dbo.neverrun TO %s;" % SF_LOGIN),
+        database=SF_DB)
+    errs += find_sql_errors(out + "\n" + err)
+    R.check("SearchFilter", "%s created" % SF_LOGIN, not errs, str(errs))
+    if errs:
+        return
+
+    as_login = "EXECUTE AS LOGIN = N'%s'; " % SF_LOGIN
+    hidden = "VIEW DEFINITION in database %s is needed" % SF_DB
+    no_entries = "does not appear to have any entries"
+    no_match = "No object_ids were found"
+    for label, extra, message, noted, before, database in (
+            ("a hidden procedure", "@procedure_schema = 's2', @procedure_name = 'other'",
+             no_entries, True, as_login, SF_DB),
+            ("a hidden schema", "@procedure_schema = 's2'",
+             no_match, True, as_login, SF_DB),
+            ("a hidden procedure with @get_all_databases",
+             "@procedure_schema = 's2', @procedure_name = 'other', "
+             "@get_all_databases = 1, @include_databases = '%s'" % SF_DB,
+             no_entries, True, as_login, None),
+            ("a visible procedure without entries", "@procedure_name = 'neverrun'",
+             no_entries, False, as_login, SF_DB),
+            ("a visible match without entries", "@procedure_name = 'neverr%'",
+             no_entries, False, as_login, SF_DB),
+            ("a name that does not exist, with the permission",
+             "@procedure_name = 'nothere'", no_entries, False, "", SF_DB),
+            ("a pattern without a match, with the permission",
+             "@procedure_name = 'nothere%'", no_match, False, "", SF_DB)):
+        _, out, combined, rows = sf_run(server, password, ", " + extra,
+                                        before=before, database=database)
+        R.check("SearchFilter",
+                "%s %s VIEW DEFINITION" % (label, "names" if noted else "does not name"),
+                message in combined and (hidden in combined) == noted
+                and not rows and not find_sql_errors(combined),
+                combined[-400:])
+
+    for label, extra, message in (
+            ("the schema error", "@procedure_name = 's2.p_same', @procedure_schema = 'dbo'",
+             "names the schema s2"),
+            ("the pattern message", "@procedure_name = 'p_sam_'",
+             "has exactly the name")):
+        _, _, combined, _ = sf_run(server, password, ", " + extra, before=as_login)
+        line = combined[combined.find(message):]
+        R.check("SearchFilter", "%s names VIEW DEFINITION" % label,
+                message in combined and hidden in line[:400], combined[-400:])
+
+
+def search_filter_checks(server, password, R):
+    everything = set(m for _, m in SF_PROCS) | {"update", "statman"}
+
+    def expect(name, extra, markers, **kwargs):
+        got, out, combined, _ = sf_run(server, password, extra, **kwargs)
+        R.check("SearchFilter", name, completed(out) and got == set(markers),
+                "got=%s expected=%s errors=%s"
+                % (sorted(got), sorted(markers), find_sql_errors(combined)))
+
+    # Maintenance filter
+    baseline, out, combined, rows = sf_run(server, password, "")
+    R.check("SearchFilter",
+            "UPDATE StatisticsDaily and StatManager are not maintenance",
+            completed(out) and baseline == everything,
+            "got=%s errors=%s" % (sorted(baseline), find_sql_errors(combined)))
+    hidden = [w for w in ("priv_cc_selstr", "statman(")
+              if any(w in l.lower() for l in rows)]
+    _, _, _, rows = sf_run(server, password, ", @include_maintenance = 1")
+    shown = [w for w in ("priv_cc_selstr", "statman(")
+             if any(w in l.lower() for l in rows)]
+    R.check("SearchFilter",
+            "StatMan and the DBCC CHECKCONSTRAINTS query are maintenance",
+            not hidden and shown == ["priv_cc_selstr", "statman("],
+            "hidden but seen=%s seen with @include_maintenance=%s" % (hidden, shown))
+
+    # Procedure names
+    for label, value, markers in (
+            ("an existing name with _ brings only itself", "usp_get_x", ["get_x"]),
+            ("a pattern with only _ is a LIKE pattern", "p_sam_", ["same", "sam1"]),
+            ("a pattern with [_] is a LIKE pattern", "p[_]same", ["same"]),
+            ("a bracketed name is found", "[p_same]", ["same"]),
+            ("a name with a dot is found", "my.proc", ["dotted"]),
+            ("schema.name is split", "s2.p_same", ["s2_same"])):
+        expect(label, ", @procedure_name = '%s'" % value, markers)
+    expect("the same schema twice is fine, by the database's collation",
+           ", @procedure_name = '[s2].[p_same]', @procedure_schema = 'S2'", ["s2_same"])
+    got, out, combined, _ = sf_run(
+        server, password, ", @procedure_name = 's2.p_same', @procedure_schema = 'dbo'")
+    R.check("SearchFilter", "two different schemas are an error that names both",
+            "@procedure_schema is dbo" in combined
+            and "names the schema s2" in combined and not got,
+            combined[-300:])
+    expect("a three-part name brings its database",
+           ", @procedure_name = '%s.s2.p_same', @procedure_schema = 's2'" % SF_DB,
+           ["s2_same"], database=None)
+    expect("a name with two dots is found in the current database",
+           ", @procedure_name = 'v.1.x'", ["two_dots"], database=None, home=SF_DB)
+    both = ", @get_all_databases = 1, @include_databases = '%s,%s'" % (SF_DB, SF_DB2)
+    expect("with @get_all_databases a name with only _ is a plain name",
+           both + ", @procedure_name = 'usp_get_x'", ["get_x"], database=None)
+    expect("with @get_all_databases a name with % is a pattern",
+           both + ", @procedure_name = 'usp%get_x'",
+           ["get_x", "get1", "other_get1"], database=None)
+
+    # A name with a dot, and a schema
+    for label, value in (("a dotted name", "my.proc"),
+                         ("a dotted name with %", "%my.proc%")):
+        got, _, combined, _ = sf_run(
+            server, password,
+            both + ", @procedure_schema = 'dbo', @procedure_name = '%s'" % value,
+            database=None)
+        R.check("SearchFilter",
+                "with @get_all_databases %s in one database is not an error" % label,
+                got == {"dotted"} and not find_sql_errors(combined),
+                "got=%s errors=%s" % (sorted(got), find_sql_errors(combined)))
+    for value in ("%my.proc%", "my.pr%"):
+        expect("%s is found in the given schema" % value,
+               ", @procedure_schema = 'dbo', @procedure_name = '%s'" % value,
+               ["dotted"])
+
+    # Saying that a name is searched for as a pattern
+    for label, extra, said in (
+            ("a name with _ that no object has", "@procedure_name = 'p_sam_'", True),
+            ("an existing name with _", "@procedure_name = 'usp_get_x'", False),
+            ("a name with %", "@procedure_name = 'p_sam%'", False),
+            ("@get_all_databases", "@procedure_name = 'p[_]same', @get_all_databases = 1, "
+             "@include_databases = '%s'" % SF_DB, False)):
+        _, _, combined, _ = sf_run(server, password, ", " + extra,
+                                   database=None if said is False and "get_all" in extra
+                                   else SF_DB)
+        R.check("SearchFilter",
+                "%s: the pattern message is %s" % (label, "shown" if said else "not shown"),
+                combined.count("has exactly the name") == int(said)
+                and not find_sql_errors(combined), combined[-300:])
+
+    # A schema alone
+    expect("@procedure_schema alone means all procedures of the schema",
+           ", @procedure_schema = 's2'", ["s2_same", "s2_other"])
+    got, out, combined, _ = sf_run(server, password,
+                                   ", @procedure_schema = 'no_such'")
+    R.check("SearchFilter", "a schema without procedures gives the no match message",
+            "No object_ids were found for % in schema no_such" in combined and not got,
+            "got=%s" % sorted(got))
+
+    # Blank filters
+    expect("a blank @query_text_search_not is not set",
+           ", @query_text_search_not = N''", everything)
+    blank_list = ("DECLARE @l nvarchar(4000) = N' ,' + NCHAR(9) + NCHAR(13) "
+                  "+ NCHAR(10) + N', '; ")
+    lists = "".join(
+        ", @%s_%s = @l" % (kind, what)
+        for kind in ("include", "ignore")
+        for what in ("plan_ids", "query_ids", "query_hashes", "plan_hashes",
+                     "sql_handles"))
+    expect("lists of only commas and white space are not set",
+           lists, everything, before=blank_list)
+    _, out, _, _ = sf_run(server, password, ", @find_high_impact = 1")
+    wanted = set(re.findall(r"m1090_([a-z0-9_]+)", out))
+    _, out, combined, _ = sf_run(
+        server, password, ", @find_high_impact = 1, @include_query_hashes = @l",
+        before=blank_list)
+    got = set(re.findall(r"m1090_([a-z0-9_]+)", out))
+    R.check("SearchFilter", "@find_high_impact ignores a list of only commas",
+            wanted and got == wanted,
+            "got=%s expected=%s errors=%s"
+            % (sorted(got), sorted(wanted), find_sql_errors(combined)))
+
+    # LIKE takes 4,000 characters
+    for label, text, length, extra in (
+            ("2,000 brackets are too long once escaped",
+             "REPLICATE(N'[', 2000)", 4002, "@query_text_search = @s, @escape_brackets = 1"),
+            ("2,000 brackets to exclude are too long once escaped",
+             "REPLICATE(N'[', 2000)", 4002, "@query_text_search_not = @s, @escape_brackets = 1"),
+            ("3,999 characters are too long with their wildcards",
+             "REPLICATE(N'a', 3999)", 4001, "@query_text_search = @s"),
+            ("4,000 characters to exclude are too long with their wildcards",
+             "REPLICATE(N'a', 4000)", 4002, "@query_text_search_not = @s")):
+        _, out, combined, _ = sf_run(server, password, ", " + extra,
+                                     before="DECLARE @s nvarchar(4000) = %s; " % text)
+        R.check("SearchFilter", label,
+                "Level 11" in combined and "%d characters" % length in combined
+                and "4000" in combined and "shorter piece" in combined,
+                combined[-300:])
+    expect("3,998 characters are searched for", ", @query_text_search_not = @s",
+           everything, before="DECLARE @s nvarchar(4000) = REPLICATE(N'a', 3998); ")
+
+
 PS_SUMMARY_MARKER = "multi_shape_query_hashes"
 
 HI_SUMMARY_MARKER = "workload_profile"
@@ -5868,6 +6225,7 @@ GROUPS = (
     (multi_database_tests, 2, True),
     (access_state_tests, 2, True),
     (id_list_tests, 2, True),
+    (search_filter_tests, 2, True),
     (end_date_tests, 2, True),
     (regression_date_tests, 2, False),
     (last_values_tests, 2, False),
