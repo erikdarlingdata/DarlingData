@@ -412,6 +412,22 @@ CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS RETURN;
           == (4.5, "3", "4,000", 0.2), (out.errors[:3], row))
     check("a clear gives one message", len(cleared(out)) == 1, out.messages)
 
+    # A clear resets every wait, also one that is higher than before the clear
+    T.sql("UPDATE dbo.wdp_waits SET waiting_tasks_count = 2, wait_time_ms = 1000, "
+          "signal_wait_time_ms = 9 WHERE wait_type = N'LCK_M_S';\n"
+          "UPDATE dbo.wdp_waits SET waiting_tasks_count = 100, wait_time_ms = 7200000 "
+          "WHERE wait_type = N'LCK_M_X';")
+    between("BEGIN UPDATE dbo.wdp_waits SET waiting_tasks_count = 5, wait_time_ms = 6000, "
+            "signal_wait_time_ms = 6 WHERE wait_type = N'LCK_M_S'; "
+            "UPDATE dbo.wdp_waits SET waiting_tasks_count = 1, wait_time_ms = 10 "
+            "WHERE wait_type = N'LCK_M_X'; END;")
+    out = T.run_proc(skip + ", @sample_seconds = 1", waits)
+    row = wait_rows(out).get("LCK_M_S", {})
+    check("a wait that went up over a clear counts from zero",
+          not out.errors and (row.get("wait_time_seconds"), row.get("waiting_tasks_count"),
+                              row.get("percent_signal_waits")) == (6, "5", 0.1),
+          (out.errors[:3], row))
+
     # The rate in a sample is over the real milliseconds
     difference = 1000000000
     between("BEGIN UPDATE dbo.wdp_perf SET cntr_value = cntr_value + %d "
@@ -489,11 +505,45 @@ CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS RETURN;
 
         out = T.run_proc("@log_to_table = 1, @log_database_name = N'%s', "
                          "@log_table_name_prefix = N'wdp_log'; REVERT" % DATABASE, files_copy, before=as_login)
+        # The CPU sections log what runs on the server, so their errors do not count.
         logged = T.rows("SELECT l.drive, l.database_file_details FROM dbo.wdp_log_FileMetrics AS l "
-                        "ORDER BY l.database_file_details;") if not out.errors else []
+                        "ORDER BY l.database_file_details;")
         check("without the permission the files are logged",
               [(r["drive"], r["database_file_details"]) for r in logged]
               == [("Unknown", details % 1), ("Unknown", details % 2)], (out.errors[:3], logged))
+        # Two databases whose names differ only in case, as on a case-sensitive server
+        T.sql("CREATE OR ALTER FUNCTION dbo.wdp_db_name (@database_id integer) "
+              "RETURNS sysname AS BEGIN RETURN CASE @database_id WHEN 1 THEN N'wdp_case' "
+              "ELSE N'WDP_CASE' END; END;")
+        T.sql("DELETE dbo.wdp_io;\n"
+              "INSERT dbo.wdp_io VALUES (1, 1, 10, 81920, 100, 10, 81920, 100, 1073741824), "
+              "(2, 1, 4010, 81920, 100, 10, 81920, 100, 1073741824);")
+        T.sql("CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS "
+              "UPDATE dbo.wdp_io SET num_of_reads += 10;")
+        case_copy = T.install("wdp_case_copy", {
+            # The names are compared in the collation of the database of the procedure.
+            "database_name nvarchar(128)":
+                "database_name nvarchar(128) COLLATE Latin1_General_100_CI_AS",
+            "sys.dm_io_virtual_file_stats": "dbo.wdp_file_stats",
+            "DB_NAME(vfs.database_id)": "dbo.wdp_db_name(vfs.database_id)",
+            "WAITFOR DELAY @waitfor": "EXECUTE dbo.wdp_between_samples; WAITFOR DELAY @waitfor"})
+        out = T.run_proc(skip + ", @sample_seconds = 1, @minimum_disk_latency_ms = -1; REVERT",
+                         case_copy, before=as_login)
+        rows = [r for s in out.with_columns("drive", "database_file_details") for r in s]
+        check("names that differ only in case are not paired",
+              not out.errors and sorted((r["database_name"], r["total_read_count"]) for r in rows)
+              == [("WDP_CASE", "10"), ("wdp_case", "10")], (out.errors[:3], rows))
+
+        # ALTER ANY DATABASE shows sys.master_files. File 997 has no row in it.
+        T.sql("DELETE dbo.wdp_io;\n"
+              "INSERT dbo.wdp_io VALUES (DB_ID(), 1, 10, 81920, 100, 10, 81920, 100, 1073741824), "
+              "(DB_ID(), 997, 10, 81920, 100, 10, 81920, 100, 1073741824);")
+        T.sql("GRANT ALTER ANY DATABASE TO %s;" % login, "master")
+        out, rows = file_rows(", @minimum_disk_latency_ms = -1")
+        check("a login that sees sys.master_files gets no nameless file and no message",
+              not out.errors and not told(out) and len(rows) == 1 and rows[0]["drive"] != "Unknown"
+              and "file id" not in rows[0]["database_file_details"], (out.errors[:3], told(out), rows))
+
         out = T.run_proc(skip, files_copy)
         check("with the permission there is no message", not out.errors and not told(out),
               (out.errors[:3], told(out)))

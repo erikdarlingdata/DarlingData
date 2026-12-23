@@ -1740,7 +1740,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
             BEGIN
                 /*
                 A lower count or wait time in the second sample means the
-                wait statistics were cleared, so count that wait from zero.
+                wait statistics were cleared, which resets every wait, so
+                count all of them from zero.
                 */
                 UPDATE
                     w
@@ -1751,11 +1752,23 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     w.wait_time_ms = 0,
                     w.waiting_tasks_count_n = 0
                 FROM @waits AS w
-                JOIN @waits AS w2
-                  ON  w2.wait_type = w.wait_type
-                  AND w2.sample_time > w.sample_time
-                WHERE w2.waiting_tasks_count_n < w.waiting_tasks_count_n
-                OR    w2.wait_time_ms < w.wait_time_ms
+                WHERE w.sample_time <
+                (
+                    SELECT
+                        MAX(w9.sample_time)
+                    FROM @waits AS w9
+                )
+                AND EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM @waits AS w1
+                    JOIN @waits AS w2
+                      ON  w2.wait_type = w1.wait_type
+                      AND w2.sample_time > w1.sample_time
+                    WHERE w2.waiting_tasks_count_n < w1.waiting_tasks_count_n
+                    OR    w2.wait_time_ms < w1.wait_time_ms
+                )
                 OPTION(MAXDOP 1, RECOMPILE);
 
                 IF ROWCOUNT_BIG() > 0
@@ -2176,15 +2189,25 @@ OPTION(MAXDOP 1, RECOMPILE);',
         */
         /*
         A file with no sys.master_files row is kept only when the login
-        cannot see that view, and never for a database that was just dropped.
+        sees no row in that view, and never for a database that was just dropped.
         */
         N'
-        WHERE DB_NAME(vfs.database_id) IS NOT NULL
+        WHERE DB_NAME(vfs.database_id) IS NOT NULL' +
+        CASE
+            WHEN @azure = 1
+            THEN N''
+            ELSE N'
         AND
         (
              f.file_id IS NOT NULL
-          OR HAS_PERMS_BY_NAME(NULL, NULL, N''VIEW ANY DEFINITION'') = 0
-        )' +
+          OR NOT EXISTS
+             (
+                 SELECT
+                     1/0
+                 FROM sys.master_files AS mf
+             )
+        )'
+        END +
         CASE
             WHEN @sample_seconds > 0
             THEN N''
@@ -2442,7 +2465,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     FROM @file_metrics AS fm2
                     LEFT JOIN @file_metrics AS fm1
                       ON  fm1.drive = fm2.drive
-                      AND fm1.database_name = fm2.database_name
+                      /* Names that differ only in case are different databases */
+                      AND fm1.database_name = fm2.database_name COLLATE Latin1_General_100_BIN2
                       AND fm1.database_file_details = fm2.database_file_details
                       AND fm1.sample_time < fm2.sample_time
                     /* A file that is new in the sample starts from zero */
@@ -2829,40 +2853,25 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         dopc.object_name,
                         dopc.counter_name,
                         dopc.instance_name,
-                        first_cntr_value =
-                            FORMAT(dopc.cntr_value, 'N0'),
-                        second_cntr_value =
-                            FORMAT(dopc2.cntr_value, 'N0'),
-                        total_difference =
-                            FORMAT((dopc2.cntr_value - dopc.cntr_value), 'N0'),
-                        total_difference_per_second =
-                            CASE
-                                WHEN dopc.cntr_type = 272696576
-                                THEN
-                                    FORMAT
-                                    (
-                                        (dopc2.cntr_value - dopc.cntr_value) * 1000 /
-                                        NULLIF
-                                        (
-                                            DATEDIFF
-                                            (
-                                                MILLISECOND,
-                                                dopc.sample_time,
-                                                dopc2.sample_time
-                                            ),
-                                            0
-                                        ),
-                                        'N0'
-                                    )
-                            END,
-                        sample_seconds =
-                            DATEDIFF(SECOND, dopc.sample_time, dopc2.sample_time),
+                        dopc.cntr_type,
+                        sort_order =
+                            ROW_NUMBER() OVER
+                                (
+                                    ORDER BY
+                                        dopc.object_name,
+                                        dopc.counter_name,
+                                        (dopc2.cntr_value - dopc.cntr_value) DESC
+                                ),
+                        first_value_i =
+                            dopc.cntr_value,
+                        second_value_i =
+                            dopc2.cntr_value,
+                        total_difference_i =
+                            (dopc2.cntr_value - dopc.cntr_value),
                         first_sample_time =
                             dopc.sample_time,
                         second_sample_time =
-                            dopc2.sample_time,
-                        total_difference_i =
-                            (dopc2.cntr_value - dopc.cntr_value)
+                            dopc2.sample_time
                     FROM @dm_os_performance_counters AS dopc
                     JOIN @dm_os_performance_counters AS dopc2
                       ON  dopc.object_name = dopc2.object_name
@@ -2885,20 +2894,45 @@ OPTION(MAXDOP 1, RECOMPILE);',
                       )
                     )
                 )
+                /*
+                The row number sorts the plain values, so that the memory grant
+                does not have to hold the wide FORMAT strings.
+                */
                 SELECT
                     p.object_name,
                     p.counter_name,
                     p.instance_name,
-                    p.first_cntr_value,
-                    p.second_cntr_value,
-                    p.total_difference,
-                    p.total_difference_per_second,
-                    p.sample_seconds
+                    first_cntr_value =
+                        FORMAT(p.first_value_i, 'N0'),
+                    second_cntr_value =
+                        FORMAT(p.second_value_i, 'N0'),
+                    total_difference =
+                        FORMAT(p.total_difference_i, 'N0'),
+                    total_difference_per_second =
+                        CASE
+                            WHEN p.cntr_type = 272696576
+                            THEN
+                                FORMAT
+                                (
+                                    p.total_difference_i * 1000 /
+                                    NULLIF
+                                    (
+                                        DATEDIFF
+                                        (
+                                            MILLISECOND,
+                                            p.first_sample_time,
+                                            p.second_sample_time
+                                        ),
+                                        0
+                                    ),
+                                    'N0'
+                                )
+                        END,
+                    sample_seconds =
+                        DATEDIFF(SECOND, p.first_sample_time, p.second_sample_time)
                 FROM p
                 ORDER BY
-                    p.object_name,
-                    p.counter_name,
-                    p.total_difference_i DESC
+                    p.sort_order
                 OPTION(MAXDOP 1, RECOMPILE);
             END;
         END;
