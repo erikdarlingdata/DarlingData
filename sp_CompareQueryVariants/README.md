@@ -229,6 +229,7 @@ Notes on the waits:
 * A variant's columns are converted to the types of the original's columns when its rows are captured, so a narrower type could hide a difference (1.5 stored as 1). The procedure checks the types itself: see "The check on the types" above. A variant it can't describe is reported as `not checked`, and its answer comes from the values alone.
 * A variant that fails is reported with its error, and the others still run. If the original fails, the procedure stops with that error.
 * Each variant has to be a single statement that returns one result set. The procedure reads the results with `INSERT ... EXECUTE`, so a variant that does `INSERT ... EXECUTE` itself fails.
+* A variant that calls procedures has fewer nesting levels left than when you run it yourself: SQL Server allows 32, and the procedure uses a few of them.
 * Don't compare statements that change data, such as `DELETE ... OUTPUT`: nothing is undone between the runs, so every run after the first works on changed data, and both the answer and the times are wrong.
 * A stored procedure that sets the `SNAPSHOT` isolation level inside itself fails as a variant (error 3951), because `INSERT ... EXECUTE` has already opened a transaction.
 * Don't call it inside a transaction. A variant that errors rolls the transaction back, and the procedure's work tables with it, so the procedure refuses to run when `@@TRANCOUNT` is above zero.

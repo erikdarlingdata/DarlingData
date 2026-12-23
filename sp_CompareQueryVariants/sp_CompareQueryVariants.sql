@@ -179,7 +179,7 @@ BEGIN
     SELECT 'if every value in the original is NULL, there is no value to change, and control_caught says could not run' UNION ALL
     SELECT 'with @check_order = 1 there is a fourth check: a copy of the original''s rows with the first row moved to the end must be reported as a different order' UNION ALL
     SELECT 'if every row in the original is the same, there is no order to change, and control_caught says could not run' UNION ALL
-    SELECT 'i also compare the rows of the original''s last timed run to those of its untimed run, and original_repeats says if they are the same' UNION ALL
+    SELECT 'i also compare the rows of the original''s last timed run to those of its untimed run, and original_repeats says if they are the same; the order of the rows is not part of that check' UNION ALL
     SELECT 'if they are not, a NO for a rewrite may not be the rewrite''s fault: GETDATE(), NEWID(), TOP without a unique order, a parallel SUM of a float, or a statement that changes data' UNION ALL
     SELECT '' UNION ALL
     SELECT 'how i report waits, unless you set @check_waits = 0:' UNION ALL
@@ -262,7 +262,7 @@ BEGIN
             ('type_differences', 'the columns whose types differ, e.g. c2: int in the original, decimal(10,2) here; or why the types were not checked, or that the original''s own types were not'),
             ('order_matches', 'original for the original; with @check_order = 1: yes if the rows come back in the same order as the original''s, NO if they do not, not checked if the values differ or the variant failed; not checked for every variant when @check_order = 0'),
             ('control_caught', 'yes if the comparison reported a removed row, an added row, and a changed value as different (and, with @check_order = 1, a changed order); NO if it did not, and no match can be trusted; could not run if the original returned no rows, only NULLs, or (with @check_order = 1) only identical rows'),
-            ('original_repeats', 'yes if the original returned the same rows in its last timed run as in its untimed one; NO if it did not, so a NO for a rewrite may not be the rewrite''s fault; not checked if the comparison failed (a message says why)'),
+            ('original_repeats', 'yes if the original returned the same rows in its last timed run as in its untimed one; NO if it did not, so a NO for a rewrite may not be the rewrite''s fault; not checked if the comparison failed (a message says why); the order of the rows is not part of it, also with @check_order = 1'),
             ('result_rows', 'rows the untimed run returned'),
             ('missing_rows', 'distinct rows in the original that are not in the variant'),
             ('extra_rows', 'distinct rows in the variant that are not in the original'),
