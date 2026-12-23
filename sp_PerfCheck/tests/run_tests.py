@@ -1097,7 +1097,8 @@ def rights_tests(server, password, R):
 
     def in_transactions(who):
         for label, begin in (("open", "BEGIN TRANSACTION; "),
-                             ("implicit", "SET IMPLICIT_TRANSACTIONS ON; ")):
+                             ("implicit", "SET IMPLICIT_TRANSACTIONS ON; "),
+                             ("XACT_ABORT", "SET XACT_ABORT ON; BEGIN TRANSACTION; ")):
             out, errors, rows = run(as_login + begin + proc +
                                     "SELECT 'state ' + CONVERT(varchar(5), XACT_STATE()); "
                                     "IF @@TRANCOUNT > 0 ROLLBACK;")
@@ -1122,7 +1123,8 @@ def rights_tests(server, password, R):
         text = skipped[0][7] if skipped else ""
         R.check(grp, "that row names the checks and the GRANT",
                 all(w in text for w in ("waits", "stolen memory", "deadlocks", "memory dumps", "memory grants",
-                                        "offline CPUs", "GRANT VIEW SERVER STATE TO [%s];" % login)), text)
+                                        "offline CPUs", "file latency", "security token cache",
+                                        "GRANT VIEW SERVER STATE TO [%s];" % login)), text)
 
         out, _ = _sqlcmd(server, password,
                          "SET NOCOUNT ON; SELECT CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));", headers=False)
@@ -1131,8 +1133,18 @@ def rights_tests(server, password, R):
         if int(version) >= 16:
             run("GRANT VIEW SERVER PERFORMANCE STATE TO [%s];" % login)
             _, errors, rows = run(as_login + proc)
-            R.check(grp, "VIEW SERVER PERFORMANCE STATE alone is not VIEW SERVER STATE",
-                    not errors and len([r for r in rows if r[0] == "9992"]) == 1, str(errors))
+            skipped = [r for r in rows if r[0] == "9992"]
+            R.check(grp, "VIEW SERVER PERFORMANCE STATE alone is not VIEW SERVER STATE, but reads file latency",
+                    not errors and len(skipped) == 1 and "file latency" not in skipped[0][7]
+                    and not [r for r in rows if r[0] == "9996" and "Unable to collect" in r[7]],
+                    str(errors) + str(skipped))
+            run("GRANT VIEW SERVER SECURITY STATE TO [%s];" % login)
+            _, errors, rows = run(as_login + proc)
+            R.check(grp, "with VIEW SERVER SECURITY STATE too, no server check is skipped",
+                    not errors and rows and not [r for r in rows if r[0] == "9992"], str(errors))
+            in_transactions("with both of those permissions")
+            run("REVOKE VIEW SERVER SECURITY STATE TO [%s]; REVOKE VIEW SERVER PERFORMANCE STATE TO [%s];"
+                % (login, login))
         else:
             print("  [SKIP] %s: VIEW SERVER PERFORMANCE STATE needs SQL Server 2022" % grp)
 
@@ -1184,7 +1196,7 @@ def rights_tests(server, password, R):
         took = time.monotonic() - began
         row = find_db_finding(rows, "Database Not Checked", db)
         R.check(grp, "a database behind a waiting ALTER DATABASE is skipped, with a 9994 row",
-                not errors and row is not None and "ALTER DATABASE is waiting" in row[7] and took < 45,
+                not errors and row is not None and "DROP DATABASE is waiting" in row[7] and took < 45,
                 "%s %s %.0f s" % (errors, row, took))
     finally:
         # The waiting ALTER DATABASE goes first, so that it never gets its lock.
