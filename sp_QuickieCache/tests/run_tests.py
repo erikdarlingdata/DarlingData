@@ -383,8 +383,10 @@ def workload(self, rows, replacements=None, name="qc_made"):
     replacements are extra changes to the source, on top of MADE.
     """
     script, objects, plans, texts = [], {}, {}, {}
+    # As on a server: the sql_handle of an object starts with 0x03, any other with 0x02.
+    object_sql = {r["sql"] for r in rows if r["objtype"] in ("Proc", "Trigger")}
     for r in rows:
-        plan, sql = handle("0600", r["plan"]), handle("0300", r["sql"])
+        plan, sql = handle("0600", r["plan"]), handle("0300" if r["sql"] in object_sql else "0200", r["sql"])
         dbid = "DB_ID(N'%s')" % r["db"]
         times = {"last_execution_time": "GETDATE()"}
         texts.setdefault(sql, r["text"] or "SELECT /* made %d */ 1;" % r["sql"])
@@ -409,8 +411,16 @@ def workload(self, rows, replacements=None, name="qc_made"):
             script.append(insert("made_query_stats", values))
         elif r["kind"] in OBJECT_KINDS:
             objects[r["obj"]] = None
+            per = max(r["execs"], 1)
+            extra = {}
+            for column, total in (("worker_time", r["cpu"] * 1000), ("elapsed_time", r["dur"] * 1000),
+                                  ("physical_reads", r["reads"])):
+                extra["min_" + column] = r.get("min_" + column, total // per)
+                extra["max_" + column] = r.get("max_" + column, total // per)
+            if r["kind"] != "function":
+                extra.update(total_spills=r["spills"], min_spills=0, max_spills=r["spills"])
             script.append(insert("made_%s_stats" % r["kind"], dict(
-                database_id=dbid, object_id="OBJECT_ID(N'%s')" % r["obj"], plan_handle=plan,
+                extra, database_id=dbid, object_id="OBJECT_ID(N'%s')" % r["obj"], plan_handle=plan,
                 sql_handle=sql, execution_count=r["execs"], total_worker_time=r["cpu"] * 1000,
                 total_elapsed_time=r["dur"] * 1000, total_logical_reads=r["reads"],
                 total_logical_writes=r["writes"], total_physical_reads=r["reads"],
@@ -424,7 +434,7 @@ def workload(self, rows, replacements=None, name="qc_made"):
         literal = "N'%s'" % text.replace("'", "''")
         script.append(insert("made_texts", dict(handle=sql, text=literal)))
         # A plan with no stats gets its text from the plan handle.
-        script.append(insert("made_texts", dict(handle=sql.replace("0x0300", "0x0600"), text=literal)))
+        script.append(insert("made_texts", dict(handle="0x0600" + sql[6:], text=literal)))
     # Real procedures, so that OBJECT_NAME has a name to give.
     made = "".join("IF OBJECT_ID(N'%s') IS NULL EXECUTE(N'CREATE PROCEDURE %s AS RETURN;');\n"
                    % (o, o) for o in objects)
@@ -495,6 +505,11 @@ def percent(part, whole):
     return float(min(rounded(Decimal(part) * 100 / whole, 2), Decimal(100))) if whole else 0.0
 
 
+def unknown(kind, dimension):
+    return ((dimension == "grant" and kind != "statement")
+            or (dimension == "spills" and kind == "function"))
+
+
 def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
     """What the README says the report holds for these rows, worked out here."""
     scope = [r for r in rows if (r["db"] == database if database
@@ -508,8 +523,8 @@ def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
                                             key=key, kind=r["kind"], plans=set()))
         entry["plans"].add(r["plan"])
         for d in DIMENSIONS:
-            # Grants and spills have no object total.
-            entry[d] += 0 if d in ("grant", "spills") and r["kind"] != "statement" else r[d]
+            # No DMV of an object has grants; the function view has no spills.
+            entry[d] += 0 if unknown(r["kind"], d) else r[d]
     entries = [e for e in groups.values() if e["execs"] >= min_execs]
 
     candidates = set()
@@ -532,7 +547,8 @@ def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
             signals = [n for n, d in zip(names, DIMENSIONS) if ranks.get(d, 0) >= Decimal("0.80")]
             surfaced.append(dict(
                 e, score=float(score), signals=", ".join(signals) or None,
-                shares={d: percent(e[d], totals[d]) for d in DIMENSIONS}))
+                shares={d: None if unknown(e["kind"], d) else percent(e[d], totals[d])
+                        for d in DIMENSIONS}))
 
     hashes = {e["key"] for e in surfaced if e["kind"] == "statement"}
     plans = set().union(*[e["plans"] for e in surfaced if e["kind"] != "statement"])
@@ -565,7 +581,8 @@ def report_checks(check, name, out, want):
         check("%s: %s" % (name, label), not wrong, "key, got, expected: %s" % wrong[:4])
     wrong = [(k, column, got[k][column], e["shares"][d]) for k, e in wanted.items() if k in got
              for column, d in zip(SHARE_COLUMNS, DIMENSIONS)
-             if abs(got[k][column] - e["shares"][d]) > 0.001]
+             if (got[k][column] is None) != (e["shares"][d] is None)
+                   or e["shares"][d] is not None and abs(got[k][column] - e["shares"][d]) > 0.001]
     check(name + ": shares", not wrong, "key, column, got, expected: %s" % wrong[:4])
     wrong = []
     for k, e in wanted.items():
@@ -576,7 +593,12 @@ def report_checks(check, name, out, want):
                                       ("physical_reads", "total", "reads"),
                                       ("logical_writes", "total", "writes"),
                                       ("grant", "total_mb", "grant"), ("spills", "total", "spills")):
-            value = float(metrics.find(element).get(attribute))
+            found = metrics.find(element)
+            if unknown(e["kind"], d):
+                if found is not None:
+                    wrong.append((k, element, found.get(attribute), None))
+                continue
+            value = float(found.get(attribute))
             if abs(value - e[d]) > 0.001:
                 wrong.append((k, element, value, e[d]))
     check(name + ": resource_metrics totals", not wrong, "key, metric, got, expected: %s" % wrong[:4])
@@ -703,7 +725,7 @@ def group_health(server, password, R):
           and "0.00% were compiled in the last 24 hours" in ages[0]["details"], ages)
 
     for name, created, priority, pcts in (
-            ("8 of 10 plans recent", [30] * 4 + [180] * 2 + [720] * 2 + [2880] * 2, 1,
+            ("8 of 10 plans recent", [30] * 4 + [180] * 2 + [720] * 2 + [2880] * 2, 254,
              ("80.00", "60.00", "40.00")),
             ("7 of 10 plans recent", [720] * 7 + [2880] * 3, 254, ("70.00", "0.00", "0.00"))):
         rows = cache(DATABASE, 100, 10, 0)
@@ -715,13 +737,13 @@ def group_health(server, password, R):
 
     out = run(cache(DATABASE, 100, 10, 8) + cache("msdb", 200, 10, 1))
     check("single-use: 80% is reported, 10% is not",
-          findings(out) == [("Single-Use Plan Bloat", DATABASE, 1)], findings(out))
+          findings(out) == [("Single-Use Plans", DATABASE, 254)], findings(out))
     detail = [f["details"] for f in out.sets[-1] if f["database_name"] == DATABASE]
     check("single-use details", detail and detail[0].startswith("8 of 10 cached plans (80.00%)"), detail)
 
     out = run(cache(DATABASE, 100, 10, 2) + cache("msdb", 200, 20, 16))
-    check("single-use: a finding for each of two databases", findings(out) == [
-        ("Single-Use Plan Bloat", "msdb", 1), ("Single-Use Plans", DATABASE, 254)], findings(out))
+    check("single-use: a finding for each of two databases", findings(out) == sorted([
+        ("Single-Use Plans", DATABASE, 254), ("Single-Use Plans", "msdb", 254)]), findings(out))
     out = run(cache(DATABASE, 100, 10, 2) + cache("msdb", 200, 20, 16), "")
     check("single-use: system databases left out by default",
           findings(out) == [("Single-Use Plans", DATABASE, 254)], findings(out))
@@ -734,8 +756,128 @@ def group_health(server, password, R):
         "1 query hashes with more than 5 plans in this database, totaling 6 plans (60.00%"), detail)
 
     out = run(cache(DATABASE, 100, 10, 0, hashes=[1] * 8) + cache("msdb", 200, 20, 0, hashes=[2] * 6))
-    check("duplicates: each database by its own plans", findings(out) == [
-        ("Plan Duplication", "msdb", 254), ("Severe Plan Duplication", DATABASE, 1)], findings(out))
+    check("duplicates: each database by its own plans", findings(out) == sorted([
+        ("Plan Duplication", DATABASE, 254), ("Plan Duplication", "msdb", 254)]), findings(out))
+
+
+def group_findings(server, password, R):
+    T, check = made(server, password, R, "findings")
+    extra = [DATABASE + "_f%d" % i for i in (1, 2, 3)]
+
+    def plans(first, count, db=DATABASE, execs=5, **more):
+        """count plans with stats, each with its own hash."""
+        return [row(hash=first + i, plan=first + i, db=db, execs=execs, cpu=10, dur=10, **more)
+                for i in range(count)]
+
+    def shells(first, count, db=DATABASE):
+        """count single-use plans with no stats."""
+        return [row(kind="plan", plan=first + i, db=db, usecounts=1) for i in range(count)]
+
+    def run(rows, stubs=None, nameless=None):
+        proc = T.workload(rows)
+        if nameless:
+            # A database id that DB_NAME has no name for.
+            T.sql("UPDATE dbo.made_attributes SET dbid = 32000 WHERE plan_handle IN (%s);"
+                  % ", ".join(handle("0600", n) for n in nameless))
+        if stubs:
+            T.sql("UPDATE dbo.made_cached_plans SET cacheobjtype = N'Compiled Plan Stub' "
+                  "WHERE plan_handle IN (%s);" % ", ".join(handle("0600", n) for n in stubs))
+        out = T.run_proc("@ignore_system_databases = 0", proc)
+        check("call without error", not out.errors and len(out.sets) in (1, 3), out.errors[:3])
+        return out
+
+    def part(out, word):
+        """The findings whose group or finding name holds word."""
+        return [f for f in out.sets[-1] if word in f["finding_group"] + " " + f["finding"].lower()]
+
+    def names(out, word):
+        return [(f["finding_group"], f["database_name"], f["priority"]) for f in part(out, word)]
+
+    # Single-use plans with no query of their own.
+    out = run(plans(1, 40) + plans(100, 60, execs=1) + shells(200, 100) + shells(400, 10, "msdb"))
+    got = part(out, "single-use")
+    check("shells are not single-use plans", len(got) == 1 and got[0]["database_name"] == DATABASE
+          and got[0]["details"].startswith("60 of 200 cached plans (30.00%)")
+          and got[0]["details"].endswith(" 100 more have no execution stats: most often SQL Server already "
+                                         "parameterized them, or they only call a procedure."), got)
+    got = part(run(plans(1, 40) + plans(100, 60, execs=1)), "single-use")
+    check("no sentence without shells", len(got) == 1 and "more have no execution stats" not in got[0]["details"], got)
+
+    # Statements that objects share are not duplicates.
+    def copies(first, count, **more):
+        return [row(hash=7, plan=first + i, execs=5, cpu=10, dur=10, **more) for i in range(count)]
+
+    out = run([r for i in range(8) for r in copies(1 + i, 1, objtype="Proc")])
+    check("a statement of 8 procedures is no duplicate", part(out, "duplicat") == [], names(out, "duplicat"))
+    got = part(run(copies(1, 6, objtype="Proc", sql=900)), "duplicat")
+    check("6 plans of one procedure are duplicates", len(got) == 1
+          and "totaling 6 plans" in got[0]["details"], got)
+    out = run(copies(1, 3) + copies(10, 3, objtype="Proc", sql=900))
+    check("3 ad hoc and 3 procedure plans are under the limit", part(out, "duplicat") == [], names(out, "duplicat"))
+    got = part(run(copies(1, 6) + copies(10, 6, objtype="Proc", sql=900) + copies(20, 2, objtype="Proc", sql=901)), "duplicat")
+    check("a hash in two groups counts once", len(got) == 1
+          and got[0]["details"].startswith("1 query hashes with more than 5 plans in this database, totaling 12 plans"), got)
+
+    # The stubs of optimize for ad hoc workloads.
+    out = run(plans(1, 11) + plans(100, 9, execs=1), stubs=range(100, 109))
+    got = age(out)
+    check("stubs are counted and named in the plan age", len(got) == 1
+          and got[0]["details"].startswith("Of 20 cached compiled plans (9 of them stubs), 20 have"), got)
+    check("stubs are not single-use plans", part(out, "single-use") == [], names(out, "single-use"))
+    got = age(run(plans(1, 20)))
+    check("no word of stubs without them", len(got) == 1 and "stubs" not in got[0]["details"], got)
+
+    # Priority 1 and the severe names need 50 plans.
+    for count, priority in ((49, 254), (50, 1)):
+        got = age(run(plans(1, count, created=30)))
+        check("%d recent plans" % count, len(got) == 1 and got[0]["finding"] == "Most plans are recent"
+              and got[0]["priority"] == priority
+              and ("Only 49 plans, so this says little." in got[0]["details"]) == (count == 49), got)
+        out = run(plans(1, count, execs=1))
+        want = [("Single-Use Plans" if count == 49 else "Single-Use Plan Bloat", DATABASE, priority)]
+        check("%d single-use plans" % count, names(out, "single-use") == want, names(out, "single-use"))
+        out = run(copies(1, count))
+        want = [("Plan Duplication" if count == 49 else "Severe Plan Duplication", DATABASE, priority)]
+        check("%d duplicate plans" % count, names(out, "duplicat") == want, names(out, "duplicat"))
+
+    # More than 5 databases over the limit: severe first, then the count.
+    try:
+        for db in extra:
+            T.sql("IF DB_ID(N'%s') IS NULL CREATE DATABASE %s;" % (db, db), "master")
+        rows = []
+        # (database, plans, of them single-use and of one hash): the first is severe with the lowest count.
+        for n, (db, count, single) in enumerate(
+                [(extra[0], 50, 50), (DATABASE, 200, 70), ("msdb", 200, 69), ("master", 200, 68),
+                 ("model", 200, 67), (extra[1], 200, 66), (extra[2], 60, 30)]):
+            first = 1000 * (n + 1)
+            rows += [row(hash=first if i < single else first + i, plan=first + i, db=db,
+                         execs=1 if i < single else 5, cpu=10, dur=10) for i in range(count)]
+        out = run(rows)
+        for word, group, finding, severe in (
+                ("single-use", "Single-Use Plans", "More databases with single-use plans", "Single-Use Plan Bloat"),
+                ("duplicat", "Plan Duplication", "More databases with duplicate plans", "Severe Plan Duplication")):
+            got = names(out, word)
+            shown = sorted((g for g in got if g[1] is not None), key=lambda g: g[1])
+            want = sorted([(severe, extra[0], 1)] + [(group, db, 254) for db in
+                          (DATABASE, "msdb", "master", "model")], key=lambda g: g[1])
+            check(word + ": severe first, then the count", shown == want, got)
+            more = [f for f in part(out, word) if f["database_name"] is None]
+            check(word + ": a row for the databases not shown", len(more) == 1
+                  and (more[0]["finding_group"], more[0]["finding"], more[0]["priority"]) == (group, finding, 254)
+                  and more[0]["details"] == "2 more databases are over the limit and not shown. The highest "
+                  "percentage among them is 50.00%%, in %s. Use @database_name to see one of them." % extra[2], more)
+        out = run(rows, nameless=[r["plan"] for r in rows if r["db"] == extra[2]])
+        for word in ("single-use", "duplicat"):
+            more = [f for f in part(out, word) if "More databases" in f["finding"]]
+            check(word + ": a database with no name is shown by its id", len(more) == 1
+                  and "50.00%, in database id 32000. " in (more[0]["details"] or ""), more)
+        out = run([r for r in rows if r["db"] != extra[2] and r["db"] != extra[1]])
+        check("5 databases have no extra row", [f for f in out.sets[-1] if "More databases" in f["finding"]] == [],
+              [f["finding"] for f in out.sets[-1]])
+    finally:
+        for db in extra:
+            T.sql("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK "
+                  "IMMEDIATE; DROP DATABASE %s; END;" % (db, db, db), "master")
 
 
 def group_lists(server, password, R):
@@ -910,15 +1052,10 @@ def group_text(server, password, R):
         "@find_single_use_plans = 1, @top = 1", proc).sets[0]) == 1)
 
     # Duplicates: by object, and by @minimum_execution_count.
-    rows = [row(hash=1, plan=10 + i, execs=2) for i in range(6)]  # six procedures
-    rows += [row(hash=2, plan=20 + i, sql=2, execs=2) for i in range(2)]  # one procedure
+    rows = [row(hash=1, plan=10 + i, execs=2, objtype="Proc") for i in range(6)]  # six procedures
+    rows += [row(hash=2, plan=20 + i, sql=2, execs=2, objtype="Proc") for i in range(2)]  # one procedure
     rows += [row(hash=3, plan=30 + i, execs=3) for i in range(2)]  # ad hoc
     proc = T.workload(rows)
-    # An ad hoc handle starts with 0x02.
-    T.sql("UPDATE dbo.made_texts SET handle = 0x0200 + SUBSTRING(handle, 3, 18) WHERE handle IN "
-          "(SELECT qs.sql_handle FROM dbo.made_query_stats AS qs WHERE qs.query_hash = 0x%016X);\n"
-          "UPDATE dbo.made_query_stats SET sql_handle = 0x0200 + SUBSTRING(sql_handle, 3, 18) "
-          "WHERE query_hash = 0x%016X;" % (3, 3))
     for minimum, want in ((2, {2: "2", 3: "2"}), (4, {2: "2", 3: "2"}), (5, {3: "2"}), (7, {})):
         out = T.run_proc("@find_duplicate_plans = 1, @minimum_execution_count = %d" % minimum, proc)
         got = {int(r["query_hash"], 16): r["plan_count"] for s in out.sets for r in s}
@@ -926,10 +1063,166 @@ def group_text(server, password, R):
               not out.errors and got == want, "got %s, expected %s" % (got, want))
 
 
+def rows_workload():
+    spiller = dict(plan=200, obj="dbo.made_spiller")
+    return [
+        row(hash=1, execs=100, cpu=1000, dur=1000, reads=1000, writes=100, spills=1000, grant=100),
+        # C11
+        row("procedure", execs=10, cpu=500, dur=500, spills=4000, min_worker_time=1000,
+            max_worker_time=400000, **spiller),
+        row("trigger", plan=201, obj="dbo.made_trigger", execs=10, cpu=300, dur=300, spills=500),
+        row("function", plan=202, obj="dbo.made_function", execs=10, cpu=300, dur=300),
+        # C12: one hash in two procedures; the cheap one runs more
+        row(hash=2, plan=210, execs=30, cpu=30, dur=30, sql=210),
+        row(hash=2, plan=211, execs=3, cpu=900, dur=900, sql=211),
+        row("procedure", plan=210, obj="dbo.made_cheap", execs=30, cpu=30, dur=30, sql=210),
+        row("procedure", plan=211, obj="dbo.made_costly", execs=3, cpu=900, dur=900, sql=211),
+        # C13: one run each, the costly one has the higher handle
+        row(hash=3, plan=220, execs=1, cpu=1, dur=1, sql=220, text="SELECT 'cheap';"),
+        row(hash=3, plan=221, execs=1, cpu=700, dur=700, sql=221, text="SELECT 'costly';"),
+        # C15: one run of 41 used its grant
+        row(hash=4, execs=41, cpu=200, dur=200, grant=1800),
+        # C16: a statement of a function, one of a procedure older than @start_date
+        row(hash=5, plan=202, execs=10, cpu=250, dur=250),
+        row(hash=6, plan=230, execs=10, cpu=260, dur=260, created=10),
+        row("procedure", plan=230, obj="dbo.made_old", execs=10, cpu=260, dur=260, created=5000),
+        # C17
+        row(hash=7, execs=10, cpu=270, dur=270),
+        # C18: 150 runs in 102 seconds
+        row(hash=8, execs=150, cpu=280, dur=280),
+        row(hash=9, execs=1000, cpu=290, dur=290),
+    ]
+
+
+def group_rows(server, password, R):
+    T, check = made(server, password, R, "rows")
+    rows = rows_workload()
+    proc = T.workload(rows)
+    # Values that row() does not take
+    T.sql("UPDATE dbo.made_query_stats SET total_used_grant_kb = 46080, max_grant_kb = 45056, "
+          "max_used_grant_kb = 45056 WHERE query_hash = 0x%016X;\n"
+          "UPDATE dbo.made_query_stats SET min_rows = 0, max_rows = 75000 WHERE query_hash = 0x%016X;\n"
+          "UPDATE dbo.made_query_stats SET creation_time = DATEADD(SECOND, -102, GETDATE()) "
+          "WHERE query_hash = 0x%016X;\n"
+          "UPDATE dbo.made_query_stats SET creation_time = '19000101' WHERE query_hash = 0x%016X;"
+          % (4, 7, 8, 9))
+    everything = "@impact_threshold = 0, @top = 100, @minimum_execution_count = 1"
+
+    def read(parameters=everything):
+        out = T.run_proc(parameters, proc)
+        ran(check, "rows: " + parameters, out, 3)
+        if out.errors or len(out.sets) != 3:
+            return {}
+        return {(q["object_name"] if q["query_type"] != "Statement" else int(q["query_hash"], 16)): q
+                for q in out.sets[1]}
+
+    got = read()
+    if not got:
+        return
+
+    def text(key, column="diagnostics"):
+        return str(got.get(key, {}).get(column) or "")
+
+    spiller = got.get("[dbo].[made_spiller]", {})
+    check("C11 procedure spills", spiller.get("spills_share") == 100
+          and "Spills (4,000 total)" in text("[dbo].[made_spiller]")
+          and '<spills total="4000"' in text("[dbo].[made_spiller]", "resource_metrics")
+          and "spills" in text("[dbo].[made_spiller]", "high_signals"), spiller)
+    check("C11 trigger spills", "Spills (500 total)" in text("[dbo].[made_trigger]"),
+          got.get("[dbo].[made_trigger]"))
+    function = got.get("[dbo].[made_function]", {})
+    metrics = text("[dbo].[made_function]", "resource_metrics")
+    check("C11 unknown is NULL", function and function["spills_share"] is None
+          and function["grant_share"] is None and spiller.get("grant_share", 0) is None
+          and not any(tag in metrics for tag in ("<spills", "<grant", "<used_grant", "<rows"))
+          and function["impact_score"] is not None, (function, metrics))
+    check("C11 object parameter sniffing",
+          "Parameter sniffing (CPU 1-400 ms, avg 50 ms)" in text("[dbo].[made_spiller]"),
+          text("[dbo].[made_spiller]"))
+    check("C12 the plan with the most CPU", text(2, "object_name") == "[dbo].[made_costly]"
+          and "In 2 objects (the one with the most CPU is shown)" in text(2), got.get(2))
+    check("C12 one object, no label", "objects (" not in text(6), text(6))
+    check("C13 the costly text", "costly" in text(3, "query_text"), text(3, "query_text"))
+    check("C15 wasteful grant", "Wasteful grant (1,800 MB granted, 2.5% used)" in text(4), text(4))
+    check("C16 function statement", text(5, "object_name") == "[dbo].[made_function]", got.get(5))
+    check("C17 minimum of 0 rows", "Row count variance (0 to 75,000)" in text(7), text(7))
+    check("C18 young plan", "High frequency" not in text(8), text(8))
+    check("C18 old plan", "High frequency" not in text(9), text(9))
+
+    got = read(everything + ", @start_date = '%s'"
+               % T.rows("SELECT d = CONVERT(varchar(23), DATEADD(MINUTE, -4000, GETDATE()), 126)")[0]["d"])
+    check("C16 object left out by the date keeps its name",
+          text(6, "object_name") == "[dbo].[made_old]" and "[dbo].[made_old]" not in got, got.get(6))
+
+    # C16 PSP and C23: the text names the object; 123 is an object that does not exist
+    for number, object_id in ((5, "OBJECT_ID(N'dbo.made_function')"), (7, "123")):
+        T.sql("UPDATE t SET t.text = CONCAT(N'SELECT 1 option (PLAN PER VALUE(ObjectID = ', %s, "
+              "N', QueryVariantID = 1, predicate_range([a].[dbo].[b].[k] = @k, 100.0, 1000.0)))') FROM dbo.made_texts AS t WHERE t.handle IN "
+              "(SELECT s.sql_handle FROM dbo.made_query_stats AS s WHERE s.query_hash = 0x%016X);"
+              % (object_id, number))
+    T.sql("UPDATE dbo.made_query_stats SET sql_handle = 0x03000000 + plan_handle "
+          "WHERE query_hash = 0x%016X;\n"
+          "UPDATE t SET t.handle = 0x03000000 + s.plan_handle FROM dbo.made_texts AS t "
+          "JOIN dbo.made_query_stats AS s ON s.query_hash = 0x%016X "
+          "AND t.handle = 0x0300 + SUBSTRING(s.plan_handle, 3, 62);" % (5, 5))
+    T.sql("UPDATE dbo.made_procedure_stats SET object_id = 123 "
+          "WHERE object_id = OBJECT_ID(N'dbo.made_cheap');")
+    got = read()
+    lost = "object_id 123 (no permission to see its name, or it was dropped)"
+    check("C16 PSP variant", text(5, "object_name") == "[dbo].[made_function]", got.get(5))
+    check("C23 PSP variant of an unseen object", text(7, "object_name") == lost, got.get(7))
+    check("C23 unseen object", lost in got, sorted(map(str, got)))
+
+    # Variants in two objects, one with a hint of its own; a plan of no object
+    # costs most; a query that only mentions the words
+    hint = ("PLAN PER VALUE(ObjectID = %d, QueryVariantID = 1, "
+            "predicate_range([a].[dbo].[b].[k] = @k, 100.0, 1000.0))")
+    ids = T.rows("SELECT a = OBJECT_ID(N'dbo.made_function'), b = OBJECT_ID(N'dbo.made_trigger')")[0]
+    mention = "SELECT 'option (PLAN PER VALUE(ObjectID = 5,';"
+    proc = T.workload(rows + [
+        row(hash=20, plan=300, sql=300, cpu=900, text="SELECT 2 option (%s)" % (hint % ids["a"])),
+        row(hash=20, plan=301, sql=301, cpu=100,
+            text="SELECT 2 OPTION ( %s, MAXDOP 1)" % (hint % ids["b"])),
+        row(hash=21, plan=210, sql=210, cpu=10),
+        row(hash=21, plan=211, sql=211, cpu=20),
+        row(hash=21, plan=302, sql=302, cpu=900, text="SELECT 3;"),
+        row(hash=22, plan=303, sql=303, cpu=800, text=mention),
+        row(hash=23, plan=304, sql=304, cpu=800,
+            text="SELECT 'PLAN PER VALUE(ObjectID = 5, QueryVariantID = 1)' OPTION (MAXDOP 1);"),
+    ])
+    got = read()
+    check("C16 two variants", "In 2 objects" in text(20)
+          and text(20, "object_name") == "[dbo].[made_function]", got.get(20))
+    check("C12 shown plan of no object", "Also in 2 objects" in text(21)
+          and "most CPU is shown" not in text(21) and not text(21, "object_name"), got.get(21))
+    for number in (22, 23):
+        check("C16 a mention is no hint %d" % number,
+              number in got and not text(number, "object_name") and "objects" not in text(number),
+              got.get(number))
+
+    # TRY_CONVERT and the like do not compile at compatibility level 100
+    level = T.rows("SELECT l = compatibility_level FROM sys.databases WHERE name = DB_NAME()")[0]["l"]
+    T.sql("ALTER DATABASE CURRENT SET COMPATIBILITY_LEVEL = 100;")
+    try:
+        T.install(proc.split(".")[1], MADE)
+        ran(check, "compatibility level 100", T.run_proc("@impact_threshold = 0", proc), 3)
+    finally:
+        T.sql("ALTER DATABASE CURRENT SET COMPATIBILITY_LEVEL = %d;" % level)
+
+    # A view without the spill columns
+    T.sql("ALTER TABLE dbo.made_procedure_stats DROP COLUMN total_spills, min_spills, max_spills;")
+    got = read()
+    spiller = got.get("[dbo].[made_spiller]", {})
+    check("C11 no spill columns", spiller and spiller["spills_share"] is None
+          and "Spills" not in text("[dbo].[made_spiller]"), spiller)
+
+
 GROUPS = [
     group_basic,
+    group_rows,
     group_shares,
     group_health,
+    group_findings,
     group_lists,
     group_text,
 ]
