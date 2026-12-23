@@ -5391,7 +5391,7 @@ SET
                             WHEN u.this_unit BETWEEN 56320 AND 57343
                             AND  ISNULL(u.previous_unit, 0) NOT BETWEEN 55296 AND 56319
                             THEN '3F00'
-                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(qsqt.query_sql_text, n.n, 1)), 2)
+                            ELSE CONVERT(char(4), CONVERT(binary(2), SUBSTRING(qsqt.query_sql_text COLLATE Latin1_General_BIN2, n.n, 1)), 2)
                         END
                     FROM
                     (

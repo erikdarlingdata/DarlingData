@@ -3545,9 +3545,25 @@ SELECT c = COUNT_BIG(*) FROM sys.objects AS o;
 SELECT c = COUNT_BIG(*) FROM sys.columns AS c;
 SELECT c = COUNT_BIG(*) FROM sys.schemas AS s;
 GO
-SELECT c = COUNT_BIG(*) FROM dbo.n_t AS qrb_names_closed;
-GO
-EXECUTE sys.sp_query_store_flush_db;
+/*Query Store can miss the first runs after it is turned on: run it until it is there*/
+DECLARE @i integer = 0;
+WHILE @i < 40
+AND   NOT EXISTS
+      (
+          SELECT 1/0
+          FROM sys.query_store_query_text AS t
+          JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+          JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+          JOIN sys.query_store_runtime_stats AS r ON r.plan_id = p.plan_id
+          WHERE t.query_sql_text LIKE N'%AS qrb[_]names[_]closed%'
+      )
+BEGIN
+    EXECUTE(N'SELECT c = COUNT_BIG(*) FROM dbo.n_t AS qrb_names_closed;');
+    EXECUTE sys.sp_query_store_flush_db;
+    WAITFOR DELAY '00:00:00.200';
+    SET @i += 1;
+END;
+IF @i = 40 RAISERROR('Query Store of qrb_names_ac_db did not keep the query', 16, 1);
 GO
 USE master;
 GO
@@ -3648,7 +3664,8 @@ def run_names_cases(server, password, only=None, verbose=False):
                 break
             time.sleep(1)
         if "C|closed" in state:
-            out, errs = run(ac, "nm_closed")
+            # The search keeps the queries of a monitoring tool out of the top 10
+            out, errs = run(ac + ", @query_text_search = N'%qrb_names_closed%'", "nm_closed")
             check(not errs and "qrb_names_closed" in out,
                   "a database closed by AUTO_CLOSE is read", "errors=%s out=%s" % (errs[:2], out.strip()[:200]))
         else:
