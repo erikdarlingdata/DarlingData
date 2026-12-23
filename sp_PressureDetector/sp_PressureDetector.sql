@@ -222,6 +222,24 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 END; /*End help section*/
 
 /*
+Half of a surrogate pair (half an emoji), found under a binary collation.
+Set before the GOTO: the main path and the blocking path both use these.
+*/
+DECLARE
+    @surrogate_any nvarchar(10) =
+        N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_high_unpaired nvarchar(20) =
+        N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+        N'[^' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_low_unpaired nvarchar(20) =
+        N'%[^' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
+        N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
+    @surrogate_high_at_end nvarchar(10) =
+        N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']',
+    @surrogate_low_at_start nvarchar(10) =
+        N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%';
+
+/*
 If @troubleshoot_blocking = 1, skip all other analysis and go directly to blocking analysis
 */
 IF @troubleshoot_blocking = 1
@@ -3102,20 +3120,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @tempdb_space_used xml,
             @tempdb_activity_sql nvarchar(max) = N'',
             @tempdb_query_activity xml,
-            @version_store_blockers xml,
-            /* Half of a surrogate pair, found under a binary collation */
-            @surrogate_any nvarchar(10) =
-                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
-            @surrogate_high_unpaired nvarchar(20) =
-                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
-                N'[^' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
-            @surrogate_low_unpaired nvarchar(20) =
-                N'%[^' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
-                N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
-            @surrogate_high_at_end nvarchar(10) =
-                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']',
-            @surrogate_low_at_start nvarchar(10) =
-                N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%';
+            @version_store_blockers xml;
 
         /*
         The snapshot transactions are read on their own first, so that the
@@ -6871,20 +6876,6 @@ OPTION(MAXDOP 1, RECOMPILE);',
         Half of a surrogate pair (half an emoji) makes FOR XML fail with error 6841.
         Replace a half with ?, rebuilding the text from the hex of its characters.
         */
-        DECLARE
-            @surrogate_any nvarchar(10) =
-                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
-            @surrogate_high_unpaired nvarchar(20) =
-                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
-                N'[^' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
-            @surrogate_low_unpaired nvarchar(20) =
-                N'%[^' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']' +
-                N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%',
-            @surrogate_high_at_end nvarchar(10) =
-                N'%[' + CONVERT(nchar(1), 0x00D8) + N'-' + CONVERT(nchar(1), 0xFFDB) + N']',
-            @surrogate_low_at_start nvarchar(10) =
-                N'[' + CONVERT(nchar(1), 0x00DC) + N'-' + CONVERT(nchar(1), 0xFFDF) + N']%';
-
         UPDATE
             br
         SET
