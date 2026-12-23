@@ -1567,6 +1567,175 @@ PSP_CASES = [
 ]
 
 
+# ---------------------------------------------------- the text of the script
+
+# Statements that Query Store keeps in a form that does not run, or that runs
+# as something else. Each has a marker comment that finds its repro again.
+# @@CRLF@@ and @@LF@@ are the line break after a backslash.
+TEXT_SETUP = """\
+SET NOCOUNT ON;
+IF DB_ID('qrb_text_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_text_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_text_db;
+END;
+CREATE DATABASE qrb_text_db;
+GO
+ALTER DATABASE qrb_text_db SET QUERY_STORE = ON;
+ALTER DATABASE qrb_text_db SET QUERY_STORE
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL, INTERVAL_LENGTH_MINUTES = 1);
+GO
+USE qrb_text_db;
+GO
+CREATE TABLE dbo.one (id integer NOT NULL PRIMARY KEY, x integer NOT NULL);
+INSERT dbo.one (id, x) VALUES (1, 10), (2, 20), (3, 30);
+CREATE TABLE dbo.seen (x integer NOT NULL);
+GO
+SELECT COUNT_BIG(*) FROM dbo.one AS o1;
+SELECT COUNT_BIG(*) FROM dbo.one AS o2;
+SELECT COUNT_BIG(*) FROM dbo.one AS o3;
+GO
+CREATE TRIGGER dbo.tr ON dbo.one AFTER UPDATE AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT dbo.seen (x) SELECT /*t_deleted*/ d.x FROM dbo.one AS o, deleted AS d WHERE o.id = d.id;
+END;
+GO
+CREATE PROCEDURE dbo.p (@a integer) AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @i integer = 0;
+    DECLARE @o TABLE (x integer);
+    IF EXISTS (SELECT /*t_if*/ 1/0 FROM dbo.one AS o WHERE o.x > @a) SET @i = 1;
+    IF @a > (SELECT /*t_noparen*/ COUNT_BIG(*) FROM dbo.one AS o) SET @i = 2;
+    /*lead comment*/
+    WHILE EXISTS (SELECT /*t_while*/ 1/0 FROM dbo.one AS o WHERE o.x < @a - 100) SET @i += 1;
+    SELECT /*t_control*/ n = COUNT_BIG(*), s = N'FROM #no, deleted' FROM dbo.one AS o WHERE o.x > @a;
+    CREATE TABLE #x (x integer NOT NULL);
+    INSERT #x (x) VALUES (1);
+    DECLARE @v TABLE (x integer NOT NULL);
+    INSERT @v (x) VALUES (1);
+    SELECT /*t_temp_comma*/ n = COUNT_BIG(*) FROM dbo.one AS o, [#x] AS x;
+    SELECT /*t_temp_db*/ n = COUNT_BIG(*) FROM tempdb..#x AS x;
+    SELECT /*t_var*/ n = COUNT_BIG(*) FROM dbo.one AS o, /*z*/ @v AS v;
+    UPDATE /*t_output*/ dbo.seen SET x = x OUTPUT inserted.x INTO @o;
+    SELECT /*t_bs_crlf*/ n = COUNT_BIG(*) + 700000 FROM dbo.one AS o
+    WHERE 1 = 1 -- see C:\\temp\\@@CRLF@@
+    AND o.x < @a;
+    SELECT /*t_bs_lf*/ n = COUNT_BIG(*) + 800000 FROM dbo.one AS o
+    WHERE 1 = 1 -- see C:\\temp\\@@LF@@
+    AND o.x < @a;
+    DECLARE c CURSOR LOCAL FOR SELECT /*t_cursor*/ o.x FROM dbo.one AS o;
+    OPEN c; FETCH NEXT FROM c INTO @i; CLOSE c; DEALLOCATE c;
+    RETURN (SELECT /*t_return*/ COUNT_BIG(*) FROM dbo.one AS o);
+END;
+GO
+EXECUTE dbo.p @a = 15;
+UPDATE dbo.one SET x = x;
+EXECUTE sys.sp_query_store_flush_db;
+GO
+"""
+
+TEXT_TEARDOWN = """\
+SET NOCOUNT ON;
+IF DB_ID('qrb_text_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_text_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_text_db;
+END;
+"""
+
+TEXT_RUN = """\
+SET NOCOUNT ON;
+EXECUTE dbo.sp_QueryReproBuilder
+    @database_name = 'qrb_text_db',
+    @top = 100;
+GO
+"""
+
+TEXT_WARNINGS = {
+    "condition": "so the repro adds SELECT 1; after it",
+    "return": "so the repro uses SELECT in its place",
+    "cursor": "The repro only declares the cursor",
+    "trigger": "which exist only inside a trigger",
+    "temp": "Query contains temp table(s)",
+    "variable": "Query may contain table variable(s)",
+}
+
+# marker: the warnings its repro has (and no other of the above), and a value
+# that its run has to return
+TEXT_EXPECT = {
+    "t_if": (["condition"], None),
+    "t_noparen": (["condition"], None),
+    "t_while": (["condition"], None),
+    "t_return": (["return"], None),
+    "t_cursor": (["cursor"], None),
+    "t_deleted": (["trigger"], None),
+    "t_output": (["variable"], None),
+    "t_control": ([], None),
+    "t_temp_comma": (["temp"], None),
+    "t_temp_db": (["temp"], None),
+    "t_var": (["variable"], None),
+    "t_bs_crlf": ([], "700001"),
+    "t_bs_lf": ([], "800001"),
+}
+
+# repros that run as they are
+TEXT_RUNS = ("t_if", "t_noparen", "t_while", "t_return", "t_cursor",
+             "t_control", "t_bs_crlf", "t_bs_lf")
+
+
+def run_text_cases(server, password, only=None, verbose=False):
+    """Returns (results, setup error or None)."""
+    names = ["text:" + m for m in sorted(TEXT_EXPECT)]
+    if only and not any(only in n for n in names):
+        return [], None
+    results = []
+    try:
+        # written as bytes: the line break after each backslash is the test
+        path = os.path.join(WORKDIR, "_text_setup.sql")
+        with open(path, "wb") as f:
+            f.write(TEXT_SETUP.replace("@@CRLF@@\n", "\r\n")
+                    .replace("@@LF@@\n", "\n").encode("utf-8-sig"))
+        errs = find_sql_errors(_run_sql_file(server, password, path))
+        if errs:
+            return [], "could not build the text fixture: %s" % errs[:2]
+        out = _run_pipe(server, password, TEXT_RUN, "text_run")
+        repros = [r.strip("\r\n").lstrip() for r in
+                  re.findall(r"<\?_(.*?)\?>", out, re.DOTALL)]
+        for marker in sorted(TEXT_EXPECT):
+            name = "text:" + marker
+            if only and only not in name:
+                continue
+            expected, value = TEXT_EXPECT[marker]
+            found = sorted(set(r for r in repros if "/*%s*/" % marker in r and "USE [qrb_text_db]" in r))
+            checks = [(len(found) == 1, "one repro", "found %d" % len(found))]
+            if len(found) == 1:
+                repro = found[0]
+                got = sorted(k for k, t in TEXT_WARNINGS.items() if t in repro)
+                checks.append((got == sorted(expected), "warnings",
+                               "got %s expected %s" % (got, expected)))
+                if marker in TEXT_RUNS:
+                    ex = execute(server, password, repro)
+                    checks.append((ex["exec_result"] == "PASS", "the repro runs",
+                                   "%s" % ex["exec_result"]))
+                    if value:
+                        checks.append((value in ex["raw"], "the same rows",
+                                       "no %s in the output" % value))
+            for ok, label, detail in checks:
+                results.append((name, ok, label, detail))
+            if all(ok for ok, _l, _d in checks):
+                print("PASS  %s" % name)
+            else:
+                print("FAIL  %s" % name)
+                for ok, label, detail in checks:
+                    if not ok:
+                        print("        - %s :: %s" % (label, detail))
+    finally:
+        _run_inline(server, password, TEXT_TEARDOWN, "text_teardown")
+    return results, None
+
+
 def run_psp_cases(server, password, only=None, verbose=False):
     """Run the Parameter Sensitive Plan variant cases against their own
     fixture. SQL Server 2022 and later only; older versions have no variants.
@@ -2511,6 +2680,13 @@ def main():
         print("ERROR: " + procname_setup_error)
         sys.exit(1)
     results.extend(procname_results)
+
+    text_results, text_setup_error = run_text_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if text_setup_error:
+        print("ERROR: " + text_setup_error)
+        sys.exit(1)
+    results.extend(text_results)
 
     psp_results, psp_setup_error = run_psp_cases(
         args.server, args.password, only=args.only, verbose=args.verbose)

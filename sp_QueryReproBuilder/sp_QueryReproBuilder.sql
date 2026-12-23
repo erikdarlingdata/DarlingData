@@ -7253,14 +7253,41 @@ JOIN #query_store_query AS qsq
   ON qsp.query_id = qsq.query_id
 JOIN #query_text_normalized AS qtn
   ON qtn.query_text_id = qsq.query_text_id
-WHERE qtn.query_sql_text_normalized LIKE N'% FROM #%'
-OR    qtn.query_sql_text_normalized LIKE N'% JOIN #%'
-OR    qtn.query_sql_text_normalized LIKE N'% INTO #%'
-OR    qtn.query_sql_text_normalized LIKE N'%INSERT #%'
-OR    qtn.query_sql_text_normalized LIKE N'%UPDATE #%'
-OR    qtn.query_sql_text_normalized LIKE N'%DELETE #%'
-OR    qtn.query_sql_text_normalized LIKE N'%MERGE #%'
-OR    qtn.query_sql_text_normalized LIKE N'%MERGE INTO #%'
+/*
+A plan with operators names every table it reads or writes. In XML mode
+it is the whole document, so it is only used with one statement.
+*/
+CROSS APPLY
+(
+    SELECT
+        has_operators =
+            CASE
+                WHEN CHARINDEX(N'<RelOp ', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+                AND  (@query_plan_xml IS NULL OR @synthetic_statement_count = 1)
+                THEN 1
+                ELSE 0
+            END
+) AS po
+WHERE
+(
+      po.has_operators = 1
+  AND CHARINDEX(N'Table="[#', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+)
+OR
+(
+      po.has_operators = 0
+  AND
+  (
+          qtn.query_sql_text_normalized LIKE N'% FROM #%'
+       OR qtn.query_sql_text_normalized LIKE N'% JOIN #%'
+       OR qtn.query_sql_text_normalized LIKE N'% INTO #%'
+       OR qtn.query_sql_text_normalized LIKE N'%INSERT #%'
+       OR qtn.query_sql_text_normalized LIKE N'%UPDATE #%'
+       OR qtn.query_sql_text_normalized LIKE N'%DELETE #%'
+       OR qtn.query_sql_text_normalized LIKE N'%MERGE #%'
+       OR qtn.query_sql_text_normalized LIKE N'%MERGE INTO #%'
+  )
+)
 OPTION(RECOMPILE);
 
 INSERT
@@ -7281,14 +7308,234 @@ JOIN #query_store_query AS qsq
   ON qsp.query_id = qsq.query_id
 JOIN #query_text_normalized AS qtn
   ON qtn.query_text_id = qsq.query_text_id
-WHERE qtn.query_sql_text_normalized LIKE N'% FROM @%'
-OR    qtn.query_sql_text_normalized LIKE N'% JOIN @%'
-OR    qtn.query_sql_text_normalized LIKE N'% INTO @%'
-OR    qtn.query_sql_text_normalized LIKE N'%INSERT @%'
-OR    qtn.query_sql_text_normalized LIKE N'%UPDATE @%'
-OR    qtn.query_sql_text_normalized LIKE N'%DELETE @%'
-OR    qtn.query_sql_text_normalized LIKE N'%MERGE @%'
-OR    qtn.query_sql_text_normalized LIKE N'%MERGE INTO @%'
+/*
+A plan with operators names every table it reads or writes. In XML mode
+it is the whole document, so it is only used with one statement.
+*/
+CROSS APPLY
+(
+    SELECT
+        has_operators =
+            CASE
+                WHEN CHARINDEX(N'<RelOp ', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+                AND  (@query_plan_xml IS NULL OR @synthetic_statement_count = 1)
+                THEN 1
+                ELSE 0
+            END
+) AS po
+WHERE
+(
+      po.has_operators = 1
+  AND CHARINDEX(N'Table="[@', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+)
+OR
+(
+      po.has_operators = 0
+  AND
+  (
+          qtn.query_sql_text_normalized LIKE N'% FROM @%'
+       OR qtn.query_sql_text_normalized LIKE N'% JOIN @%'
+       OR qtn.query_sql_text_normalized LIKE N'% INTO @%'
+       OR qtn.query_sql_text_normalized LIKE N'%INSERT @%'
+       OR qtn.query_sql_text_normalized LIKE N'%UPDATE @%'
+       OR qtn.query_sql_text_normalized LIKE N'%DELETE @%'
+       OR qtn.query_sql_text_normalized LIKE N'%MERGE @%'
+       OR qtn.query_sql_text_normalized LIKE N'%MERGE INTO @%'
+  )
+)
+OPTION(RECOMPILE);
+
+/*
+Statements whose text does not run as Query Store keeps it. remaining is the
+text from the first word of the statement, past white space and comments.
+*/
+SELECT
+    @current_table = N'checking for statements that cannot run as written';
+
+CREATE TABLE
+    #statement_leads
+(
+    query_text_id bigint NOT NULL,
+    remaining nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL,
+    statement_kind nvarchar(10) NULL,
+    INDEX query_text_id CLUSTERED (query_text_id)
+);
+
+INSERT
+    #statement_leads
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    remaining
+)
+SELECT
+    qsqt.query_text_id,
+    remaining =
+        SUBSTRING
+        (
+            ISNULL(phs.query_sql_text, qsqt.query_sql_text),
+            ISNULL(rts.text_start, 1),
+            DATALENGTH(ISNULL(phs.query_sql_text, qsqt.query_sql_text)) / 2
+        )
+FROM #query_store_query_text AS qsqt
+LEFT JOIN #psp_hint_starts AS phs
+  ON phs.query_text_id = qsqt.query_text_id
+LEFT JOIN #repro_text_starts AS rts
+  ON rts.query_text_id = qsqt.query_text_id
+OPTION(RECOMPILE);
+
+DECLARE
+    @leads_stripped bigint = 1,
+    @white_space nvarchar(10) = N' ' + NCHAR(9) + NCHAR(10) + NCHAR(13);
+
+/*One run of white space or one comment per text each time around*/
+WHILE @leads_stripped > 0
+BEGIN
+    UPDATE
+        sl
+    SET
+        sl.remaining = SUBSTRING(sl.remaining, x.skip + 1, DATALENGTH(sl.remaining) / 2)
+    FROM #statement_leads AS sl
+    CROSS APPLY
+    (
+        SELECT
+            skip =
+                CASE
+                    WHEN sl.remaining LIKE N'[' + @white_space + N']%'
+                    THEN PATINDEX(N'%[^' + @white_space + N']%', sl.remaining) - 1
+                    WHEN sl.remaining LIKE N'--%'
+                    THEN CHARINDEX(NCHAR(10), sl.remaining)
+                    WHEN sl.remaining LIKE N'/*%'
+                    THEN NULLIF(CHARINDEX(N'*/', sl.remaining, 3), 0) + 1
+                END
+    ) AS x
+    WHERE x.skip > 0
+    OPTION(RECOMPILE);
+
+    SELECT
+        @leads_stripped = ROWCOUNT_BIG();
+END;
+
+UPDATE
+    sl
+SET
+    sl.statement_kind =
+        CASE
+            WHEN UPPER(LEFT(sl.remaining, 3)) LIKE N'IF[^A-Z0-9_]'
+            THEN N'IF'
+            WHEN UPPER(LEFT(sl.remaining, 6)) LIKE N'WHILE[^A-Z0-9_]'
+            THEN N'WHILE'
+            WHEN UPPER(LEFT(sl.remaining, 7)) LIKE N'RETURN[^A-Z0-9_]'
+            THEN N'RETURN'
+            /*A cursor name, unlike a variable, does not start with @*/
+            WHEN UPPER(LEFT(sl.remaining, 8)) LIKE N'DECLARE[' + @white_space + N']'
+            AND  LTRIM(SUBSTRING(sl.remaining, 9, 10)) NOT LIKE N'@%'
+            AND  UPPER(sl.remaining) LIKE N'%[^A-Z0-9_@#$.]CURSOR[^A-Z0-9_@#$]%'
+            THEN N'CURSOR'
+        END
+FROM #statement_leads AS sl
+OPTION(RECOMPILE);
+
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    qsp.plan_id,
+    warning_type =
+        CASE
+            WHEN sl.statement_kind = N'CURSOR'
+            THEN N'cursor declaration'
+            WHEN sl.statement_kind = N'RETURN'
+            THEN N'RETURN statement'
+            ELSE N'IF or WHILE condition'
+        END,
+    warning_message =
+        CASE
+            WHEN sl.statement_kind = N'CURSOR'
+            THEN N'The repro only declares the cursor. Run its SELECT by itself, or add OPEN and FETCH after the DECLARE.'
+            WHEN sl.statement_kind = N'RETURN'
+            THEN N'The statement is a RETURN, so the repro uses SELECT in its place.'
+            WHEN CHARINDEX(N'StatementType="COND', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+            THEN N'Query Store keeps only the condition of this IF or WHILE, so the repro adds SELECT 1; after it.'
+            ELSE N'This IF or WHILE may have no statement after its condition, so the repro may fail. Add SELECT 1; after the condition.'
+        END
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+JOIN #statement_leads AS sl
+  ON sl.query_text_id = qsq.query_text_id
+WHERE sl.statement_kind = N'CURSOR'
+OR
+(
+      sl.statement_kind IN (N'IF', N'WHILE', N'RETURN')
+  AND @query_plan_xml IS NULL
+)
+OPTION(RECOMPILE);
+
+/*
+OUTPUT inserted.x has no scan of those tables in the plan. The text is only
+read for a plan without operators.
+*/
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    qsp.plan_id,
+    warning_type = N'trigger tables',
+    warning_message =
+        N'The query reads inserted or deleted, which exist only inside a trigger, so the repro cannot run as it is. ' +
+        N'Put the rows in a temp table and read that in their place.'
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+JOIN #query_text_normalized AS qtn
+  ON qtn.query_text_id = qsq.query_text_id
+CROSS APPLY
+(
+    SELECT
+        has_operators =
+            CASE
+                WHEN CHARINDEX(N'<RelOp ', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+                AND  (@query_plan_xml IS NULL OR @synthetic_statement_count = 1)
+                THEN 1
+                ELSE 0
+            END
+) AS po
+WHERE
+(
+      po.has_operators = 1
+  AND
+  (
+          CHARINDEX(N'PhysicalOp="Inserted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+       OR CHARINDEX(N'PhysicalOp="Deleted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+  )
+)
+OR
+(
+      po.has_operators = 0
+  AND
+  (
+          qtn.query_sql_text_normalized + N' ' LIKE N'% FROM INSERTED[^A-Z0-9_.]%'
+       OR qtn.query_sql_text_normalized + N' ' LIKE N'% JOIN INSERTED[^A-Z0-9_.]%'
+       OR qtn.query_sql_text_normalized + N' ' LIKE N'%, INSERTED[^A-Z0-9_.]%'
+       OR qtn.query_sql_text_normalized + N' ' LIKE N'% FROM DELETED[^A-Z0-9_.]%'
+       OR qtn.query_sql_text_normalized + N' ' LIKE N'% JOIN DELETED[^A-Z0-9_.]%'
+       OR qtn.query_sql_text_normalized + N' ' LIKE N'%, DELETED[^A-Z0-9_.]%'
+  )
+)
 OPTION(RECOMPILE);
 
 /*
@@ -7487,11 +7734,25 @@ SELECT
                         two plain quotes, which changed the string literal
                         in the repro.
                         */
+                        /*
+                        A backslash before a line break joins the two lines
+                        in a literal. Two of each give the text back.
+                        */
                         REPLACE
                         (
-                            clean_query.query_text_cleaned COLLATE Latin1_General_100_BIN2,
-                            N'''',
-                            N''''''
+                            REPLACE
+                            (
+                                REPLACE
+                                (
+                                    repro_text.query_text COLLATE Latin1_General_100_BIN2,
+                                    N'''',
+                                    N''''''
+                                ),
+                                N'\' + NCHAR(13) + NCHAR(10),
+                                N'\\' + NCHAR(13) + NCHAR(10) + NCHAR(13) + NCHAR(10)
+                            ),
+                            N'\' + NCHAR(10),
+                            N'\\' + NCHAR(10) + NCHAR(10)
                         ) +
                         N''',' +
                         NCHAR(10) +
@@ -7556,7 +7817,7 @@ SELECT
                                 NCHAR(10)
                         END
                     ELSE
-                        clean_query.query_text_cleaned +
+                        repro_text.query_text +
                         NCHAR(10)
                 END
         )
@@ -7573,6 +7834,10 @@ LEFT JOIN #psp_hint_starts AS phs
   ON phs.query_text_id = qsqt.query_text_id
 LEFT JOIN #repro_text_starts AS rts
   ON rts.query_text_id = qsqt.query_text_id
+/*A plan in XML is never chosen for an IF, WHILE, or RETURN*/
+LEFT JOIN #statement_leads AS sl
+  ON  sl.query_text_id = qsqt.query_text_id
+  AND @query_plan_xml IS NULL
 CROSS APPLY
 (
     SELECT
@@ -7598,6 +7863,34 @@ CROSS APPLY
                 ELSE psp.query_sql_text
             END
 ) AS clean_query
+CROSS APPLY
+(
+    /*Where the statement's first word is in the cleaned text*/
+    SELECT
+        word_start =
+            DATALENGTH(clean_query.query_text_cleaned) / 2 -
+            DATALENGTH(sl.remaining) / 2 + 1
+) AS ws
+CROSS APPLY
+(
+    SELECT
+        query_text =
+            CASE
+                WHEN sl.statement_kind = N'RETURN'
+                THEN STUFF(clean_query.query_text_cleaned, ws.word_start, 6, N'SELECT')
+                WHEN sl.statement_kind IN (N'IF', N'WHILE')
+                AND  CHARINDEX(N'StatementType="COND', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+                THEN
+                    CASE
+                        WHEN sl.statement_kind = N'WHILE'
+                        THEN STUFF(clean_query.query_text_cleaned, ws.word_start, 5, N'IF')
+                        ELSE clean_query.query_text_cleaned
+                    END +
+                    NCHAR(10) +
+                    N'SELECT 1;'
+                ELSE clean_query.query_text_cleaned
+            END
+) AS repro_text
 CROSS APPLY
 (
     SELECT

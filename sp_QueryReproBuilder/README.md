@@ -129,6 +129,10 @@ The primary result set contains:
 Warnings are displayed in the executable_query script header and indicate potential issues with reproduction:
 * **temp table**: Query uses temporary tables that may need to be created
 * **table variable**: Query uses table variables that may need to be created
+* **IF or WHILE condition**: Query Store keeps only the condition, so the repro adds `SELECT 1;` after it and writes `IF` in place of `WHILE`
+* **RETURN statement**: The repro uses `SELECT` in place of `RETURN`
+* **cursor declaration**: The repro only declares the cursor. Run its `SELECT` by itself, or add `OPEN` and `FETCH`
+* **trigger tables**: The query reads `inserted` or `deleted`, which exist only inside a trigger
 * **parameter embedding optimization**: Query uses OPTION(RECOMPILE) with embedded constants
 * **multiple statements in plan**: A plan passed in `@query_plan_xml` holds more than one statement with a query plan. The repro is the first one
 * **object header in statement text**: A plan passed in `@query_plan_xml` has a statement text that starts with `CREATE PROCEDURE`, `CREATE FUNCTION`, or `CREATE TRIGGER`. Running the repro would create the object, so remove the header up to the `AS`
