@@ -2883,7 +2883,7 @@ END;
 CREATE DATABASE {db};
 ALTER DATABASE {db} SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
-     QUERY_CAPTURE_MODE = ALL, WAIT_STATS_CAPTURE_MODE = ON);
+     QUERY_CAPTURE_MODE = ALL);
 """.format(db=RM_DB)
 
 # Wait for READ_WRITE, then run a throwaway query in a retry loop until Query
@@ -5164,7 +5164,7 @@ END;
 CREATE DATABASE {db};
 ALTER DATABASE {db} SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, INTERVAL_LENGTH_MINUTES = 1,
-     QUERY_CAPTURE_MODE = ALL, WAIT_STATS_CAPTURE_MODE = ON);
+     QUERY_CAPTURE_MODE = ALL);
 """.format(db=LV_DB)
 
 # Wait for READ_WRITE and for capture to be live, then clear the plan cache so
@@ -5671,7 +5671,9 @@ def ts_halves_sql():
     with open(path, encoding="utf-8-sig") as f:
         source = f.read()
     start = source.index("    @surrogate_any nvarchar(10) =")
-    end = source.index("IF @find_high_impact = 1", start)
+    # The repair text is one string: it ends at the first quote and semicolon
+    # that close a line after it starts.
+    end = source.index("';\n", source.index("@surrogate_repair_sql = N'", start)) + 3
     declarations = source[start:end].replace(
         "@surrogate_repair_sql nvarchar(max);\n\nSELECT\n    @surrogate_repair_sql = N'",
         "@surrogate_repair_sql nvarchar(max) = N'")
@@ -7172,12 +7174,18 @@ def sm_table(stdout, marker):
     for i, line in enumerate(lines):
         header = line.split("\t")
         if marker in header:
-            rows = []
+            # A query text can hold line breaks, so a row can take many lines
+            rows, row = [], None
             for data in lines[i + 2:]:
-                fields = data.split("\t")
-                if len(fields) != len(header):
+                if row is None and not data.strip():
                     break
-                rows.append(dict(zip(header, fields)))
+                row = data if row is None else row + "\n" + data
+                fields = row.split("\t")
+                if len(fields) > len(header):
+                    break
+                if len(fields) == len(header):
+                    rows.append(dict(zip(header, fields)))
+                    row = None
             return rows
     return []
 
@@ -7415,7 +7423,7 @@ CREATE DATABASE {db};
 ALTER DATABASE {db} SET RECOVERY SIMPLE;
 ALTER DATABASE {db} SET QUERY_STORE = ON
     (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL,
-     INTERVAL_LENGTH_MINUTES = 1, WAIT_STATS_CAPTURE_MODE = ON);
+     INTERVAL_LENGTH_MINUTES = 1);
 """.format(db=WF_DB)
 
 # wf_g1 to wf_g5 hold one statement, so they share a query hash.
@@ -7916,7 +7924,7 @@ def window_tests(server, password, R):
 
         # The two takeover modes leave their own statements out too
         for mode, extra in (("find_high_impact", ""),
-                            ("find_parameter_sensitive", ", @execution_count = 1")):
+                            ("find_parameter_sensitive", ", @execution_count = 1, @duration_ms = 0")):
             sql = "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @%s = 1, @top = 1000%s;" % (mode, extra)
             for _ in range(3):
                 _sqlcmd(server, password, sql, database=WN_DB)
