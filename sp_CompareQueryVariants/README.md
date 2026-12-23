@@ -17,6 +17,7 @@ You put the original query and one or more rewrites in a temp table called `#var
 
 * a query with `OPTION(RECOMPILE)`, which leaves no row;
 * a query without a table;
+* a batch of several statements, or with `IF`, where SQL Server replaced values with parameters;
 * a query that shares its parameterized plan with another session that runs it at the same moment, because the numbers are then mixed;
 * a variant with a statement that has no row of its own, such as `WAITFOR` or `EXECUTE`;
 * a query with a plan guide of type `SQL` for its text: see "The tag";
@@ -24,7 +25,9 @@ You put the original query and one or more rewrites in a temp table called `#var
 
 **The times include work on the rows.** From the plan cache, the time has the work of reading the rows and handing them over, but not all of the work of storing them in a temp table. From the clock it has all of it, and compile time too. That work is the same for every variant, so with a large result `duration_vs_original` is closer to 1 than it would be for the queries alone.
 
-**The tag.** To find a variant in the plan cache, the procedure adds a line with a comment such as `/*cqv <guid>*/` at the end of its text, after the last statement. The text of the statement in the plan stays the same. SQL Server can replace the values of a query with parameters (a simple lookup such as `WHERE t.id = 1`, or most queries in a database with `PARAMETERIZATION FORCED`). The procedure then follows the tagged text to the parameterized plan, and shows that plan. A batch of several statements where that happened goes to the clock. Text with a syntax error, or with a `SQL` plan guide, gets no tag, so its error message and the guide stay as they are.
+**The tag.** To find a variant in the plan cache, the procedure adds a line with a comment such as `/*cqv <guid>*/` at the end of its text, after the last statement. The text of the statement in the plan stays the same. SQL Server can replace the values of a query with parameters (a simple lookup such as `WHERE t.id = 1`, or most queries in a database with `PARAMETERIZATION FORCED`). The procedure then follows the tagged text to the parameterized plan, and shows that plan. Text with a syntax error, or with a `SQL` plan guide, gets no tag, so its error message and the guide stay as they are. A login that can read the plan cache but can't see plan guides (they need `VIEW DEFINITION` in the database) gets a tag, and then the guide is not used.
+
+**Memory can change from run to run.** With memory grant feedback, SQL Server changes the grant of a plan after its first run, so one variant can have 50 MB in one run and 350 MB in the next. When its plan leaves the cache, it starts again. Look at the second result before you blame a variant for its grant.
 
 ## The check on the comparison
 
@@ -216,7 +219,7 @@ The actual plan needs SQL Server 2019 or later, with `LAST_QUERY_PLAN_STATS` on 
 When a rewrite gets `NO` or `order differs`, two columns say what is different, with the column names of the original (`column 2` for one without a name, and `Score (column 3)` when a name is there twice):
 
 * `difference_summary` has the number of distinct rows that are missing and extra, and, where it can be found, the columns to look at: `12 rows missing, 12 extra. All rows match if you ignore Score.` For duplicates it says how many rows come back a different number of times, and for the order the first row that is in another place.
-* `difference_sample` has at most three missing and three extra rows, as JSON: `[{"side":"missing","Id":2,"Score":20},{"side":"extra","Id":2,"Score":21}]`. When columns were named, both sides are sorted by the other columns, so a missing row and its extra partner are at the same place. For duplicates each row has `original_copies` and `variant_copies`, and for the order you get the row at that place on both sides. Values are cut to 100 characters, and binary is shown as hex.
+* `difference_sample` has at most three missing and three extra rows, as JSON: `[{"side":"missing","Id":2,"Score":20},{"side":"extra","Id":2,"Score":21}]`. When columns were named, both sides are sorted by the other columns, so a missing row and its extra partner are usually at the same place. For duplicates each row has `original_copies` and `variant_copies`, and for the order you get the row at that place on both sides. Values are cut to 100 characters, and binary is shown as hex.
 
 The columns are not looked for when more than 100,000 rows are missing or extra, when the result has more than 100 columns, or when the number of rows differs too. The summary says so. If the difference can't be described, the summary has the reason, and the `NO` stays.
 

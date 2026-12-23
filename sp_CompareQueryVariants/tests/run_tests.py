@@ -888,6 +888,18 @@ def diff_cases():
                     "1 row missing, 1 extra. The difference could not be described: "),
                 "row={}".format(r))
 
+    def negatives(rows):
+        r = by_id(rows)[2]
+        return (r["difference_summary"] == "1 row missing, 1 extra. All rows match if you ignore a."
+                and r["difference_sample"].count("-1.5000000000000000e+000") == 4
+                and r["difference_sample"].count("-2.5") == 2, "row={}".format(r))
+
+    # CONVERT(nvarchar(max), <negative float>, 3) fails with Msg 8115
+    negative = ("SELECT a = {}, f = CONVERT(float, -1.5), r = CONVERT(real, -2.5), "
+                "v = CONVERT(sql_variant, CONVERT(float, -1.5))")
+    add("negative floats", [(1, "original", negative.format(1)), (2, "changed", negative.format(2))],
+        [("they are in the sample", negatives)])
+
     # FOR XML refuses the character in the name, which is as good as any error
     cases.append(Case("diff: an error in the description", [
         (1, "original", "SELECT 1"), (2, "changed", "SELECT 2")],
@@ -1857,6 +1869,11 @@ CREATE SEQUENCE dbo.calls AS integer START WITH 1;
                   len(rows) == 2 and number(rows[2]["duration_ms_avg"])
                   > 5 * number(rows[1]["duration_ms_avg"]), str(rows))
 
+        print("case: runs: names with a keyword in them")
+        named = "DECLARE @LastUpdated integer = 10, @index_id integer = 1; " + small.format("@LastUpdated")
+        out, rows, runs = call([(1, "original", named), (2, "same", named)])
+        res.check("they do not send it to the clock", len(rows) == 2 and cache not in out, out[-900:])
+
         print("case: runs: a RECOMPILE hint next to a normal query")
         out, rows, runs = call([(1, "normal", small.format(10)),
                                 (2, "recompile", small.format(10).replace("MAXDOP 1", "MAXDOP 1, RECOMPILE")),
@@ -1909,6 +1926,20 @@ CREATE SEQUENCE dbo.calls AS integer START WITH 1;
         run_sql(server, password, "ALTER DATABASE [{}] SET PARAMETERIZATION FORCED;".format(db))
         join = "SELECT n = COUNT_BIG(*) FROM dbo.big AS b JOIN dbo.keyed AS k ON k.id = b.id WHERE b.g < {}"
         parameterized("forced", [(1, "ten", join.format(10)), (2, "twenty", join.format(20))])
+
+        print("case: runs: the parameterized plan is compiled again during the runs")
+        path = os.path.join(WORKDIR, "runs_kick.sql")
+        with open(path, "w", encoding="utf-8-sig") as f:
+            f.write("SET NOCOUNT ON; DECLARE @i integer = 0; WHILE @i < 12 BEGIN "
+                    "EXECUTE sys.sp_recompile N'dbo.keyed'; WAITFOR DELAY '00:00:00.250'; SET @i += 1; END;")
+        kick = subprocess.Popen(
+            [*sqlcmd_prefix(), "-S", server, "-U", "sa", "-P", password, "-d", db, "-i", path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            out, rows, runs = call([(1, "ten", join.format(10)), (2, "twenty", join.format(20))], "@runs = 20")
+        finally:
+            kick.wait(timeout=60)
+        res.check("the times still come from the plan cache", len(rows) == 2 and cache not in out, out[-900:])
         run_sql(server, password, "ALTER DATABASE [{}] SET PARAMETERIZATION SIMPLE;".format(db))
 
         print("case: runs: a plan too deep for xml")
@@ -1923,11 +1954,12 @@ CREATE SEQUENCE dbo.calls AS integer START WITH 1;
         run_sql(server, password, "EXECUTE sys.sp_create_plan_guide @name = N'cqv_guide', @stmt = {}, "
                 "@type = N'SQL', @module_or_batch = NULL, @params = NULL, "
                 "@hints = N'OPTION (MERGE JOIN, MAXDOP 1)';".format(q(guided)), "runs_guide.sql", db)
-        out, rows, runs = call([(1, "guided", guided)], "@runs = 1", after=(
+        guide_used = (
             "SELECT 'GUIDED=' + CONVERT(varchar(10), COUNT_BIG(*)) FROM sys.dm_exec_cached_plans AS cp "
             "CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) AS st "
             "CROSS APPLY sys.dm_exec_query_plan(cp.plan_handle) AS qp WHERE st.dbid = DB_ID() "
-            "AND st.text = {} AND CONVERT(nvarchar(max), qp.query_plan) LIKE N'%cqv_guide%';".format(q(guided))))
+            "AND st.text = {} AND CONVERT(nvarchar(max), qp.query_plan) LIKE N'%cqv_guide%';".format(q(guided)))
+        out, rows, runs = call([(1, "guided", guided)], "@runs = 1", after=guide_used)
         res.check("the text is unchanged, the guide is used, and a message says so",
                   re.search(r"GUIDED=[1-9]", out) is not None and "has a plan guide" in out, out[-900:])
 
@@ -1996,6 +2028,10 @@ CREATE SEQUENCE dbo.calls AS integer START WITH 1;
         res.check("one message says that the plan cache can't be read",
                   out.count("Couldn't read the plan cache") == 1 and out.count(cache) == 1
                   and rows.get(2, {}).get("plan_type") == "none: can't read the plan cache", out[-900:])
+        out, rows, runs = call([(1, "guided", guided)], "@runs = 1",
+                               before="ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE;\n"
+                               "EXECUTE AS LOGIN = N'{}';".format(login), after="REVERT;\n" + guide_used)
+        res.check("its plan guide is used too", re.search(r"GUIDED=[1-9]", out) is not None, out[-900:])
     finally:
         run_sql(server, password, drop, "runs_drop.sql")
 

@@ -1926,7 +1926,24 @@ AND   REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(pg.scope_batch, pg.query_te
     @query_plan xml = NULL,
     @plan_type varchar(40) = NULL,
     @clock_id integer = NULL,
-    @clock_reason nvarchar(200) = NULL;
+    @clock_reason nvarchar(200) = NULL,
+    @shell_again bit = 0;
+
+/*
+Find out before the first variant if the plan cache can be read
+*/
+BEGIN TRY
+    SELECT TOP (1)
+        @searched_since = deqs.last_execution_time
+    FROM sys.dm_exec_query_stats AS deqs;
+END TRY
+BEGIN CATCH
+    SELECT
+        @cache_readable = 0,
+        @cache_error = ERROR_MESSAGE();
+
+    RAISERROR(N'Couldn''t read the plan cache, so CPU and duration come from the clock and the session, and there are no plans, memory grants, DOP or threads: %s', 0, 1, @cache_error) WITH NOWAIT;
+END CATCH;
 
 CREATE TABLE
     #cqv_tagged
@@ -2029,7 +2046,8 @@ BEGIN
     /*
     Text with a syntax error gets no tag, because its error message can quote
     the end of the text. It fails anyway. A plan guide for the text needs the
-    exact text of the batch, so that gets no tag either.
+    exact text of the batch, so that gets no tag either. And a tag has no use
+    when the plan cache can't be read: such a login often can't see plan guides.
     */
     SELECT
         @syntax_error = 0,
@@ -2048,6 +2066,7 @@ BEGIN
         CASE
             WHEN @syntax_error > 0
             OR   @plan_guides > 0
+            OR   @cache_readable = 0
             THEN @variant_sql
             ELSE @variant_sql + NCHAR(13) + NCHAR(10) + @tag
         END;
@@ -2773,7 +2792,7 @@ ORDER BY
                                     THEN v.part
                                     WHEN c.system_type_id = 98
                                     THEN N'(CASE WHEN SQL_VARIANT_PROPERTY(' + v.part + N', ''BaseType'') IN (''binary'', ''varbinary'') THEN CONVERT(nvarchar(max), SUBSTRING(CONVERT(varbinary(8000), ' + v.part + N'), 1, 60), 1)' +
-                                         N' WHEN SQL_VARIANT_PROPERTY(' + v.part + N', ''BaseType'') IN (''float'', ''real'') THEN CONVERT(nvarchar(max), CONVERT(float, ' + v.part + N'), 3)' +
+                                         N' WHEN SQL_VARIANT_PROPERTY(' + v.part + N', ''BaseType'') IN (''float'', ''real'') THEN CONVERT(nvarchar(60), CONVERT(float, ' + v.part + N'), 3)' +
                                          N' WHEN SQL_VARIANT_PROPERTY(' + v.part + N', ''BaseType'') IN (''date'', ''time'', ''datetime'', ''smalldatetime'', ''datetime2'', ''datetimeoffset'') THEN CONVERT(nvarchar(max), ' + v.part + N', 121)' +
                                          N' ELSE CONVERT(nvarchar(max), ' + v.part + N') END + N'' ('' + CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(' + v.part + N', ''BaseType'')) + N'')'')'
                                     WHEN c.user_type_id IN (128, 129, 130)
@@ -2781,7 +2800,7 @@ ORDER BY
                                     WHEN c.system_type_id IN (165, 173, 240)
                                     THEN N'CONVERT(nvarchar(max), SUBSTRING(' + v.part + N', 1, 60), 1)'
                                     WHEN c.system_type_id IN (59, 62)
-                                    THEN N'CONVERT(nvarchar(max), ' + v.part + N', 3)'
+                                    THEN N'CONVERT(nvarchar(60), ' + v.part + N', 3)' /*nvarchar(max) fails for a negative number (Msg 8115)*/
                                     WHEN c.system_type_id IN (40, 41, 42, 43, 58, 61)
                                     THEN N'CONVERT(nvarchar(max), ' + v.part + N', 121)'
                                     ELSE N'CONVERT(nvarchar(max), ' + v.part + N')'
@@ -3659,7 +3678,8 @@ BEGIN
         BEGIN TRY
             /*
             Another query can use a parameterized plan too, so read its numbers
-            again right before the run
+            again right before the run. When the plan was compiled again, an
+            earlier variant can have the new one already, so read those too.
             */
             IF  @run > 0
             AND @is_parameterized = 1
@@ -3699,7 +3719,14 @@ BEGIN
                         deqs.total_worker_time,
                         deqs.total_elapsed_time
                     FROM sys.dm_exec_query_stats AS deqs
-                    WHERE deqs.plan_handle = @plan_handle;
+                    WHERE EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM #cqv_tagged AS ct
+                        WHERE ct.plan_handle = deqs.plan_handle
+                        AND   ct.is_parameterized = 1
+                    );
                 END TRY
                 BEGIN CATCH
                     SET @cache_error = ERROR_MESSAGE();
@@ -3864,6 +3891,8 @@ BEGIN
                         SET @searched_since = @start_time;
                     END;
 
+                    SET @shell_again = 0;
+
                     WHILE 1 = 1
                     BEGIN
                         IF @plan_handle IS NULL
@@ -4016,6 +4045,28 @@ BEGIN
                           AND sb.creation_time = sa.creation_time;
 
                         /*
+                        The parameterized plan left the cache: look for the new one, once
+                        */
+                        IF  @is_parameterized = 1
+                        AND @shell_again = 0
+                        AND NOT EXISTS
+                        (
+                            SELECT
+                                1/0
+                            FROM #cqv_statements_after AS sa
+                        )
+                        BEGIN
+                            SELECT
+                                @plan_handle = NULL,
+                                @is_parameterized = 0,
+                                @shell_searched = 0,
+                                @shell_again = 1,
+                                @searched_since = CASE WHEN @run > 0 THEN @start_time ELSE @searched_since END;
+
+                            CONTINUE;
+                        END;
+
+                        /*
                         One more execution is this run. More than that means that
                         another session ran the same plan, and the numbers are mixed.
                         */
@@ -4157,7 +4208,10 @@ BEGIN
                             SET @batch_text = STUFF(@batch_text, @comment_start, @comment_end - @comment_start + 1, N' ');
                         END;
 
-                        SET @batch_text = UPPER(@batch_text);
+                        /*
+                        Whole words only, not the name of a variable or a table
+                        */
+                        SET @batch_text = N' ' + UPPER(@batch_text) + N' ';
 
                         UPDATE
                             t
@@ -4168,14 +4222,15 @@ BEGIN
                         AND   t.run = @run
                         AND
                         (
-                              @batch_text LIKE N'%SELECT%'
-                           OR @batch_text LIKE N'%INSERT%'
-                           OR @batch_text LIKE N'%UPDATE%'
-                           OR @batch_text LIKE N'%DELETE%'
-                           OR @batch_text LIKE N'%MERGE%'
-                           OR @batch_text LIKE N'%EXEC%'
-                           OR @batch_text LIKE N'%WAITFOR%'
-                           OR @batch_text LIKE N'%INDEX%'
+                              @batch_text LIKE N'%[^A-Z0-9_@#$]SELECT[^A-Z0-9_@#$]%'
+                           OR @batch_text LIKE N'%[^A-Z0-9_@#$]INSERT[^A-Z0-9_@#$]%'
+                           OR @batch_text LIKE N'%[^A-Z0-9_@#$]UPDATE[^A-Z0-9_@#$]%'
+                           OR @batch_text LIKE N'%[^A-Z0-9_@#$]DELETE[^A-Z0-9_@#$]%'
+                           OR @batch_text LIKE N'%[^A-Z0-9_@#$]MERGE[^A-Z0-9_@#$]%'
+                           OR @batch_text LIKE N'%[^A-Z0-9_@#$]EXEC[^A-Z0-9_@#$]%'
+                           OR @batch_text LIKE N'%[^A-Z0-9_@#$]EXECUTE[^A-Z0-9_@#$]%'
+                           OR @batch_text LIKE N'%[^A-Z0-9_@#$]WAITFOR[^A-Z0-9_@#$]%'
+                           OR @batch_text LIKE N'%[^A-Z0-9_@#$]INDEX[^A-Z0-9_@#$]%'
                         );
                     END;
 
@@ -4504,7 +4559,9 @@ BEGIN
                 WHEN ct.is_recompile = 1
                 THEN N'is not in the plan cache, because of OPTION(RECOMPILE)'
                 WHEN ct.is_parameterized = 1
-                THEN N'shares its parameterized plan with other queries, and the numbers of one of its runs can''t be told apart'
+                THEN N'shares its parameterized plan with other queries, or that plan was compiled again, and the numbers of one of its runs can''t be told apart'
+                WHEN ct.shell_searched = 1
+                THEN N'is not in the plan cache. That is so for a query without a table, and for a batch where SQL Server replaced values with parameters'
                 ELSE N'is not in the plan cache'
             END
     FROM #cqv_timings AS t
@@ -4682,10 +4739,11 @@ LEFT JOIN #cqv_tagged AS ct
 OUTER APPLY
 (
     SELECT
-        memory_granted_mb = MAX(t.memory_granted_mb),
-        memory_used_mb = MAX(t.memory_used_mb),
-        dop = MAX(t.dop),
-        threads = MAX(t.threads)
+        /*Without the ISNULL, SQL Server warns about NULLs that are not the variant's*/
+        memory_granted_mb = NULLIF(MAX(ISNULL(t.memory_granted_mb, -1)), -1),
+        memory_used_mb = NULLIF(MAX(ISNULL(t.memory_used_mb, -1)), -1),
+        dop = NULLIF(MAX(ISNULL(t.dop, -1)), -1),
+        threads = NULLIF(MAX(ISNULL(t.threads, -1)), -1)
     FROM #cqv_timings AS t
     WHERE t.variant_id = r.variant_id
 ) AS rs
