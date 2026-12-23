@@ -2056,6 +2056,7 @@ def group_blockviewer_objects(server, password, R, caps):
             event(66, "KEY: DBID:HOBT1 (aaaa)"),
             event(67, "{t1}", "&#x0A;Proc [Database Id = DBID Object Id = 12345]"),
             event(68, "{t1}", proc),
+            event(69, "HOBT: DBID:1", object_id="SYSID"),
         ], ids)
         o = run_viewer("names")
         got = rows(o)
@@ -2075,6 +2076,8 @@ def group_blockviewer_objects(server, password, R, caps):
         R.check(group, "ROWGROUP lock names the table", has(64, "dbo.t1"), show(64))
         R.check(group, "KEY lock: a system table from the event object_id is not used",
                 has(65, "Unresolved: key lock") and not has(65, "sys."), show(65))
+        R.check(group, "HOBT lock: a system table from the event object_id is not used",
+                has(69, "Unresolved: hobt lock") and not has(69, "sys."), show(69))
         R.check(group, "KEY lock of a live database still resolves", has(66, "dbo.t1"), show(66))
         R.check(group, "Proc that cannot be found leaves the input buffer text",
                 has(67, "Object Id = 12345]"), show(67))
@@ -2108,6 +2111,8 @@ def group_blockviewer_objects(server, password, R, caps):
                 + " OPTION (FORCE ORDER, LOOP JOIN, MAXDOP 1);")
         execute("SELECT /*bvo_caller*/ COUNT_BIG(*) FROM " + db + ".dbo.t1 AS c;", "master")
         execute(deep)
+        for other in ("master", "msdb"):
+            execute("SELECT /*bvo_shared*/ COUNT_BIG(*) FROM " + db + ".dbo.t1 AS c;", other)
 
         def handle(marker):
             return ("(SELECT TOP (1) CONCAT(CONVERT(nvarchar(130), s.sql_handle, 1), "
@@ -2121,14 +2126,18 @@ def group_blockviewer_objects(server, password, R, caps):
 
         load("plans", [event(91, "{t1}", frames=frame("CALLER")),
                        event(92, "{t2}", frames=frame("CALLER")),
-                       event(93, "{t1}", frames=frame("DEEP"))],
-             {"CALLER": handle("bvo_caller"), "DEEP": handle("bvo_deep")})
+                       event(93, "{t1}", frames=frame("DEEP")),
+                       event(94, "{t1}", frames=frame("SHARED"))],
+             {"CALLER": handle("bvo_caller"), "DEEP": handle("bvo_deep"),
+              "SHARED": handle("bvo_shared")})
         o = run_viewer("plans", "")
         plans = [l for l in re.split(r"(?m)^(?=available_plans |findings )", o)
                  if l.startswith("available_plans ")]
         callers = [p for p in plans if "bvo_caller" in p]
         # a row with no plan has no statement text to search for
-        deeps = [p for p in plans if "bvo_caller" not in p]
+        deeps = [p for p in plans if "bvo_caller" not in p and "bvo_shared" not in p]
+        R.check(group, "plans: a text cached in two other databases is not listed",
+                not [p for p in plans if "bvo_shared" in p], str(find_sql_errors(o)))
         R.check(group, "plans: a caller compiled in another database is listed once",
                 len(callers) == 1, "rows=%d %s" % (len(callers), str(find_sql_errors(o))))
         R.check(group, "plans: a plan too deep for xml keeps its row",

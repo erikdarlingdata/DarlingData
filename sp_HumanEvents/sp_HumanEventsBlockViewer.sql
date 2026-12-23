@@ -3806,10 +3806,10 @@ BEGIN TRY
                     WHEN b.object_id > 0
                     AND  DB_NAME(b.database_id) = b.database_name
                     AND  OBJECT_NAME(b.object_id, b.database_id) IS NOT NULL
-                    /* a KEY report's object_id can be a number that is a system table's id */
+                    /* a KEY or HOBT report's object_id can be a number that is a system table's id */
                     AND
                     (
-                         ISNULL(b.lock_type, '') <> 'KEY'
+                         ISNULL(b.lock_type, '') NOT IN ('KEY', 'HOBT')
                       OR OBJECT_SCHEMA_NAME(b.object_id, b.database_id) <> N'sys'
                     )
                     THEN CONCAT
@@ -3858,6 +3858,12 @@ BEGIN CATCH
     WHERE n.object_id > 0
     AND   n.database_id IS NOT NULL
     OPTION(RECOMPILE);
+
+    /* the caller can have a longer time-out of its own: then stop at the first one */
+    IF @@LOCK_TIMEOUT > 1000
+    BEGIN
+        SET @name_timeouts = 4;
+    END;
 
     WHILE @name_timeouts < 5
     BEGIN
@@ -3926,7 +3932,7 @@ BEGIN CATCH
                 THEN r.object_name
                 WHEN ISNULL(r.lookup_state, 1) = 1
                 AND  e.object_name IS NOT NULL
-                AND  (ISNULL(b.lock_type, '') <> 'KEY' OR e.object_name NOT LIKE N'sys.%')
+                AND  (ISNULL(b.lock_type, '') NOT IN ('KEY', 'HOBT') OR e.object_name NOT LIKE N'sys.%')
                 THEN e.object_name
                 ELSE
                     N'Unresolved: ' +
@@ -4474,7 +4480,9 @@ BEGIN
             /*
             A call that crosses databases leaves the caller's plan compiled
             in neither database of the report. Plans from the report's
-            databases win. With none, the statement's other plans are shown.
+            databases win. With none, the statement's other plans are shown,
+            when they are all from one database: the same text can be cached in
+            many databases that have nothing to do with the report.
             */
             SELECT
                 x.*
@@ -4489,7 +4497,9 @@ BEGIN
                     database_match =
                         CASE WHEN deps.dbid IN (ap.database_id, ap.currentdbid) THEN 1 ELSE 0 END,
                     any_database_match =
-                        MAX(CASE WHEN deps.dbid IN (ap.database_id, ap.currentdbid) THEN 1 ELSE 0 END) OVER ()
+                        MAX(CASE WHEN deps.dbid IN (ap.database_id, ap.currentdbid) THEN 1 ELSE 0 END) OVER (),
+                    one_database =
+                        CASE WHEN MIN(deps.dbid) OVER () = MAX(deps.dbid) OVER () THEN 1 ELSE 0 END
                 FROM #dm_exec_query_stats AS deqs
                 OUTER APPLY sys.dm_exec_text_query_plan
                 (
@@ -4501,7 +4511,12 @@ BEGIN
                 AND   deqs.statement_start_offset = ap.stmtstart
                 AND   deqs.statement_end_offset = ap.stmtend
             ) AS x
-            WHERE x.database_match = x.any_database_match
+            WHERE x.database_match = 1
+            OR
+            (
+                  x.any_database_match = 0
+              AND x.one_database = 1
+            )
         ) AS c
     ) AS ap
     WHERE ap.has_plan_text = 1
