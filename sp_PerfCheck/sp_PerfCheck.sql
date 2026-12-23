@@ -353,6 +353,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 IS_SRVROLEMEMBER(N'sysadmin'),
                 0
             ),
+        @can_read_file_io bit = 0,
         @has_view_server_state bit =
         /*
             I'm using this as a shortcut here so I don't
@@ -433,7 +434,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     /*
     Check for VIEW SERVER STATE permission. Ask for it by name: on SQL Server
     2022 and later, VIEW SERVER PERFORMANCE STATE is enough to read
-    sys.dm_os_sys_info, but not for every view that the checks read.
+    sys.dm_os_sys_info, but not for every view that the checks read. Together
+    with VIEW SERVER SECURITY STATE it is.
     Azure SQL DB has no such permission to ask for, so it gets a test read.
     */
     IF  @is_sysadmin = 0
@@ -445,6 +447,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE'),
                 0
             );
+
+        /* These two names give NULL before SQL Server 2022 */
+        IF  @has_view_server_state = 0
+        AND HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER PERFORMANCE STATE') = 1
+        BEGIN
+            SET @can_read_file_io = 1;
+
+            IF HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER SECURITY STATE') = 1
+            BEGIN
+                SET @has_view_server_state = 1;
+            END;
+        END;
     END;
 
     IF  @is_sysadmin = 0
@@ -463,6 +477,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         BEGIN CATCH
             SET @has_view_server_state = 0;
         END CATCH;
+    END;
+
+    IF @has_view_server_state = 1
+    OR @engine_edition = 5
+    BEGIN
+        SET @can_read_file_io = 1;
     END;
 
     IF @debug = 1
@@ -3525,58 +3545,64 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         PRINT @file_io_sql;
     END;
 
-    /* Gather IO Stats */
-    BEGIN TRY
-        INSERT INTO
-            #io_stats
-        (
-            database_name,
-            database_id,
-            file_name,
-            type_desc,
-            io_stall_read_ms,
-            num_of_reads,
-            avg_read_latency_ms,
-            io_stall_write_ms,
-            num_of_writes,
-            avg_write_latency_ms,
-            io_stall_ms,
-            total_io,
-            avg_io_latency_ms,
-            size_mb,
-            drive_location,
-            physical_name
-        )
-        EXECUTE sys.sp_executesql
-            @file_io_sql,
-          N'@filter_database_id integer',
-            @filter_database_id;
-    END TRY
-    BEGIN CATCH
-        IF @debug = 1
-        BEGIN
-            SET @error_message = N'Error collecting file IO stats: ' + ERROR_MESSAGE();
-            PRINT @error_message;
-        END;
+    /*
+    Gather IO Stats. Without the permission, skip the read: a failed read
+    would end the transaction of a caller that has XACT_ABORT ON.
+    */
+    IF @can_read_file_io = 1
+    BEGIN
+        BEGIN TRY
+            INSERT INTO
+                #io_stats
+            (
+                database_name,
+                database_id,
+                file_name,
+                type_desc,
+                io_stall_read_ms,
+                num_of_reads,
+                avg_read_latency_ms,
+                io_stall_write_ms,
+                num_of_writes,
+                avg_write_latency_ms,
+                io_stall_ms,
+                total_io,
+                avg_io_latency_ms,
+                size_mb,
+                drive_location,
+                physical_name
+            )
+            EXECUTE sys.sp_executesql
+                @file_io_sql,
+              N'@filter_database_id integer',
+                @filter_database_id;
+        END TRY
+        BEGIN CATCH
+            IF @debug = 1
+            BEGIN
+                SET @error_message = N'Error collecting file IO stats: ' + ERROR_MESSAGE();
+                PRINT @error_message;
+            END;
 
-        /* Log error in results */
-        INSERT INTO #results
-        (
-            check_id,
-            priority,
-            category,
-            finding,
-            details
-        )
-        VALUES
-        (
-            9996,
-            50, /* Informational: collection error */
-            N'Errors',
-            N'Error Collecting File IO Statistics',
-            N'Unable to collect file IO statistics: ' + ERROR_MESSAGE()
-        );
-    END CATCH;
+            /* Log error in results */
+            INSERT INTO #results
+            (
+                check_id,
+                priority,
+                category,
+                finding,
+                details
+            )
+            VALUES
+            (
+                9996,
+                50, /* Informational: collection error */
+                N'Errors',
+                N'Error Collecting File IO Statistics',
+                N'Unable to collect file IO statistics: ' + ERROR_MESSAGE()
+            );
+        END CATCH;
+    END;
 
     /* Say what is missing for the files this login cannot see */
     SELECT
@@ -5291,7 +5317,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             )
             BEGIN
                 SET @skip_reason =
-                    N'An ALTER DATABASE is waiting for exclusive use of the database, so none of its checks ran. ' +
+                    N'An ALTER DATABASE or DROP DATABASE is waiting for exclusive use of the database, so none of its checks ran. ' +
                     N'Run this again when that command is done.';
             END;
             ELSE IF ISNULL(HAS_DBACCESS(@current_database_name), 0) <> 1
@@ -5499,7 +5525,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             details =
                 N'This login cannot read server state, so these checks did not run: ' +
                 N'waits, signal waits, page latch waits, stolen memory, memory grants, deadlocks, ' +
-                N'I/O stalls and latency, Resource Governor' +
+                N'I/O stalls, ' +
+                CASE
+                    WHEN @can_read_file_io = 0
+                    THEN N'file latency, '
+                    ELSE N''
+                END +
+                N'security token cache, Resource Governor' +
                 CASE
                     WHEN @azure_sql_db = 0
                     THEN N', offline CPUs'
@@ -5528,6 +5560,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     WHEN @azure_sql_db = 1
                     THEN N'in master, ALTER SERVER ROLE ##MS_ServerStateReader## ADD MEMBER ' +
                          ISNULL(QUOTENAME(SUSER_SNAME()), N'[your login]')
+                    /* A contained database user has no login, and shows this kind of SID */
+                    WHEN SUSER_SNAME() LIKE N'S-1-9-3-%'
+                    THEN N'use a server login that has VIEW SERVER STATE. This is a contained database user, which cannot get it'
                     ELSE N'GRANT VIEW SERVER STATE TO ' +
                          ISNULL(QUOTENAME(SUSER_SNAME()), N'[your login]')
                 END +
