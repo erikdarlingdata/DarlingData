@@ -3477,7 +3477,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
         that are being looked for.
         */
         CREATE TABLE
-            #dm_os_memory_clerks
+            #pressure_detector_memory_clerks
         (
             type nvarchar(60) NULL,
             memory_node_id smallint NULL,
@@ -3485,14 +3485,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
         );
 
         CREATE TABLE
-            #stolen_memory
+            #pressure_detector_stolen_memory
         (
             counter_name nvarchar(128) NULL,
             cntr_value bigint NULL
         );
 
         INSERT
-            #stolen_memory
+            #pressure_detector_stolen_memory
         (
             counter_name,
             cntr_value
@@ -3511,7 +3511,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
         INSERT
-            #dm_os_memory_clerks
+            #pressure_detector_memory_clerks
         (
             type,
             memory_node_id,
@@ -3551,7 +3551,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     decimal(38, 2),
                     SUM(domc.pages_kb) / 1024. / 1024.
                 )
-        FROM #dm_os_memory_clerks AS domc
+        FROM #pressure_detector_memory_clerks AS domc
         WHERE domc.type = N''MEMORYCLERK_SQLBUFFERPOOL''
         AND   domc.memory_node_id < 64
         GROUP BY
@@ -3575,7 +3575,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     decimal(38, 2),
                     dopc.cntr_value / 1024. / 1024.
                 )
-        FROM #stolen_memory AS dopc
+        FROM #pressure_detector_stolen_memory AS dopc
 
         UNION ALL
 
@@ -3596,7 +3596,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         decimal(38, 2),
                         SUM(domc.pages_kb) / 1024. / 1024.
                     )
-            FROM #dm_os_memory_clerks AS domc
+            FROM #pressure_detector_memory_clerks AS domc
             WHERE domc.type <> N''MEMORYCLERK_SQLBUFFERPOOL''
             GROUP BY
                 domc.type
@@ -4877,10 +4877,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
         Checking for high CPU utilization periods.
         The ring buffer records are read once, with no sort, and their values
         put into plain columns. Both CPU documents are made from those, so
-        their sample_times are identical, which the UNION in the logging
-        insert needs. A statement that sorts the XML itself has a cost over
-        100, and its memory grant waits with the grants of the queries that
-        are being looked for.
+        their sample_times are identical. A statement that sorts the XML
+        itself has a cost over 100, and its memory grant waits with the
+        grants of the queries that are being looked for.
         */
         DECLARE
             @utilization_now datetime2(7) = SYSDATETIME(),
@@ -5116,17 +5115,44 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 @max_sample_time OUTPUT;
 
             /*
-            UNION both CPU signals into the same insert. The event table
-            already carries other_process_cpu_utilization and
-            total_cpu_utilization, but the SQL-CPU XML only holds samples
-            that tripped SQL's own threshold, so a sample where an
-            external process pegs the box while SQL sits idle appears
-            only in the external XML. Both documents stamp identical
-            sample_times from the inputs frozen above, which is what
-            lets UNION (not UNION ALL) collapse samples that tripped
-            both. The no-data placeholder XML has no sample_time node,
-            so its exist() filter is false and it contributes nothing.
+            Log a sample when SQL Server or the other processes reached the
+            threshold, so a sample where an external process pegs the box
+            while SQL Server sits idle is kept too. The rows come from the
+            samples and not from the two XML documents: reading those back
+            has a high cost and a memory grant, which waits with the grants
+            of the queries that are being looked for.
             */
+            CREATE TABLE
+                #pressure_detector_cpu_samples
+            (
+                sample_time datetime NULL,
+                sqlserver_cpu_utilization integer NULL,
+                other_process_cpu_utilization integer NULL,
+                total_cpu_utilization integer NULL
+            );
+
+            INSERT
+                #pressure_detector_cpu_samples
+            (
+                sample_time,
+                sqlserver_cpu_utilization,
+                other_process_cpu_utilization,
+                total_cpu_utilization
+            )
+            SELECT
+                ss.sample_time,
+                ss.sqlserver_cpu_utilization,
+                ss.other_process_cpu_utilization,
+                ss.total_cpu_utilization
+            FROM @scheduler_samples AS ss
+            WHERE ss.sample_time > @max_sample_time
+            AND
+            (
+                 ss.sqlserver_cpu_utilization >= @cpu_utilization_threshold
+              OR ss.other_process_cpu_utilization >= @cpu_utilization_threshold
+            )
+            OPTION(MAXDOP 1, RECOMPILE);
+
             SET @insert_sql = N'
                 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
                 INSERT INTO ' + @log_table_cpu_events + N'
@@ -5137,22 +5163,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     total_cpu_utilization
                 )
                 SELECT
-                    sample_time = event.value(''(./sample_time)[1]'', ''datetime''),
-                    sqlserver_cpu_utilization = event.value(''(./sqlserver_cpu_utilization)[1]'', ''integer''),
-                    other_process_cpu_utilization = event.value(''(./other_process_cpu_utilization)[1]'', ''integer''),
-                    total_cpu_utilization = event.value(''(./total_cpu_utilization)[1]'', ''integer'')
-                FROM @cpu_utilization.nodes(''/cpu_utilization'') AS cpu(event)
-                WHERE event.exist(''(./sample_time)[. > sql:variable("@max_sample_time")]'') = 1
-
-                UNION
-
-                SELECT
-                    sample_time = event.value(''(./sample_time)[1]'', ''datetime''),
-                    sqlserver_cpu_utilization = event.value(''(./sqlserver_cpu_utilization)[1]'', ''integer''),
-                    other_process_cpu_utilization = event.value(''(./other_process_cpu_utilization)[1]'', ''integer''),
-                    total_cpu_utilization = event.value(''(./total_cpu_utilization)[1]'', ''integer'')
-                FROM @cpu_utilization_external.nodes(''/cpu_utilization'') AS cpu(event)
-                WHERE event.exist(''(./sample_time)[. > sql:variable("@max_sample_time")]'') = 1;';
+                    cs.sample_time,
+                    cs.sqlserver_cpu_utilization,
+                    cs.other_process_cpu_utilization,
+                    cs.total_cpu_utilization
+                FROM #pressure_detector_cpu_samples AS cs
+                OPTION(MAXDOP 1, RECOMPILE);';
 
             IF @debug = 1
             BEGIN
@@ -5166,13 +5182,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             END;
 
             EXECUTE sys.sp_executesql
-                @insert_sql,
-              N'@cpu_utilization xml,
-                @cpu_utilization_external xml,
-                @max_sample_time datetime',
-                @cpu_utilization,
-                @cpu_utilization_external,
-                @max_sample_time;
+                @insert_sql;
         END;
 
         /*Thread usage*/

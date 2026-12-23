@@ -328,7 +328,9 @@ def group_grants(server, password, R):
     # No statement may queue on the large memory grant semaphore.
     proc = T.install("pd_plans", {"SET STATISTICS XML OFF;": ""})
     over = []
-    for parameters in ("", "@what_to_check = 'memory'", "@what_to_check = 'cpu'"):
+    log = "@log_to_table = 1, @log_database_name = N'%s', @log_table_name_prefix = N'pd_grants'" % DATABASE
+    # The second logging run has rows to compare with.
+    for parameters in ("", "@what_to_check = 'memory'", "@what_to_check = 'cpu'", log, log):
         out = T.sql("SET STATISTICS XML ON;\nGO\nEXECUTE %s %s;" % (proc, parameters), check=False)
         plans = [row[s.columns[0]] for s in out.sets if "Showplan" in s.columns[0] for row in s]
         for plan in plans:
@@ -338,11 +340,15 @@ def group_grants(server, password, R):
                     continue
                 cost = float(re.search(r'StatementSubTreeCost="([^"]+)"', statement).group(1))
                 text = re.search(r'StatementText="([^"]*)"', statement).group(1)
-                # The perfmon sample statement is not covered here.
-                if (int(grant.group(1)) > 5120 or cost > 3) and "@sample_seconds = 0" not in text:
+                if int(grant.group(1)) > 5120 or cost > 3:
                     over.append((parameters, int(grant.group(1)), cost, " ".join(text.split())[:80]))
         check("actual plans of '%s'" % parameters, len(plans) > 5 and not out.errors, (len(plans), out.errors[:3]))
     check("no statement has a grant over 5 MB or a cost over 3", not over, over[:4])
+
+    # The temp tables of the procedure do not mix with those of the caller.
+    out = T.sql("CREATE TABLE #stolen_memory (z integer);\nCREATE TABLE #dm_os_memory_clerks (z integer);\n"
+                "EXECUTE %s @what_to_check = 'memory';" % proc, check=False)
+    check("a caller with temp tables of its own", not out.errors and out.sets, out.errors[:3])
 
     # CPU and low memory, from made-up ring buffer records.
     T.sql("DROP TABLE IF EXISTS dbo.made_ring;\n"
@@ -403,6 +409,19 @@ def group_grants(server, password, R):
                     "e.total_cpu_utilization AS t FROM dbo.pd_lnx_CPUEvents AS e ORDER BY s;")
     check("Linux: logged with NULL", not out.errors and [(r.get("s"), r.get("o"), r.get("t")) for r in logged]
           == [(5, None, None), (60, None, None)], (out.errors[:3], logged))
+
+    # A sample is logged once, and one that only the other processes made busy is logged too.
+    T.sql("DROP TABLE IF EXISTS dbo.pd_win_CPUEvents;")
+    ring([(60, 30), (5, 10), (0, 0)])
+    both = []
+    for _ in range(2):
+        both.append(T.run_proc("@log_to_table = 1, @log_database_name = N'%s', @log_table_name_prefix = N'pd_win'"
+                               % DATABASE, procedure=windows))
+    logged = T.rows("SELECT e.sqlserver_cpu_utilization AS s, e.other_process_cpu_utilization AS o, "
+                    "e.total_cpu_utilization AS t FROM dbo.pd_win_CPUEvents AS e ORDER BY s;")
+    check("Windows: two runs log each CPU sample once", not both[0].errors + both[1].errors
+          and [(r.get("s"), r.get("o"), r.get("t")) for r in logged] == [(0, 100, 100), (5, 85, 90), (60, 10, 70)],
+          (both[0].errors[:2], both[1].errors[:2], logged))
 
     # tempdb: deferred deallocations, MARS connections and half a surrogate pair.
     T.sql("IF (SELECT d.snapshot_isolation_state FROM sys.databases AS d WHERE d.database_id = DB_ID()) = 0\n"
