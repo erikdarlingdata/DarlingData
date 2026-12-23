@@ -88,6 +88,7 @@ BEGIN
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT OFF;
+SET ROWCOUNT 0;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 BEGIN TRY
@@ -260,7 +261,6 @@ DECLARE
     @database_id integer,
     @database_name_quoted nvarchar(258) =
         QUOTENAME(@database_name),
-    @collation sysname,
     @text_search_column nvarchar(200),
     @text_search_open nvarchar(10),
     @text_search_close nvarchar(100),
@@ -310,6 +310,15 @@ SELECT
     @procedure_name =
         NULLIF(@procedure_name, '');
 
+/*A plan passed in @query_plan_xml is the whole input: the filters do not apply*/
+IF @query_plan_xml IS NOT NULL
+BEGIN
+    SELECT
+        @procedure_schema = NULL,
+        @procedure_name = NULL,
+        @top = NULL;
+END;
+
 IF  @procedure_name IS NOT NULL
 AND @procedure_schema IS NULL
 AND PARSENAME(@procedure_name, 2) IS NOT NULL
@@ -330,6 +339,196 @@ BEGIN
     SELECT
         @procedure_schema = PARSENAME(@procedure_name, 2),
         @procedure_name   = PARSENAME(@procedure_name, 1);
+END;
+
+/*
+The database in a db..proc name, or in a three-part name given with
+@procedure_schema. The name itself is read where it is looked up.
+*/
+IF  @database_name IS NULL
+AND DB_ID(PARSENAME(@procedure_name, 3)) IS NOT NULL
+AND
+    (
+        PARSENAME(@procedure_name, 2) IS NULL
+     OR PARSENAME(@procedure_name, 2) = PARSENAME(@procedure_schema, 1)
+    )
+BEGIN
+    SELECT
+        @database_name = PARSENAME(@procedure_name, 3);
+END;
+
+/*
+With @query_plan_xml and no @database_name, the database is the one the
+objects in the plan are in, when there is exactly one, it can be used here,
+and the statement names one of its tables or the current database is a system
+database. Otherwise it is the current database: a synonym, view or function of
+it can read a table of another one. Azure SQL Database cannot USE another
+database, so there it is only reported.
+*/
+DECLARE
+    @xml_database sysname,
+    @xml_database_count integer,
+    @xml_database_reason nvarchar(400),
+    @xml_database_note nvarchar(1000),
+    @xml_database_text nvarchar(max),
+    @xml_database_named bit = 0,
+    @xml_current_is_system bit = 0;
+
+IF  @query_plan_xml IS NOT NULL
+AND @database_name IS NULL
+BEGIN
+    SELECT
+        @xml_database_count = COUNT_BIG(DISTINCT d.database_name),
+        @xml_database = MIN(d.database_name)
+    FROM
+    (
+        SELECT
+            database_name =
+                PARSENAME(o.n.value(N'@Database', N'nvarchar(258)'), 1)
+        FROM @query_plan_xml.nodes
+        (
+            N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+              //Object[@Database]'
+        ) AS o (n)
+    ) AS d
+    WHERE LOWER(d.database_name) NOT IN (N'master', N'model', N'msdb', N'tempdb', N'mssqlsystemresource')
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF CONVERT(sysname, SERVERPROPERTY('EDITION')) = N'SQL Azure'
+    BEGIN
+        SELECT
+            @xml_database_reason =
+                CASE
+                    WHEN @xml_database_count = 1
+                    AND  @xml_database = DB_NAME()
+                    THEN NULL
+                    WHEN @xml_database_count = 1
+                    THEN N'the plan is from database ' + REPLACE(@xml_database, N'*/', N'* /') +
+                         N' and the current database is ' + REPLACE(DB_NAME(), N'*/', N'* /')
+                    WHEN @xml_database_count = 0
+                    THEN N'the plan names no user database'
+                    ELSE N'the plan names more than one database'
+                END;
+    END;
+    ELSE IF @xml_database_count = 1
+    AND     HAS_DBACCESS(@xml_database) = 1
+    BEGIN
+        IF LOWER(DB_NAME()) IN
+           (
+               N'master',
+               N'model',
+               N'msdb',
+               N'tempdb',
+               N'dbatools',
+               N'dbadmin',
+               N'dbmaintenance',
+               N'rdsadmin',
+               N'other_memes'
+           )
+        BEGIN
+            SELECT
+                @xml_current_is_system = 1;
+        END;
+
+        IF  @xml_database <> DB_NAME()
+        AND @xml_current_is_system = 0
+        BEGIN
+            /*The statement of the repro, padded so a name at either end is a word*/
+            SELECT
+                @xml_database_text =
+                    N' ' +
+                    UPPER
+                    (
+                        ISNULL
+                        (
+                            @query_plan_xml.value
+                            (
+                                N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                                  (//StmtSimple[QueryPlan]/@StatementText)[1]',
+                                N'nvarchar(max)'
+                            ),
+                            @query_plan_xml.value
+                            (
+                                N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                                  (//StmtSimple/@StatementText)[1]',
+                                N'nvarchar(max)'
+                            )
+                        )
+                    ) +
+                    N' ';
+
+            /*A table of the plan as a whole word; brackets around it are not part of a word*/
+            SELECT
+                @xml_database_named = 1
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM
+                      (
+                          SELECT DISTINCT
+                              table_name =
+                                  UPPER(PARSENAME(o.n.value(N'@Table', N'nvarchar(258)'), 1))
+                          FROM @query_plan_xml.nodes
+                          (
+                              N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                                //Object[@Database][@Table]'
+                          ) AS o (n)
+                          WHERE PARSENAME(o.n.value(N'@Database', N'nvarchar(258)'), 1) = @xml_database
+                      ) AS t
+                      WHERE @xml_database_text COLLATE Latin1_General_100_BIN2 LIKE
+                            N'%[^A-Z0-9_@$#]' +
+                            REPLACE(REPLACE(REPLACE(t.table_name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') +
+                            N'[^A-Z0-9_@$#]%'
+                  )
+            OPTION(RECOMPILE, MAXDOP 1);
+        END;
+
+        SELECT
+            @database_name =
+                CASE
+                    WHEN @xml_current_is_system = 1
+                    OR   @xml_database_named = 1
+                    THEN @xml_database
+                    ELSE DB_NAME()
+                END;
+
+        IF @xml_database <> DB_NAME()
+        BEGIN
+            SELECT
+                @xml_database_note =
+                    N'The plan is from database ' + REPLACE(@xml_database, N'*/', N'* /') +
+                    N' and the current database is ' + REPLACE(DB_NAME(), N'*/', N'* /') +
+                    CASE
+                        WHEN @xml_current_is_system = 1
+                        THEN N'. The script uses ' + REPLACE(@xml_database, N'*/', N'* /') +
+                             N', because the current database is a system database. Change the USE line if the statement is run in another database.'
+                        WHEN @xml_database_named = 1
+                        THEN N'. The script uses ' + REPLACE(@xml_database, N'*/', N'* /') +
+                             N', because the statement names a table of the plan. Change the USE line to ' + REPLACE(DB_NAME(), N'*/', N'* /') +
+                             N' if that name is an object there.'
+                        ELSE N'. The script uses ' + REPLACE(DB_NAME(), N'*/', N'* /') +
+                             N', because the statement names no table of the plan, as with a synonym, view or function. Change the USE line to ' +
+                             REPLACE(@xml_database, N'*/', N'* /') + N' if the objects that the statement names are there.'
+                    END;
+        END;
+    END;
+    ELSE
+    BEGIN
+        SELECT
+            @xml_database_reason =
+                CASE
+                    WHEN @xml_database_count = 0
+                    THEN N'the plan names no user database'
+                    WHEN @xml_database_count = 1
+                    AND  DB_ID(@xml_database) IS NULL
+                    THEN N'the database the plan names, ' + REPLACE(@xml_database, N'*/', N'* /') + N', is not on this server'
+                    WHEN @xml_database_count = 1
+                    THEN N'the database the plan names, ' + REPLACE(@xml_database, N'*/', N'* /') +
+                         N', can''t be used here (it is offline or restoring, or this login has no access to it)'
+                    ELSE N'the plan names more than one database'
+                END;
+    END;
 END;
 
 /*Fix NULL @database_name*/
@@ -362,28 +561,46 @@ SELECT
     @database_id =
         DB_ID(@database_name),
     @database_name_quoted =
-        QUOTENAME(@database_name),
-    @collation =
-        CONVERT
-        (
-            sysname,
-            DATABASEPROPERTYEX
-            (
-                @database_name,
-                'Collation'
-            )
-        );
+        QUOTENAME(@database_name);
 
-/*Check if database exists (skipped when @query_plan_xml is supplied)*/
-IF  @query_plan_xml IS NULL
-AND
-    (
-        @database_id IS NULL
-     OR @collation IS NULL
-    )
+/*Check the database (skipped when @query_plan_xml is supplied)*/
+DECLARE
+    @database_state nvarchar(60),
+    @current_database sysname =
+        DB_NAME();
+
+IF @query_plan_xml IS NULL
 BEGIN
-    RAISERROR('Database %s does not exist', 10, 1, @database_name) WITH NOWAIT;
-    RETURN;
+    IF @database_name IS NULL
+    BEGIN
+        RAISERROR('Pass @database_name: the current database, %s, is a system or utility database that is not searched by default', 10, 1, @current_database) WITH NOWAIT;
+        RETURN;
+    END;
+
+    IF @database_id IS NULL
+    BEGIN
+        RAISERROR('Database %s does not exist', 10, 1, @database_name) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /*A database closed by AUTO_CLOSE is ONLINE here, and the next read opens it*/
+    SELECT
+        @database_state = d.state_desc
+    FROM sys.databases AS d
+    WHERE d.database_id = @database_id
+    OPTION(RECOMPILE);
+
+    IF @database_state <> N'ONLINE'
+    BEGIN
+        RAISERROR('Database %s is not online, its state is %s', 10, 1, @database_name, @database_state) WITH NOWAIT;
+        RETURN;
+    END;
+
+    IF HAS_DBACCESS(@database_name) = 0
+    BEGIN
+        RAISERROR('This login can''t open database %s: it has no access to it, or the database is in single user mode or not readable', 10, 1, @database_name) WITH NOWAIT;
+        RETURN;
+    END;
 END;
 
 /*Check for Azure and get SQL Server version*/
@@ -495,7 +712,7 @@ BEGIN
                 THEN 0
                 ELSE 1
             END
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);
     ';
 
     EXECUTE sys.sp_executesql
@@ -605,7 +822,8 @@ BEGIN
         N'
         SELECT
             @server_time_zone =
-                CURRENT_TIMEZONE_ID();
+                CURRENT_TIMEZONE_ID()
+        OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);
         ',
         N'@server_time_zone sysname OUTPUT',
         @server_time_zone OUTPUT;
@@ -735,6 +953,10 @@ SELECT
 /*
 Validate date range
 */
+DECLARE
+    @replaced_start_date nvarchar(19),
+    @replaced_end_date nvarchar(19);
+
 IF @start_date >= @end_date
 BEGIN
     /*No days are added where seven would pass the end of the range*/
@@ -758,6 +980,16 @@ BEGIN
                 CASE WHEN @start_date < '99991224' THEN 7 ELSE 0 END,
                 @start_date_original
             );
+
+    /*A plan passed in @query_plan_xml is not searched for by date*/
+    IF @query_plan_xml IS NULL
+    BEGIN
+        SELECT
+            @replaced_start_date = CONVERT(nvarchar(19), @start_date, 121),
+            @replaced_end_date = CONVERT(nvarchar(19), @end_date, 121);
+
+        RAISERROR('@end_date is at or before @start_date (%s UTC). The end date used is %s UTC.', 10, 1, @replaced_start_date, @replaced_end_date) WITH NOWAIT;
+    END;
 END;
 
 /*
@@ -963,10 +1195,104 @@ END;
 /*Initialize procedure variables*/
 IF @procedure_name IS NOT NULL
 BEGIN
+    DECLARE
+        @schema_was_given bit =
+            CASE
+                WHEN @procedure_schema IS NULL
+                THEN 0
+                ELSE 1
+            END,
+        @name_schema sysname =
+            PARSENAME(@procedure_name, 2),
+        @name_part sysname =
+            PARSENAME(@procedure_name, 1),
+        @schema_part sysname,
+        @name_as_given_found bit = 0,
+        @view_definition bit = 1,
+        @view_definition_note nvarchar(200) = N'',
+        @database_executesql nvarchar(300) =
+            QUOTENAME(@database_name) + N'.sys.sp_executesql';
+
     IF @procedure_schema IS NULL
     BEGIN
         SELECT
             @procedure_schema = N'dbo';
+    END;
+
+    SELECT
+        @schema_part =
+            CASE
+                WHEN PARSENAME(@procedure_schema, 2) IS NULL
+                THEN ISNULL(PARSENAME(@procedure_schema, 1), @procedure_schema)
+                ELSE @procedure_schema
+            END;
+
+    /*
+    Brackets or a schema in the names: take the names as given when an object
+    has them, and read them as quoted or two-part names when none does
+    */
+    IF  @query_plan_xml IS NULL
+    AND @name_part IS NOT NULL
+    AND
+        (
+            DATALENGTH(@name_part) <> DATALENGTH(@procedure_name)
+         OR DATALENGTH(@schema_part) <> DATALENGTH(@procedure_schema)
+        )
+    BEGIN
+        EXECUTE @database_executesql
+            N'
+SELECT
+    @name_as_given_found = 1
+FROM sys.objects AS o
+JOIN sys.schemas AS s
+  ON s.schema_id = o.schema_id
+WHERE s.name = @procedure_schema
+AND
+    (
+        o.name = @procedure_name
+     OR
+        (
+            CHARINDEX(N''%'', @procedure_name) > 0
+        AND o.name LIKE @procedure_name
+        AND o.type IN (N''P'', N''FN'', N''TF'', N''IF'', N''TR'', N''PC'', N''FS'', N''FT'')
+        )
+    )
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);',
+          N'@procedure_schema sysname,
+            @procedure_name sysname,
+            @name_as_given_found bit OUTPUT',
+            @procedure_schema,
+            @procedure_name,
+            @name_as_given_found OUTPUT;
+
+        IF @name_as_given_found = 0
+        BEGIN
+            IF  @schema_was_given = 1
+            AND @name_schema <> @schema_part
+            BEGIN
+                RAISERROR('@procedure_name has the schema %s and @procedure_schema has %s: pass one of them', 10, 1, @name_schema, @schema_part) WITH NOWAIT;
+                RETURN;
+            END;
+
+            SELECT
+                @procedure_schema = ISNULL(@name_schema, @schema_part),
+                @procedure_name = @name_part;
+        END;
+    END;
+
+    /*Without VIEW DEFINITION a procedure that is there can look missing*/
+    IF @query_plan_xml IS NULL
+    BEGIN
+        EXECUTE @database_executesql
+            N'SELECT @view_definition = ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N''DATABASE'', N''VIEW DEFINITION''), 0) OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);',
+            N'@view_definition bit OUTPUT',
+            @view_definition OUTPUT;
+
+        IF @view_definition = 0
+        BEGIN
+            SELECT
+                @view_definition_note = N'. It may also be there and this login not be allowed to see it: VIEW DEFINITION in that database fixes that';
+        END;
     END;
 
     SELECT
@@ -1041,7 +1367,7 @@ JOIN ' + @database_name_quoted + N'.sys.schemas AS s
 WHERE s.name = @procedure_schema
 AND   p.name LIKE @procedure_name
 AND   p.type IN (N''P'', N''FN'', N''TF'', N''IF'', N''TR'', N''PC'', N''FS'', N''FT'')
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -1063,9 +1389,15 @@ OPTION(RECOMPILE);' + @nc10;
             @procedure_schema,
             @procedure_name;
 
-        IF ROWCOUNT_BIG() = 0
+        /*Not ROWCOUNT_BIG(): its reads fail with Msg 4083 after a reconnect*/
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #procedure_object_ids AS poi
+        )
         BEGIN
-            RAISERROR('No procedures matching %s were found in schema %s', 10, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
+            RAISERROR('No procedures matching %s were found in schema %s%s', 10, 1, @procedure_name, @procedure_schema, @view_definition_note) WITH NOWAIT;
             RETURN;
         END;
 
@@ -1100,7 +1432,7 @@ FROM
                 ELSE 0
             END
 ) AS x
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -1142,7 +1474,7 @@ SELECT
             THEN 1
             ELSE 0
         END
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -1159,9 +1491,16 @@ OPTION(RECOMPILE);' + @nc10;
 
         IF @procedure_exists = 0
         BEGIN
+            /*The note is only for a name that OBJECT_ID does not find*/
+            IF OBJECT_ID(@procedure_name_quoted) IS NOT NULL
+            BEGIN
+                SELECT
+                    @view_definition_note = N'';
+            END;
+
             RAISERROR('The stored procedure %s does not appear to have any entries in Query Store for database %s
-Check that you spelled everything correctly and you''re in the right database',
-                       10, 1, @procedure_name, @database_name) WITH NOWAIT;
+Check that you spelled everything correctly and you''re in the right database%s',
+                       10, 1, @procedure_name, @database_name, @view_definition_note) WITH NOWAIT;
             RETURN;
         END;
     END;
@@ -1277,74 +1616,79 @@ CREATE TABLE
     INDEX plan_id CLUSTERED (plan_id),
     runtime_stats_interval_id bigint NOT NULL,
     execution_type_desc nvarchar(60) NULL,
-    first_execution_time datetimeoffset(7) NOT NULL,
-    last_execution_time datetimeoffset(7) NOT NULL,
-    count_executions bigint NOT NULL,
+    first_execution_time datetimeoffset(7) NULL,
+    last_execution_time datetimeoffset(7) NULL,
+    count_executions bigint NULL,
     executions_per_second AS
-        ISNULL
-        (
-            count_executions * 1. /
-                NULLIF
+        CASE
+            /*No times: a plan passed in @query_plan_xml*/
+            WHEN first_execution_time IS NOT NULL
+            THEN
+                ISNULL
                 (
-                    DATEDIFF
-                    (
-                        SECOND,
-                        first_execution_time,
-                        last_execution_time
-                    ),
+                    count_executions * 1. /
+                        NULLIF
+                        (
+                            DATEDIFF
+                            (
+                                SECOND,
+                                first_execution_time,
+                                last_execution_time
+                            ),
+                            0
+                        ),
                     0
-                ),
-            0
-        ),
+                )
+        END,
     avg_duration_ms float NULL,
-    last_duration_ms float NOT NULL,
-    min_duration_ms float NOT NULL,
-    max_duration_ms float NOT NULL,
+    last_duration_ms float NULL,
+    min_duration_ms float NULL,
+    max_duration_ms float NULL,
     total_duration_ms AS
         (avg_duration_ms * count_executions),
     avg_cpu_time_ms float NULL,
-    last_cpu_time_ms float NOT NULL,
-    min_cpu_time_ms float NOT NULL,
-    max_cpu_time_ms float NOT NULL,
+    last_cpu_time_ms float NULL,
+    min_cpu_time_ms float NULL,
+    max_cpu_time_ms float NULL,
     total_cpu_time_ms AS
         (avg_cpu_time_ms * count_executions),
     avg_logical_io_reads_mb float NULL,
-    last_logical_io_reads_mb float NOT NULL,
-    min_logical_io_reads_mb float NOT NULL,
-    max_logical_io_reads_mb float NOT NULL,
+    last_logical_io_reads_mb float NULL,
+    min_logical_io_reads_mb float NULL,
+    max_logical_io_reads_mb float NULL,
     total_logical_io_reads_mb AS
         (avg_logical_io_reads_mb * count_executions),
     avg_logical_io_writes_mb float NULL,
-    last_logical_io_writes_mb float NOT NULL,
-    min_logical_io_writes_mb float NOT NULL,
-    max_logical_io_writes_mb float NOT NULL,
+    last_logical_io_writes_mb float NULL,
+    min_logical_io_writes_mb float NULL,
+    max_logical_io_writes_mb float NULL,
     total_logical_io_writes_mb AS
         (avg_logical_io_writes_mb * count_executions),
     avg_physical_io_reads_mb float NULL,
-    last_physical_io_reads_mb float NOT NULL,
-    min_physical_io_reads_mb float NOT NULL,
-    max_physical_io_reads_mb float NOT NULL,
+    last_physical_io_reads_mb float NULL,
+    min_physical_io_reads_mb float NULL,
+    max_physical_io_reads_mb float NULL,
     total_physical_io_reads_mb AS
         (avg_physical_io_reads_mb * count_executions),
     avg_clr_time_ms float NULL,
-    last_clr_time_ms float NOT NULL,
-    min_clr_time_ms float NOT NULL,
-    max_clr_time_ms float NOT NULL,
+    last_clr_time_ms float NULL,
+    min_clr_time_ms float NULL,
+    max_clr_time_ms float NULL,
     total_clr_time_ms AS
         (avg_clr_time_ms * count_executions),
-    last_dop bigint NOT NULL,
-    min_dop bigint NOT NULL,
-    max_dop bigint NOT NULL,
+    last_dop bigint NULL,
+    min_dop bigint NULL,
+    max_dop bigint NULL,
     avg_query_max_used_memory_mb float NULL,
-    last_query_max_used_memory_mb float NOT NULL,
-    min_query_max_used_memory_mb float NOT NULL,
-    max_query_max_used_memory_mb float NOT NULL,
+    last_query_max_used_memory_mb float NULL,
+    min_query_max_used_memory_mb float NULL,
+    max_query_max_used_memory_mb float NULL,
     total_query_max_used_memory_mb AS
         (avg_query_max_used_memory_mb * count_executions),
     avg_rowcount float NULL,
-    last_rowcount bigint NOT NULL,
-    min_rowcount bigint NOT NULL,
-    max_rowcount bigint NOT NULL,
+    last_rowcount bigint NULL,
+    min_rowcount bigint NULL,
+    max_rowcount bigint NULL,
     total_rowcount AS
         (avg_rowcount * count_executions),
     avg_num_physical_io_reads float NULL,
@@ -1469,8 +1813,13 @@ CREATE TABLE
             ),
             CASE
                 WHEN object_id > 0
+                AND  HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME(database_id)), N'DATABASE', N'VIEW DEFINITION') = 1
                 THEN N'Unknown object_id: ' +
                      RTRIM(object_id)
+                WHEN object_id > 0
+                THEN N'object_id ' +
+                     RTRIM(object_id) +
+                     N': this login can''t see its name (needs VIEW DEFINITION)'
                 ELSE N'Adhoc'
             END
         ),
@@ -1749,6 +2098,38 @@ BEGIN
         @synthetic_header_text nvarchar(100),
         @synthetic_context_settings nvarchar(256);
 
+    /*NULL unless the plan is an actual plan and holds the number*/
+    DECLARE
+        @synthetic_executions bigint,
+        @synthetic_elapsed_ms bigint,
+        @synthetic_cpu_ms bigint,
+        @synthetic_dop bigint,
+        @synthetic_memory_mb float,
+        @synthetic_rows bigint;
+
+    SELECT
+        @synthetic_executions = 1,
+        @synthetic_elapsed_ms = q.n.value(N'(*:QueryTimeStats/@ElapsedTime)[1]', N'bigint'),
+        @synthetic_cpu_ms = q.n.value(N'(*:QueryTimeStats/@CpuTime)[1]', N'bigint'),
+        /*A serial plan can say 0; Query Store says 1*/
+        @synthetic_dop =
+            ISNULL(NULLIF(q.n.value(N'@DegreeOfParallelism', N'bigint'), 0), 1),
+        @synthetic_memory_mb = q.n.value(N'(*:MemoryGrantInfo/@MaxUsedMemory)[1]', N'float') / 1024.,
+        /*The rows of the top operator, over its threads*/
+        @synthetic_rows =
+            CASE
+                WHEN q.n.exist(N'*:RelOp/*:RunTimeInformation/*:RunTimeCountersPerThread') = 1
+                THEN q.n.value(N'sum(*:RelOp/*:RunTimeInformation/*:RunTimeCountersPerThread/@ActualRows)', N'float')
+            END
+    FROM @query_plan_xml.nodes
+    (
+        N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+          (//StmtSimple[QueryPlan])[1]/QueryPlan'
+    ) AS q (n)
+    WHERE q.n.exist(N'*:QueryTimeStats') = 1
+    OR    q.n.exist(N'.//*:RunTimeInformation') = 1
+    OPTION(RECOMPILE, MAXDOP 1);
+
     /*
     Extract the statement text from the plan XML. A cached plan of a
     procedure starts with statements that have no query plan: the
@@ -1874,6 +2255,64 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         );
     END;
 
+    /*A dispatcher has no query plan, so the repro passes over it*/
+    IF @query_plan_xml.exist
+       (
+           N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+             (//StmtSimple[QueryPlan or Dispatcher])[1][not(QueryPlan)]'
+       ) = 1
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'dispatcher statement',
+            N'A statement of this plan became a parameter sensitive plan dispatcher, which has no query plan of its own, so the script is not of that statement. To reproduce it, pass the plan of one of its variants.'
+        );
+    END;
+
+    /*The database of the script is a guess, or is not here*/
+    IF @xml_database_reason IS NOT NULL
+    OR @xml_database_note IS NOT NULL
+    OR (@database_name IS NOT NULL AND @database_id IS NULL)
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'database of the script',
+            CASE
+                WHEN @xml_database_note IS NOT NULL
+                THEN @xml_database_note
+                WHEN @xml_database_reason IS NULL
+                THEN N'Database ' + @database_name + N' does not exist on this server. Change the USE line, or run the script in the right database.'
+                ELSE N'@database_name was not given, and ' + @xml_database_reason + N'. ' +
+                     CASE
+                         WHEN @azure = 0
+                         AND  @database_name IS NOT NULL
+                         THEN N'The script uses the current database, ' + @database_name + N', which is a guess. Pass @database_name to set it.'
+                         ELSE N'The script has no USE line: run it in the database the plan came from.'
+                     END
+            END
+        );
+    END;
+
     /*A plan holds only the first 3,999 characters of a statement*/
     IF DATALENGTH(@synthetic_query_text) / 2 >= 3999
     BEGIN
@@ -1921,6 +2360,21 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
                     NCHAR(9),
                     N' '
                 )
+            );
+
+    /*A plan of CREATE OR ALTER starts CREATE   PROCEDURE: one space between words*/
+    SELECT
+        @synthetic_header_text =
+            REPLACE
+            (
+                REPLACE
+                (
+                    REPLACE(@synthetic_header_text, N' ', N'<>'),
+                    N'><',
+                    N''
+                ),
+                N'<>',
+                N' '
             );
 
     IF @synthetic_header_text COLLATE Latin1_General_100_CI_AS LIKE N'CREATE PROC%'
@@ -2142,45 +2596,45 @@ Pass a valid ShowPlanXML document (the output of an actual/estimated execution p
         -1,
         @synthetic_plan_id,
         -1,
-        N'Regular',
-        @synthetic_now,
-        @synthetic_now,
-        1,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
-        1,
-        1,
-        1,
-        0.0,
-        0,
-        0,
-        0,
-        0.0,
-        0,
-        0,
-        0,
+        CASE WHEN @synthetic_executions = 1 THEN N'Regular' END,
+        NULL,
+        NULL,
+        @synthetic_executions,
+        @synthetic_elapsed_ms,
+        @synthetic_elapsed_ms,
+        @synthetic_elapsed_ms,
+        @synthetic_elapsed_ms,
+        @synthetic_cpu_ms,
+        @synthetic_cpu_ms,
+        @synthetic_cpu_ms,
+        @synthetic_cpu_ms,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        @synthetic_dop,
+        @synthetic_dop,
+        @synthetic_dop,
+        @synthetic_memory_mb,
+        @synthetic_memory_mb,
+        @synthetic_memory_mb,
+        @synthetic_memory_mb,
+        @synthetic_rows,
+        @synthetic_rows,
+        @synthetic_rows,
+        @synthetic_rows,
         @synthetic_context_settings
     );
 END;
@@ -2263,7 +2717,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.plan_id IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2325,7 +2779,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.query_id IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2368,7 +2822,7 @@ BEGIN
         qsp.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     WHERE ' + @match + N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2400,7 +2854,7 @@ BEGIN
               WHERE qsp.plan_id = ipi.plan_id
               AND   ' + @match + N'
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2472,7 +2926,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.query_hash_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2519,7 +2973,7 @@ BEGIN
         qsp.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     WHERE ' + @match + N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2551,7 +3005,7 @@ BEGIN
               WHERE qsp.plan_id = ipi.plan_id
               AND   ' + @match + N'
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2623,7 +3077,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.plan_hash_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2663,7 +3117,7 @@ BEGIN
         qsp.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     WHERE ' + @match + N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2695,7 +3149,7 @@ BEGIN
               WHERE qsp.plan_id = ipi.plan_id
               AND   ' + @match + N'
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2767,7 +3221,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.sql_handle_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2821,7 +3275,7 @@ BEGIN
         qsp.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     WHERE ' + @match + N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2853,7 +3307,7 @@ BEGIN
               WHERE qsp.plan_id = ipi.plan_id
               AND   ' + @match + N'
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -2917,7 +3371,7 @@ BEGIN
         CROSS APPLY a.x.nodes(''x'') AS b (x)
     ) AS x
     WHERE x.plan_id IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -2980,7 +3434,7 @@ BEGIN
         CROSS APPLY a.x.nodes(''x'') AS b (x)
     ) AS x
     WHERE x.query_id IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3016,7 +3470,7 @@ BEGIN
               FROM #ignore_query_ids AS iqi
               WHERE iqi.query_id = qsp.query_id
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3090,7 +3544,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.query_hash_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3133,7 +3587,7 @@ BEGIN
                         WHERE iqh.query_hash = qsq.query_hash
                     )
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3201,7 +3655,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.plan_hash_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3237,7 +3691,7 @@ BEGIN
               FROM #ignore_plan_hashes AS iph
               WHERE iph.plan_hash = qsp.query_plan_hash
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3305,7 +3759,7 @@ BEGIN
         CROSS APPLY ids.ids.nodes(''x'') AS x (x)
     ) AS ids
     WHERE ids.sql_handle_s IS NOT NULL
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3355,7 +3809,7 @@ BEGIN
                               )
                     )
           )
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3528,7 +3982,7 @@ BEGIN
 
     SELECT
         @sql += N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3675,7 +4129,7 @@ BEGIN
 
     SELECT
         @sql += N'
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3704,6 +4158,10 @@ The patterns are matched under a binary collation on upper-cased text. The
 ones that only look at the start of the text test the first 40 characters,
 which is not a max type; only the two that can match past the start look
 at the whole text.
+
+The procedure's own statements are left out here too: the dynamic SQL carries
+a comment in its OPTION clause, which Query Store keeps in the text, and the
+static statements belong to the procedure when it is in this database.
 */
 IF
 (
@@ -3761,11 +4219,20 @@ LEFT JOIN
       AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''(@SAMPLEPERCENT %)CREATE%INDEX%''
     )
     OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
+    OR    CHARINDEX(N''/*sp_QueryReproBuilder own statement*/'', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
 ) AS maintenance_texts
   ON maintenance_texts.query_text_id = qsq.query_text_id
 WHERE qsp.is_online_index_plan = 1
 OR    maintenance_texts.query_text_id IS NOT NULL
-OPTION(RECOMPILE);' + @nc10;
+OR    EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.objects AS o
+          WHERE o.object_id = qsq.object_id
+          AND   o.name = N''sp_QueryReproBuilder''
+      )
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -3782,6 +4249,26 @@ OPTION(RECOMPILE);' + @nc10;
     )
     EXECUTE sys.sp_executesql
         @sql;
+
+    /*
+    Run from inside the database, the statement above is stored there too,
+    and it cannot list its own plan the first time, so list them again.
+    */
+    IF DB_ID() = @database_id
+    BEGIN
+        TRUNCATE TABLE
+            #maintenance_plans;
+
+        INSERT
+            #maintenance_plans
+        WITH
+            (TABLOCK)
+        (
+            plan_id
+        )
+        EXECUTE sys.sp_executesql
+            @sql;
+    END;
 END;
 
 /*
@@ -4143,7 +4630,7 @@ BEGIN
     SELECT
         @sql += N'
     AND   qsrs.last_execution_time >= @start_date
-    AND   qsrs.last_execution_time < @end_date';
+    AND   qsrs.first_execution_time < @end_date';
 END;
 
 /*Leave out maintenance plans, before the TOP, when no @include_ list or @procedure_name is given and @include_maintenance is 0*/
@@ -4301,7 +4788,7 @@ GROUP BY
     qsrs_with_lasts.plan_id
 ORDER BY
     MAX(qsrs_with_lasts.partitioned_last_execution_time) DESC
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4565,7 +5052,7 @@ SELECT
     @sql += N'
 ORDER BY
     qsp.last_execution_time DESC
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4608,7 +5095,7 @@ WHERE EXISTS
           FROM #query_store_plan AS qsp2
           WHERE qsp2.query_id = qsp.query_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4749,7 +5236,7 @@ LEFT JOIN
         ELSE N''
     END + N'
 WHERE qsq.n = 1
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4810,7 +5297,7 @@ CROSS APPLY
     FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
     WHERE qsqt.query_text_id = qsq.query_text_id
 ) AS qsqt
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -4908,7 +5395,7 @@ WHERE EXISTS
           FROM #query_store_query AS qsq
           WHERE qsq.context_settings_id = qcs.context_settings_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -5161,7 +5648,7 @@ FROM
         SELECT
             @sql += N'
                   AND   qsrs.last_execution_time >= @start_date
-                  AND   qsrs.last_execution_time < @end_date';
+                  AND   qsrs.first_execution_time < @end_date';
     END;
 
     SELECT
@@ -5173,7 +5660,7 @@ FROM
 GROUP BY
     qsws_with_lasts.plan_id,
     qsws_with_lasts.wait_category_desc
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -5236,7 +5723,7 @@ WHERE EXISTS
           FROM #query_store_plan AS qsp
           WHERE qspf.plan_id = qsp.plan_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -5285,7 +5772,7 @@ WHERE EXISTS
           FROM #query_store_plan AS qsp
           WHERE qsqv.query_variant_query_id = qsp.query_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -5343,7 +5830,7 @@ WHERE EXISTS
           FROM #include_plan_ids AS ipi
           WHERE ipi.plan_id = qsqv.dispatcher_plan_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -5448,7 +5935,7 @@ WHERE EXISTS
           FROM #query_store_plan AS qsp
           WHERE qsqh.query_id = qsp.query_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -5974,7 +6461,19 @@ before it. Each pass moves the other texts on by one ")". A list with no end
 has a next_close of 0. The NULLIFs keep that out of the SUBSTRING lengths,
 which can be worked out before the test for it
 */
-WHILE @@ROWCOUNT > 0
+/*Not @@ROWCOUNT: its reads fail with Msg 4083 after a reconnect*/
+WHILE EXISTS
+(
+    SELECT
+        1/0
+    FROM #plain_lists AS pl
+    WHERE pl.next_close > 0
+    AND   CHARINDEX
+          (
+              N'(',
+              SUBSTRING(pl.query_sql_text, pl.previous_close + 1, NULLIF(pl.next_close, 0) - pl.previous_close - 1)
+          ) > 0
+)
 BEGIN
     UPDATE
         pl
@@ -6437,18 +6936,28 @@ BEGIN
 END;
 
 /*
-A cached plan's statement text can start with the BEGIN of the block, or of
-the TRY or CATCH block, that the statement is the first one in. Running it
-fails, so the repro starts after it. BEGIN TRANSACTION and the other
-statements that start with BEGIN stay. Query Store keeps no such BEGIN
+A cached plan's statement text can start with the BEGIN of a block, with the
+END of the block before it, or with ELSE. Running it fails, so the repro
+starts after them. BEGIN TRANSACTION, END CONVERSATION and the other
+statements that start with those words stay. Query Store keeps none of these
 */
 IF @query_plan_xml IS NOT NULL
 BEGIN
+    DECLARE
+        @rest_at_end nvarchar(max),
+        @block_word bit = 0;
+
     DECLARE
         @rest nvarchar(max),
         @rest_at_begin nvarchar(max),
         @rest_length bigint,
         @skip bigint;
+
+    DECLARE
+        @comment_depth integer,
+        @comment_at bigint,
+        @comment_open bigint,
+        @comment_close bigint;
 
     SELECT
         @rest =
@@ -6474,15 +6983,58 @@ BEGIN
 
     WHILE @skip > 0
     BEGIN
+        /*Comments nest: find where the outer one ends, 1 when it does not*/
+        IF @rest LIKE N'/*%'
+        BEGIN
+            SELECT
+                @comment_depth = 1,
+                @comment_at = 3;
+
+            WHILE @comment_depth > 0
+            BEGIN
+                SELECT
+                    @comment_open = CHARINDEX(N'/*', @rest, @comment_at),
+                    @comment_close = CHARINDEX(N'*/', @rest, @comment_at);
+
+                IF @comment_close = 0
+                BEGIN
+                    SELECT
+                        @comment_at = 1;
+
+                    BREAK;
+                END;
+
+                SELECT
+                    @comment_depth +=
+                        CASE
+                            WHEN @comment_open > 0
+                            AND  @comment_open < @comment_close
+                            THEN 1
+                            ELSE -1
+                        END,
+                    @comment_at =
+                        CASE
+                            WHEN @comment_open > 0
+                            AND  @comment_open < @comment_close
+                            THEN @comment_open + 2
+                            ELSE @comment_close + 2
+                        END;
+            END;
+        END;
+
         SELECT
             @skip =
                 CASE
                     WHEN UNICODE(@rest) IN (9, 10, 13, 32)
                     THEN 1
+                    /*The semicolon after END or ELSE*/
+                    WHEN UNICODE(@rest) = 59
+                    AND  (@block_word = 1 OR @rest_at_end IS NOT NULL)
+                    THEN 1
                     WHEN @rest LIKE N'--%'
                     THEN ISNULL(NULLIF(CHARINDEX(NCHAR(10), @rest), 0), 0)
                     WHEN @rest LIKE N'/*%'
-                    THEN ISNULL(NULLIF(CHARINDEX(N'*/', @rest), 0) + 1, 0)
+                    THEN @comment_at - 1
                     ELSE 0
                 END;
 
@@ -6495,13 +7047,15 @@ BEGIN
                 BEGIN
                     SELECT
                         @skip = 3,
-                        @rest_at_begin = NULL;
+                        @rest_at_begin = NULL,
+                        @block_word = 1;
                 END;
                 ELSE IF @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'CATCH[^a-z0-9_]%'
                 BEGIN
                     SELECT
                         @skip = 5,
-                        @rest_at_begin = NULL;
+                        @rest_at_begin = NULL,
+                        @block_word = 1;
                 END;
                 ELSE IF @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'TRAN[^a-z0-9_]%'
                      OR @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'TRANSACTION[^a-z0-9_]%'
@@ -6519,8 +7073,34 @@ BEGIN
                 ELSE
                 BEGIN
                     SELECT
-                        @rest_at_begin = NULL;
+                        @rest_at_begin = NULL,
+                        @block_word = 1;
                 END;
+            END;
+
+            /*The word after END: TRY and CATCH go with it*/
+            IF  @skip = 0
+            AND @rest_at_end IS NOT NULL
+            BEGIN
+                IF @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'CONVERSATION[^a-z0-9_]%'
+                BEGIN
+                    SELECT
+                        @rest = @rest_at_end;
+
+                    BREAK;
+                END;
+
+                SELECT
+                    @skip =
+                        CASE
+                            WHEN @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'TRY[^a-z0-9_]%'
+                            THEN 3
+                            WHEN @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'CATCH[^a-z0-9_]%'
+                            THEN 5
+                            ELSE 0
+                        END,
+                    @rest_at_end = NULL,
+                    @block_word = 1;
             END;
 
             IF  @skip = 0
@@ -6530,6 +7110,20 @@ BEGIN
                     @rest_at_begin = @rest,
                     @skip = 5;
             END;
+            ELSE IF  @skip = 0
+                 AND @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'END[^a-z0-9_]%'
+            BEGIN
+                SELECT
+                    @rest_at_end = @rest,
+                    @skip = 3;
+            END;
+            ELSE IF  @skip = 0
+                 AND @rest COLLATE Latin1_General_100_CI_AS + N' ' LIKE N'ELSE[^a-z0-9_]%'
+            BEGIN
+                SELECT
+                    @block_word = 1,
+                    @skip = 4;
+            END;
         END;
 
         SELECT
@@ -6537,10 +7131,10 @@ BEGIN
         WHERE @skip > 0;
     END;
 
-    /*Only a text whose BEGIN went changes*/
+    /*Only a text that lost BEGIN, END or ELSE changes*/
     IF  @rest <> N''
     AND DATALENGTH(@rest) / 2 < @rest_length
-    AND SUBSTRING(@synthetic_query_text, DATALENGTH(@synthetic_query_text) / 2 - @rest_length + 1, @rest_length) COLLATE Latin1_General_100_CI_AS LIKE N'%BEGIN%'
+    AND @block_word = 1
     BEGIN
         UPDATE
             rts
@@ -6549,7 +7143,14 @@ BEGIN
         FROM #repro_text_starts AS rts
         WHERE rts.query_text_id = @synthetic_query_text_id;
 
-        IF ROWCOUNT_BIG() = 0
+        /*Not ROWCOUNT_BIG(): after a reconnect it raises Msg 4083*/
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #repro_text_starts AS rts
+            WHERE rts.query_text_id = @synthetic_query_text_id
+        )
         BEGIN
             INSERT
                 #repro_text_starts
@@ -6960,7 +7561,22 @@ SELECT DISTINCT
 FROM #reproduction_warnings AS rw
 JOIN #query_plan_xml AS x
   ON x.plan_id = rw.plan_id
-CROSS APPLY x.query_plan_xml.nodes
+CROSS APPLY
+(
+    /*A plan passed in @query_plan_xml: only the statement the script is for*/
+    SELECT
+        statement_xml =
+            CASE
+                WHEN @query_plan_xml IS NULL
+                THEN x.query_plan_xml
+                ELSE x.query_plan_xml.query
+                     (
+                         N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                           (//StmtSimple[QueryPlan])[1]/QueryPlan'
+                     )
+            END
+) AS st
+CROSS APPLY st.statement_xml.nodes
 (
     /*
     A table scan is a leaf, like the index operators. A filter is not, so only
@@ -7083,6 +7699,309 @@ BEGIN
 END;
 
 /*
+Checks of a plan passed as XML: whether it is a parameter sensitive plan
+variant, whether it has a statement with a query plan, and whether its text
+has variables that nothing declares.
+*/
+DECLARE
+    @xml_variant bit = 0;
+
+IF @query_plan_xml IS NOT NULL
+BEGIN
+    SELECT
+        @current_table = N'checking the plan passed as XML';
+
+    DECLARE
+        @xml_text nvarchar(max),
+        @xml_text_length bigint,
+        @xml_hint_start bigint,
+        @xml_at bigint = 1,
+        @xml_next bigint,
+        @xml_close bigint,
+        @xml_character nchar(1),
+        @xml_variable bit = 0,
+        /*The declared names, and what the variable check last read*/
+        @xml_declared nvarchar(max) = N'|',
+        @xml_declare_list bit = 0,
+        @xml_parentheses integer = 0,
+        @xml_after bigint = 1,
+        @xml_gap nvarchar(max),
+        @xml_before nvarchar(max) = N'',
+        @xml_name nvarchar(130);
+
+    /*The statement of the repro, upper cased, without trailing blanks and semicolons*/
+    SELECT
+        @xml_text =
+            UPPER
+            (
+                SUBSTRING
+                (
+                    @synthetic_query_text,
+                    ISNULL
+                    (
+                        (
+                            SELECT
+                                rts.text_start
+                            FROM #repro_text_starts AS rts
+                            WHERE rts.query_text_id = @synthetic_query_text_id
+                        ),
+                        1
+                    ),
+                    DATALENGTH(@synthetic_query_text) / 2
+                )
+            ) COLLATE Latin1_General_100_BIN2;
+
+    SELECT
+        @xml_text_length =
+            DATALENGTH(@xml_text) / 2 + 1 -
+            PATINDEX
+            (
+                N'%[^ ;' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']%',
+                REVERSE(@xml_text)
+            );
+
+    SELECT
+        @xml_text = LEFT(@xml_text, @xml_text_length),
+        @xml_hint_start =
+            @xml_text_length -
+            NULLIF(CHARINDEX(REVERSE(N'PLAN PER VALUE('), REVERSE(LEFT(@xml_text, @xml_text_length))), 0) -
+            LEN(N'PLAN PER VALUE(') + 2;
+
+    /*
+    A variant: its plan says so, or its text ends in the hint. The words
+    inside a string do not end a statement that way.
+    */
+    IF @query_plan_xml.exist
+       (
+           N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+             (//StmtSimple[QueryPlan])[1]/QueryPlan[@QueryVariantID]'
+       ) = 1
+    OR
+    (
+          @xml_hint_start > 8
+      AND SUBSTRING(@xml_text, @xml_hint_start - 8, 8) = N'OPTION ('
+      AND CHARINDEX(N'))', @xml_text, @xml_hint_start) = @xml_text_length - 2
+      AND RIGHT(@xml_text, 3) = N')))'
+    )
+    BEGIN
+        SELECT
+            @xml_variant = 1;
+    END;
+
+    IF @query_plan_xml.exist
+       (
+           N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+             //StmtSimple[QueryPlan]'
+       ) = 0
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        VALUES
+        (
+            @synthetic_plan_id,
+            N'no usable plan',
+            N'No statement in this plan document has a query plan that the script can use, so it holds the first statement. ' +
+            ISNULL
+            (
+                N'The document has a cursor, ' +
+                @query_plan_xml.value
+                (
+                    N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                      (//StmtCursor/CursorPlan/@CursorName)[1]',
+                    N'nvarchar(128)'
+                ) +
+                N', whose query is not in the script. ',
+                N''
+            ) +
+            N'Pass the plan of the statement that you want to run.'
+        );
+    END;
+
+    /*
+    Without a parameter list, an @name outside strings, names and comments is
+    a variable that the script does not declare. A header declares its own.
+    */
+    IF  NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #query_parameters AS qp
+            WHERE qp.plan_id = @synthetic_plan_id
+        )
+    AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #reproduction_warnings AS rw
+            WHERE rw.plan_id = @synthetic_plan_id
+            AND   rw.warning_type = N'object header in statement text'
+        )
+    AND CHARINDEX(N'@', @xml_text) > 0
+    BEGIN
+        WHILE @xml_variable = 0
+        BEGIN
+            SELECT
+                @xml_next =
+                    PATINDEX
+                    (
+                        N'%[[''"@/(),;-]%',
+                        SUBSTRING(@xml_text, @xml_at, @xml_text_length)
+                    );
+
+            IF @xml_next = 0
+            BEGIN
+                BREAK;
+            END;
+
+            SELECT
+                @xml_at = @xml_at + @xml_next - 1;
+
+            SELECT
+                @xml_character = SUBSTRING(@xml_text, @xml_at, 1);
+
+            /*The code before this position, comments and blanks left out*/
+            SELECT
+                @xml_gap =
+                    RTRIM
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                REPLACE
+                                (
+                                    SUBSTRING(@xml_text, @xml_after, @xml_at - @xml_after),
+                                    NCHAR(13),
+                                    N' '
+                                ),
+                                NCHAR(10),
+                                N' '
+                            ),
+                            NCHAR(9),
+                            N' '
+                        )
+                    );
+
+            IF @xml_gap <> N''
+            BEGIN
+                SELECT
+                    @xml_before = @xml_gap;
+            END;
+
+            /*Where the string, name, comment or @name that starts here ends*/
+            SELECT
+                @xml_close =
+                    CASE
+                        WHEN @xml_character IN (N'''', N'"')
+                        THEN CHARINDEX(@xml_character, @xml_text, @xml_at + 1)
+                        WHEN @xml_character = N'['
+                        THEN CHARINDEX(N']', @xml_text, @xml_at + 1)
+                        WHEN SUBSTRING(@xml_text, @xml_at, 2) = N'--'
+                        THEN CHARINDEX(NCHAR(10), @xml_text, @xml_at + 2)
+                        WHEN SUBSTRING(@xml_text, @xml_at, 2) = N'/*'
+                        THEN NULLIF(CHARINDEX(N'*/', @xml_text, @xml_at + 2), 0) + 1
+                        WHEN SUBSTRING(@xml_text, @xml_at, 2) = N'@@'
+                        THEN @xml_at + 1
+                        ELSE @xml_at
+                    END;
+
+            IF  @xml_character = N'@'
+            AND SUBSTRING(@xml_text, @xml_at + 1, 1) LIKE N'[A-Z0-9_#]'
+            AND
+            (
+                 @xml_at = 1
+              OR SUBSTRING(@xml_text, @xml_at - 1, 1) NOT LIKE N'[A-Z0-9_@$#.]'
+            )
+            BEGIN
+                SELECT
+                    @xml_name =
+                        LEFT
+                        (
+                            SUBSTRING(@xml_text, @xml_at, 129),
+                            PATINDEX(N'%[^A-Z0-9_@$#]%', SUBSTRING(@xml_text, @xml_at + 1, 128) + N' ')
+                        );
+
+                /*Declared: the name after DECLARE, or after a comma of its list*/
+                IF N' ' + @xml_before LIKE N'%[^A-Z0-9_@$#]DECLARE'
+                OR
+                (
+                      @xml_declare_list = 1
+                  AND @xml_parentheses = 0
+                  AND @xml_before LIKE N'%,'
+                )
+                BEGIN
+                    SELECT
+                        @xml_declared += @xml_name + N'|',
+                        @xml_declare_list = 1;
+                END;
+                ELSE IF CHARINDEX(N'|' + @xml_name + N'|', @xml_declared) = 0
+                BEGIN
+                    SELECT
+                        @xml_variable = 1;
+                END;
+            END;
+
+            SELECT
+                @xml_parentheses +=
+                    CASE @xml_character
+                        WHEN N'(' THEN 1
+                        WHEN N')' THEN -1
+                        ELSE 0
+                    END,
+                @xml_declare_list =
+                    CASE
+                        WHEN @xml_character = N';'
+                        THEN 0
+                        ELSE @xml_declare_list
+                    END,
+                /*A comment does not change what comes before the next name*/
+                @xml_before =
+                    CASE
+                        WHEN SUBSTRING(@xml_text, @xml_at, 2) IN (N'--', N'/*')
+                        THEN @xml_before
+                        ELSE @xml_character
+                    END;
+
+            /*An unclosed string or comment runs to the end*/
+            IF ISNULL(@xml_close, 0) < @xml_at
+            BEGIN
+                BREAK;
+            END;
+
+            SELECT
+                @xml_at = @xml_close + 1,
+                @xml_after = @xml_close + 1;
+        END;
+
+        IF @xml_variable = 1
+        BEGIN
+            INSERT
+                #reproduction_warnings
+            WITH
+                (TABLOCK)
+            (
+                plan_id,
+                warning_type,
+                warning_message
+            )
+            VALUES
+            (
+                @synthetic_plan_id,
+                N'local variables',
+                N'The statement text has variables that the plan has no values for. Declare them by hand, with their values, before running the script.'
+            );
+        END;
+    END;
+END;
+
+/*
 A parameter sensitive plan variant query carries the hint that ties it to
 its dispatcher in its text, as OPTION (PLAN PER VALUE(...)). That hint can't
 be run (Msg 102), so the repro is built without it; see psp below.
@@ -7097,7 +8016,8 @@ the PSP-free text, so each text was searched about six times under the
 column collation.
 
 Only a query that is a parameter sensitive plan variant, with a row in
-#query_store_query_variant, has the hint taken out. A query whose own text
+#query_store_query_variant or marked so above for a plan passed as XML, has
+the hint taken out. A query whose own text
 holds the characters PLAN PER VALUE( inside a string literal is left alone,
 and where sys.query_store_query_variant does not exist (before SQL Server
 2022) the table is empty and no text is changed.
@@ -7118,7 +8038,10 @@ SELECT
         LEN(N'PLAN PER VALUE(') + 2
 FROM #query_store_query_text AS qsqt
 WHERE CHARINDEX(N'PLAN PER VALUE(', qsqt.query_sql_text) > 0
-AND   EXISTS
+AND
+(
+      @xml_variant = 1
+   OR EXISTS
       (
           SELECT
               1/0
@@ -7127,6 +8050,7 @@ AND   EXISTS
             ON qsqv.query_variant_query_id = qsq.query_id
           WHERE qsq.query_text_id = qsqt.query_text_id
       )
+)
 OPTION(RECOMPILE);
 
 /*
@@ -7198,7 +8122,7 @@ SELECT DISTINCT
     warning_message =
         N'Query is a parameter sensitive plan variant' +
         ISNULL(N' of parent query ' + RTRIM(qsqv.parent_query_id), N'') +
-        N'. The PLAN PER VALUE hint Query Store keeps in its text cannot be run, so it was removed from the repro. ' +
+        N'. The PLAN PER VALUE hint in its text cannot be run, so it was removed from the repro. ' +
         N'SQL Server picks the variant again when the repro runs.'
 FROM #query_store_plan AS qsp
 JOIN #query_store_query AS qsq
@@ -7327,6 +8251,436 @@ SELECT
 FROM #query_store_query_text AS qsqt
 OPTION(RECOMPILE);
 
+/*
+Statements whose text does not run as Query Store keeps it. remaining is the
+text from the first word of the statement, past white space and comments.
+*/
+SELECT
+    @current_table = N'checking for statements that cannot run as written';
+
+CREATE TABLE
+    #statement_leads
+(
+    query_text_id bigint NOT NULL,
+    remaining nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL,
+    statement_kind nvarchar(10) NULL
+);
+
+INSERT
+    #statement_leads
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    remaining
+)
+SELECT
+    qsqt.query_text_id,
+    remaining =
+        SUBSTRING
+        (
+            ISNULL(phs.query_sql_text, qsqt.query_sql_text),
+            ISNULL(rts.text_start, 1),
+            DATALENGTH(ISNULL(phs.query_sql_text, qsqt.query_sql_text)) / 2
+        )
+FROM #query_store_query_text AS qsqt
+LEFT JOIN #psp_hint_starts AS phs
+  ON phs.query_text_id = qsqt.query_text_id
+LEFT JOIN #repro_text_starts AS rts
+  ON rts.query_text_id = qsqt.query_text_id
+OPTION(RECOMPILE);
+
+DECLARE
+    @leads_stripped bigint = 1,
+    @white_space nvarchar(10) = N' ' + NCHAR(9) + NCHAR(10) + NCHAR(13);
+
+/*One run of white space or one comment per text each time around*/
+WHILE @leads_stripped > 0
+BEGIN
+    SELECT
+        @leads_stripped = 0;
+
+    UPDATE
+        sl
+    SET
+        /*Not ROWCOUNT_BIG(): its reads fail with Msg 4083 after a reconnect*/
+        @leads_stripped = 1,
+        sl.remaining = SUBSTRING(sl.remaining, x.skip + 1, DATALENGTH(sl.remaining) / 2)
+    FROM #statement_leads AS sl
+    CROSS APPLY
+    (
+        SELECT
+            skip =
+                CASE
+                    WHEN sl.remaining LIKE N'[' + @white_space + N']%'
+                    THEN PATINDEX(N'%[^' + @white_space + N']%', sl.remaining) - 1
+                    WHEN sl.remaining LIKE N'--%'
+                    THEN CHARINDEX(NCHAR(10), sl.remaining)
+                    WHEN sl.remaining LIKE N'/*%'
+                    THEN NULLIF(CHARINDEX(N'*/', sl.remaining, 3), 0) + 1
+                END
+    ) AS x
+    WHERE x.skip > 0
+    OPTION(RECOMPILE);
+END;
+
+/*
+A table that the optimizer took out of the plan is found in the text, and
+words in strings and comments must not count. Only texts that need it are
+read this way: a warning pattern matches and the plan does not answer it.
+*/
+CREATE TABLE
+    #text_code
+(
+    query_text_id bigint NOT NULL,
+    rest nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL,
+    code nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL
+);
+
+INSERT
+    #text_code
+WITH
+    (TABLOCK)
+(
+    query_text_id,
+    rest,
+    code
+)
+SELECT
+    sl.query_text_id,
+    /*]] is a ] inside a name: hide it, so a ] always ends a name*/
+    rest = REPLACE(sl.remaining, N']]', N'__'),
+    code = CONVERT(nvarchar(max), N'')
+FROM #statement_leads AS sl
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM #query_text_normalized AS qtn
+    JOIN #query_store_query AS qsq
+      ON qsq.query_text_id = qtn.query_text_id
+    JOIN #query_store_plan AS qsp
+      ON qsp.query_id = qsq.query_id
+    CROSS APPLY
+    (
+        SELECT
+            plan_is_statement =
+                CASE
+                    WHEN @query_plan_xml IS NULL
+                    OR   @synthetic_statement_count = 1
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS po
+    WHERE qtn.query_text_id = sl.query_text_id
+    AND
+    (
+         CHARINDEX(N'CURRENT OF ', qtn.query_sql_text_normalized) > 0
+      OR
+      (
+              CHARINDEX(N'CURSOR', qtn.query_sql_text_normalized) > 0
+          AND
+          (
+               UPPER(LEFT(sl.remaining, 7)) = N'DECLARE'
+            OR UPPER(LEFT(sl.remaining, 3)) = N'SET'
+          )
+      )
+      OR
+      (
+              CHARINDEX(N' #', qtn.query_sql_text_normalized) > 0
+          AND
+          (
+              qtn.query_sql_text_normalized LIKE N'% FROM #%'
+           OR qtn.query_sql_text_normalized LIKE N'% JOIN #%'
+           OR qtn.query_sql_text_normalized LIKE N'% INTO #%'
+           OR qtn.query_sql_text_normalized LIKE N'%INSERT #%'
+           OR qtn.query_sql_text_normalized LIKE N'%UPDATE #%'
+           OR qtn.query_sql_text_normalized LIKE N'%DELETE #%'
+           OR qtn.query_sql_text_normalized LIKE N'%MERGE #%'
+          )
+          AND
+          (
+               po.plan_is_statement = 0
+            OR CHARINDEX(N'Table="[#', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+          )
+      )
+      OR
+      (
+              CHARINDEX(N' @', qtn.query_sql_text_normalized) > 0
+          AND
+          (
+              qtn.query_sql_text_normalized LIKE N'% FROM @%'
+           OR qtn.query_sql_text_normalized LIKE N'% JOIN @%'
+           OR qtn.query_sql_text_normalized LIKE N'% INTO @%'
+           OR qtn.query_sql_text_normalized LIKE N'%INSERT @%'
+           OR qtn.query_sql_text_normalized LIKE N'%UPDATE @%'
+           OR qtn.query_sql_text_normalized LIKE N'%DELETE @%'
+           OR qtn.query_sql_text_normalized LIKE N'%MERGE @%'
+          )
+          AND
+          (
+               po.plan_is_statement = 0
+            OR CHARINDEX(N'Table="[@', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+          )
+      )
+      OR
+      (
+              (
+                   CHARINDEX(N' INSERTED', qtn.query_sql_text_normalized) > 0
+                OR CHARINDEX(N' DELETED', qtn.query_sql_text_normalized) > 0
+              )
+          AND
+          (
+              qtn.query_sql_text_normalized + N' ' LIKE N'% FROM INSERTED[^A-Z0-9_.]%'
+           OR qtn.query_sql_text_normalized + N' ' LIKE N'% FROM DELETED[^A-Z0-9_.]%'
+           OR qtn.query_sql_text_normalized + N' ' LIKE N'% JOIN INSERTED[^A-Z0-9_.]%'
+           OR qtn.query_sql_text_normalized + N' ' LIKE N'% JOIN DELETED[^A-Z0-9_.]%'
+           OR
+           (
+                 (
+                      po.plan_is_statement = 0
+                   OR CHARINDEX(N'<RelOp ', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+                 )
+             AND
+             (
+                  qtn.query_sql_text_normalized + N' ' LIKE N'%, INSERTED[^A-Z0-9_.]%'
+               OR qtn.query_sql_text_normalized + N' ' LIKE N'%, DELETED[^A-Z0-9_.]%'
+             )
+           )
+          )
+          AND
+          (
+               po.plan_is_statement = 0
+            OR
+            (
+                  CHARINDEX(N'PhysicalOp="Inserted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+              AND CHARINDEX(N'PhysicalOp="Deleted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+              AND CHARINDEX(N'<Object Table="[inserted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+              AND CHARINDEX(N'<Object Table="[deleted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+            )
+          )
+      )
+    )
+)
+OPTION(RECOMPILE);
+
+DECLARE
+    @code_texts bigint =
+    (
+        SELECT
+            COUNT_BIG(*)
+        FROM #text_code AS tc
+    ),
+    @code_left bigint = 0,
+    @code_passes integer = 0;
+
+/*
+One comment, string, or quoted name per text each time around. Comments
+become a space and strings become empty. A bracketed name stays, so it only
+takes a pass when it holds a quote or a comment mark. A text that is not
+done in 300 passes is read whole. A compile costs more than a pass, so
+the plan is kept.
+*/
+SELECT
+    @code_left = @code_texts;
+
+WHILE @code_left > 0
+AND    @code_passes < 300
+BEGIN
+    UPDATE
+        tc
+    SET
+        /*.WRITE changes the value in place, so a pass does not copy the text*/
+        code.WRITE
+        (
+            CASE
+                WHEN p.position = 0
+                THEN tc.rest
+                WHEN b.in_name = 1
+                THEN LEFT(tc.rest, e.last_character)
+                ELSE
+                    LEFT(tc.rest, p.position - 1) +
+                    CASE
+                        WHEN t.token IN (N'--', N'/*')
+                        THEN N' '
+                        WHEN t.token = N''''
+                        THEN N''''''
+                        ELSE SUBSTRING(tc.rest, p.position, e.last_character - p.position + 1)
+                    END
+            END,
+            NULL,
+            0
+        ),
+        rest.WRITE
+        (
+            N'',
+            0,
+            CASE
+                WHEN p.position = 0
+                THEN DATALENGTH(tc.rest) / 2
+                ELSE e.last_character
+            END
+        )
+    FROM #text_code AS tc
+    CROSS APPLY
+    (
+        /*The first quote or comment mark. Comment marks are only looked for up to the first quote*/
+        SELECT
+            position = ISNULL(MIN(NULLIF(v.position, 0)), 0)
+        FROM
+        (
+            SELECT
+                quote = PATINDEX(N'%[''"]%', tc.rest)
+        ) AS q
+        CROSS APPLY
+        (
+            VALUES
+                (q.quote),
+                (CHARINDEX(N'--', LEFT(tc.rest, ISNULL(NULLIF(q.quote, 0), 2147483647)))),
+                (CHARINDEX(N'/*', LEFT(tc.rest, ISNULL(NULLIF(q.quote, 0), 2147483647))))
+        ) AS v (position)
+    ) AS p
+    CROSS APPLY
+    (
+        /*Inside brackets when the last bracket before it is a [*/
+        SELECT
+            in_name =
+                CASE
+                    WHEN CHARINDEX(N'[', r.before) > 0
+                    AND  CHARINDEX(N'[', r.before) < ISNULL(NULLIF(CHARINDEX(N']', r.before), 0), 2147483647)
+                    THEN 1
+                    ELSE 0
+                END
+        FROM
+        (
+            SELECT
+                before =
+                    REVERSE(LEFT(tc.rest, CASE WHEN p.position > 0 THEN p.position - 1 ELSE 0 END))
+        ) AS r
+    ) AS b
+    CROSS APPLY
+    (
+        SELECT
+            token =
+                CASE
+                    WHEN SUBSTRING(tc.rest, p.position, 2) IN (N'--', N'/*')
+                    THEN SUBSTRING(tc.rest, p.position, 2)
+                    ELSE SUBSTRING(tc.rest, p.position, 1)
+                END
+    ) AS t
+    CROSS APPLY
+    (
+        /*Where the token or the name ends; the end of the text when it does not*/
+        SELECT
+            last_character =
+                ISNULL
+                (
+                    NULLIF
+                    (
+                        CASE
+                             WHEN b.in_name = 1 THEN CHARINDEX(N']', tc.rest, p.position)
+                             WHEN t.token = N'--' THEN CHARINDEX(NCHAR(10), tc.rest, p.position)
+                             WHEN t.token = N'/*' THEN ISNULL(NULLIF(CHARINDEX(N'*/', tc.rest, p.position + 2), 0) + 1, 0)
+                             WHEN t.token = N'''' THEN CHARINDEX(N'''', tc.rest, p.position + 1)
+                             ELSE CHARINDEX(N'"', tc.rest, p.position + 1)
+                        END,
+                        0
+                    ),
+                    DATALENGTH(tc.rest) / 2
+                )
+    ) AS e
+    WHERE DATALENGTH(tc.rest) > 0
+    OPTION(KEEPFIXED PLAN);
+
+    SELECT
+        @code_left = COUNT_BIG(*),
+        @code_passes += 1
+    FROM #text_code AS tc
+    WHERE DATALENGTH(tc.rest) > 0
+    OPTION(KEEPFIXED PLAN);
+END;
+
+/*No statement is compiled for a run with no text to read*/
+IF @code_texts > 0
+BEGIN
+    /*A text that is not done is read whole*/
+    UPDATE
+        tc
+    SET
+        tc.code = sl.remaining
+    FROM #text_code AS tc
+    JOIN #statement_leads AS sl
+      ON sl.query_text_id = tc.query_text_id
+    WHERE DATALENGTH(tc.rest) > 0
+    OPTION(RECOMPILE);
+
+    /*The patterns below read the text without them*/
+    UPDATE
+        qtn
+    SET
+        qtn.query_sql_text_normalized =
+            REPLACE
+            (
+                REPLACE
+                (
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                REPLACE
+                                (
+                                    N' ' + UPPER(tc.code) + N' ',
+                                    NCHAR(13),
+                                    N' '
+                                ),
+                                NCHAR(10),
+                                N' '
+                            ),
+                            NCHAR(9),
+                            N' '
+                        ),
+                        N' ',
+                        NCHAR(1) + NCHAR(2)
+                    ),
+                    NCHAR(2) + NCHAR(1),
+                    N''
+                ),
+                NCHAR(1) + NCHAR(2),
+                N' '
+            )
+    FROM #query_text_normalized AS qtn
+    JOIN #text_code AS tc
+      ON tc.query_text_id = qtn.query_text_id
+    OPTION(RECOMPILE);
+END;
+
+UPDATE
+    sl
+SET
+    sl.statement_kind =
+        CASE
+            WHEN UPPER(LEFT(sl.remaining, 3)) LIKE N'IF[^A-Z0-9_]'
+            THEN N'IF'
+            WHEN UPPER(LEFT(sl.remaining, 6)) LIKE N'WHILE[^A-Z0-9_]'
+            THEN N'WHILE'
+            WHEN UPPER(LEFT(sl.remaining, 7)) LIKE N'RETURN[^A-Z0-9_]'
+            THEN N'RETURN'
+            /*A cursor name, unlike a variable, does not start with @*/
+            WHEN qtn.query_sql_text_normalized LIKE N' DECLARE [^@]% CURSOR[^A-Z0-9_@#$]%'
+            THEN N'CURSOR'
+            WHEN qtn.query_sql_text_normalized LIKE N' SET @%= CURSOR[^A-Z0-9_@#$]%'
+            OR   qtn.query_sql_text_normalized LIKE N' SET @%=CURSOR[^A-Z0-9_@#$]%'
+            THEN N'CURSOR SET'
+            WHEN qtn.query_sql_text_normalized LIKE N'% WHERE CURRENT OF %'
+            THEN N'CURRENT OF'
+        END
+FROM #statement_leads AS sl
+LEFT JOIN #query_text_normalized AS qtn
+  ON qtn.query_text_id = sl.query_text_id
+OPTION(RECOMPILE);
+
 INSERT
     #reproduction_warnings
 WITH
@@ -7345,14 +8699,24 @@ JOIN #query_store_query AS qsq
   ON qsp.query_id = qsq.query_id
 JOIN #query_text_normalized AS qtn
   ON qtn.query_text_id = qsq.query_text_id
-WHERE qtn.query_sql_text_normalized LIKE N'% FROM #%'
-OR    qtn.query_sql_text_normalized LIKE N'% JOIN #%'
-OR    qtn.query_sql_text_normalized LIKE N'% INTO #%'
-OR    qtn.query_sql_text_normalized LIKE N'%INSERT #%'
-OR    qtn.query_sql_text_normalized LIKE N'%UPDATE #%'
-OR    qtn.query_sql_text_normalized LIKE N'%DELETE #%'
-OR    qtn.query_sql_text_normalized LIKE N'%MERGE #%'
-OR    qtn.query_sql_text_normalized LIKE N'%MERGE INTO #%'
+/*
+The plan or the text: the optimizer can take a table out of the plan. In
+XML mode the plan is the whole document, so it is only used with one
+statement.
+*/
+WHERE
+(
+      (@query_plan_xml IS NULL OR @synthetic_statement_count = 1)
+  AND CHARINDEX(N'Table="[#', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+)
+OR qtn.query_sql_text_normalized LIKE N'% FROM #%'
+OR qtn.query_sql_text_normalized LIKE N'% JOIN #%'
+OR qtn.query_sql_text_normalized LIKE N'% INTO #%'
+OR qtn.query_sql_text_normalized LIKE N'%INSERT #%'
+OR qtn.query_sql_text_normalized LIKE N'%UPDATE #%'
+OR qtn.query_sql_text_normalized LIKE N'%DELETE #%'
+OR qtn.query_sql_text_normalized LIKE N'%MERGE #%'
+OR qtn.query_sql_text_normalized LIKE N'%MERGE INTO #%'
 OPTION(RECOMPILE);
 
 INSERT
@@ -7373,14 +8737,146 @@ JOIN #query_store_query AS qsq
   ON qsp.query_id = qsq.query_id
 JOIN #query_text_normalized AS qtn
   ON qtn.query_text_id = qsq.query_text_id
-WHERE qtn.query_sql_text_normalized LIKE N'% FROM @%'
-OR    qtn.query_sql_text_normalized LIKE N'% JOIN @%'
-OR    qtn.query_sql_text_normalized LIKE N'% INTO @%'
-OR    qtn.query_sql_text_normalized LIKE N'%INSERT @%'
-OR    qtn.query_sql_text_normalized LIKE N'%UPDATE @%'
-OR    qtn.query_sql_text_normalized LIKE N'%DELETE @%'
-OR    qtn.query_sql_text_normalized LIKE N'%MERGE @%'
-OR    qtn.query_sql_text_normalized LIKE N'%MERGE INTO @%'
+/*
+The plan or the text: the optimizer can take a table out of the plan. In
+XML mode the plan is the whole document, so it is only used with one
+statement.
+*/
+WHERE
+(
+      (@query_plan_xml IS NULL OR @synthetic_statement_count = 1)
+  AND CHARINDEX(N'Table="[@', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+)
+OR qtn.query_sql_text_normalized LIKE N'% FROM @%'
+OR qtn.query_sql_text_normalized LIKE N'% JOIN @%'
+OR qtn.query_sql_text_normalized LIKE N'% INTO @%'
+OR qtn.query_sql_text_normalized LIKE N'%INSERT @%'
+OR qtn.query_sql_text_normalized LIKE N'%UPDATE @%'
+OR qtn.query_sql_text_normalized LIKE N'%DELETE @%'
+OR qtn.query_sql_text_normalized LIKE N'%MERGE @%'
+OR qtn.query_sql_text_normalized LIKE N'%MERGE INTO @%'
+OPTION(RECOMPILE);
+
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    qsp.plan_id,
+    warning_type =
+        CASE
+            WHEN sl.statement_kind IN (N'CURSOR', N'CURSOR SET')
+            THEN N'cursor declaration'
+            WHEN sl.statement_kind = N'CURRENT OF'
+            THEN N'WHERE CURRENT OF'
+            WHEN sl.statement_kind = N'RETURN'
+            THEN N'RETURN statement'
+            ELSE N'IF or WHILE condition'
+        END,
+    warning_message =
+        CASE
+            WHEN sl.statement_kind = N'CURSOR'
+            THEN N'The repro only declares the cursor. Run its SELECT by itself, or add OPEN and FETCH after the DECLARE.'
+            WHEN sl.statement_kind = N'CURSOR SET'
+            THEN N'This sets a cursor variable, which the repro does not declare. Run its SELECT by itself.'
+            WHEN sl.statement_kind = N'CURRENT OF'
+            THEN N'WHERE CURRENT OF needs an open cursor, which the repro does not have. Replace it with a filter on the row to change.'
+            WHEN sl.statement_kind = N'RETURN'
+            THEN N'The statement is a RETURN, so the repro uses SELECT in its place.'
+            WHEN CHARINDEX(N'StatementType="COND', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+            THEN N'Query Store keeps only the condition of this IF or WHILE, so the repro adds SELECT 1; after it.'
+            ELSE N'This IF or WHILE may have no statement after its condition, so the repro may fail. Add SELECT 1; after the condition.'
+        END
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+JOIN #statement_leads AS sl
+  ON sl.query_text_id = qsq.query_text_id
+WHERE sl.statement_kind IS NOT NULL
+OPTION(RECOMPILE);
+
+/*
+The plan scans those tables, or in an INSTEAD OF trigger reads them as
+objects with no database. The text finds the ones the optimizer took out. A
+CTE with such a name is not one of them.
+*/
+INSERT
+    #reproduction_warnings
+WITH
+    (TABLOCK)
+(
+    plan_id,
+    warning_type,
+    warning_message
+)
+SELECT DISTINCT
+    qsp.plan_id,
+    warning_type = N'trigger tables',
+    warning_message =
+        N'The query reads inserted or deleted, which exist only inside a trigger, so the repro cannot run as it is. ' +
+        N'Put the rows in a temp table and read that in their place.'
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsp.query_id = qsq.query_id
+JOIN #query_text_normalized AS qtn
+  ON qtn.query_text_id = qsq.query_text_id
+CROSS APPLY
+(
+    SELECT
+        has_operators =
+            CASE
+                WHEN CHARINDEX(N'<RelOp ', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+                AND  (@query_plan_xml IS NULL OR @synthetic_statement_count = 1)
+                THEN 1
+                ELSE 0
+            END
+) AS po
+WHERE
+(
+      po.has_operators = 1
+  AND
+  (
+          CHARINDEX(N'PhysicalOp="Inserted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+       OR CHARINDEX(N'PhysicalOp="Deleted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+       OR CHARINDEX(N'<Object Table="[inserted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+       OR CHARINDEX(N'<Object Table="[deleted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+  )
+)
+OR
+(
+          (
+               qtn.query_sql_text_normalized + N' ' LIKE N'% FROM INSERTED[^A-Z0-9_.]%'
+            OR qtn.query_sql_text_normalized + N' ' LIKE N'% JOIN INSERTED[^A-Z0-9_.]%'
+            /*A column can have this name, so a comma only counts with no plan to ask*/
+            OR
+            (
+                  po.has_operators = 0
+              AND qtn.query_sql_text_normalized + N' ' LIKE N'%, INSERTED[^A-Z0-9_.]%'
+            )
+          )
+      AND qtn.query_sql_text_normalized NOT LIKE N'%WITH INSERTED[ (]%'
+      AND qtn.query_sql_text_normalized NOT LIKE N'%, INSERTED AS (%'
+)
+OR
+(
+          (
+               qtn.query_sql_text_normalized + N' ' LIKE N'% FROM DELETED[^A-Z0-9_.]%'
+            OR qtn.query_sql_text_normalized + N' ' LIKE N'% JOIN DELETED[^A-Z0-9_.]%'
+            /*A column can have this name, so a comma only counts with no plan to ask*/
+            OR
+            (
+                  po.has_operators = 0
+              AND qtn.query_sql_text_normalized + N' ' LIKE N'%, DELETED[^A-Z0-9_.]%'
+            )
+          )
+      AND qtn.query_sql_text_normalized NOT LIKE N'%WITH DELETED[ (]%'
+      AND qtn.query_sql_text_normalized NOT LIKE N'%, DELETED AS (%'
+)
 OPTION(RECOMPILE);
 
 DECLARE
@@ -8127,11 +9623,25 @@ SELECT
                         two plain quotes, which changed the string literal
                         in the repro.
                         */
+                        /*
+                        A backslash before a line break joins the two lines
+                        in a literal. Two of each give the text back.
+                        */
                         REPLACE
                         (
-                            clean_query.query_text_cleaned COLLATE Latin1_General_100_BIN2,
-                            N'''',
-                            N''''''
+                            REPLACE
+                            (
+                                REPLACE
+                                (
+                                    repro_text.query_text COLLATE Latin1_General_100_BIN2,
+                                    N'''',
+                                    N''''''
+                                ),
+                                N'\' + NCHAR(13) + NCHAR(10),
+                                N'\\' + NCHAR(13) + NCHAR(10) + NCHAR(13) + NCHAR(10)
+                            ),
+                            N'\' + NCHAR(10),
+                            N'\\' + NCHAR(10) + NCHAR(10)
                         ) +
                         N''',' +
                         NCHAR(10) +
@@ -8196,7 +9706,7 @@ SELECT
                                 NCHAR(10)
                         END
                     ELSE
-                        clean_query.query_text_cleaned +
+                        repro_text.query_text +
                         NCHAR(10)
                 END
         )
@@ -8213,6 +9723,8 @@ LEFT JOIN #psp_hint_starts AS phs
   ON phs.query_text_id = qsqt.query_text_id
 LEFT JOIN #repro_text_starts AS rts
   ON rts.query_text_id = qsqt.query_text_id
+LEFT JOIN #statement_leads AS sl
+  ON sl.query_text_id = qsqt.query_text_id
 CROSS APPLY
 (
     SELECT
@@ -8238,6 +9750,34 @@ CROSS APPLY
                 ELSE psp.query_sql_text
             END
 ) AS clean_query
+CROSS APPLY
+(
+    /*Where the statement's first word is in the cleaned text*/
+    SELECT
+        word_start =
+            DATALENGTH(clean_query.query_text_cleaned) / 2 -
+            DATALENGTH(sl.remaining) / 2 + 1
+) AS ws
+CROSS APPLY
+(
+    SELECT
+        query_text =
+            CASE
+                WHEN sl.statement_kind = N'RETURN'
+                THEN STUFF(clean_query.query_text_cleaned, ws.word_start, 6, N'SELECT')
+                WHEN sl.statement_kind IN (N'IF', N'WHILE')
+                AND  CHARINDEX(N'StatementType="COND', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+                THEN
+                    CASE
+                        WHEN sl.statement_kind = N'WHILE'
+                        THEN STUFF(clean_query.query_text_cleaned, ws.word_start, 5, N'IF')
+                        ELSE clean_query.query_text_cleaned
+                    END +
+                    NCHAR(10) +
+                    N'SELECT 1;'
+                ELSE clean_query.query_text_cleaned
+            END
+) AS repro_text
 CROSS APPLY
 (
     SELECT
@@ -8331,7 +9871,8 @@ SELECT
     table_name =
         N'results',
     database_name =
-        DB_NAME(qsrs.database_id),
+        /*A @database_name that is not here has no id: show the name given*/
+        ISNULL(DB_NAME(qsrs.database_id), @database_name),
     executable_query =
         (
             SELECT
@@ -8449,7 +9990,22 @@ SELECT
     qsrs.min_num_physical_io_reads,
     qsrs.max_num_physical_io_reads,
     qsrs.total_num_physical_io_reads,
-    qsrs.last_num_physical_io_reads
+    qsrs.last_num_physical_io_reads,
+    qsrs.avg_logical_io_reads_mb,
+    qsrs.min_logical_io_reads_mb,
+    qsrs.max_logical_io_reads_mb,
+    qsrs.total_logical_io_reads_mb,
+    qsrs.last_logical_io_reads_mb,
+    qsrs.avg_logical_io_writes_mb,
+    qsrs.min_logical_io_writes_mb,
+    qsrs.max_logical_io_writes_mb,
+    qsrs.total_logical_io_writes_mb,
+    qsrs.last_logical_io_writes_mb,
+    qsrs.avg_physical_io_reads_mb,
+    qsrs.min_physical_io_reads_mb,
+    qsrs.max_physical_io_reads_mb,
+    qsrs.total_physical_io_reads_mb,
+    qsrs.last_physical_io_reads_mb
 FROM
 (
     /*
