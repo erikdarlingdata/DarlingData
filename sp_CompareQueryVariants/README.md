@@ -117,8 +117,8 @@ The server tells a client that does not know the `json` or `vector` type that su
 
 To test variants that use parameters, create two more temp tables before the call. Without `#parameters` nothing in this section applies.
 
-* `#parameters (parameter_name sysname, data_type nvarchar(256))`: one row for each parameter that the variants use.
-* `#parameter_sets (set_id integer, parameter_name sysname, parameter_value nvarchar(max))`: the values to test with. Every set needs a row for every parameter. The value can be NULL.
+* `#parameters (parameter_name sysname, data_type nvarchar(256), find_values_in nvarchar(1000))`: one row for each parameter that the variants use. `find_values_in` can be NULL or left out: see "Finding values to test".
+* `#parameter_sets (set_id integer, parameter_name sysname, parameter_value nvarchar(max))`: the values to test with. You can leave this table out when every parameter has a `find_values_in`. Every set needs a row for every parameter. The value can be NULL.
 
 ```sql
 CREATE TABLE
@@ -172,9 +172,63 @@ The first result set then has one row for each variant and set, ordered by `vari
 
 | Column | What it is |
 | --- | --- |
-| set_id | the number of the set: 1, 2, 3, in the order of the `set_id` in `#parameter_sets` |
+| set_id | the number of the set: 1, 2, 3, in the order of the `set_id` in `#parameter_sets`, and then the found ones |
 | parameter_set | the name and the values of the set, each value cut to 100 characters: `supplied 1: @owner = 22656, @since = NULL` |
 | estimated_rows | after `result_rows`: how many rows the optimizer expected the statement to return, from the plan of the last timed run; NULL when there is no plan, or the variant has more than one statement |
+
+### Finding values to test
+
+A rewrite can be right and fast for one value of a parameter, and slow for another. The procedure can look for the values that are worth a test. Name a column that the parameter is compared to in `find_values_in`:
+
+```sql
+CREATE TABLE
+    #parameters
+(
+    parameter_name sysname NOT NULL,
+    data_type nvarchar(256) NOT NULL,
+    find_values_in nvarchar(1000) NULL
+);
+
+INSERT INTO
+    #parameters
+(
+    parameter_name,
+    data_type,
+    find_values_in
+)
+VALUES
+    (N'@owner', N'integer', N'StackOverflow2013.dbo.Posts.OwnerUserId');
+```
+
+The name is `table.column`, with a schema and a database in front if you want. Put brackets around a part that has a dot or a space in it. The procedure reads the statistics that start with that column (the ones without a filter, with the highest sample) and picks these values, each one once:
+
+| picked | value |
+|--------|-------|
+| above the last histogram step | the value over the highest one in the histogram that has the most rows. New rows in a table with an ascending key are here, and the optimizer often expects far fewer rows than there are |
+| above the last histogram step, not in the table | when the table has no such rows: a made-up value just above it. Not for `uniqueidentifier`, `time` and `binary` columns, or when the type has no higher value |
+| below the first histogram step | the same at the other end, only when the table has such rows |
+| most common | the histogram step with the most equal rows |
+| rare | the step with the fewest, whose value is still in the table |
+| NULL | when the column allows NULL |
+
+Each value makes a set with a value for every parameter. The other parameters get theirs from a real row that has the picked value, when their columns are in the same table. Otherwise they get their most common value. A parameter without a `find_values_in` gets its value from your first set in `#parameter_sets`. Sets with the same values are one set. Your own sets come first.
+
+The last result set shows what was found, and is only there when a parameter has a `find_values_in`:
+
+| column | description |
+|--------|-------------|
+| set_id | the set that the value is in; two values can share one |
+| parameter_name, parameter_value, picked | the value, as text, and why it was picked |
+| column_name | the `find_values_in` of the parameter |
+| statistics_name, statistics_updated, rows_modified_since | the statistics that were read, when they were updated, and the changes to the column since then |
+| first_histogram_step, last_histogram_step | the lowest and the highest value in the histogram |
+| estimated_rows | the rows that the optimizer expects for `column = value`, from a plan that was compiled for this value; NULL when the login can't read the plan cache |
+| actual_rows | the rows there are |
+
+* A column with no statistics, or only filtered ones, gets its most common and a rare value from the table itself, and a message says so. For a table of over a million rows they come from a sample. The same goes for SQL Server 2016 before SP1 CU2, which has no `sys.dm_db_stats_histogram`.
+* The procedure never updates or creates statistics itself, but SQL Server can: the first query that filters on a column with stale statistics updates them, when auto update is on. The histogram is read before that. The estimates and your variants can then use the new statistics, and a message says that they changed. To keep them, create the statistics with `NORECOMPUTE` on your test copy.
+* Without an index on the column, each parameter takes several scans of its table.
+* You need `SELECT` permission on the columns.
 
 ## Example
 
