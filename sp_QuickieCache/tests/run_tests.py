@@ -579,7 +579,8 @@ def report_checks(check, name, out, want):
         check("%s: %s" % (name, label), not wrong, "key, got, expected: %s" % wrong[:4])
     wrong = [(k, column, got[k][column], e["shares"][d]) for k, e in wanted.items() if k in got
              for column, d in zip(SHARE_COLUMNS, DIMENSIONS)
-             if abs(got[k][column] - e["shares"][d]) > 0.001]
+             if (got[k][column] is None) != (e["shares"][d] is None)
+                   or e["shares"][d] is not None and abs(got[k][column] - e["shares"][d]) > 0.001]
     check(name + ": shares", not wrong, "key, column, got, expected: %s" % wrong[:4])
     wrong = []
     for k, e in wanted.items():
@@ -590,7 +591,12 @@ def report_checks(check, name, out, want):
                                       ("physical_reads", "total", "reads"),
                                       ("logical_writes", "total", "writes"),
                                       ("grant", "total_mb", "grant"), ("spills", "total", "spills")):
-            value = float(metrics.find(element).get(attribute))
+            found = metrics.find(element)
+            if unknown(e["kind"], d):
+                if found is not None:
+                    wrong.append((k, element, found.get(attribute), None))
+                continue
+            value = float(found.get(attribute))
             if abs(value - e[d]) > 0.001:
                 wrong.append((k, element, value, e[d]))
     check(name + ": resource_metrics totals", not wrong, "key, metric, got, expected: %s" % wrong[:4])
