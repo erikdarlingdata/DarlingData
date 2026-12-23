@@ -389,7 +389,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @max_data_file_size decimal(18, 2),
         @size_difference_pct decimal(18, 2),
         @has_percent_growth bit,
-        @has_fixed_growth bit,
         /* Set threshold for "slow" autogrowth (in ms) */
         @slow_autogrow_ms integer = 1000,  /* 1 second */
         @trace_path nvarchar(260),
@@ -418,8 +417,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @db_size_sql nvarchar(max) = N'',
         @tempdb_files_sql nvarchar(max) = N'',
         /* TempDB pagelatch contention variables */
-        @pagelatch_wait_hours decimal(20,2),
-        @server_uptime_hours decimal(20,2),
+        @pagelatch_wait_hours decimal(38, 6),
+        @wait_base_hours decimal(38, 6),
         @pagelatch_ratio_to_uptime decimal(10,4),
         /* Memory health history variables (SQL Server 2025+) */
         @health_history_exists bit =
@@ -771,7 +770,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         wait_time_minutes AS (wait_time_ms / 1000.0 / 60.0),
         wait_time_hours AS (wait_time_ms / 1000.0 / 60.0 / 60.0),
         waiting_tasks_count bigint NOT NULL,
-        avg_wait_ms AS (wait_time_ms / NULLIF(waiting_tasks_count, 0)),
+        avg_wait_ms AS (wait_time_ms * 1.0 / NULLIF(waiting_tasks_count, 0)),
         percentage decimal(5, 2) NOT NULL,
         signal_wait_time_ms bigint NOT NULL,
         /*
@@ -1147,9 +1146,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             check_id = 4101,
             priority =
                 CASE
-                    WHEN MAX(ders.forced_grant_count) >= @memory_grant_critical
+                    WHEN SUM(ders.forced_grant_count) >= @memory_grant_critical
                     THEN 20 /* High: heavy, sustained memory pressure */
-                    WHEN MAX(ders.forced_grant_count) >= @memory_grant_warning
+                    WHEN SUM(ders.forced_grant_count) >= @memory_grant_warning
                     THEN 30 /* Medium */
                     ELSE 40 /* Low: a handful since startup, likely transient */
                 END,
@@ -1157,14 +1156,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             finding = N'Memory-Starved Queries: Forced Grants',
             details =
                 N'dm_exec_query_resource_semaphores reports ' +
-                CONVERT(nvarchar(10), MAX(ders.forced_grant_count)) +
+                CONVERT(nvarchar(20), SUM(ders.forced_grant_count)) +
                 N' forced memory grants since startup. Queries ran with less memory than they asked for and spilled to tempdb. ' +
                 N'Review oversized grants (large sorts and hashes), query tuning, and max server memory.',
             url = N'https://erikdarling.com/sp_perfcheck/#MemoryStarved'
         FROM sys.dm_exec_query_resource_semaphores AS ders
         WHERE ders.forced_grant_count > 0
         HAVING
-            MAX(ders.forced_grant_count) > 0; /* Only if there are actually forced grants */
+            SUM(ders.forced_grant_count) > 0; /* Only if there are actually forced grants */
 
         /* Check for memory grant timeouts */
         INSERT INTO
@@ -1181,9 +1180,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             check_id = 4103,
             priority =
                 CASE
-                    WHEN MAX(ders.timeout_error_count) > @memory_grant_timeout_critical
+                    WHEN SUM(ders.timeout_error_count) > @memory_grant_timeout_critical
                     THEN 20 /* High: queries repeatedly failing to get memory */
-                    WHEN MAX(ders.timeout_error_count) > @memory_grant_timeout_warning
+                    WHEN SUM(ders.timeout_error_count) > @memory_grant_timeout_warning
                     THEN 30 /* Medium */
                     ELSE 40 /* Low: a few since startup, likely transient */
                 END,
@@ -1191,14 +1190,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             finding = N'Memory-Starved Queries: Grant Timeouts',
             details =
                 N'dm_exec_query_resource_semaphores reports ' +
-                CONVERT(nvarchar(10), MAX(ders.timeout_error_count)) +
+                CONVERT(nvarchar(20), SUM(ders.timeout_error_count)) +
                 N' memory grant timeouts since startup. Queries waited a long time for a memory grant and gave up (error 8645). ' +
                 N'Review oversized grants, RESOURCE_SEMAPHORE waits, and max server memory.',
             url = N'https://erikdarling.com/sp_perfcheck/#MemoryStarved'
         FROM sys.dm_exec_query_resource_semaphores AS ders
         WHERE ders.timeout_error_count > 0
         HAVING
-            MAX(ders.timeout_error_count) > 0; /* Only if there are actually forced grants */
+            SUM(ders.timeout_error_count) > 0; /* Only if there are actually forced grants */
     END;
 
     /* Check for SQL Server memory dumps (on-prem only) */
@@ -1219,24 +1218,73 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 details,
                 url
             )
-            SELECT
+            /*
+            A creation_time before 1990 means that SQL Server does not know
+            the date (Linux can give 1601-01-01). Those dumps sort last, so the
+            one row kept is the newest dump that has a date, if there is one.
+            */
+            SELECT TOP (1)
                 check_id = 4102,
-                priority = 10, /* Critical: server crashing */
+                priority =
+                    CASE
+                        WHEN d.recent_dumps > 0
+                        THEN 10 /* Critical: server crashing */
+                        ELSE 30 /* Medium: dumps exist, but their age is not known */
+                    END,
                 category = N'Server Stability',
                 finding = N'Memory Dumps Detected In Last 90 Days',
                 details =
-                    CONVERT(nvarchar(10), COUNT_BIG(*)) +
-                    N' memory dump(s) found. Most recent: ' +
-                    CONVERT(nvarchar(30), MAX(dsmd.creation_time), 120) +
-                    N', ' +
-                    N' at ' +
-                    MAX(dsmd.filename) +
-                    N'. Check the SQL Server error log and Windows event logs.',
+                    CASE
+                        WHEN d.recent_dumps > 0
+                        THEN CONVERT(nvarchar(20), d.recent_dumps) +
+                             N' memory dump(s) found. Most recent: ' +
+                             CONVERT(nvarchar(30), d.creation_time, 120) +
+                             N' at ' +
+                             d.filename +
+                             CASE
+                                 WHEN d.undated_dumps > 0
+                                 THEN N'. SQL Server gives no date for another ' +
+                                      CONVERT(nvarchar(20), d.undated_dumps) +
+                                      N' dump(s), which may be old'
+                                 ELSE N''
+                             END +
+                             N'. Check the SQL Server error log and Windows event logs.'
+                        ELSE CONVERT(nvarchar(20), d.undated_dumps) +
+                             N' memory dump(s) found, but SQL Server gives no date for them, so they may be old. One of them: ' +
+                             d.filename +
+                             N'. Check the dates of the files and the SQL Server error log.'
+                    END,
                 url = N'https://erikdarling.com/sp_perfcheck/#MemoryDumps'
-            FROM sys.dm_server_memory_dumps AS dsmd
-            WHERE dsmd.creation_time >= DATEADD(DAY, -90, SYSDATETIME())
-            HAVING
-                COUNT_BIG(*) > 0; /* Only if there are memory dumps */
+            FROM
+            (
+                SELECT
+                    dsmd.filename,
+                    dsmd.creation_time,
+                    recent_dumps =
+                        SUM
+                        (
+                            CASE
+                                WHEN dsmd.creation_time >= '19900101'
+                                THEN 1
+                                ELSE 0
+                            END
+                        ) OVER (),
+                    undated_dumps =
+                        SUM
+                        (
+                            CASE
+                                WHEN dsmd.creation_time < '19900101'
+                                THEN 1
+                                ELSE 0
+                            END
+                        ) OVER ()
+                FROM sys.dm_server_memory_dumps AS dsmd
+                WHERE dsmd.creation_time >= DATEADD(DAY, -90, SYSDATETIME())
+                OR    dsmd.creation_time < '19900101'
+            ) AS d
+            ORDER BY
+                d.creation_time DESC,
+                d.filename DESC;
         END;
     END;
 
@@ -1335,7 +1383,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     CROSS JOIN sys.dm_os_sys_info AS osi
     WHERE RTRIM(p.counter_name) = N'Number of Deadlocks/sec'
     AND   RTRIM(p.instance_name) = N'_Total'
-    AND   p.cntr_value > 0
+    AND   p.cntr_value > 9 /* A few deadlocks soon after a restart are not a daily rate */
     AND
     (
         p.cntr_value *
@@ -1402,12 +1450,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
        Only on-prem can change LPIM. Azure Managed Instance and AWS RDS
        both run SQL Server on platforms that don't expose the
        LockPagesInMemory user right, so flagging them is unactionable
-       noise. Matches the IFI check gate below for consistency. */
+       noise. Matches the IFI check gate below for consistency.
+       The finding is also left out on Linux, which has no such right. */
     IF  @azure_sql_db = 0
     AND @azure_managed_instance = 0
     AND @aws_rds = 0
     AND @has_view_server_state = 1
     BEGIN
+        /* The host platform: sys.dm_os_host_info is new in SQL Server 2017, and 2016 is Windows only */
+        DECLARE
+            @host_platform nvarchar(256) = N'Windows';
+
+        IF OBJECT_ID(N'sys.dm_os_host_info') IS NOT NULL
+        BEGIN
+            EXECUTE sys.sp_executesql
+                N'
+                SELECT
+                    @host_platform = dohi.host_platform
+                FROM sys.dm_os_host_info AS dohi;',
+                N'@host_platform nvarchar(256) OUTPUT',
+                  @host_platform OUTPUT;
+        END;
+
         INSERT INTO
             #results
         (
@@ -1430,7 +1494,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             url = N'https://erikdarling.com/sp_perfcheck/#LPIM'
         FROM sys.dm_os_sys_info AS osi
         WHERE osi.sql_memory_model_desc = N'CONVENTIONAL' /* Conventional means not using LPIM */
-        AND   @physical_memory_gb >= 32 /* Only recommend for servers with >=32GB RAM */;
+        AND   @physical_memory_gb >= 31.5 /* Servers sold as 32GB often report a little less */
+        AND   @host_platform <> N'Linux';
 
         INSERT
             #server_info
@@ -1458,14 +1523,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
         SELECT
             N'Instant File Initialization',
-            CASE
-                WHEN dss.instant_file_initialization_enabled = N'Y'
-                THEN N'Enabled'
-                ELSE N'Disabled'
-            END
+            /* The aggregate gives a row even when the engine is not listed, as on Linux before 2025 */
+            COALESCE
+            (
+                MAX
+                (
+                    CASE
+                        WHEN dss.instant_file_initialization_enabled = N'Y'
+                        THEN N'Enabled'
+                        ELSE N'Disabled'
+                    END
+                ),
+                N'Not reported by this platform'
+            )
         FROM sys.dm_server_services AS dss
-        WHERE dss.filename LIKE N'%sqlservr.exe%'
-        AND   dss.servicename LIKE N'SQL Server%';
+        WHERE dss.filename LIKE N'%sqlservr.exe%';
 
         INSERT INTO
             #results
@@ -1489,7 +1561,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             url = N'https://erikdarling.com/sp_perfcheck/#IFI'
         FROM sys.dm_server_services AS dss
         WHERE dss.filename LIKE N'%sqlservr.exe%'
-        AND   dss.servicename LIKE N'SQL Server%'
         AND   dss.instant_file_initialization_enabled = N'N';
     END;
 
@@ -1701,10 +1772,34 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (N'Memory', N'Information unavailable (requires VIEW SERVER STATE permission)');
     END;
 
-    /* Check for important events in default trace (Windows only for now) */
+    DECLARE
+        @can_read_trace bit = 0,
+        @trace_has_dbcc_database bit = 0;
+
+    /* Check for important events in default trace */
     IF  @azure_sql_db = 0
     BEGIN
+        /*
+        Ask for the permission first. A failed read of sys.traces is caught
+        below, but it dooms a transaction that the caller has open.
+
+        Before SQL Server 2022 the trace records master as the database of
+        every DBCC command. Managed Instance reports major version 12, but
+        runs a current engine.
+        */
+        SELECT
+            @can_read_trace =
+                ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'ALTER TRACE'), 0),
+            @trace_has_dbcc_database =
+                CASE
+                    WHEN @product_version_major >= 16
+                    OR   @azure_managed_instance = 1
+                    THEN 1
+                    ELSE 0
+                END;
+
         /* Get default trace path */
+        IF @can_read_trace = 1
         BEGIN TRY
             SELECT
                 @trace_path =
@@ -1715,7 +1810,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             REVERSE(t.path),
                             CHARINDEX
                             (
-                                CHAR(92),
+                                /* A Linux path starts with a slash, and has no backslash */
+                                CASE
+                                    WHEN LEFT(t.path, 1) = N'/'
+                                    THEN N'/'
+                                    ELSE NCHAR(92)
+                                END,
                                 REVERSE(t.path)
                             ),
                             260
@@ -1725,8 +1825,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             WHERE t.is_default = 1;
         END TRY
         BEGIN CATCH
-            SET @trace_path = NULL;
+            SELECT
+                @trace_path = NULL,
+                @can_read_trace = 0;
+        END CATCH;
 
+        IF @can_read_trace = 0
+        BEGIN
             INSERT
                 #results
             (
@@ -1749,10 +1854,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N'System Trace',
                 N'Access to sys.traces is only available to accounts with elevated privileges, or when explicitly granted',
                 N'GRANT ALTER TRACE TO ' +
-                SUSER_NAME() +
+                QUOTENAME(SUSER_NAME()) +
                 N';'
             );
-        END CATCH;
+        END;
 
         IF @trace_path IS NOT NULL
         BEGIN
@@ -1773,118 +1878,159 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (137, N'Server Memory Change',  N'Server');
 
             /*
-            Get relevant events from the default trace. On Linux SQL Server
-            sys.traces still lists a default trace, but fn_trace_gettable cannot
-            read it there and raises Msg 19049; the same guard also covers a
+            Get relevant events from the default trace. The guard covers a
             missing or unreadable trace file. On failure, leave #trace_events
             empty - the trace-based checks below then simply find nothing - and
             record one informational note, rather than letting the error abort
             the whole procedure before it returns any findings.
             */
-            BEGIN TRY
-                INSERT INTO
-                    #trace_events
-                (
-                    event_time,
-                    event_class,
-                    event_subclass,
-                    database_name,
-                    database_id,
-                    file_name,
-                    object_name,
-                    object_type,
-                    duration_ms,
-                    severity,
-                    success,
-                    error,
-                    text_data,
-                    file_growth,
-                    is_auto,
-                    spid
-                )
-                SELECT
-                    event_time = t.StartTime,
-                    event_class = t.EventClass,
-                    event_subclass = t.EventSubClass,
-                    /*
-                    DB_NAME is NULL for a database dropped since the event was
-                    logged, and the NOT NULL database_name in #results then
-                    raises Msg 515 and ends the run. Fall back to the name the
-                    trace row carries, then to the id.
-                    */
-                    database_name =
-                        COALESCE
-                        (
-                            DB_NAME(t.DatabaseID),
-                            t.DatabaseName,
-                            N'database_id ' + CONVERT(nvarchar(11), t.DatabaseID),
-                            N'N/A'
-                        ),
-                    database_id = t.DatabaseID,
-                    file_name = t.FileName,
-                    object_name = t.ObjectName,
-                    object_type = t.ObjectType,
-                    duration_ms = t.Duration / 1000, /* Duration is in microseconds, convert to ms */
-                    severity = t.Severity,
-                    success = t.Success,
-                    error = t.Error,
-                    text_data = t.TextData,
-                    file_growth = t.IntegerData, /* Size of growth in Data/Log Auto Grow event */
-                    is_auto = t.IsSystem,
-                    spid = t.SPID
-                FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t
-                WHERE
-                (
-                    /* Auto-grow and auto-shrink events */
-                    t.EventClass IN (92, 93, 94, 95)
-                    /* DBCC Events */
-                    OR
+            /*
+            On Linux, the read can fail for some seconds with error 568 (unexpected
+            end of trace file), while SQL Server writes to that file. Try again.
+            */
+            DECLARE
+                @trace_attempt integer = 0;
+
+            WHILE @trace_attempt < 6
+            BEGIN
+                SET @trace_attempt += 1;
+
+                BEGIN TRY
+                    INSERT INTO
+                        #trace_events
                     (
-                          t.EventClass = 116
-                      AND
-                      (
-                             t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
-                      )
+                        event_time,
+                        event_class,
+                        event_subclass,
+                        database_name,
+                        database_id,
+                        file_name,
+                        object_name,
+                        object_type,
+                        duration_ms,
+                        severity,
+                        success,
+                        error,
+                        text_data,
+                        file_growth,
+                        is_auto,
+                        spid
                     )
-                    /* Server memory change events */
-                    OR t.EventClass = 137
-                    /* Deadlock events - typically not in default trace but including for completeness */
-                    OR t.EventClass = 148
-                )
-                /* Look back at the past 7 days of events at most */
-                AND t.StartTime > DATEADD(DAY, -7, SYSDATETIME())
-                AND (t.DatabaseID = @filter_database_id OR @filter_database_id IS NULL);
-            END TRY
-            BEGIN CATCH
-                INSERT INTO
-                    #results
-                (
-                    check_id,
-                    priority,
-                    category,
-                    finding,
-                    details,
-                    url
-                )
-                VALUES
-                (
-                    5004,
-                    50, /* Informational: platform limitation, not a problem */
-                    N'Default Trace',
-                    N'Default Trace Not Readable',
-                    N'The default trace is registered but could not be read (' +
-                    ERROR_MESSAGE() +
-                    N'). Its auto-grow, auto-shrink, and DBCC findings are ' +
-                    N'unavailable. This is expected on Linux SQL Server, where ' +
-                    N'the default trace cannot be read via fn_trace_gettable.',
-                    N'https://erikdarling.com/sp_perfcheck/'
-                );
-            END CATCH;
+                    SELECT
+                        event_time = t.StartTime,
+                        event_class = t.EventClass,
+                        event_subclass = t.EventSubClass,
+                        /*
+                        The name that the trace row carries comes first: the id may
+                        belong to another database now. The last fallbacks keep this
+                        from being NULL, because database_name in #results is NOT
+                        NULL, and Msg 515 would end the run.
+                        */
+                        database_name =
+                            COALESCE
+                            (
+                                t.DatabaseName,
+                                DB_NAME(t.DatabaseID),
+                                N'database_id ' + CONVERT(nvarchar(11), t.DatabaseID),
+                                N'N/A'
+                            ),
+                        database_id = t.DatabaseID,
+                        file_name = t.FileName,
+                        object_name = t.ObjectName,
+                        object_type = t.ObjectType,
+                        duration_ms = t.Duration / 1000, /* Duration is in microseconds, convert to ms */
+                        severity = t.Severity,
+                        success = t.Success,
+                        error = t.Error,
+                        text_data = t.TextData,
+                        file_growth = t.IntegerData, /* Size of growth in Data/Log Auto Grow event */
+                        is_auto = t.IsSystem,
+                        spid = t.SPID
+                    FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t
+                    WHERE
+                    (
+                        /* Auto-grow and auto-shrink events */
+                        t.EventClass IN (92, 93, 94, 95)
+                        /* DBCC Events */
+                        OR
+                        (
+                              t.EventClass = 116
+                          AND
+                          (
+                                 t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
+                          )
+                        )
+                        /* Server memory change events */
+                        OR t.EventClass = 137
+                        /* Deadlock events - typically not in default trace but including for completeness */
+                        OR t.EventClass = 148
+                    )
+                    /* Look back at the past 7 days of events at most */
+                    AND t.StartTime > DATEADD(DAY, -7, SYSDATETIME())
+                    AND
+                    (
+                        @filter_database_id IS NULL
+                        /* An id can be reused, so the recorded name has to match too */
+                        OR
+                        (
+                              t.DatabaseID = @filter_database_id
+                          AND ISNULL(t.DatabaseName, @database_name) = @database_name
+                        )
+                        /* The database of a DBCC command is not known, so keep them all */
+                        OR
+                        (
+                              t.EventClass = 116
+                          AND @trace_has_dbcc_database = 0
+                        )
+                    );
+
+                    BREAK;
+                END TRY
+                BEGIN CATCH
+                    IF  ERROR_NUMBER() = 568
+                    AND XACT_STATE() <> -1
+                    AND @trace_attempt < 6
+                    BEGIN
+                        WAITFOR DELAY '00:00:01.500';
+                        CONTINUE;
+                    END;
+
+                    INSERT INTO
+                        #results
+                    (
+                        check_id,
+                        priority,
+                        category,
+                        finding,
+                        details,
+                        url
+                    )
+                    VALUES
+                    (
+                        5004,
+                        50, /* Informational: skipped check, not a problem */
+                        N'Default Trace',
+                        N'Default Trace Not Readable',
+                        N'The default trace is registered but could not be read (' +
+                        ERROR_MESSAGE() +
+                        N'). Its auto-grow, auto-shrink, and DBCC findings are ' +
+                        N'unavailable.' +
+                        CASE
+                            WHEN ERROR_NUMBER() = 568
+                            THEN N' SQL Server was writing to the file. Run this again to get them.'
+                            ELSE N''
+                        END,
+                        N'https://erikdarling.com/sp_perfcheck/'
+                    );
+
+                    BREAK;
+                END CATCH;
+            END;
 
             /* Update event names from map */
             UPDATE
@@ -2012,16 +2158,37 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     END,
                 N'System Management',
                 N'Potentially Disruptive DBCC Commands',
-                MAX(te.database_name),
+                /* Name a database only when every command of the row ran in it */
+                CASE
+                    WHEN @trace_has_dbcc_database = 1
+                    AND  COUNT_BIG(DISTINCT te.database_name) = 1
+                    THEN MAX(te.database_name)
+                    ELSE N'N/A'
+                END,
                 N'Found ' +
                 CONVERT(nvarchar(20), COUNT_BIG(*)) +
                 N' instances of "' +
                 dbcc_cmd.dbcc_pattern +
-                N'" between ' +
+                N'"' +
+                CASE
+                    WHEN @trace_has_dbcc_database = 1
+                    AND  COUNT_BIG(DISTINCT te.database_name) > 1
+                    THEN N' in ' +
+                         CONVERT(nvarchar(20), COUNT_BIG(DISTINCT te.database_name)) +
+                         N' databases'
+                    ELSE N''
+                END +
+                N' between ' +
                 CONVERT(nvarchar(30), MIN(te.event_time), 120) +
                 N' and ' +
                 CONVERT(nvarchar(30), MAX(te.event_time), 120) +
-                N'. These commands can impact server performance or database integrity. ' +
+                N'. ' +
+                CASE
+                    WHEN @trace_has_dbcc_database = 0
+                    THEN N'This version of SQL Server does not record the database they ran in. '
+                    ELSE N''
+                END +
+                N'These commands can impact server performance or database integrity. ' +
                 N'Review why these commands are being executed, especially if on a production system.',
                 N'https://erikdarling.com/sp_perfcheck/#DisruptiveDBCC'
             FROM #trace_events AS te
@@ -2150,6 +2317,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END;
 
     /* Check for significant wait stats */
+    DECLARE
+        @tick_uptime_ms bigint,
+        @wait_collection_ms bigint,
+        @wait_base_ms bigint,
+        @wait_base_text nvarchar(60) = N'server uptime',
+        @waits_cleared bit = 0,
+        @waits_cleared_minutes decimal(38, 1);
+
     IF @has_view_server_state = 1
     BEGIN
         /* Get uptime */
@@ -2161,6 +2336,97 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     ELSE DATEDIFF(MILLISECOND, osi.sqlserver_start_time, SYSDATETIME())
                 END
         FROM sys.dm_os_sys_info AS osi;
+
+        SET @wait_base_ms = @uptime_ms;
+
+        /*
+        Uptime from the tick counter, which clock changes do not move
+        */
+        SELECT
+            @tick_uptime_ms =
+                osi.ms_ticks - osi.sqlserver_start_time_ms_ticks
+        FROM sys.dm_os_sys_info AS osi;
+
+        /*
+        Each of these waits belongs to one background thread that is nearly
+        always waiting, so its total is a lower limit of how long the wait
+        statistics have been collected. Two of them must agree, because one
+        alone may be a thread that does not run all the time here.
+        */
+        SELECT
+            @wait_collection_ms =
+                CASE
+                    WHEN SUM
+                         (
+                             CASE
+                                 WHEN bgw.wait_time_ms >= bgw.longest_ms * 0.9
+                                 THEN 1
+                                 ELSE 0
+                             END
+                         ) >= 2
+                    THEN MAX(bgw.longest_ms)
+                    ELSE NULL
+                END
+        FROM
+        (
+            SELECT
+                obw.wait_time_ms,
+                longest_ms = MAX(obw.wait_time_ms) OVER ()
+            FROM sys.dm_os_wait_stats AS obw
+            WHERE obw.wait_type IN
+                  (
+                      N'DIRTY_PAGE_POLL',
+                      N'HADR_FILESTREAM_IOMGR_IOCOMPLETION',
+                      N'REQUEST_FOR_DEADLOCK_SEARCH',
+                      N'SQLTRACE_INCREMENTAL_FLUSH_SLEEP',
+                      N'XE_TIMER_EVENT'
+                  )
+        ) AS bgw;
+
+        /*
+        Cleared wait statistics cover less time than the server has been up.
+        The 5 minute gap keeps a slow startup from looking like a clear.
+        */
+        IF  @azure_sql_db = 0
+        AND @wait_collection_ms > 0
+        AND @wait_collection_ms < @uptime_ms * 0.9
+        AND @wait_collection_ms < @tick_uptime_ms * 0.9
+        AND @uptime_ms - @wait_collection_ms >= 300000
+        AND @tick_uptime_ms - @wait_collection_ms >= 300000
+        BEGIN
+            SELECT
+                @waits_cleared = 1,
+                @wait_base_ms =
+                    /* Percentages of a few seconds mean nothing */
+                    CASE
+                        WHEN @wait_collection_ms < 60000
+                        THEN 60000
+                        ELSE @wait_collection_ms
+                    END,
+                @wait_base_text = N'the time since the wait statistics were cleared',
+                @waits_cleared_minutes = @wait_collection_ms / 60000.0;
+
+            INSERT INTO
+                #server_info
+            (
+                info_type,
+                value
+            )
+            VALUES
+            (
+                N'Wait Statistics Cleared',
+                CASE
+                    WHEN @waits_cleared_minutes < 1
+                    THEN N'Less than 1 minute'
+                    WHEN @waits_cleared_minutes >= 2880
+                    THEN N'About ' + CONVERT(nvarchar(20), CONVERT(decimal(18, 1), @waits_cleared_minutes / 1440.0)) + N' days'
+                    WHEN @waits_cleared_minutes >= 120
+                    THEN N'About ' + CONVERT(nvarchar(20), CONVERT(decimal(18, 1), @waits_cleared_minutes / 60.0)) + N' hours'
+                    ELSE N'About ' + CONVERT(nvarchar(20), @waits_cleared_minutes) + N' minutes'
+                END +
+                N' ago (wait percentages use this time, not server uptime)'
+            );
+        END;
 
         /* Get total wait time */
         SELECT
@@ -2362,14 +2628,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             OR dows.wait_type = N'RESMGR_THROTTLED'
         )
         /*
-        Only include waits that are significant in terms of percentage of uptime,
+        Only include waits that are significant in terms of percentage of uptime
+        (or of the time since the wait statistics were cleared),
         or average wait time (>1 second) backed by at least 60 seconds of total
         wait time. Without that floor, a handful of long waits (a few
         WAIT_AT_LOW_PRIORITY lock waits from an online index rebuild) is enough.
         */
         AND
         (
-             (dows.wait_time_ms * 100.0 / NULLIF(@uptime_ms, 0)) > @significant_wait_threshold_pct
+             (dows.wait_time_ms * 100.0 / NULLIF(@wait_base_ms, 0)) > @significant_wait_threshold_pct
           OR (
                   (dows.wait_time_ms * 1.0 / NULLIF(dows.waiting_tasks_count, 0)) > 1000.0 /* Average wait time > 1 second */
               AND dows.wait_time_ms >= 60000 /* ...and at least 60 seconds in total */
@@ -2381,7 +2648,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             #wait_stats
         SET
             #wait_stats.wait_time_percent_of_uptime =
-                (wait_time_ms * 100.0 / NULLIF(@uptime_ms, 0));
+                (wait_time_ms * 100.0 / NULLIF(@wait_base_ms, 0));
 
         /*
         Surface the significant waits as a health-check diagnosis rather than a
@@ -2457,7 +2724,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ws.wait_type +
                 N' accounts for ' +
                 CONVERT(nvarchar(40), CONVERT(decimal(38, 2), ws.wait_time_percent_of_uptime)) +
-                N'% of server uptime (' +
+                N'% of ' +
+                @wait_base_text +
+                N' (' +
                 CONVERT(nvarchar(20), CONVERT(decimal(10, 2), ws.wait_time_hours)) +
                 N' hours), averaging ' +
                 CONVERT(nvarchar(40), CONVERT(decimal(38, 2), ws.avg_wait_ms)) +
@@ -2509,17 +2778,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     IF @has_view_server_state = 1
     BEGIN
         /* Calculate pagelatch wait time for TempDB contention check.
-           Deliberately two scalar SELECTs. Assigning the aggregated value
-           (@pagelatch_wait_hours) and the non-aggregated one
-           (@server_uptime_hours) in a single SELECT would mean joining
-           wait_stats to sys_info and grouping by the uptime expression,
-           which only works because sys_info is always a single-row view
-           and reads as though the GROUP BY were meaningful. Keep them
-           separate. */
-        SELECT
-            @server_uptime_hours =
-                DATEDIFF(SECOND, osi.sqlserver_start_time, SYSDATETIME()) / 3600.0
-        FROM sys.dm_os_sys_info AS osi;
+           It uses the same base time as the other wait checks. */
+        SET @wait_base_hours = @wait_base_ms / 3600000.0;
 
         SELECT
             @pagelatch_wait_hours =
@@ -2534,7 +2794,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM sys.dm_os_wait_stats AS osw;
 
         SET @pagelatch_ratio_to_uptime =
-            @pagelatch_wait_hours / NULLIF(@server_uptime_hours, 0) * 100;
+            @pagelatch_wait_hours / NULLIF(@wait_base_hours, 0) * 100;
 
         /* Check for CPU scheduling pressure (signal wait ratio) */
         /* Get total and signal wait times */
@@ -2575,11 +2835,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     (@signal_wait_time_ms * 100.0) / @total_wait_time_ms;
 
             /* Calculate SOS_SCHEDULER_YIELD percentage of uptime */
-            IF  @uptime_ms > 0
+            IF  @wait_base_ms > 0
             AND @sos_scheduler_yield_ms > 0
             BEGIN
                 SET @sos_scheduler_yield_pct_of_uptime =
-                        (@sos_scheduler_yield_ms * 100.0) / @uptime_ms;
+                        (@sos_scheduler_yield_ms * 100.0) / @wait_base_ms;
             END;
 
             /* Add CPU scheduling info to server_info */
@@ -2595,6 +2855,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                  CONVERT(nvarchar(10), CONVERT(decimal(10, 2), @signal_wait_ratio)) +
                  N'%' +
                  CASE
+                     WHEN @signal_wait_time_ms < @wait_base_ms * 0.01
+                     THEN N' (Very little time spent waiting for CPU)'
                      WHEN @signal_wait_ratio >= 50.0
                      THEN N' (High - CPU pressure detected)'
                      WHEN @signal_wait_ratio >= 25.0
@@ -2623,12 +2885,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             @sos_scheduler_yield_pct_of_uptime
                         )
                     ) +
-                    N'% of server uptime'
+                    N'% of ' +
+                    @wait_base_text
                 );
             END;
 
-            /* Add finding if signal wait ratio exceeds threshold */
-            IF @signal_wait_ratio >= 25.0
+            /*
+            Add finding if signal wait ratio exceeds threshold. On an idle server
+            the ratio can be high when almost nothing waited for CPU.
+            */
+            IF  @signal_wait_ratio >= 25.0
+            AND @signal_wait_time_ms >= @wait_base_ms * 0.01
             BEGIN
                 INSERT INTO
                     #results
@@ -2688,7 +2955,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N'High SOS_SCHEDULER_YIELD Waits',
                     N'SOS_SCHEDULER_YIELD waits account for ' +
                     CONVERT(nvarchar(10), CONVERT(decimal(10, 2), @sos_scheduler_yield_pct_of_uptime)) +
-                    N'% of server uptime. This indicates tasks frequently giving up their quantum of CPU time. ' +
+                    N'% of ' +
+                    @wait_base_text +
+                    N'. This indicates tasks frequently giving up their quantum of CPU time. ' +
                     N'This can be caused by CPU-intensive queries, causing threads to context switch frequently. ' +
                     N'Consider tuning queries with high CPU usage or adding CPU resources.',
                     N'https://erikdarling.com/sp_perfcheck/#CPUPressure'
@@ -2708,31 +2977,50 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM sys.dm_os_memory_clerks AS domc
         WHERE domc.type = N'MEMORYCLERK_SQLBUFFERPOOL';
 
-        /* Get stolen memory.
-           Anchored both object_name (LIKE %Memory Manager% to cover
-           both default and named-instance prefixes like
-           "SQLServer:Memory Manager" and "MSSQL$INST:Memory Manager")
-           and counter_name (exact match). Previous filter was a loose
-           LIKE N'Stolen Server%' that relied on the counter name being
-           globally unique; fine today but would silently drift if a
-           future build adds another prefix-matching counter. */
+        /* Get stolen memory, and its share of the memory that SQL Server can use:
+           the larger of the target and the total. The total can be above the
+           target for a while after max server memory is lowered.
+           object_name is matched with LIKE to cover default and named instances
+           ("SQLServer:Memory Manager" and "MSSQL$INST:Memory Manager"). */
         SELECT
             @stolen_memory_gb =
                 CONVERT
                 (
                     decimal(38, 2),
-                    dopc.cntr_value / 1024.0 / 1024.0
-                )
-        FROM sys.dm_os_performance_counters AS dopc
-        WHERE RTRIM(dopc.object_name) LIKE N'%Memory Manager%'
-        AND   RTRIM(dopc.counter_name) = N'Stolen Server Memory (KB)';
+                    mm.stolen_kb / 1024.0 / 1024.0
+                ),
+            @stolen_memory_pct =
+                mm.stolen_kb * 100.0 /
+                  NULLIF
+                  (
+                      CASE
+                          WHEN mm.target_kb > mm.total_kb
+                          THEN mm.target_kb
+                          ELSE mm.total_kb
+                      END,
+                      0
+                  )
+        FROM
+        (
+            SELECT
+                stolen_kb =
+                    MAX(CASE WHEN RTRIM(dopc.counter_name) = N'Stolen Server Memory (KB)' THEN dopc.cntr_value ELSE 0 END),
+                target_kb =
+                    MAX(CASE WHEN RTRIM(dopc.counter_name) = N'Target Server Memory (KB)' THEN dopc.cntr_value ELSE 0 END),
+                total_kb =
+                    MAX(CASE WHEN RTRIM(dopc.counter_name) = N'Total Server Memory (KB)' THEN dopc.cntr_value ELSE 0 END)
+            FROM sys.dm_os_performance_counters AS dopc
+            WHERE RTRIM(dopc.object_name) LIKE N'%Memory Manager%'
+            AND   RTRIM(dopc.counter_name) IN
+                  (
+                      N'Stolen Server Memory (KB)',
+                      N'Target Server Memory (KB)',
+                      N'Total Server Memory (KB)'
+                  )
+        ) AS mm;
 
-        /* Calculate stolen memory percentage */
         IF @buffer_pool_size_gb > 0
         BEGIN
-            SET @stolen_memory_pct =
-                    (@stolen_memory_gb / (@buffer_pool_size_gb + @stolen_memory_gb)) * 100.0;
-
             /* Query memory health history if available (SQL Server 2025+).
                OBJECT_ID existence-check only requires VIEW DEFINITION
                metadata access; reading the DMV itself requires
@@ -2795,7 +3083,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ISNULL(@stolen_memory_pct, 0)
                     )
                 ) +
-                N'%)'
+                N'% of the memory that SQL Server can use)'
             );
 
             /* Add memory health history count if available */
@@ -2848,7 +3136,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     CONVERT(nvarchar(20), ISNULL(@stolen_memory_gb, 0)) +
                     N' GB (' +
                     CONVERT(nvarchar(10), CONVERT(decimal(10, 1), ISNULL(@stolen_memory_pct, 0))) +
-                    N'% of total memory). This reduces memory available for data caching and can impact performance. ' +
+                    N'% of the memory that SQL Server can use). This reduces memory available for data caching and can impact performance. ' +
                     N'Consider investigating memory usage by CLR, extended stored procedures, linked servers, or other memory clerks.',
                     N'https://erikdarling.com/sp_perfcheck/#StolenMemory'
                 );
@@ -2907,7 +3195,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
         SELECT
-            database_name = DB_NAME(fs.database_id),
+            database_name = ISNULL(DB_NAME(fs.database_id), N''database id '' + CONVERT(nvarchar(10), fs.database_id)),
             database_id = fs.database_id,
             total_io_stall_ms = SUM(fs.io_stall),
             total_io_mb =
@@ -2936,7 +3224,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     THEN 0
                     ELSE CONVERT(decimal(18, 2), SUM(fs.io_stall_write_ms) * 1.0 / SUM(fs.num_of_writes))
                 END,
-            total_size_mb = CONVERT(decimal(18, 2), SUM(CONVERT(bigint, mf.size)) * 8.0 / 1024.0)
+            total_size_mb = ISNULL(CONVERT(decimal(18, 2), SUM(CONVERT(bigint, mf.size)) * 8.0 / 1024.0), 0)
         FROM sys.dm_io_virtual_file_stats
         (' +
         CASE
@@ -2951,13 +3239,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END + N',
             NULL
         ) AS fs
-        JOIN ' +
+        ' +
         CASE
             WHEN @azure_sql_db = 1
-            THEN N'sys.database_files AS mf
+            THEN N'JOIN sys.database_files AS mf
           ON  fs.file_id = mf.file_id
           AND fs.database_id = DB_ID()'
-            ELSE N'sys.master_files AS mf
+            /* Without VIEW ANY DEFINITION, sys.master_files hides files */
+            ELSE N'LEFT JOIN sys.master_files AS mf
           ON  fs.database_id = mf.database_id
           AND fs.file_id = mf.file_id'
         END + N'
@@ -2974,11 +3263,43 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END +
         N'
         ) /* User databases or tempdb, unless @database_name narrowed it to one */
+' +
+        CASE
+            WHEN @azure_sql_db = 1
+            THEN N''
+            /*
+            Keep files that this login cannot see. A login that sees every file
+            sees those of master too. Ids above 32000 are internal databases,
+            which sys.master_files does not list for anybody.
+            */
+            ELSE N'
+        AND
+        (
+             mf.file_id IS NOT NULL
+          OR (
+                  fs.database_id < 32000
+              AND NOT EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM sys.master_files AS m
+                      WHERE m.database_id = 1
+                  )
+             )
+        )'
+        END + N'
         GROUP BY
             fs.database_id
         HAVING
-            /* Skip idle databases and system databases except tempdb */
-            (SUM(fs.num_of_reads + fs.num_of_writes) > 0);';
+            /* Slow, and over 1000 reads or writes on the slow side, as in checks 3001 and 3002 */
+            (
+                 SUM(fs.num_of_reads) > 1000
+             AND SUM(fs.io_stall_read_ms) >= @slow_read_ms * SUM(fs.num_of_reads)
+            )
+         OR (
+                 SUM(fs.num_of_writes) > 1000
+             AND SUM(fs.io_stall_write_ms) >= @slow_write_ms * SUM(fs.num_of_writes)
+            );';
 
         IF @debug = 1
         BEGIN
@@ -3004,8 +3325,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             )
             EXECUTE sys.sp_executesql
                 @io_sql,
-              N'@filter_database_id integer',
-                @filter_database_id;
+              N'@filter_database_id integer,
+                @slow_read_ms decimal(10, 2),
+                @slow_write_ms decimal(10, 2)',
+                @filter_database_id,
+                @slow_read_ms,
+                @slow_write_ms;
         END TRY
         BEGIN CATCH
             IF @debug = 1
@@ -3077,11 +3402,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ) +
                 N' ms)'
         FROM #io_stalls_by_db AS i
-        WHERE
-        (
-             i.avg_read_stall_ms >= @slow_read_ms
-          OR i.avg_write_stall_ms >= @slow_write_ms
-        )
         ORDER BY
             i.avg_io_stall_ms DESC;
 
@@ -3096,12 +3416,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         RAISERROR('Checking storage performance', 0, 1) WITH NOWAIT;
     END;
 
+    DECLARE
+        @hidden_files bigint = 0,
+        @mount_point_sql nvarchar(max) = N'';
+
     SET @file_io_sql = N'
     SELECT
-        database_name = DB_NAME(fs.database_id),
+        database_name = ISNULL(DB_NAME(fs.database_id), N''database id '' + CONVERT(nvarchar(10), fs.database_id)),
         fs.database_id,
-        file_name = mf.name,
-        mf.type_desc,
+        file_name = ISNULL(mf.name, N''file id '' + CONVERT(nvarchar(10), fs.file_id)),
+        type_desc = ISNULL(mf.type_desc, N''''), /* Empty: a file this login cannot see */
         io_stall_read_ms = fs.io_stall_read_ms,
         num_of_reads = fs.num_of_reads,
         avg_read_latency_ms =
@@ -3126,7 +3450,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 THEN 0
                 ELSE fs.io_stall * 1.0 / (fs.num_of_reads + fs.num_of_writes)
             END,
-        size_mb = mf.size * 8.0 / 1024,
+        size_mb = ISNULL(mf.size * 8.0 / 1024, 0),
         drive_location =
             CASE
                 WHEN mf.physical_name LIKE N''http%''
@@ -3139,7 +3463,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 THEN ISNULL(NULLIF(LEFT(mf.physical_name, LEN(mf.physical_name) - CHARINDEX(N''/'', REVERSE(mf.physical_name))), N''''), N''/'')
                 ELSE UPPER(LEFT(mf.physical_name, 2))
             END,
-        physical_name = mf.physical_name
+        physical_name = ISNULL(mf.physical_name, N''file id '' + CONVERT(nvarchar(10), fs.file_id))
     FROM sys.dm_io_virtual_file_stats
     (' +
     CASE
@@ -3154,13 +3478,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     END + N',
         NULL
     ) AS fs
-    JOIN ' +
+    ' +
     CASE
         WHEN @azure_sql_db = 1
-        THEN N'sys.database_files AS mf
+        THEN N'JOIN sys.database_files AS mf
       ON  fs.file_id = mf.file_id
       AND fs.database_id = DB_ID()'
-        ELSE N'sys.master_files AS mf
+        /* Without VIEW ANY DEFINITION, sys.master_files hides files */
+        ELSE N'LEFT JOIN sys.master_files AS mf
       ON  fs.database_id = mf.database_id
       AND fs.file_id = mf.file_id'
     END + N'
@@ -3168,7 +3493,32 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     (
          fs.num_of_reads > 0
       OR fs.num_of_writes > 0
-    ); /* Only include files with some activity */';
+    ) /* Only include files with some activity */
+' +
+    CASE
+        WHEN @azure_sql_db = 1
+        THEN N''
+        /*
+        Keep files that this login cannot see. A login that sees every file
+        sees those of master too. Ids above 32000 are internal databases,
+        which sys.master_files does not list for anybody.
+        */
+        ELSE N'
+    AND
+    (
+         mf.file_id IS NOT NULL
+      OR (
+              fs.database_id < 32000
+          AND NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM sys.master_files AS m
+                  WHERE m.database_id = 1
+              )
+         )
+    )'
+    END + N';';
 
     IF @debug = 1
     BEGIN
@@ -3228,6 +3578,102 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         );
     END CATCH;
 
+    /* Say what is missing for the files this login cannot see */
+    SELECT
+        @hidden_files = COUNT_BIG(*)
+    FROM #io_stats AS i
+    WHERE i.type_desc = N'';
+
+    IF @hidden_files > 0
+    BEGIN
+        INSERT INTO
+            #results
+        (
+            check_id,
+            priority,
+            category,
+            finding,
+            details
+        )
+        VALUES
+        (
+            9996,
+            50, /* Informational: missing permission */
+            N'Errors',
+            N'Error Collecting File IO Statistics',
+            N'This login cannot see the names and locations of ' +
+            CONVERT(nvarchar(20), @hidden_files) +
+            N' database files. Slow files are listed by file id, check 3003 (Multiple Slow Files on Storage Location) leaves them out, ' +
+            N'and the total database size is unknown. To see them, grant this login VIEW ANY DEFINITION.'
+        );
+    END;
+
+    /*
+    A volume can be mounted in a folder, so one drive letter can be several
+    volumes. dm_os_volume_stats is called per file, so only look when a drive
+    letter has more than one slow file.
+    */
+    IF  @azure_sql_db = 0
+    AND HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE') = 1
+    BEGIN
+        SET @mount_point_sql = N'
+        UPDATE
+            i
+        SET
+            i.drive_location =
+                LEFT(v.volume_mount_point, LEN(v.volume_mount_point) - 1)
+        FROM #io_stats AS i
+        JOIN sys.master_files AS mf
+          ON  mf.database_id = i.database_id
+          AND mf.physical_name COLLATE DATABASE_DEFAULT = i.physical_name COLLATE DATABASE_DEFAULT
+        CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS v
+        WHERE v.volume_mount_point LIKE N''_:\_%\''
+        AND   i.drive_location IN
+        (
+            SELECT
+                s.drive_location
+            FROM #io_stats AS s
+            WHERE s.drive_location LIKE N''[A-Z]:''
+            AND
+            (
+                 (
+                      s.avg_read_latency_ms > @slow_read_ms
+                  AND s.num_of_reads > 1000
+                 )
+              OR (
+                      s.avg_write_latency_ms > @slow_write_ms
+                  AND s.num_of_writes > 1000
+                 )
+            )
+            GROUP BY
+                s.drive_location
+            HAVING
+                COUNT_BIG(*) > 1
+        );';
+
+        IF @debug = 1
+        BEGIN
+            PRINT @mount_point_sql;
+        END;
+
+        BEGIN TRY
+            EXECUTE sys.sp_executesql
+                @mount_point_sql,
+              N'@slow_read_ms decimal(10, 2),
+                @slow_write_ms decimal(10, 2)',
+                @slow_read_ms,
+                @slow_write_ms;
+        END TRY
+        BEGIN CATCH
+            /* The drive letters stay */
+            IF @debug = 1
+            BEGIN
+                SET @error_message = N'Error collecting volume mount points: ' + ERROR_MESSAGE();
+                PRINT @error_message;
+            END;
+        END CATCH;
+    END;
+
     /* Add results for slow reads */
     INSERT INTO
         #results
@@ -3277,9 +3723,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ) - 1
                     )
             END +
-            N' (' +
-            i.type_desc +
-            N')',
+            ISNULL(N' (' + NULLIF(i.type_desc, N'') + N')', N''),
         details =
             N'Average read latency of ' +
             CONVERT(nvarchar(20), CONVERT(decimal(10, 2), i.avg_read_latency_ms)) +
@@ -3287,7 +3731,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             CONVERT(nvarchar(20), i.num_of_reads) +
             N' reads. ' +
             N'This is above the ' +
-            CONVERT(nvarchar(10), CONVERT(integer, @slow_read_ms)) +
+            CONVERT(nvarchar(20), @slow_read_ms) +
             N' ms threshold and may indicate storage performance issues.',
         url = N'https://erikdarling.com/sp_perfcheck/#StoragePerformance'
     FROM #io_stats AS i
@@ -3343,9 +3787,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ) - 1
                     )
             END +
-            N' (' +
-            i.type_desc +
-            N')',
+            ISNULL(N' (' + NULLIF(i.type_desc, N'') + N')', N''),
         details =
             N'Average write latency of ' +
             CONVERT(nvarchar(20), CONVERT(decimal(10, 2), i.avg_write_latency_ms)) +
@@ -3353,7 +3795,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             CONVERT(nvarchar(20), i.num_of_writes) +
             N' writes. ' +
             N'This is above the ' +
-            CONVERT(nvarchar(10), CONVERT(integer, @slow_write_ms)) +
+            CONVERT(nvarchar(20), @slow_write_ms) +
             N' ms threshold and may indicate storage performance issues.',
         url = N'https://erikdarling.com/sp_perfcheck/#StoragePerformance'
     FROM #io_stats AS i
@@ -3374,7 +3816,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     )
     SELECT
         check_id = 3003,
-        priority = 20, /* High: systemic storage problem */
+        priority =
+            CASE
+                WHEN SUM(i.io_stall_ms) * 1.0 / NULLIF(SUM(i.total_io), 0) >
+                     CASE
+                         WHEN @slow_read_ms < @slow_write_ms
+                         THEN @slow_read_ms
+                         ELSE @slow_write_ms
+                     END
+                THEN 20 /* High: the whole location is slow */
+                ELSE 30 /* Medium: some files are slow, the location as a whole is not */
+            END,
         category = N'Storage Performance',
         /*
         Stable label; the drive/volume that varies per row goes in object_name so
@@ -3383,35 +3835,37 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         finding = N'Multiple Slow Files on Storage Location',
         object_name = i.drive_location,
         details =
-            N'Storage location ' +
-            i.drive_location +
-            N' has ' +
+            CONVERT(nvarchar(10), SUM(s.is_slow)) +
+            N' of ' +
             CONVERT(nvarchar(10), COUNT_BIG(*)) +
-            N' database files with slow I/O. ' +
-            N'Average overall latency: ' +
+            N' database files have slow I/O. ' +
+            N'Average latency of all of them: ' +
             /* Total stall over total I/O for the location, not an average of per-file averages */
             CONVERT(nvarchar(40), CONVERT(decimal(38, 2), SUM(i.io_stall_ms) * 1.0 / NULLIF(SUM(i.total_io), 0))) +
             N' ms. ' +
             N'This may indicate an overloaded drive or underlying storage issue.',
         url = N'https://erikdarling.com/sp_perfcheck/#StoragePerformance'
     FROM #io_stats AS i
-    /* The same files 3001 and 3002 report: slow, and over 1000 reads or writes */
-    WHERE
+    CROSS APPLY
     (
-         (
-              i.avg_read_latency_ms > @slow_read_ms
-          AND i.num_of_reads > 1000
-         )
-      OR (
-              i.avg_write_latency_ms > @slow_write_ms
-          AND i.num_of_writes > 1000
-         )
-    )
-    AND  i.drive_location IS NOT NULL
+        SELECT
+            /* The same files 3001 and 3002 report: slow, and over 1000 reads or writes */
+            is_slow =
+                CASE
+                    WHEN i.avg_read_latency_ms > @slow_read_ms
+                    AND  i.num_of_reads > 1000
+                    THEN 1
+                    WHEN i.avg_write_latency_ms > @slow_write_ms
+                    AND  i.num_of_writes > 1000
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS s
+    WHERE i.drive_location IS NOT NULL
     GROUP BY
         i.drive_location
     HAVING
-        COUNT_BIG(*) > 1;
+        SUM(s.is_slow) > 1;
 
     /* Get database sizes - safely handles permissions */
     BEGIN TRY
@@ -3419,9 +3873,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             SET @db_size_sql = N'
             SELECT
                 N''Total Database Size'',
-                N''Allocated: '' +
-                CONVERT(nvarchar(20), CONVERT(decimal(10, 2), SUM(f.size * 8.0 / 1024.0 / 1024.0))) +
-                N'' GB''
+                CASE
+                    WHEN @hidden_files > 0
+                    OR   SUM(f.size * 8.0) IS NULL
+                    THEN N''Unable to determine (permission error)''
+                    ELSE
+                        N''Allocated: '' +
+                        CONVERT(nvarchar(20), CONVERT(decimal(10, 2), SUM(f.size * 8.0 / 1024.0 / 1024.0))) +
+                        N'' GB''
+                END
             FROM ' +
             CASE
                 WHEN @azure_sql_db = 1
@@ -3434,7 +3894,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 WHEN @filter_database_id IS NOT NULL
                 THEN N'
             AND f.database_id = @filter_database_id'
-                ELSE N''
+                WHEN @azure_sql_db = 1
+                THEN N''
+                /* A snapshot shows the full size of its source again */
+                ELSE N'
+            AND NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM sys.databases AS d
+                WHERE d.database_id = f.database_id
+                AND   d.source_database_id IS NOT NULL
+            )'
             END;
 
             IF @debug = 1
@@ -3451,8 +3922,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             )
             EXECUTE sys.sp_executesql
                 @db_size_sql,
-              N'@filter_database_id integer',
-                @filter_database_id;
+              N'@filter_database_id integer,
+                @hidden_files bigint',
+                @filter_database_id,
+                @hidden_files;
         END;
     END TRY
     BEGIN CATCH
@@ -3681,6 +4154,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             );
         END CATCH;
 
+        DECLARE
+            @has_log_percent_growth bit = 0,
+            @growth_setting_count bigint = 0,
+            @growth_settings nvarchar(max) = N'';
+
         /* Get file counts and size range */
         SELECT
             @tempdb_data_file_count =
@@ -3725,21 +4203,40 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     CASE
                         WHEN tf.type_desc = N'ROWS'
                         AND  tf.is_percent_growth = 1
+                        AND  tf.growth_mb > 0
                         THEN 1
                         ELSE 0
                     END
                 ),
-            @has_fixed_growth =
+            @has_log_percent_growth =
                 MAX
                 (
                     CASE
-                        WHEN tf.type_desc = N'ROWS'
-                        AND  tf.is_percent_growth = 0
+                        WHEN tf.type_desc = N'LOG'
+                        AND  tf.is_percent_growth = 1
+                        AND  tf.growth_mb > 0
                         THEN 1
                         ELSE 0
                     END
                 )
         FROM #tempdb_files AS tf;
+
+        /* Count the different growth settings of the data files */
+        SELECT
+            @growth_setting_count = COUNT_BIG(*)
+        FROM
+        (
+            SELECT DISTINCT
+                tf.growth_mb,
+                is_percent_growth =
+                    CASE
+                        WHEN tf.growth_mb = 0
+                        THEN 0
+                        ELSE tf.is_percent_growth
+                    END
+            FROM #tempdb_files AS tf
+            WHERE tf.type_desc = N'ROWS'
+        ) AS g;
 
         /* Calculate size difference percentage */
         IF  @max_data_file_size > 0
@@ -3758,7 +4255,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         /* Check for single data file */
         IF  @tempdb_data_file_count = 1
-        AND @processors IS NOT NULL
+        AND @processors > 1
         BEGIN
             INSERT INTO
                 #results
@@ -3788,6 +4285,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         /* Check for odd number of files compared to CPUs */
         IF  @tempdb_data_file_count % 2 <> 0
+        AND @tempdb_data_file_count > 1 /* Check 2001 reports a single file */
         AND @tempdb_data_file_count <> @processors
         AND @processors > 1
         BEGIN
@@ -3873,9 +4371,57 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         END;
 
         /* Check for mixed autogrowth settings */
-        IF  @has_percent_growth = 1
-        AND @has_fixed_growth = 1
+        IF @growth_setting_count > 1
         BEGIN
+            SELECT
+                @growth_settings =
+                    STUFF
+                    (
+                        (
+                            SELECT
+                                N', ' +
+                                CONVERT(nvarchar(10), COUNT_BIG(*)) +
+                                CASE
+                                    WHEN COUNT_BIG(*) = 1
+                                    THEN N' file '
+                                    ELSE N' files '
+                                END +
+                                CASE
+                                    WHEN g.growth_mb = 0
+                                    THEN N'with growth off'
+                                    WHEN g.is_percent_growth = 1
+                                    THEN N'by ' + CONVERT(nvarchar(10), CONVERT(integer, g.growth_mb)) + N'%'
+                                    ELSE N'by ' + CONVERT(nvarchar(20), g.growth_mb) + N' MB'
+                                END
+                            FROM
+                            (
+                                SELECT
+                                    tf.growth_mb,
+                                    is_percent_growth =
+                                        CASE
+                                            WHEN tf.growth_mb = 0
+                                            THEN 0
+                                            ELSE tf.is_percent_growth
+                                        END
+                                FROM #tempdb_files AS tf
+                                WHERE tf.type_desc = N'ROWS'
+                            ) AS g
+                            GROUP BY
+                                g.growth_mb,
+                                g.is_percent_growth
+                            ORDER BY
+                                g.is_percent_growth,
+                                g.growth_mb
+                            FOR
+                                XML
+                                PATH(N''),
+                                TYPE
+                        ).value(N'./text()[1]', N'nvarchar(max)'),
+                        1,
+                        2,
+                        N''
+                    );
+
             INSERT INTO
                 #results
             (
@@ -3892,7 +4438,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 40, /* Low: inconsistent growth settings */
                 N'TempDB Configuration',
                 N'Mixed TempDB Autogrowth Settings',
-                N'TempDB data files have inconsistent autogrowth settings - some use percentage growth and others use fixed size growth. ' +
+                N'TempDB data files have different autogrowth settings: ' +
+                @growth_settings +
+                N'. ' +
                 N'This can lead to uneven file sizes over time. Use consistent settings for all files.',
                 N'https://erikdarling.com/sp_perfcheck/#TempDB'
             );
@@ -3900,6 +4448,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         /* Check for percentage growth in tempdb */
         IF @has_percent_growth = 1
+        OR @has_log_percent_growth = 1
         BEGIN
             INSERT INTO
                 #results
@@ -3917,7 +4466,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 40, /* Low: percent growth in tempdb */
                 N'TempDB Configuration',
                 N'Percentage Auto-Growth Setting in TempDB',
-                N'TempDB data files are using percentage growth settings. This can lead to increasingly larger growth events as files grow. ' +
+                CASE
+                    WHEN @has_log_percent_growth = 0
+                    THEN N'TempDB data files are'
+                    WHEN @has_percent_growth = 0
+                    THEN N'A TempDB log file is'
+                    ELSE N'TempDB data files and a log file are'
+                END +
+                N' using percentage growth settings. This can lead to increasingly larger growth events as files grow. ' +
                 N'TempDB is recreated on server restart, so using predictable fixed-size growth is recommended for better performance.',
                 N'https://erikdarling.com/sp_perfcheck/#TempDB'
             );
@@ -3952,14 +4508,24 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 CONVERT(nvarchar(20), CONVERT(decimal(10,2), @pagelatch_wait_hours)) +
                 N' hours (' +
                 CONVERT(nvarchar(40), CONVERT(decimal(38, 2), @pagelatch_ratio_to_uptime)) +
-                N'% of uptime) waiting on page latches, in all databases. Possible TempDB allocation contention: server-wide wait stats do not say which database. ' +
+                N'% of ' +
+                CASE WHEN @waits_cleared = 1 THEN @wait_base_text ELSE N'uptime' END +
+                N') waiting on page latches, in all databases. Possible TempDB allocation contention: server-wide wait stats do not say which database. ' +
                 N'The resource of a current wait starts with 2: for tempdb. TempDB has ' +
                 CONVERT(nvarchar(10), @tempdb_data_file_count) +
-                N' data files. If the waits are in tempdb, consider adding files up to ' +
+                N' data files. If the waits are in tempdb, ' +
                 CASE
-                    WHEN @processors > 8 THEN N'8'
-                    ELSE CONVERT(nvarchar(10), @processors)
-                END + N' total.',
+                    /* Never 8 or more files here, so this is one file per processor */
+                    WHEN @tempdb_data_file_count = @processors
+                    THEN N'more files are not likely to help, because there is already one for each logical processor. ' +
+                         N'Look for queries that often create and drop temporary objects.'
+                    ELSE N'consider adding files up to ' +
+                         CASE
+                             WHEN @processors > 8 THEN N'8'
+                             ELSE CONVERT(nvarchar(10), @processors)
+                         END +
+                         N' total.'
+                END,
                 N'https://erikdarling.com/sp_perfcheck/#TempDB'
             );
         END;
@@ -4053,8 +4619,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         burning CPU and worker threads on work that runs faster single-threaded.
         Flag anything under 50 (a sane starting point), escalating when it is
         still at or near the terrible default.
+
+        Not raised when MAXDOP is 1. A database scoped MAXDOP, a hint, or a
+        workload group can still allow parallel plans there; that is left out
+        on purpose.
         */
-        IF @cost_threshold < 50
+        IF  @cost_threshold < 50
+        AND @max_dop <> 1
         BEGIN
             INSERT INTO
                 #results
@@ -4258,7 +4829,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             details =
                 N'The configuration option "' +
                 c.name +
-                N'" has been changed but requires a reconfigure to take effect. ' +
+                CASE
+                    WHEN c.is_dynamic = 1
+                    THEN N'" has been changed but requires a reconfigure to take effect. '
+                    ELSE N'" has been changed but requires a restart of SQL Server to take effect ' +
+                         N'(after a reconfigure, if that was not run yet). '
+                END +
                 N'Current value: ' +
                 CONVERT(nvarchar(50), c.value_in_use) +
                 N', ' +
@@ -4270,6 +4846,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND NOT
         (
               c.name = N'min server memory (MB)'
+          AND c.value = 0
           AND c.value_in_use = 16
         );
     END;
