@@ -3405,6 +3405,74 @@ OPTION(MAXDOP 1, RECOMPILE);',
         See buffer pool size, along with stolen memory
         and top non-buffer pool consumers
         */
+        /*
+        The clerk rows and the stolen memory counter are copied first, with no
+        sort or aggregate, so those reads need no memory grant. Read straight
+        from the views, the totals have an estimated cost in the thousands on
+        2016 to 2019, and the statement then waits for memory with the queries
+        that are being looked for.
+        */
+        CREATE TABLE
+            #dm_os_memory_clerks
+        (
+            type nvarchar(60) NULL,
+            memory_node_id smallint NULL,
+            pages_kb bigint NULL
+        );
+
+        CREATE TABLE
+            #stolen_memory
+        (
+            counter_name nvarchar(128) NULL,
+            cntr_value bigint NULL
+        );
+
+        INSERT
+            #stolen_memory
+        (
+            counter_name,
+            cntr_value
+        )
+        SELECT
+            dopc.counter_name,
+            dopc.cntr_value
+        FROM sys.dm_os_performance_counters AS dopc
+        WHERE dopc.counter_name LIKE N'Stolen Server%'
+        OPTION(MAXDOP 1, RECOMPILE);
+
+        DECLARE
+            @clerk_sql nvarchar(max) = N'';
+
+        SET @clerk_sql += N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+        INSERT
+            #dm_os_memory_clerks
+        (
+            type,
+            memory_node_id,
+            pages_kb
+        )
+        SELECT
+            domc.type,
+            domc.memory_node_id,
+            ' +
+            CASE @pages_kb
+                 WHEN 1
+                 THEN N'domc.pages_kb'
+                 ELSE N'domc.single_pages_kb + domc.multi_pages_kb'
+            END + N'
+        FROM sys.dm_os_memory_clerks AS domc
+        OPTION(MAXDOP 1, RECOMPILE);';
+
+        IF @debug = 1
+        BEGIN
+            PRINT @clerk_sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @clerk_sql;
+
         SET @pool_sql += N'
         SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
@@ -3412,30 +3480,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
             memory_source =
                 N''Buffer Pool Memory'',
             memory_consumer =
-                domc.type,
+                domc.type COLLATE DATABASE_DEFAULT,
             memory_consumed_gb =
                 CONVERT
                 (
                     decimal(38, 2),
-                    SUM
-                    (
-                        ' +
-            CONVERT
-               (
-                   nvarchar(max),
-                          CASE @pages_kb
-                               WHEN 1
-                               THEN
-                        N'domc.pages_kb '
-                               ELSE
-                        N'domc.single_pages_kb +
-                        domc.multi_pages_kb '
-                          END
-               )
-                        + N'
-                    ) / 1024. / 1024.
+                    SUM(domc.pages_kb) / 1024. / 1024.
                 )
-        FROM sys.dm_os_memory_clerks AS domc
+        FROM #dm_os_memory_clerks AS domc
         WHERE domc.type = N''MEMORYCLERK_SQLBUFFERPOOL''
         AND   domc.memory_node_id < 64
         GROUP BY
@@ -3459,8 +3511,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     decimal(38, 2),
                     dopc.cntr_value / 1024. / 1024.
                 )
-        FROM sys.dm_os_performance_counters AS dopc
-        WHERE dopc.counter_name LIKE N''Stolen Server%''
+        FROM #stolen_memory AS dopc
 
         UNION ALL
 
@@ -3479,38 +3530,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     CONVERT
                     (
                         decimal(38, 2),
-                        SUM
-                        (
-                        ' + CONVERT
-                            (
-                                nvarchar(max),
-                            CASE @pages_kb
-                                 WHEN 1
-                                 THEN
-                        N'    domc.pages_kb '
-                                 ELSE
-                        N'    domc.single_pages_kb +
-                            domc.multi_pages_kb '
-                            END + N'
-                        ) / 1024. / 1024.
+                        SUM(domc.pages_kb) / 1024. / 1024.
                     )
-            FROM sys.dm_os_memory_clerks AS domc
+            FROM #dm_os_memory_clerks AS domc
             WHERE domc.type <> N''MEMORYCLERK_SQLBUFFERPOOL''
             GROUP BY
                 domc.type
             HAVING
-               SUM
-               (
-                   ' +
-                      CASE @pages_kb
-                           WHEN 1
-                           THEN
-                    N'domc.pages_kb '
-                           ELSE
-                    N'domc.single_pages_kb +
-                    domc.multi_pages_kb '
-                      END ) + N'
-               ) / 1024. / 1024. > 0.
+                SUM(domc.pages_kb) / 1024. / 1024. > 0.
             ORDER BY
                 memory_used_gb DESC
         ) AS x
