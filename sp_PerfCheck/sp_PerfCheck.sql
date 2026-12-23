@@ -1127,9 +1127,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             check_id = 4101,
             priority =
                 CASE
-                    WHEN MAX(ders.forced_grant_count) >= @memory_grant_critical
+                    WHEN SUM(ders.forced_grant_count) >= @memory_grant_critical
                     THEN 20 /* High: heavy, sustained memory pressure */
-                    WHEN MAX(ders.forced_grant_count) >= @memory_grant_warning
+                    WHEN SUM(ders.forced_grant_count) >= @memory_grant_warning
                     THEN 30 /* Medium */
                     ELSE 40 /* Low: a handful since startup, likely transient */
                 END,
@@ -1137,14 +1137,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             finding = N'Memory-Starved Queries: Forced Grants',
             details =
                 N'dm_exec_query_resource_semaphores reports ' +
-                CONVERT(nvarchar(10), MAX(ders.forced_grant_count)) +
+                CONVERT(nvarchar(20), SUM(ders.forced_grant_count)) +
                 N' forced memory grants since startup. Queries ran with less memory than they asked for and spilled to tempdb. ' +
                 N'Review oversized grants (large sorts and hashes), query tuning, and max server memory.',
             url = N'https://erikdarling.com/sp_perfcheck/#MemoryStarved'
         FROM sys.dm_exec_query_resource_semaphores AS ders
         WHERE ders.forced_grant_count > 0
         HAVING
-            MAX(ders.forced_grant_count) > 0; /* Only if there are actually forced grants */
+            SUM(ders.forced_grant_count) > 0; /* Only if there are actually forced grants */
 
         /* Check for memory grant timeouts */
         INSERT INTO
@@ -1161,9 +1161,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             check_id = 4103,
             priority =
                 CASE
-                    WHEN MAX(ders.timeout_error_count) > @memory_grant_timeout_critical
+                    WHEN SUM(ders.timeout_error_count) > @memory_grant_timeout_critical
                     THEN 20 /* High: queries repeatedly failing to get memory */
-                    WHEN MAX(ders.timeout_error_count) > @memory_grant_timeout_warning
+                    WHEN SUM(ders.timeout_error_count) > @memory_grant_timeout_warning
                     THEN 30 /* Medium */
                     ELSE 40 /* Low: a few since startup, likely transient */
                 END,
@@ -1171,14 +1171,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             finding = N'Memory-Starved Queries: Grant Timeouts',
             details =
                 N'dm_exec_query_resource_semaphores reports ' +
-                CONVERT(nvarchar(10), MAX(ders.timeout_error_count)) +
+                CONVERT(nvarchar(20), SUM(ders.timeout_error_count)) +
                 N' memory grant timeouts since startup. Queries waited a long time for a memory grant and gave up (error 8645). ' +
                 N'Review oversized grants, RESOURCE_SEMAPHORE waits, and max server memory.',
             url = N'https://erikdarling.com/sp_perfcheck/#MemoryStarved'
         FROM sys.dm_exec_query_resource_semaphores AS ders
         WHERE ders.timeout_error_count > 0
         HAVING
-            MAX(ders.timeout_error_count) > 0; /* Only if there are actually forced grants */
+            SUM(ders.timeout_error_count) > 0; /* Only if there are actually forced grants */
     END;
 
     /* Check for SQL Server memory dumps (on-prem only) */
@@ -1199,24 +1199,73 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 details,
                 url
             )
-            SELECT
+            /*
+            A creation_time before 1990 means that SQL Server does not know
+            the date (Linux can give 1601-01-01). Those dumps sort last, so the
+            one row kept is the newest dump that has a date, if there is one.
+            */
+            SELECT TOP (1)
                 check_id = 4102,
-                priority = 10, /* Critical: server crashing */
+                priority =
+                    CASE
+                        WHEN d.recent_dumps > 0
+                        THEN 10 /* Critical: server crashing */
+                        ELSE 30 /* Medium: dumps exist, but their age is not known */
+                    END,
                 category = N'Server Stability',
                 finding = N'Memory Dumps Detected In Last 90 Days',
                 details =
-                    CONVERT(nvarchar(10), COUNT_BIG(*)) +
-                    N' memory dump(s) found. Most recent: ' +
-                    CONVERT(nvarchar(30), MAX(dsmd.creation_time), 120) +
-                    N', ' +
-                    N' at ' +
-                    MAX(dsmd.filename) +
-                    N'. Check the SQL Server error log and Windows event logs.',
+                    CASE
+                        WHEN d.recent_dumps > 0
+                        THEN CONVERT(nvarchar(20), d.recent_dumps) +
+                             N' memory dump(s) found. Most recent: ' +
+                             CONVERT(nvarchar(30), d.creation_time, 120) +
+                             N' at ' +
+                             d.filename +
+                             CASE
+                                 WHEN d.undated_dumps > 0
+                                 THEN N'. SQL Server gives no date for another ' +
+                                      CONVERT(nvarchar(20), d.undated_dumps) +
+                                      N' dump(s), which may be old'
+                                 ELSE N''
+                             END +
+                             N'. Check the SQL Server error log and Windows event logs.'
+                        ELSE CONVERT(nvarchar(20), d.undated_dumps) +
+                             N' memory dump(s) found, but SQL Server gives no date for them, so they may be old. One of them: ' +
+                             d.filename +
+                             N'. Check the dates of the files and the SQL Server error log.'
+                    END,
                 url = N'https://erikdarling.com/sp_perfcheck/#MemoryDumps'
-            FROM sys.dm_server_memory_dumps AS dsmd
-            WHERE dsmd.creation_time >= DATEADD(DAY, -90, SYSDATETIME())
-            HAVING
-                COUNT_BIG(*) > 0; /* Only if there are memory dumps */
+            FROM
+            (
+                SELECT
+                    dsmd.filename,
+                    dsmd.creation_time,
+                    recent_dumps =
+                        SUM
+                        (
+                            CASE
+                                WHEN dsmd.creation_time >= '19900101'
+                                THEN 1
+                                ELSE 0
+                            END
+                        ) OVER (),
+                    undated_dumps =
+                        SUM
+                        (
+                            CASE
+                                WHEN dsmd.creation_time < '19900101'
+                                THEN 1
+                                ELSE 0
+                            END
+                        ) OVER ()
+                FROM sys.dm_server_memory_dumps AS dsmd
+                WHERE dsmd.creation_time >= DATEADD(DAY, -90, SYSDATETIME())
+                OR    dsmd.creation_time < '19900101'
+            ) AS d
+            ORDER BY
+                d.creation_time DESC,
+                d.filename DESC;
         END;
     END;
 
@@ -1382,12 +1431,28 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
        Only on-prem can change LPIM. Azure Managed Instance and AWS RDS
        both run SQL Server on platforms that don't expose the
        LockPagesInMemory user right, so flagging them is unactionable
-       noise. Matches the IFI check gate below for consistency. */
+       noise. Matches the IFI check gate below for consistency.
+       The finding is also left out on Linux, which has no such right. */
     IF  @azure_sql_db = 0
     AND @azure_managed_instance = 0
     AND @aws_rds = 0
     AND @has_view_server_state = 1
     BEGIN
+        /* The host platform: sys.dm_os_host_info is new in SQL Server 2017, and 2016 is Windows only */
+        DECLARE
+            @host_platform nvarchar(256) = N'Windows';
+
+        IF OBJECT_ID(N'sys.dm_os_host_info') IS NOT NULL
+        BEGIN
+            EXECUTE sys.sp_executesql
+                N'
+                SELECT
+                    @host_platform = dohi.host_platform
+                FROM sys.dm_os_host_info AS dohi;',
+                N'@host_platform nvarchar(256) OUTPUT',
+                  @host_platform OUTPUT;
+        END;
+
         INSERT INTO
             #results
         (
@@ -1410,7 +1475,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             url = N'https://erikdarling.com/sp_perfcheck/#LPIM'
         FROM sys.dm_os_sys_info AS osi
         WHERE osi.sql_memory_model_desc = N'CONVENTIONAL' /* Conventional means not using LPIM */
-        AND   @physical_memory_gb >= 32 /* Only recommend for servers with >=32GB RAM */;
+        AND   @physical_memory_gb >= 31.5 /* Servers sold as 32GB often report a little less */
+        AND   @host_platform <> N'Linux';
 
         INSERT
             #server_info
@@ -1438,14 +1504,21 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
         SELECT
             N'Instant File Initialization',
-            CASE
-                WHEN dss.instant_file_initialization_enabled = N'Y'
-                THEN N'Enabled'
-                ELSE N'Disabled'
-            END
+            /* The aggregate gives a row even when the engine is not listed, as on Linux before 2025 */
+            COALESCE
+            (
+                MAX
+                (
+                    CASE
+                        WHEN dss.instant_file_initialization_enabled = N'Y'
+                        THEN N'Enabled'
+                        ELSE N'Disabled'
+                    END
+                ),
+                N'Not reported by this platform'
+            )
         FROM sys.dm_server_services AS dss
-        WHERE dss.filename LIKE N'%sqlservr.exe%'
-        AND   dss.servicename LIKE N'SQL Server%';
+        WHERE dss.filename LIKE N'%sqlservr.exe%';
 
         INSERT INTO
             #results
@@ -1469,7 +1542,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             url = N'https://erikdarling.com/sp_perfcheck/#IFI'
         FROM sys.dm_server_services AS dss
         WHERE dss.filename LIKE N'%sqlservr.exe%'
-        AND   dss.servicename LIKE N'SQL Server%'
         AND   dss.instant_file_initialization_enabled = N'N';
     END;
 
@@ -1681,10 +1753,34 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (N'Memory', N'Information unavailable (requires VIEW SERVER STATE permission)');
     END;
 
-    /* Check for important events in default trace (Windows only for now) */
+    DECLARE
+        @can_read_trace bit = 0,
+        @trace_has_dbcc_database bit = 0;
+
+    /* Check for important events in default trace */
     IF  @azure_sql_db = 0
     BEGIN
+        /*
+        Ask for the permission first. A failed read of sys.traces is caught
+        below, but it dooms a transaction that the caller has open.
+
+        Before SQL Server 2022 the trace records master as the database of
+        every DBCC command. Managed Instance reports major version 12, but
+        runs a current engine.
+        */
+        SELECT
+            @can_read_trace =
+                ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'ALTER TRACE'), 0),
+            @trace_has_dbcc_database =
+                CASE
+                    WHEN @product_version_major >= 16
+                    OR   @azure_managed_instance = 1
+                    THEN 1
+                    ELSE 0
+                END;
+
         /* Get default trace path */
+        IF @can_read_trace = 1
         BEGIN TRY
             SELECT
                 @trace_path =
@@ -1695,7 +1791,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             REVERSE(t.path),
                             CHARINDEX
                             (
-                                CHAR(92),
+                                /* A Linux path starts with a slash, and has no backslash */
+                                CASE
+                                    WHEN LEFT(t.path, 1) = N'/'
+                                    THEN N'/'
+                                    ELSE NCHAR(92)
+                                END,
                                 REVERSE(t.path)
                             ),
                             260
@@ -1705,8 +1806,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             WHERE t.is_default = 1;
         END TRY
         BEGIN CATCH
-            SET @trace_path = NULL;
+            SELECT
+                @trace_path = NULL,
+                @can_read_trace = 0;
+        END CATCH;
 
+        IF @can_read_trace = 0
+        BEGIN
             INSERT
                 #results
             (
@@ -1729,10 +1835,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N'System Trace',
                 N'Access to sys.traces is only available to accounts with elevated privileges, or when explicitly granted',
                 N'GRANT ALTER TRACE TO ' +
-                SUSER_NAME() +
+                QUOTENAME(SUSER_NAME()) +
                 N';'
             );
-        END CATCH;
+        END;
 
         IF @trace_path IS NOT NULL
         BEGIN
@@ -1753,118 +1859,159 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (137, N'Server Memory Change',  N'Server');
 
             /*
-            Get relevant events from the default trace. On Linux SQL Server
-            sys.traces still lists a default trace, but fn_trace_gettable cannot
-            read it there and raises Msg 19049; the same guard also covers a
+            Get relevant events from the default trace. The guard covers a
             missing or unreadable trace file. On failure, leave #trace_events
             empty - the trace-based checks below then simply find nothing - and
             record one informational note, rather than letting the error abort
             the whole procedure before it returns any findings.
             */
-            BEGIN TRY
-                INSERT INTO
-                    #trace_events
-                (
-                    event_time,
-                    event_class,
-                    event_subclass,
-                    database_name,
-                    database_id,
-                    file_name,
-                    object_name,
-                    object_type,
-                    duration_ms,
-                    severity,
-                    success,
-                    error,
-                    text_data,
-                    file_growth,
-                    is_auto,
-                    spid
-                )
-                SELECT
-                    event_time = t.StartTime,
-                    event_class = t.EventClass,
-                    event_subclass = t.EventSubClass,
-                    /*
-                    DB_NAME is NULL for a database dropped since the event was
-                    logged, and the NOT NULL database_name in #results then
-                    raises Msg 515 and ends the run. Fall back to the name the
-                    trace row carries, then to the id.
-                    */
-                    database_name =
-                        COALESCE
-                        (
-                            DB_NAME(t.DatabaseID),
-                            t.DatabaseName,
-                            N'database_id ' + CONVERT(nvarchar(11), t.DatabaseID),
-                            N'N/A'
-                        ),
-                    database_id = t.DatabaseID,
-                    file_name = t.FileName,
-                    object_name = t.ObjectName,
-                    object_type = t.ObjectType,
-                    duration_ms = t.Duration / 1000, /* Duration is in microseconds, convert to ms */
-                    severity = t.Severity,
-                    success = t.Success,
-                    error = t.Error,
-                    text_data = t.TextData,
-                    file_growth = t.IntegerData, /* Size of growth in Data/Log Auto Grow event */
-                    is_auto = t.IsSystem,
-                    spid = t.SPID
-                FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t
-                WHERE
-                (
-                    /* Auto-grow and auto-shrink events */
-                    t.EventClass IN (92, 93, 94, 95)
-                    /* DBCC Events */
-                    OR
+            /*
+            On Linux, the read can fail for some seconds with error 568 (unexpected
+            end of trace file), while SQL Server writes to that file. Try again.
+            */
+            DECLARE
+                @trace_attempt integer = 0;
+
+            WHILE @trace_attempt < 6
+            BEGIN
+                SET @trace_attempt += 1;
+
+                BEGIN TRY
+                    INSERT INTO
+                        #trace_events
                     (
-                          t.EventClass = 116
-                      AND
-                      (
-                             t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
-                          OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
-                      )
+                        event_time,
+                        event_class,
+                        event_subclass,
+                        database_name,
+                        database_id,
+                        file_name,
+                        object_name,
+                        object_type,
+                        duration_ms,
+                        severity,
+                        success,
+                        error,
+                        text_data,
+                        file_growth,
+                        is_auto,
+                        spid
                     )
-                    /* Server memory change events */
-                    OR t.EventClass = 137
-                    /* Deadlock events - typically not in default trace but including for completeness */
-                    OR t.EventClass = 148
-                )
-                /* Look back at the past 7 days of events at most */
-                AND t.StartTime > DATEADD(DAY, -7, SYSDATETIME())
-                AND (t.DatabaseID = @filter_database_id OR @filter_database_id IS NULL);
-            END TRY
-            BEGIN CATCH
-                INSERT INTO
-                    #results
-                (
-                    check_id,
-                    priority,
-                    category,
-                    finding,
-                    details,
-                    url
-                )
-                VALUES
-                (
-                    5004,
-                    50, /* Informational: platform limitation, not a problem */
-                    N'Default Trace',
-                    N'Default Trace Not Readable',
-                    N'The default trace is registered but could not be read (' +
-                    ERROR_MESSAGE() +
-                    N'). Its auto-grow, auto-shrink, and DBCC findings are ' +
-                    N'unavailable. This is expected on Linux SQL Server, where ' +
-                    N'the default trace cannot be read via fn_trace_gettable.',
-                    N'https://erikdarling.com/sp_perfcheck/'
-                );
-            END CATCH;
+                    SELECT
+                        event_time = t.StartTime,
+                        event_class = t.EventClass,
+                        event_subclass = t.EventSubClass,
+                        /*
+                        The name that the trace row carries comes first: the id may
+                        belong to another database now. The last fallbacks keep this
+                        from being NULL, because database_name in #results is NOT
+                        NULL, and Msg 515 would end the run.
+                        */
+                        database_name =
+                            COALESCE
+                            (
+                                t.DatabaseName,
+                                DB_NAME(t.DatabaseID),
+                                N'database_id ' + CONVERT(nvarchar(11), t.DatabaseID),
+                                N'N/A'
+                            ),
+                        database_id = t.DatabaseID,
+                        file_name = t.FileName,
+                        object_name = t.ObjectName,
+                        object_type = t.ObjectType,
+                        duration_ms = t.Duration / 1000, /* Duration is in microseconds, convert to ms */
+                        severity = t.Severity,
+                        success = t.Success,
+                        error = t.Error,
+                        text_data = t.TextData,
+                        file_growth = t.IntegerData, /* Size of growth in Data/Log Auto Grow event */
+                        is_auto = t.IsSystem,
+                        spid = t.SPID
+                    FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t
+                    WHERE
+                    (
+                        /* Auto-grow and auto-shrink events */
+                        t.EventClass IN (92, 93, 94, 95)
+                        /* DBCC Events */
+                        OR
+                        (
+                              t.EventClass = 116
+                          AND
+                          (
+                                 t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
+                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
+                          )
+                        )
+                        /* Server memory change events */
+                        OR t.EventClass = 137
+                        /* Deadlock events - typically not in default trace but including for completeness */
+                        OR t.EventClass = 148
+                    )
+                    /* Look back at the past 7 days of events at most */
+                    AND t.StartTime > DATEADD(DAY, -7, SYSDATETIME())
+                    AND
+                    (
+                        @filter_database_id IS NULL
+                        /* An id can be reused, so the recorded name has to match too */
+                        OR
+                        (
+                              t.DatabaseID = @filter_database_id
+                          AND ISNULL(t.DatabaseName, @database_name) = @database_name
+                        )
+                        /* The database of a DBCC command is not known, so keep them all */
+                        OR
+                        (
+                              t.EventClass = 116
+                          AND @trace_has_dbcc_database = 0
+                        )
+                    );
+
+                    BREAK;
+                END TRY
+                BEGIN CATCH
+                    IF  ERROR_NUMBER() = 568
+                    AND XACT_STATE() <> -1
+                    AND @trace_attempt < 6
+                    BEGIN
+                        WAITFOR DELAY '00:00:01.500';
+                        CONTINUE;
+                    END;
+
+                    INSERT INTO
+                        #results
+                    (
+                        check_id,
+                        priority,
+                        category,
+                        finding,
+                        details,
+                        url
+                    )
+                    VALUES
+                    (
+                        5004,
+                        50, /* Informational: skipped check, not a problem */
+                        N'Default Trace',
+                        N'Default Trace Not Readable',
+                        N'The default trace is registered but could not be read (' +
+                        ERROR_MESSAGE() +
+                        N'). Its auto-grow, auto-shrink, and DBCC findings are ' +
+                        N'unavailable.' +
+                        CASE
+                            WHEN ERROR_NUMBER() = 568
+                            THEN N' SQL Server was writing to the file. Run this again to get them.'
+                            ELSE N''
+                        END,
+                        N'https://erikdarling.com/sp_perfcheck/'
+                    );
+
+                    BREAK;
+                END CATCH;
+            END;
 
             /* Update event names from map */
             UPDATE
@@ -1992,16 +2139,37 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     END,
                 N'System Management',
                 N'Potentially Disruptive DBCC Commands',
-                MAX(te.database_name),
+                /* Name a database only when every command of the row ran in it */
+                CASE
+                    WHEN @trace_has_dbcc_database = 1
+                    AND  COUNT_BIG(DISTINCT te.database_name) = 1
+                    THEN MAX(te.database_name)
+                    ELSE N'N/A'
+                END,
                 N'Found ' +
                 CONVERT(nvarchar(20), COUNT_BIG(*)) +
                 N' instances of "' +
                 dbcc_cmd.dbcc_pattern +
-                N'" between ' +
+                N'"' +
+                CASE
+                    WHEN @trace_has_dbcc_database = 1
+                    AND  COUNT_BIG(DISTINCT te.database_name) > 1
+                    THEN N' in ' +
+                         CONVERT(nvarchar(20), COUNT_BIG(DISTINCT te.database_name)) +
+                         N' databases'
+                    ELSE N''
+                END +
+                N' between ' +
                 CONVERT(nvarchar(30), MIN(te.event_time), 120) +
                 N' and ' +
                 CONVERT(nvarchar(30), MAX(te.event_time), 120) +
-                N'. These commands can impact server performance or database integrity. ' +
+                N'. ' +
+                CASE
+                    WHEN @trace_has_dbcc_database = 0
+                    THEN N'This version of SQL Server does not record the database they ran in. '
+                    ELSE N''
+                END +
+                N'These commands can impact server performance or database integrity. ' +
                 N'Review why these commands are being executed, especially if on a production system.',
                 N'https://erikdarling.com/sp_perfcheck/#DisruptiveDBCC'
             FROM #trace_events AS te
@@ -4432,8 +4600,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         burning CPU and worker threads on work that runs faster single-threaded.
         Flag anything under 50 (a sane starting point), escalating when it is
         still at or near the terrible default.
+
+        Not raised when MAXDOP is 1. A database scoped MAXDOP, a hint, or a
+        workload group can still allow parallel plans there; that is left out
+        on purpose.
         */
-        IF @cost_threshold < 50
+        IF  @cost_threshold < 50
+        AND @max_dop <> 1
         BEGIN
             INSERT INTO
                 #results
@@ -4637,7 +4810,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             details =
                 N'The configuration option "' +
                 c.name +
-                N'" has been changed but requires a reconfigure to take effect. ' +
+                CASE
+                    WHEN c.is_dynamic = 1
+                    THEN N'" has been changed but requires a reconfigure to take effect. '
+                    ELSE N'" has been changed but requires a restart of SQL Server to take effect ' +
+                         N'(after a reconfigure, if that was not run yet). '
+                END +
                 N'Current value: ' +
                 CONVERT(nvarchar(50), c.value_in_use) +
                 N', ' +
@@ -4649,6 +4827,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND NOT
         (
               c.name = N'min server memory (MB)'
+          AND c.value = 0
           AND c.value_in_use = 16
         );
     END;
