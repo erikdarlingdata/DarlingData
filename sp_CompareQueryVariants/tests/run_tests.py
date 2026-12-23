@@ -41,7 +41,7 @@ DB = "cqv_test_db"
 
 COLUMNS = [
     "variant_id", "variant_name", "results_match", "types_match",
-    "type_differences", "control_caught",
+    "type_differences", "control_caught", "original_repeats",
     "result_rows", "missing_rows", "extra_rows", "counts_differ",
     "order_matches",
     "cpu_ms_avg", "cpu_ms_min", "cpu_ms_median", "cpu_ms_max",
@@ -105,7 +105,7 @@ def q(text):
 
 
 def parse_rows(out):
-    """The procedure's final result set: lines with 20 | separated fields."""
+    """The procedure's final result set: lines with 22 | separated fields."""
     rows = []
     for line in out.splitlines():
         parts = line.split("|")
@@ -299,6 +299,16 @@ def json_vector_cases():
         params="@result_columns = N'v vector(2) NULL', @check_order = 1",
         checks=[control_is("yes"), values_match(2), mismatch(3), mismatch(4)]))
 
+    both = "SELECT id = CONVERT(bigint, 1), j = CONVERT(json, N'{{\"a\":1}}'), v = CONVERT(vector(2), N'[{},1]')"
+    cases.append(Case(
+        "verdict: json and vector stay in a list whose other column is replaced",
+        [(1, "original", both.format("1000.00006103515625")),
+         (2, "same", both.format("1000.00006103515625")),
+         (3, "next float", both.format("1000.0001220703125"))],
+        params="@result_columns = N'id integer NULL, j json NULL, v vector(2) NULL'",
+        checks=[control_is("yes"), values_match(2), mismatch(3)],
+        message="used instead. id: int in the list, bigint in the original"))
+
     cases.append(Case(
         "vector without @result_columns: equal and different rewrites",
         vectors[:3],
@@ -398,6 +408,196 @@ def utf8_cases():
                "s varchar(8) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL);\n"
                "INSERT dbo.cqv_utf8 VALUES (1, {0} + {0}), (2, N'abcdefgh');".format(face)),
         checks=[control_is("yes"), matches(2), mismatch(3)])]
+
+
+def says(variant_id, **expected):
+    """The named columns have these values; a value that starts with ~ only
+    has to be in the column."""
+    def check(rows):
+        r = by_id(rows).get(variant_id)
+        if r is None:
+            return False, "variant {} missing from results".format(variant_id)
+        ok = all(v[1:] in r[k] if v.startswith("~") else r[k] == v
+                 for k, v in expected.items())
+        return ok, "row={}".format(r)
+    return "variant {} says {}".format(variant_id, expected), check
+
+
+def repeats_is(value):
+    def check(rows):
+        seen = sorted({r["original_repeats"] for r in rows})
+        return seen == [value], "original_repeats values={}".format(seen)
+    return "original_repeats is {}".format(value), check
+
+
+def verdict_cases():
+    """The verdict says what it knows, and why (#1181)."""
+    cases = []
+    used = "the original's own types are used instead"
+    unchecked = "~the original could not be described"
+    temp = "CREATE TABLE #o (x integer NULL); INSERT #o VALUES (1); "
+
+    # ---- original_repeats
+    cases.append(Case(
+        "verdict: an original that repeats, and one with no rows",
+        [(1, "original", BASE), (2, "same", BASE),
+         (3, "another", sel("(1, 'Alpha', 10.5)"))],
+        params="@check_order = 1",
+        checks=[repeats_is("yes"), matches(2), mismatch(3)],
+        absent="did not return the same rows"))
+    cases.append(Case(
+        "verdict: an original with no rows repeats",
+        [(1, "original", "SELECT id = 1 WHERE 1 = 0")],
+        checks=[repeats_is("yes")]))
+    for label, query in (
+            ("NEWID()", "SELECT g = NEWID()"),
+            ("another number of the same row",
+             "SELECT a = 1 FROM dbo.cqv_grow AS g; INSERT dbo.cqv_grow VALUES (1);"),
+            ("rows that only the later run has",
+             "SELECT g.i FROM dbo.cqv_grow AS g WHERE g.i > 1; "
+             "INSERT dbo.cqv_grow VALUES (2);")):
+        cases.append(Case(
+            "verdict: an original that does not repeat, " + label,
+            [(1, "original", query), (2, "its own copy", query)],
+            setup=("DROP TABLE IF EXISTS dbo.cqv_grow; "
+                   "CREATE TABLE dbo.cqv_grow (i integer NOT NULL); "
+                   "INSERT dbo.cqv_grow VALUES (1);"),
+            params="@runs = 1",
+            checks=[repeats_is("NO"), mismatch(2)],
+            message="may not be the rewrite's fault"))
+
+    # The rows fit the capture table, but the comparison adds a length to
+    # each string, and that row is too wide.
+    many = "SELECT {} FROM (VALUES (1), (2)) AS v (i)".format(", ".join(
+        "c{} = CONVERT(varchar(30), REPLICATE('x', 24 + v.i))".format(i)
+        for i in range(1, 301)))
+    cases.append(Case(
+        "verdict: a comparison that fails leaves original_repeats not checked",
+        [(1, "original", many)],
+        checks=[control_is("NO"), repeats_is("not checked")],
+        message="returns the same rows when it runs again"))
+
+    # ---- @result_columns against the original's own types
+    cases.append(Case(
+        "verdict: a listed type narrower than the original's is replaced",
+        [(1, "original", "SELECT id = 1, x = CONVERT(decimal(2, 1), 1.5)"),
+         (2, "integer", "SELECT id = 1, x = CONVERT(integer, 1)"),
+         (3, "same", "SELECT id = 1, x = CONVERT(decimal(2, 1), 1.5)")],
+        params="@result_columns = N'id integer NULL, price integer NULL'",
+        checks=[says(2, results_match="NO", types_match="NO"), matches(3)],
+        message=used + ". price: int in the list, decimal(2,1) in the original"))
+    cases.append(Case(
+        "verdict: decimal without a length in the list is replaced",
+        [(1, "original", "SELECT x = CONVERT(decimal(5, 2), 1.20)"),
+         (2, "other value", "SELECT x = CONVERT(decimal(5, 2), 1.40)"),
+         (3, "same", "SELECT x = CONVERT(decimal(5, 2), 1.20)")],
+        params="@result_columns = N'x decimal NULL'",
+        checks=[mismatch(2), matches(3)],
+        message="decimal(18,0) in the list"))
+    cases.append(Case(
+        "verdict: a list that is right but for the names and the spelling stays",
+        [(1, "original", BASE), (2, "same", BASE),
+         (3, "case", BASE.replace("Alpha", "ALPHA"))],
+        params="@result_columns = N'[a b] int, n varchar(20), z numeric(9, 2) NULL'",
+        checks=[control_is("yes"), matches(2),
+                says(2, type_differences="NULL"), mismatch(3)],
+        absent=used))
+    cases.append(Case(
+        "verdict: a longer string in the list no longer makes a copy differ",
+        [(1, "original", BASE), (2, "same", BASE),
+         (3, "case", BASE.replace("Alpha", "ALPHA"))],
+        params="@result_columns = N'id integer NULL, n varchar(100) NULL, z decimal(9, 2) NULL'",
+        checks=[matches(2), mismatch(3)],
+        message="n: varchar(100) in the list, varchar(20) in the original"))
+    cases.append(Case(
+        "verdict: a list with another number of columns is replaced",
+        [(1, "original", "SELECT a = 1, b = 2"), (2, "same", "SELECT a = 1, b = 2")],
+        params="@result_columns = N'a integer NULL'",
+        checks=[matches(2)],
+        message="c2: not in the list, int in the original"))
+    cases.append(Case(
+        "verdict: a code page that the list does not have is replaced",
+        [(1, "original", "SELECT s = CONVERT(varchar(5), NCHAR(321) COLLATE Polish_CI_AS)"),
+         (2, "folded", "SELECT s = CONVERT(varchar(5), N'L' COLLATE Polish_CI_AS)"),
+         (3, "same", "SELECT s = CONVERT(varchar(5), NCHAR(321) COLLATE Polish_CI_AS)")],
+        params="@result_columns = N's varchar(5) COLLATE Latin1_General_CI_AS NULL'",
+        checks=[mismatch(2), matches(3)],
+        message="code page 1252 in the list, 1250 in the original"))
+    cases.append(Case(
+        "verdict: an original that can't be described says that its types were not checked",
+        [(1, "original", temp + "SELECT x = 1.5 FROM #o AS o;"),
+         (2, "integer", "SELECT x = 1"),
+         (3, "bigint", "SELECT x = CONVERT(bigint, 1)")],
+        params="@result_columns = N'x integer NULL'",
+        checks=[says(2, results_match="yes", types_match="yes",
+                     type_differences=unchecked),
+                says(3, results_match="types differ", types_match="NO",
+                     type_differences="~bigint here")],
+        absent=used))
+    wide = ("SELECT a = CONVERT(char(5000), 'a'), b = CONVERT(char(5000), 'b')")
+    cases.append(Case(
+        "verdict: a list stays when the original's own types do not fit in a table",
+        [(1, "original", wide), (2, "listed types",
+          "SELECT a = CONVERT(varchar(5000), CONVERT(char(5000), 'a')), "
+          "b = CONVERT(varchar(5000), CONVERT(char(5000), 'b'))")],
+        params="@result_columns = N'a varchar(5000) NULL, b varchar(5000) NULL'",
+        checks=[says(2, results_match="yes", types_match="yes",
+                     type_differences="~do not fit in a table")],
+        absent=used))
+
+    # ---- rows that do not fit the original's columns
+    cases.append(Case(
+        "verdict: rows that do not fit keep the type differences",
+        [(1, "original", "SELECT a = CONVERT(varchar(5), 'abc')"),
+         (2, "longer", "SELECT a = CONVERT(varchar(20), 'abcdefghij')"),
+         (3, "two columns", "SELECT a = CONVERT(varchar(5), 'abc'), b = 1"),
+         (4, "fails itself", "SELECT a = CONVERT(varchar(5), 1 / 0)")],
+        checks=[says(2, results_match="error", types_match="NO",
+                     type_differences="c1: varchar(5) in the original, varchar(20) here"),
+                says(3, results_match="error", types_match="NO",
+                     type_differences="c2: not in the original, int here"),
+                says(4, results_match="error", types_match="not checked",
+                     type_differences="~the variant failed")]))
+
+    # ---- types that can't be captured
+    for listed, usable, value in (
+            ("text", "varchar(max)", "CONVERT(varchar(max), 'a')"),
+            ("ntext", "nvarchar(max)", "CONVERT(nvarchar(max), N'a')"),
+            ("image", "varbinary(max)", "CONVERT(varbinary(max), 0x01)"),
+            ("rowversion", "binary(8)", "CONVERT(binary(8), 1)")):
+        cases.append(Case(
+            "verdict: {} in the list stops when the original can't be described".format(listed),
+            [(1, "original", temp + "SELECT x = {} FROM #o AS o;".format(value))],
+            params="@result_columns = N'k {}'".format(listed),
+            message="Column k in @result_columns is {}, which can't be captured and compared. Use {}".format(listed, usable),
+            no_result=True))
+        cases.append(Case(
+            "verdict: {} in the list is replaced when the original can be described".format(listed),
+            [(1, "original", "SELECT x = " + value), (2, "same", "SELECT x = " + value)],
+            params="@result_columns = N'k {}'".format(listed),
+            checks=[matches(2)],
+            message=used))
+
+    # ---- datetimeoffset in a sql_variant
+    offset = "SELECT v = CONVERT(sql_variant, CONVERT(datetimeoffset(0), '{}')) UNION ALL SELECT CONVERT(sql_variant, 1) UNION ALL SELECT NULL"
+    cases.append(Case(
+        "verdict: sql_variant, the same moment with another offset",
+        [(1, "original", offset.format("2026-01-01 10:00:00 +00:00")),
+         (2, "other offset", offset.format("2026-01-01 11:00:00 +01:00")),
+         (3, "same", offset.format("2026-01-01 10:00:00 +00:00"))],
+        checks=[control_is("yes"), mismatch(2), matches(3)]))
+
+    # ---- a row that does not fit in a table
+    for label, query in (
+            ("too wide", wide),
+            ("too many columns", "SELECT " + ", ".join(["1"] * 1024))):
+        cases.append(Case(
+            "verdict: rows with " + label + " stop without naming @result_columns",
+            [(1, "original", query)],
+            message="too wide, or have too many columns, for a table",
+            absent="Check @result_columns", no_result=True))
+
+    return cases
 
 
 def make_cases():
@@ -554,7 +754,7 @@ def make_cases():
                                str(by_id(rows).get(1))))]))
 
     # ---- waits: a second result set after the one above. It has 10 columns,
-    # so parse_rows (21 columns) never mistakes it for the main one. sqlcmd
+    # so parse_rows (22 columns) never mistakes it for the main one. sqlcmd
     # runs with -h -1 (no headers), so look for a row: WAITFOR is a wait the
     # variant causes itself and the procedure does not filter.
     cases.append(Case(
@@ -836,6 +1036,8 @@ def make_cases():
         checks=[order_is(2, "yes", "yes"),
                 order_is(3, "order differs", "NO"),
                 control_is("yes")]))
+
+    cases += verdict_cases()
 
     return cases
 
