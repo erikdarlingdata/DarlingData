@@ -1509,6 +1509,191 @@ def group_blockviewer_analysis(server, password, R, caps):
                 "residual objects = %s" % (mm.group(1) if mm else "?"))
 
 
+def group_blockviewer_chains(server, password, R, caps):
+    """sp_HumanEventsBlockViewer chains and wait totals, read from fixture XML
+    in a table: each wait is counted once, chains follow the session, reports
+    from before a restart stay apart, and the list is in tree order."""
+    db = "sp_HumanEvents_test_bvc"
+    group = "BlockViewerChains"
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END;"
+    )
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; " + drop_db + " CREATE DATABASE [" + db + "];")
+    setup_err = find_sql_errors(out) + find_sql_errors(err)
+    R.check(group, "setup: scratch database created", not setup_err, str(setup_err))
+    if setup_err:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        return
+
+    base = time.time() - 3600
+
+    def frame(letter):
+        return ('<frame line="1" stmtstart="0" stmtend="40" sqlhandle="0x02000000%s%s"/>'
+                % (letter * 40, "0" * 40))
+
+    def ev(sec, wait_ms, loop, vspid, bspid, xid=None, stmt="A", vecid=0, becid=0, ms=0):
+        """One report, sec seconds (and ms) after a fixed point an hour ago."""
+        xml = _bv_event(0, wait_ms, loop, 9000 + vspid if xid is None else xid, vspid, "{t1}",
+                        "select %d;" % vspid, bspid, "suspended", "", frame(stmt),
+                        "update %d %s;" % (bspid, stmt))
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(base + sec)) + ".%03dZ" % ms
+        xml = re.sub(r'timestamp="[^"]*"', 'timestamp="%s"' % stamp, xml, count=1)
+        for spid, ecid in ((vspid, vecid), (bspid, becid)):
+            xml = xml.replace('spid="%d" sbid="0" ecid="0"' % spid,
+                              'spid="%d" sbid="0" ecid="%d"' % (spid, ecid))
+        return xml
+
+    def run(table, events, extra=""):
+        # a few reports a batch: the batch goes on the command line
+        for i in range(0, len(events), 8):
+            load = _bv_load_sql(table, events[i:i + 8]).split("\n")
+            if i:
+                load = [l for l in load if not l.startswith(("DROP TABLE", "CREATE TABLE"))]
+            _sqlcmd(server, password, "\n".join(load), database=db)
+        o, e = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; EXECUTE master.dbo.sp_HumanEventsBlockViewer "
+                       "@target_type = N'table', @target_database = N'" + db + "', "
+                       "@target_schema = N'dbo', @target_table = N'" + table + "', "
+                       "@target_column = N'x'" + extra + ";", subprocess_timeout=90)
+        out = o + "\n" + e
+        R.check(group, table + ": no severe SQL error", not find_sql_errors(out),
+                str(find_sql_errors(out)))
+        return out
+
+    def rows(out):
+        """(level, the tree text, wait ms) of each list row, in order."""
+        found = []
+        for line in out.splitlines():
+            m = re.search(r"((?:>\s+)*)(\(+[^()]*\)+ is (?:blocking|blocked by) \(+[^()]*\)+)", line)
+            if line.startswith("blocked_process_report") and m:
+                wait = re.search(r"\?>\s+(\d+)\s", line)
+                level = m.group(1).count(">") - (1 if "blocked by" in m.group(2) else 0)
+                text = m.group(2).replace("((", "(").replace("))", ")")
+                found.append((level, text, int(wait.group(1)) if wait else None))
+        return found
+
+    def finding(out, check_id):
+        return [l for l in out.splitlines() if re.match(r"findings\s+%d\s" % check_id, l)]
+
+    def seconds(line):
+        m = re.search(r"(\d+) (\d\d):(\d\d):(\d\d)", line)
+        d, h, mi, s = (int(x) for x in m.groups())
+        return d * 86400 + h * 3600 + mi * 60 + s
+
+    def totals(out):
+        """(database wait seconds, seconds of each Top Lead Blocker row)"""
+        return ([seconds(l) for l in finding(out, 1000)],
+                sorted(seconds(l) for l in finding(out, 9)))
+
+    try:
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL);", database=db)
+
+        # --- one transaction, two waits; the second is reported twice
+        o = run("bv_twice", [ev(100, 17000, 1, 60, 55, xid=500), ev(200, 19000, 2, 60, 55, xid=500),
+                             ev(205, 24000, 3, 60, 55, xid=500)])
+        waits = sorted(w for _, t, w in rows(o) if "blocked by" in t)
+        R.check(group, "two waits of one transaction: each has its own blocked row",
+                waits == [17000, 24000], "waits=%s" % waits)
+        R.check(group, "two waits of one transaction: both are in the totals",
+                totals(o) == ([41], [41]) and [seconds(l) for l in finding(o, 1001)] == [41],
+                "totals=%s %s" % (totals(o), finding(o, 1001)))
+
+        # --- session-owned application locks: every wait has transaction id 0
+        o = run("bv_applock", [ev(100, 18000, 1, 104, 103, xid=0), ev(100, 19000, 1, 105, 103, xid=0),
+                               ev(100, 17000, 1, 98, 106, xid=0), ev(300, 18000, 2, 105, 103, xid=0)])
+        got = rows(o)
+        R.check(group, "transaction id 0: four waits are four blocked and four blocking rows",
+                len([1 for r in got if "blocked by" in r[1]]) == 4
+                and len([1 for r in got if "is blocking" in r[1]]) == 4, "rows=%s" % got)
+        R.check(group, "transaction id 0: the total is all four waits",
+                totals(o)[0] == [72] and sum(totals(o)[1]) == 72, "totals=%s" % (totals(o),))
+        R.check(group, "transaction id 0: the waits are not one blocking session",
+                len(finding(o, 1)) == 1 and "involved in 4 blocking" in finding(o, 1)[0],
+                str(finding(o, 1)))
+
+        # --- the lead runs a second statement, and a lead changes, inside a wait
+        o = run("bv_statement", [ev(100, 10000, 1, 60, 55, stmt="A"), ev(113, 23000, 2, 60, 55, stmt="B"),
+                                 ev(400, 12000, 3, 70, 71, stmt="C"), ev(410, 22000, 4, 70, 72, stmt="D")])
+        R.check(group, "lead blockers: each second of a wait is counted once, and they add up to the total",
+                totals(o) == ([45], [10, 10, 12, 13]), "totals=%s" % (totals(o),))
+
+        # --- @database_name: a session of this database blocked in another one
+        cross = ev(100, 20000, 1, 60, 55).replace("<value>{dbid}</value>", "<value>1</value>", 1)
+        cross = cross.replace('currentdbname="{dbname}"', 'currentdbname="master"')
+        cross = cross.replace('currentdbname="master"', 'currentdbname="{dbname}"', 1)
+        o = run("bv_cross", [cross], ", @database_name = N'" + db + "'")
+        got = [t for _, t, _ in rows(o)]
+        R.check(group, "@database_name: a cross-database block keeps its blocker row",
+                len(got) == 2, "rows=%s" % got)
+        R.check(group, "@database_name: a cross-database block keeps its findings",
+                len(finding(o, 1)) == 1 and len(finding(o, 2)) == 1 and len(finding(o, 8)) > 0
+                and totals(o) == ([20], [20]) and len(finding(o, 1001)) == 1,
+                "totals=%s 1=%s" % (totals(o), finding(o, 1)))
+
+        # --- two chains of one pass, reported in no chain order
+        o = run("bv_tree", [ev(100, 8000, 7, 131, 128, ms=3), ev(100, 8000, 7, 202, 201, ms=9),
+                            ev(100, 8000, 7, 128, 129, ms=20), ev(100, 8000, 7, 201, 200, ms=31),
+                            ev(100, 8000, 7, 132, 129, ms=44)])
+        got = [(l, t) for l, t, _ in rows(o)]
+        want = []
+        for level, b, v in ((0, 129, 128), (1, 128, 131), (0, 129, 132), (0, 200, 201), (1, 201, 202)):
+            want += [(level, "(%d:0) is blocking (%d:0)" % (b, v)),
+                     (level, "(%d:0) is blocked by (%d:0)" % (v, b))]
+        R.check(group, "blocking_tree: rows are in tree order, one chain after the other",
+                got == want, "rows=%s" % got)
+
+        # --- the same loop number and spid a day apart (a restart, or two servers)
+        o = run("bv_restart", [ev(-86400, 17000, 5, 60, 55), ev(100, 17000, 5, 70, 60, stmt="B")])
+        got = [l for l, _, _ in rows(o)]
+        R.check(group, "same monitorLoop a day apart: two chains, two leads",
+                got == [0, 0, 0, 0] and totals(o) == ([34], [17, 17]),
+                "levels=%s totals=%s" % (got, totals(o)))
+
+        # --- the middle session waits in worker 4, its victim names worker 0
+        o = run("bv_parallel", [ev(100, 20000, 1, 56, 61, vecid=4), ev(100, 15000, 1, 54, 56)])
+        got = [(l, t) for l, t, _ in rows(o)]
+        R.check(group, "parallel worker: the chain goes on through the session",
+                (1, "(56:0) is blocking (54:0)") in got and len(finding(o, 9)) == 1
+                and totals(o) == ([35], [35]) and "across 2 blocked" in finding(o, 9)[0],
+                "rows=%s leads=%s" % (got, finding(o, 9)))
+
+        # --- a chain of 121 sessions, and two sessions that block each other
+        o = run("bv_deep", [ev(100, 6000, 1, 101 + i, 100 + i) for i in range(120)])
+        levels = [l for l, t, _ in rows(o) if "blocked by" in t]
+        R.check(group, "a chain of 121 sessions: all of it, one lead",
+                levels == list(range(120)) and len(finding(o, 9)) == 1 and totals(o) == ([720], [720]),
+                "levels=%s totals=%s" % (levels[-3:], totals(o)))
+        o = run("bv_cycle", [ev(100, 6000, 1, 81, 80), ev(100, 7000, 1, 80, 81), ev(100, 5000, 1, 82, 81)])
+        got = [(l, t) for l, t, _ in rows(o) if "blocked by" in t]
+        R.check(group, "a cycle: led by its lowest session, all waits counted",
+                got == [(0, "(81:0) is blocked by (80:0)"), (1, "(80:0) is blocked by (81:0)"),
+                        (1, "(82:0) is blocked by (81:0)")] and totals(o) == ([18], [18]),
+                "rows=%s totals=%s" % (got, totals(o)))
+
+        # --- a blocker with no spid
+        gone = re.sub(r"<blocking-process><process .*?</process></blocking-process>",
+                      "<blocking-process><process/></blocking-process>", ev(100, 9000, 1, 60, 55))
+        o = run("bv_unresolved", [gone])
+        got = [(l, t) for l, t, _ in rows(o) if "blocked by" in t]
+        R.check(group, "unresolved blocker: shown, and it leads its chain",
+                got == [(0, "(60:0) is blocked by (unresolved process)")]
+                and totals(o) == ([9], [9]), "rows=%s totals=%s" % (rows(o), totals(o)))
+    finally:
+        _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT line = 'RESULT|left|' + CONVERT(varchar(11), "
+                         "(SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'" + db + "'));")
+        mm = re.search(r"RESULT\|left\|(\d+)", out)
+        R.check(group, "cleanup: scratch database dropped",
+                mm is not None and mm.group(1) == "0",
+                "residual objects = %s" % (mm.group(1) if mm else "?"))
+
+
 def group_blockviewer_logging(server, password, R, caps):
     """sp_HumanEventsBlockViewer logging and small findings, read from fixture
     XML in a table.
@@ -2007,7 +2192,7 @@ def group_blockviewer_dst(server, password, R, caps):
         found = []
         for chunk in re.split(r"(?m)^(?=blocked_process_report |findings )", o):
             if chunk.startswith("blocked_process_report ") and "is blocked by" in chunk:
-                found += [int(w) for w in re.findall(r"\s(7000|67000)\s", chunk)[:1]]
+                found += [int(w) for w in re.findall(r"\s(7000|67000|3607000)\s", chunk)[:1]]
         return found
 
     log_table = "dbo.HumanEventsBlockViewer_BlockedProcessReport"
@@ -2047,16 +2232,17 @@ def group_blockviewer_dst(server, password, R, caps):
         execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
                 "CREATE TABLE dbo.t2 (id integer NOT NULL);")
 
-        # one transaction reported twice: the older report is first in each table
+        # one wait reported twice: the older report is first in each table, and
+        # the waittime of the newer one says that both began at the same time
         cases = (
-            ("an hour repeated", "05:59:30", "06:00:30"),
-            ("same local time", "05:30:00", "06:30:00"),
+            ("an hour repeated", "05:59:30", "06:00:30", 67000),
+            ("same local time", "05:30:00", "06:30:00", 3607000),
         )
-        for label, early, late in cases:
+        for label, early, late, wait in cases:
             load("first_only", [event(early, 7000, 9001)])
-            load("both", [event(early, 7000, 9001), event(late, 67000, 9001)])
+            load("both", [event(early, 7000, 9001), event(late, wait, 9001)])
             o = run_viewer("both")
-            R.check(group, label + ": details show the newest report", waits(o) == [67000],
+            R.check(group, label + ": details show the newest report", waits(o) == [wait],
                     "waits=%s errors=%s" % (waits(o), find_sql_errors(o)))
             R.check(group, label + ": both reports are counted", "(2 total events" in o,
                     "no '(2 total events' in the header")
@@ -2068,7 +2254,7 @@ def group_blockviewer_dst(server, password, R, caps):
             n2 = logged()
             run_viewer("both", log_args)
             n3 = logged()
-            want = "4/67000/2026-11-01T%s" % late
+            want = "4/%d/2026-11-01T%s" % (wait, late)
             R.check(group, label + ": logging takes the first report",
                     n1 == "2/7000/2026-11-01T%s" % early, "rows/wait/utc=%s" % n1)
             R.check(group, label + ": logging adds the newer report", n2 == want, "rows/wait/utc=%s" % n2)
@@ -4319,6 +4505,7 @@ GROUPS = (
     (group_logging_fixes, 1),
     (group_compiles_and_waits, 1),
     (group_blockviewer_analysis, 2),
+    (group_blockviewer_chains, 2),
     (group_blockviewer_logging, 2),
     (group_blockviewer_results, 2),
     (group_blockviewer_dst, 2),
