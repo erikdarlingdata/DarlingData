@@ -58,6 +58,12 @@ Each case builds `#variants`, runs the procedure, and asserts on its output.
 | short string columns (`varchar`, `char`, `nvarchar`, `nchar`, `sysname`) | case, accent, trailing space, and NULL against the empty string are each `NO` |
 | full-length and over-4000 string columns | a change to only the last character is `NO` |
 | UTF-8 `varchar` full of 4-byte characters (SQL Server 2019 and later, skipped elsewhere) | equal is `yes`, another last character `NO` |
+| session: `ROWCOUNT`, `TEXTSIZE`, `ANSI_WARNINGS`, `CONCAT_NULL_YIELDS_NULL`, `NUMERIC_ROUNDABORT` and `STATISTICS PROFILE` in the caller's session | the comparison is right whatever they are, and the session has its own values back after the run |
+| session: a `variant_id` that is not an integer (1.5, 3000000000, text, an empty string) | the procedure refuses with a message; '1' and '01' are the same id |
+| session: a `bigint`, `smallint`, `decimal` or string `variant_id` column with integers in it | runs, and 2 comes before 10 |
+| session: `SLEEP_TASK` | not in the list of idle waits, and not in the output of a plain query |
+| session: `@debug = 1` with 150 columns | every statement is printed whole, and a long line is cut after a comma |
+| session: `@help = 1` from another database, and with the procedure in two schemas (in `cqv_test_session`) | each parameter is listed once |
 | `@help = 1` and the version outputs | help works and describes the result columns, `@version` comes back |
 | no cache clearing | the procedure source has no `DBCC DROPCLEANBUFFERS`, `FREEPROCCACHE` and the like |
 
