@@ -122,6 +122,7 @@ BEGIN
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT OFF;
+SET ROWCOUNT 0; /*a caller's SET ROWCOUNT would cut every read and write here; theirs comes back on exit*/
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 BEGIN TRY
@@ -194,7 +195,7 @@ BEGIN
                 WHEN N'@expert_mode' THEN 'returns additional columns and results. Memory grants and threads come from this database''s plan cache entries and need VIEW SERVER PERFORMANCE STATE (VIEW SERVER STATE before 2022); queries with the same text and query_hash share the totals'
                 WHEN N'@hide_help_table' THEN 'hides the "bottom table" that shows help and support information'
                 WHEN N'@format_output' THEN 'returns numbers formatted with commas and most decimals rounded away'
-                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped'
+                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped. The last result set names the skipped databases that have Query Store on'
                 WHEN N'@include_databases' THEN 'comma-separated (or one per line) list of databases to include (only when @get_all_databases = 1)'
                 WHEN N'@exclude_databases' THEN 'comma-separated (or one per line) list of databases to exclude (only when @get_all_databases = 1)'
                 WHEN N'@workdays' THEN 'use this to filter out weekends and after-hours queries'
@@ -281,7 +282,7 @@ BEGIN
                 WHEN N'@log_to_table' THEN '0 or 1'
                 WHEN N'@log_database_name' THEN 'a valid database name'
                 WHEN N'@log_schema_name' THEN 'a valid schema name'
-                WHEN N'@log_table_name_prefix' THEN 'a valid identifier'
+                WHEN N'@log_table_name_prefix' THEN 'a valid identifier of up to 110 characters'
                 WHEN N'@log_retention_days' THEN 'a positive integer, or 0'
                 WHEN N'@version' THEN 'none; OUTPUT'
                 WHEN N'@version_date' THEN 'none; OUTPUT'
@@ -669,13 +670,14 @@ The values below are checked against fixed lists of lowercase words.
 When the database that holds this procedure has a case sensitive
 collation, 'Duration' or 'Improved' would miss those lists and fall
 back to a different value, so lowercase them once before any check.
+The collation is named because a Turkish one lowercases I to a dotless i.
 */
 SELECT
-    @sort_order = LOWER(@sort_order),
-    @regression_comparator = LOWER(@regression_comparator),
-    @regression_direction = LOWER(@regression_direction),
-    @execution_type_desc = NULLIF(LOWER(@execution_type_desc), ''),
-    @wait_filter = LOWER(@wait_filter);
+    @sort_order = LOWER(@sort_order COLLATE Latin1_General_100_CI_AS),
+    @regression_comparator = LOWER(@regression_comparator COLLATE Latin1_General_100_CI_AS),
+    @regression_direction = LOWER(@regression_direction COLLATE Latin1_General_100_CI_AS),
+    @execution_type_desc = NULLIF(LOWER(@execution_type_desc COLLATE Latin1_General_100_CI_AS), ''),
+    @wait_filter = LOWER(@wait_filter COLLATE Latin1_General_100_CI_AS);
 
 
 /*
@@ -730,13 +732,13 @@ Normalize Sort Order.
 Allow avg/average prefix for backwards compatibility,
 e.g. 'avg cpu' or 'average cpu' maps to 'cpu'.
 */
-IF LOWER(@sort_order) LIKE 'average %'
+IF LOWER(@sort_order COLLATE Latin1_General_100_CI_AS) LIKE 'average %'
 BEGIN
     SELECT
         @sort_order = LTRIM(SUBSTRING(@sort_order, 9, LEN(@sort_order)));
 END;
 
-IF LOWER(@sort_order) LIKE 'avg %'
+IF LOWER(@sort_order COLLATE Latin1_General_100_CI_AS) LIKE 'avg %'
 BEGIN
     SELECT
         @sort_order = LTRIM(SUBSTRING(@sort_order, 5, LEN(@sort_order)));
@@ -801,7 +803,7 @@ DECLARE
 Checks if the sort order is for a wait.
 Cuts out a lot of repetition.
 */
-IF LOWER(@sort_order) IN
+IF LOWER(@sort_order COLLATE Latin1_General_100_CI_AS) IN
    (
        'cpu waits',
        'lock waits',
@@ -1089,9 +1091,9 @@ BEGIN
         RETURN;
     END;
 
-    IF  LOWER(@primary_window) NOT LIKE N'b%'
-    AND LOWER(@primary_window) NOT LIKE N'o%'
-    AND LOWER(@primary_window) NOT LIKE N'w%'
+    IF  LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) NOT LIKE N'b%'
+    AND LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) NOT LIKE N'o%'
+    AND LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) NOT LIKE N'w%'
     BEGIN
         RAISERROR('@primary_window must start with b (business), o (off-hours), or w (weekend).', 11, 1) WITH NOWAIT;
         RETURN;
@@ -2974,6 +2976,19 @@ BEGIN
         RETURN;
     END;
 
+    /*
+    QUOTENAME returns NULL for more than 128 characters, so a longer table
+    name would leave its statement NULL and log nothing
+    */
+    IF DATALENGTH(@log_table_name_prefix + N'_QueryStoreOptions') > 256
+    BEGIN
+        DECLARE
+            @log_prefix_max integer = 128 - LEN(N'_QueryStoreOptions'); /*the longest suffix*/
+
+        RAISERROR('@log_table_name_prefix is too long: the longest prefix that fits is %d characters.', 11, 1, @log_prefix_max) WITH NOWAIT;
+        RETURN;
+    END;
+
     SET
         @log_database_schema =
             QUOTENAME(@log_database_name) +
@@ -4135,9 +4150,8 @@ BEGIN
           )
     OPTION(RECOMPILE);
 
-    /* Track which requested databases were skipped */
-    IF  @include_databases IS NOT NULL
-    AND @get_all_databases = 1
+    /* Track which databases were skipped: the requested ones, or without an include list those with Query Store on */
+    IF  @get_all_databases = 1
     BEGIN
         INSERT
             #requested_but_skipped_databases
@@ -4148,7 +4162,7 @@ BEGIN
             reason
         )
         SELECT
-            id.database_name,
+            r.database_name,
             reason =
                 CASE
                     WHEN d.name IS NULL
@@ -4173,15 +4187,35 @@ BEGIN
                     THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
                 END
-        FROM #include_databases AS id
+        FROM
+        (
+            SELECT
+                id.database_name
+            FROM #include_databases AS id
+
+            UNION ALL
+
+            /* Without an include list: every database with Query Store on that could have been picked */
+            SELECT
+                database_name =
+                    d.name
+            FROM sys.databases AS d
+            WHERE @include_databases IS NULL
+            AND   d.is_query_store_on = 1
+            AND   d.database_id > 4
+            AND   (
+                    @exclude_databases IS NULL
+                    OR NOT EXISTS (SELECT 1/0 FROM #exclude_databases AS ed WHERE ed.database_name = d.name)
+                  )
+        ) AS r
         LEFT JOIN sys.databases AS d
-          ON id.database_name = d.name
+          ON r.database_name = d.name
         WHERE NOT EXISTS
               (
                   SELECT
                       1/0
                   FROM #databases AS db
-                  WHERE db.database_name = id.database_name
+                  WHERE db.database_name = r.database_name
               )
         OPTION(RECOMPILE);
     END;
@@ -4244,9 +4278,8 @@ BEGIN
           )
     OPTION(RECOMPILE);
 
-    /* Track which requested databases were skipped */
-    IF  @include_databases IS NOT NULL
-    AND @get_all_databases = 1
+    /* Track which databases were skipped: the requested ones, or without an include list those with Query Store on */
+    IF  @get_all_databases = 1
     BEGIN
         INSERT
             #requested_but_skipped_databases
@@ -4257,7 +4290,7 @@ BEGIN
             reason
         )
         SELECT
-            id.database_name,
+            r.database_name,
             reason =
                 CASE
                     WHEN d.name IS NULL THEN 'Database does not exist'
@@ -4275,15 +4308,35 @@ BEGIN
                     THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
                 END
-        FROM #include_databases AS id
+        FROM
+        (
+            SELECT
+                id.database_name
+            FROM #include_databases AS id
+
+            UNION ALL
+
+            /* Without an include list: every database with Query Store on that could have been picked */
+            SELECT
+                database_name =
+                    d.name
+            FROM sys.databases AS d
+            WHERE @include_databases IS NULL
+            AND   d.is_query_store_on = 1
+            AND   d.name NOT IN (N'master', N'model', N'msdb', N'tempdb', N'rdsadmin')
+            AND   (
+                    @exclude_databases IS NULL
+                    OR NOT EXISTS (SELECT 1/0 FROM #exclude_databases AS ed WHERE ed.database_name = d.name)
+                  )
+        ) AS r
         LEFT JOIN sys.databases AS d
-          ON id.database_name = d.name
+          ON r.database_name = d.name
         WHERE NOT EXISTS
               (
                   SELECT
                       1/0
                   FROM #databases AS db
-                  WHERE db.database_name = id.database_name
+                  WHERE db.database_name = r.database_name
               )
         OPTION(RECOMPILE);
     END;
@@ -5297,14 +5350,95 @@ Let's make sure things will work
 
 /*
 Database are you there?
+A database with no collation to report is not always a missing one: it can be
+offline, or closed by AUTO_CLOSE. sys.databases tells them apart. Azure SQL DB
+(engine 5) has only the two functions above to go on.
 */
-IF
-(
-   @database_id IS NULL
-OR @collation IS NULL
-)
+DECLARE
+    @database_state tinyint,
+    @database_state_desc nvarchar(60),
+    @database_skip_reason varchar(100);
+
+/* The variables keep their values from the database before this one */
+SELECT
+    @database_state = NULL,
+    @database_state_desc = NULL,
+    @database_skip_reason = NULL;
+
+IF @engine <> 5
 BEGIN
-    RAISERROR('Database %s does not exist', 10, 1, @database_name) WITH NOWAIT;
+    SELECT
+        @database_state = d.state,
+        @database_state_desc = d.state_desc,
+        @collation = ISNULL(@collation, d.collation_name)
+    FROM sys.databases AS d
+    WHERE d.name = @database_name
+    OPTION(RECOMPILE);
+
+    /*
+    A database that AUTO_CLOSE has closed has no collation until something
+    reads it. The collation is asked for in the batch that reads the database,
+    so it cannot close again in between.
+    */
+    IF  @database_state IN (0, 5)
+    AND @collation IS NULL
+    BEGIN
+        SELECT
+            @current_table = 'opening a closed database',
+            @sql = N'
+SELECT
+    @collation = d.collation_name
+FROM sys.databases AS d
+WHERE d.name = @database_name
+AND   EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.schemas AS s
+      )
+OPTION(RECOMPILE);' + @nc10;
+
+        IF @debug = 1
+        BEGIN
+            PRINT LEN(@sql);
+            PRINT @sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @sql,
+          N'@database_name sysname,
+            @collation sysname OUTPUT',
+            @database_name,
+            @collation OUTPUT;
+    END;
+END;
+
+/*
+EMERGENCY (5) stays in: its Query Store can be read
+*/
+SELECT
+    @database_skip_reason =
+        CASE
+            WHEN @engine = 5
+             AND (@database_id IS NULL OR @collation IS NULL)
+            THEN 'Database does not exist'
+            WHEN @engine <> 5
+             AND @database_state IS NULL
+            THEN 'Database does not exist'
+            WHEN @database_state NOT IN (0, 5)
+            THEN 'Database not online'
+        END;
+
+IF @database_skip_reason IS NOT NULL
+BEGIN
+    IF @database_skip_reason = 'Database not online'
+    BEGIN
+        RAISERROR('Database %s is not online: its state is %s', 10, 1, @database_name, @database_state_desc) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR('Database %s does not exist', 10, 1, @database_name) WITH NOWAIT;
+    END;
 
     IF @get_all_databases = 0
     BEGIN
@@ -5331,7 +5465,7 @@ BEGIN
         )
         SELECT
             database_name = @database_name,
-            reason = 'Database does not exist'
+            reason = @database_skip_reason
         WHERE NOT EXISTS
         (
             SELECT
@@ -8477,11 +8611,11 @@ OPTION(RECOMPILE);' + @nc10;
         @primary_window IS NULL
      OR pw.primary_window LIKE
             CASE
-                WHEN LOWER(@primary_window) LIKE N'b%'
+                WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'b%'
                 THEN N'Business%'
-                WHEN LOWER(@primary_window) LIKE N'o%'
+                WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'o%'
                 THEN N'Off-hours%'
-                WHEN LOWER(@primary_window) LIKE N'w%'
+                WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'w%'
                 THEN N'Weekend%'
             END
     );
@@ -8728,7 +8862,7 @@ SELECT
                  TYPE
         ),
     query_plan =
-        TRY_CONVERT(xml, qp.query_plan),
+        TRY_CAST(qp.query_plan AS xml),
     ' +
     CASE
         WHEN @new = 1
@@ -8769,7 +8903,7 @@ LEFT JOIN #hi_plans AS qp
 ORDER BY
     o.impact_score DESC,
     ' +
-    CASE REPLACE(LOWER(@sort_order), N'total ', N'')
+    CASE REPLACE(LOWER(@sort_order COLLATE Latin1_General_100_CI_AS), N'total ', N'')
         WHEN 'duration'       THEN N'o.duration_share'
         WHEN 'physical reads' THEN N'o.physical_reads_share'
         WHEN 'writes'         THEN N'o.writes_share'
@@ -8816,6 +8950,40 @@ OPTION(RECOMPILE);' + @nc10;
             @current_table nvarchar(100)',
             @sql,
             @current_table;
+    END;
+
+    /*
+    This mode returns here, so it shows the Query Store trouble result itself
+    */
+    IF
+    (
+        @log_to_table = 0
+    AND EXISTS
+        (
+            SELECT
+                1/0
+            FROM #query_store_trouble AS qst
+        )
+    )
+    BEGIN
+        SELECT
+            query_store_trouble =
+                 'Query Store may be in a disagreeable state',
+            database_name =
+                DB_NAME(qst.database_id),
+            qst.desired_state_desc,
+            qst.actual_state_desc,
+            qst.readonly_reason,
+            qst.current_storage_size_mb,
+            qst.flush_interval_seconds,
+            qst.interval_length_minutes,
+            qst.max_storage_size_mb,
+            qst.stale_query_threshold_days,
+            qst.max_plans_per_query,
+            qst.query_capture_mode_desc,
+            qst.size_based_cleanup_mode_desc
+        FROM #query_store_trouble AS qst
+        OPTION(RECOMPILE);
     END;
 
     /*Exit: go to DEBUG dump or return*/
@@ -10832,7 +11000,7 @@ SELECT
                  TYPE
         ),
     query_plan =
-        TRY_CONVERT(xml, qp.query_plan),
+        TRY_CAST(qp.query_plan AS xml),
     ' +
     CASE
         WHEN @new = 1
@@ -10917,6 +11085,40 @@ OPTION(RECOMPILE);' + @nc10;
             @current_table nvarchar(100)',
             @sql,
             @current_table;
+    END;
+
+    /*
+    This mode returns here, so it shows the Query Store trouble result itself
+    */
+    IF
+    (
+        @log_to_table = 0
+    AND EXISTS
+        (
+            SELECT
+                1/0
+            FROM #query_store_trouble AS qst
+        )
+    )
+    BEGIN
+        SELECT
+            query_store_trouble =
+                 'Query Store may be in a disagreeable state',
+            database_name =
+                DB_NAME(qst.database_id),
+            qst.desired_state_desc,
+            qst.actual_state_desc,
+            qst.readonly_reason,
+            qst.current_storage_size_mb,
+            qst.flush_interval_seconds,
+            qst.interval_length_minutes,
+            qst.max_storage_size_mb,
+            qst.stale_query_threshold_days,
+            qst.max_plans_per_query,
+            qst.query_capture_mode_desc,
+            qst.size_based_cleanup_mode_desc
+        FROM #query_store_trouble AS qst
+        OPTION(RECOMPILE);
     END;
 
     /*Exit: go to DEBUG dump or return*/
@@ -11407,7 +11609,7 @@ WHERE ISNULL(qsq_parent.object_id, qsq.object_id) '
 WHERE qsq.object_id '
     END +
 CASE
-    WHEN LOWER(@query_type) LIKE 'a%'
+    WHEN LOWER(@query_type COLLATE Latin1_General_100_CI_AS) LIKE 'a%'
     THEN N'= 0'
     ELSE N'<> 0'
 END

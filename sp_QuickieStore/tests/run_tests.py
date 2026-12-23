@@ -1129,6 +1129,350 @@ def multi_database_tests(server, password, R):
         md_odd_cleanup(server, password)
 
 
+AS_PREFIX = "fix_dd_1096_"
+AS_DATA = AS_PREFIX + "data"            # healthy, with queries in Query Store
+AS_AUTO = AS_PREFIX + "auto"            # AUTO_CLOSE ON
+AS_RO = AS_PREFIX + "ro"                # read-only, so Query Store is in trouble
+AS_EMERGENCY = AS_PREFIX + "emergency"
+AS_OFFLINE = AS_PREFIX + "offline"      # Query Store on
+AS_QSOFF = AS_PREFIX + "qsoff"          # offline, Query Store off
+AS_RESTORING = AS_PREFIX + "restoring"
+AS_STANDBY = AS_PREFIX + "standby"
+AS_DENIED = AS_PREFIX + "denied"        # the login is denied Query Store
+AS_HOME = AS_PREFIX + "home"            # holds the procedure: Turkish, level 100
+AS_LOGIN = AS_PREFIX + "login"
+
+AS_LOADED = (AS_DATA, AS_AUTO, AS_RO, AS_EMERGENCY)
+AS_ALL = AS_LOADED + (AS_OFFLINE, AS_RESTORING, AS_STANDBY, AS_DENIED,
+                      AS_QSOFF, AS_HOME)
+AS_NAMES = ", ".join("(N'%s')" % d for d in AS_ALL)
+
+AS_CLEANUP_SQL = """
+SET NOCOUNT ON;
+DECLARE @d sysname, @s nvarchar(max), @p nvarchar(500);
+DECLARE c CURSOR LOCAL STATIC FOR
+    SELECT d.name FROM sys.databases AS d
+    JOIN (VALUES {names}) AS v (name) ON v.name = d.name;
+OPEN c;
+FETCH NEXT FROM c INTO @d;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    /* an offline or emergency database keeps files when it is dropped, and a
+    standby database its undo file */
+    IF DATABASEPROPERTYEX(@d, 'Status') IN (N'OFFLINE', N'EMERGENCY')
+    BEGIN
+        SET @s = N'ALTER DATABASE ' + QUOTENAME(@d) + N' SET ONLINE;';
+        EXECUTE (@s);
+    END;
+    IF EXISTS (SELECT 1/0 FROM sys.databases AS d WHERE d.name = @d AND d.is_in_standby = 1)
+    BEGIN
+        SET @s = N'RESTORE DATABASE ' + QUOTENAME(@d) + N' WITH RECOVERY;';
+        EXECUTE (@s);
+    END;
+    IF EXISTS (SELECT 1/0 FROM sys.databases AS d WHERE d.name = @d AND d.state = 0 AND d.is_in_standby = 0)
+    BEGIN
+        SET @s = N'ALTER DATABASE ' + QUOTENAME(@d) + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE;';
+        EXECUTE (@s);
+    END;
+    SET @s = N'DROP DATABASE ' + QUOTENAME(@d) + N';';
+    EXECUTE (@s);
+    FETCH NEXT FROM c INTO @d;
+END;
+IF EXISTS (SELECT 1/0 FROM sys.database_principals AS dp WHERE dp.name = N'{login}')
+BEGIN
+    DROP USER {login};
+END;
+IF EXISTS (SELECT 1/0 FROM sys.server_principals AS sp WHERE sp.name = N'{login}')
+BEGIN
+    DROP LOGIN {login};
+END;
+/* the backup that made the restoring and standby databases */
+SET @p = CONVERT(nvarchar(500), SERVERPROPERTY('InstanceDefaultDataPath')) + N'fix_dd_1096.bak';
+BEGIN TRY
+    EXECUTE master.sys.xp_delete_file 0, @p;
+END TRY
+BEGIN CATCH
+END CATCH;
+""".format(names=AS_NAMES, login=AS_LOGIN)
+
+AS_CREATE_SQL = """
+SET NOCOUNT ON;
+DECLARE @d sysname, @s nvarchar(max);
+DECLARE c CURSOR LOCAL STATIC FOR
+    SELECT v.name FROM (VALUES {names}) AS v (name);
+OPEN c;
+FETCH NEXT FROM c INTO @d;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @s = N'CREATE DATABASE ' + QUOTENAME(@d) +
+        CASE WHEN @d = N'{home}' THEN N' COLLATE Turkish_CI_AS;' ELSE N';' END;
+    EXECUTE (@s);
+    SET @s = N'ALTER DATABASE ' + QUOTENAME(@d) + N' SET RECOVERY SIMPLE; ALTER DATABASE ' + QUOTENAME(@d) +
+        CASE
+            WHEN @d IN (N'{qsoff}', N'{home}')
+            THEN N' SET QUERY_STORE = OFF;'
+            ELSE N' SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);'
+        END;
+    EXECUTE (@s);
+    FETCH NEXT FROM c INTO @d;
+END;
+""".format(names=AS_NAMES, home=AS_HOME, qsoff=AS_QSOFF)
+
+AS_WORKLOAD_SQL = """
+SET NOCOUNT ON;
+CREATE TABLE dbo.as_t (id integer NOT NULL PRIMARY KEY, v integer NOT NULL);
+INSERT dbo.as_t (id, v)
+SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_columns;
+DECLARE @i integer = 0, @n bigint;
+WHILE @i < 5
+BEGIN
+    EXECUTE sys.sp_executesql N'SELECT /*as_q1*/ @n = COUNT_BIG(*) FROM dbo.as_t AS t WHERE t.v > 0;', N'@n bigint OUTPUT', @n OUTPUT;
+    EXECUTE sys.sp_executesql N'SELECT /*as_q2*/ @n = SUM(t.v) FROM dbo.as_t AS t;', N'@n bigint OUTPUT', @n OUTPUT;
+    EXECUTE sys.sp_executesql N'SELECT /*as_q3*/ @n = MAX(t.id) FROM dbo.as_t AS t WHERE t.id % 3 = 0;', N'@n bigint OUTPUT', @n OUTPUT;
+    SET @i += 1;
+END;
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+AS_STATES_SQL = """
+SET NOCOUNT ON;
+DECLARE @p nvarchar(500) = CONVERT(nvarchar(500), SERVERPROPERTY('InstanceDefaultDataPath')),
+    @b nvarchar(600), @u nvarchar(600);
+SET @b = @p + N'fix_dd_1096.bak';
+SET @u = @p + N'fix_dd_1096_standby.tuf';
+BACKUP DATABASE {restoring} TO DISK = @b WITH INIT, FORMAT;
+RESTORE DATABASE {restoring} FROM DISK = @b WITH REPLACE, NORECOVERY;
+BACKUP DATABASE {standby} TO DISK = @b WITH INIT, FORMAT;
+RESTORE DATABASE {standby} FROM DISK = @b WITH REPLACE, STANDBY = @u;
+ALTER DATABASE {ro} SET READ_ONLY WITH ROLLBACK IMMEDIATE;
+ALTER DATABASE {emergency} SET EMERGENCY WITH ROLLBACK IMMEDIATE;
+ALTER DATABASE {offline} SET OFFLINE WITH ROLLBACK IMMEDIATE;
+ALTER DATABASE {qsoff} SET OFFLINE WITH ROLLBACK IMMEDIATE;
+ALTER DATABASE {auto} SET AUTO_CLOSE ON;
+ALTER DATABASE {home} SET COMPATIBILITY_LEVEL = 100;
+CREATE LOGIN {login} WITH PASSWORD = N'Qs!perm_0123_Test', CHECK_POLICY = OFF;
+CREATE USER {login} FOR LOGIN {login};
+GRANT EXECUTE ON dbo.sp_QuickieStore TO {login};
+GRANT VIEW SERVER STATE TO {login};
+EXECUTE {data}.sys.sp_executesql N'CREATE USER {login} FOR LOGIN {login};';
+EXECUTE {denied}.sys.sp_executesql N'CREATE USER {login} FOR LOGIN {login}; DENY VIEW DATABASE STATE TO {login};';
+""".format(restoring=AS_RESTORING, standby=AS_STANDBY, ro=AS_RO,
+           emergency=AS_EMERGENCY, offline=AS_OFFLINE, qsoff=AS_QSOFF, auto=AS_AUTO,
+           home=AS_HOME, login=AS_LOGIN, data=AS_DATA, denied=AS_DENIED)
+
+# @get_all_databases without an include list reads every database with Query
+# Store on, so everything that is not this group's own goes in the excludes.
+AS_ALL_DATABASES_SQL = """
+SET NOCOUNT ON;
+DECLARE @x nvarchar(max) = N'{excluded}';
+SELECT @x += N',' + d.name
+FROM sys.databases AS d
+WHERE d.is_query_store_on = 1
+AND   d.name NOT LIKE N'fix[_]dd[_]1096[_]%';
+{before}
+EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, @exclude_databases = @x, @top = 50;
+{after}
+"""
+
+
+def as_wait_closed(server, password):
+    """True once AUTO_CLOSE has closed the database, which is when it has no
+    collation to report. The question does not open it."""
+    for _ in range(40):
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT CASE WHEN DATABASEPROPERTYEX(N'%s', "
+                         "'Collation') IS NULL THEN 'AS_CLOSED' ELSE 'AS_OPEN' END;" % AS_AUTO)
+        if "AS_CLOSED" in out:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def as_messages(text):
+    return re.findall(r"Msg \d+, Level \d+[^\n]*", text)[:2]
+
+
+def as_trouble_is_last(stdout, mode_marker):
+    """(mode results present, trouble result sets, trouble result is last)."""
+    headers = [h[0] for h, _ in result_sets(stdout)]
+    trouble = headers.count("query_store_trouble")
+    return (mode_marker in stdout, trouble,
+            bool(headers) and headers[-1] == "query_store_trouble")
+
+
+def access_state_tests(server, password, R):
+    """Issue #1096: database states, the calling session and option values.
+    A closed or offline database is not "does not exist", the two takeover
+    modes report Query Store trouble and run at compatibility level 100, the
+    footer names what @get_all_databases left out, SET ROWCOUNT does not reach
+    the queries, capitals work under a Turkish collation and a log table prefix
+    that is too long is refused."""
+    group = "AccessState"
+    try:
+        _sqlcmd(server, password, AS_CLEANUP_SQL)
+        out, err = _sqlcmd(server, password, AS_CREATE_SQL)
+        errs = find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, "".join(
+            "EXECUTE %s.sys.sp_executesql N'%s';" % (db, _esc(AS_WORKLOAD_SQL))
+            for db in AS_LOADED))
+        errs += find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, CS_HOME_SQL, database=AS_HOME)
+        errs += find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, AS_STATES_SQL)
+        errs += find_sql_errors(out + "\n" + err)
+        R.check(group, "scratch databases and login created", not errs, str(errs[:2]))
+        if errs:
+            return
+
+        # A database that is there but not open or not online.
+        out, combined = run_qs(server, password, database_name=AS_PREFIX + "nothere")
+        R.check(group, "a database that is not there does not exist",
+                "does not exist" in combined, combined[:200])
+        for db, state in ((AS_OFFLINE, "OFFLINE"), (AS_RESTORING, "RESTORING")):
+            out, combined = run_qs(server, password, database_name=db)
+            R.check(group, "%s database: the message names the state" % state.lower(),
+                    "is not online" in combined and state in combined
+                    and "does not exist" not in combined and not as_messages(combined),
+                    combined.strip()[:200])
+        closed = as_wait_closed(server, password)
+        out, combined = run_qs(server, password, database_name=AS_AUTO)
+        R.check(group, "a closed AUTO_CLOSE database is read",
+                closed and completed(out) and "as_q1" in out
+                and "does not exist" not in combined,
+                "closed=%s completed=%s %s" % (closed, completed(out),
+                                               combined.strip()[:200]))
+        closed = as_wait_closed(server, password)
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, "
+            "@include_databases = N'%s';" % AS_AUTO)
+        R.check(group, "a closed AUTO_CLOSE database is in @get_all_databases",
+                closed and completed(out) and "as_q1" in out
+                and "skipped: None" in out and "does not exist" not in out + err,
+                "closed=%s completed=%s %s" % (closed, completed(out),
+                                               (out + err).strip()[:200]))
+        out, combined = run_qs(server, password, database_name=AS_EMERGENCY)
+        R.check(group, "an emergency database is still read",
+                completed(out) and "as_q1" in out and "is not online" not in combined,
+                combined.strip()[:200])
+
+        # The footer of @get_all_databases without an include list.
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT 'QSON:' + d.name FROM sys.databases AS d "
+                         "WHERE d.is_query_store_on = 1;")
+        qs_on = set(re.findall(r"QSON:(\S+)", out))
+        out, err = _sqlcmd(server, password,
+                           AS_ALL_DATABASES_SQL.format(excluded=AS_PREFIX, before="", after=""),
+                           width=4000)
+        footer = out[out.find("skipped: "):].split("\t")[0]
+        R.check(group, "@get_all_databases with databases to skip completes",
+                completed(out) and not find_sql_errors(out + err), str(as_messages(out + err)))
+        wanted = [(AS_RO, "Database is read-only")]
+        wanted += [(db, reason) for db, reason in (
+            (AS_OFFLINE, "Database not online"),
+            (AS_RESTORING, "Database not online"),
+            (AS_EMERGENCY, "Database not online"),
+            (AS_STANDBY, "Database is in standby")) if db in qs_on]
+        for db, reason in wanted:
+            R.check(group, "skipped without an include list: %s" % db,
+                    "%s (%s)" % (db, reason) in footer, footer[:300])
+        unlisted = (AS_DATA, AS_AUTO, AS_QSOFF, AS_HOME,
+                    "master", "tempdb", "model", "msdb")
+        R.check(group, "read, system and Query Store off databases are not skipped",
+                footer and not any("%s (" % db in footer for db in unlisted), footer[:300])
+        out, err = _sqlcmd(server, password,
+                           AS_ALL_DATABASES_SQL.format(
+                               excluded=AS_RO,
+                               before="EXECUTE AS LOGIN = N'%s';" % AS_LOGIN,
+                               after="REVERT;"),
+                           width=4000)
+        footer = out[out.find("skipped: "):].split("\t")[0]
+        for db, reason in ((AS_DENIED, "No permission to read Query Store"),
+                           (AS_AUTO, "No database access")):
+            R.check(group, "skipped without an include list: %s" % db,
+                    "%s (%s)" % (db, reason) in footer,
+                    footer[:300] or str(as_messages(out + err)))
+        R.check(group, "an excluded database is not listed as skipped",
+                footer and "%s (" % AS_RO not in footer, footer[:300])
+
+        # The two takeover modes show Query Store trouble after their results.
+        for extra, marker in ((", @find_high_impact = 1", HI_SUMMARY_MARKER),
+                              (", @find_parameter_sensitive = 1", PS_SUMMARY_MARKER)):
+            mode = extra.split("@")[1].split()[0]
+            out, combined = run_qs(server, password, extra, database_name=AS_RO)
+            found, sets, last = as_trouble_is_last(out, marker)
+            R.check(group, "@%s shows Query Store trouble after its results" % mode,
+                    found and sets == 1 and last and not find_sql_errors(combined),
+                    "results=%s trouble_sets=%d last=%s" % (found, sets, last))
+            out, combined = run_qs(server, password, extra, database_name=AS_DATA,
+                                   home=AS_HOME)
+            _, sets, _ = as_trouble_is_last(out, marker)
+            R.check(group, "@%s runs from a database at compatibility level 100" % mode,
+                    marker in out and "query_plan" in out
+                    and not as_messages(combined), str(as_messages(combined)))
+            R.check(group, "@%s has no trouble result when there is none" % mode,
+                    marker in out and sets == 0, "trouble_sets=%d" % sets)
+
+        # SET ROWCOUNT in the calling session.
+        def rows(stdout):
+            return sum(1 for line in stdout.splitlines()
+                       if line.startswith(AS_DATA + "\t"))
+
+        def summary(stdout):
+            return [r for header, r in result_sets(stdout) if "total_query_hashes" in header]
+
+        plain, _ = run_qs(server, password, ", @find_high_impact = 1", database_name=AS_DATA)
+        call = ("SET NOCOUNT ON; SET ROWCOUNT 1; EXECUTE dbo.sp_QuickieStore "
+                "@database_name = N'%s'%s; SELECT c.column_id FROM sys.all_columns AS c; "
+                "SELECT 'AS_AFTER:' + CONVERT(varchar(10), @@ROWCOUNT);")
+        out, err = _sqlcmd(server, password, call % (AS_DATA, ", @find_high_impact = 1"))
+        R.check(group, "SET ROWCOUNT 1 does not cut @find_high_impact",
+                rows(plain) > 0 and rows(out) == rows(plain)
+                and summary(out) == summary(plain),
+                "without=%d with=%d" % (rows(plain), rows(out)))
+        out, err = _sqlcmd(server, password, call % (AS_DATA, ""))
+        R.check(group, "SET ROWCOUNT 1 does not break the normal mode",
+                completed(out) and "as_q1" in out and "as_q3" in out
+                and not as_messages(out + err), str(as_messages(out + err)))
+        R.check(group, "the session gets its SET ROWCOUNT back",
+                re.search(r"AS_AFTER:1\s*$", out, re.M), "rowcount after the call was not 1")
+
+        # Option values in capitals with the procedure in a Turkish database.
+        bad = ("so out of this world", "is invalid", "can only take one of")
+        out, combined = run_qs(
+            server, password,
+            ", @sort_order = 'AVG DURATION', @regression_baseline_start_date = '20000101', "
+            "@regression_baseline_end_date = '20000102', "
+            "@regression_comparator = 'RELATIVE', @regression_direction = 'IMPROVED', "
+            "@execution_type_desc = 'FAILED', @wait_filter = 'PARALLELISM'",
+            database_name=AS_DATA, home=AS_HOME)
+        said = [b for b in bad if b in combined]
+        R.check(group, "capitals are understood under a Turkish collation",
+                not said and not find_sql_errors(combined),
+                "%s %s" % (said, as_messages(combined)))
+
+        # A log table prefix that leaves no room for the longest suffix.
+        log_call = ("SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @database_name = N'%s', "
+                    "@log_to_table = 1, @log_database_name = N'%s', "
+                    "@log_table_name_prefix = N'%s';")
+        count_sql = ("SET NOCOUNT ON; SELECT 'AS_TABLES:' + CONVERT(varchar(10), COUNT(*)) "
+                     "FROM sys.tables AS t;")
+        out, err = _sqlcmd(server, password, log_call % (AS_DATA, AS_HOME, "p" * 111))
+        said = out + err
+        out, _ = _sqlcmd(server, password, count_sql, database=AS_HOME)
+        R.check(group, "a prefix of 111 characters is refused with the longest that fits",
+                "@log_table_name_prefix" in said and "110" in said and "AS_TABLES:0" in out,
+                "%s %s" % (said.strip()[:200], out.strip()))
+        out, err = _sqlcmd(server, password, log_call % (AS_DATA, AS_HOME, "p" * 110))
+        said = out + err
+        out, _ = _sqlcmd(server, password, count_sql, database=AS_HOME)
+        R.check(group, "a prefix of 110 characters logs to all nine tables",
+                not find_sql_errors(said) and "AS_TABLES:9" in out,
+                "%s %s" % (as_messages(said), out.strip()))
+    finally:
+        _sqlcmd(server, password, AS_CLEANUP_SQL)
+
+
 def id_list_tests(server, password, R):
     """Id lists split on commas, spaces and line breaks, and may run past 4000
     characters once the splitter has expanded them."""
@@ -5661,6 +6005,7 @@ GROUPS = (
     # The next groups create databases and run many procedure calls, so they
     # go after the regression window tests, which read plan cache data.
     (multi_database_tests, 2, True),
+    (access_state_tests, 2, True),
     (id_list_tests, 2, True),
     (end_date_tests, 2, True),
     (last_values_tests, 2, False),
