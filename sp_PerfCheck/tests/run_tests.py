@@ -862,6 +862,173 @@ def linux_path_tests(server, password, R):
             str(got) + err[:200])
 
 
+def waits_tests(server, password, R):
+    """Wait percentages, signal waits, page latches, stolen memory and deadlocks,
+    from a scratch copy of the proc that reads made-up waits, counters and uptime
+    from tables in a scratch database."""
+    grp = "Waits"
+    db = "perfcheck_test_waits_db"
+    name = "perfcheck_test_waits_proc"
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("ALTER PROCEDURE"):].rstrip()
+    if body.endswith("GO"):
+        body = body[:-2]
+    body = re.sub(r"ALTER PROCEDURE\s+dbo\.sp_PerfCheck(?![A-Za-z_])",
+                  "CREATE OR ALTER PROCEDURE dbo.%s" % name, body, count=1)
+    body = body.replace("sys.dm_os_wait_stats AS", db + ".dbo.waits AS")
+    body = body.replace("sys.dm_os_performance_counters AS", db + ".dbo.counters AS")
+    made_up = ("sqlserver_start_time", "ms_ticks", "sqlserver_start_time_ms_ticks")
+    real = sorted(set(re.findall(r"\bosi\.(\w+)", body)) - set(made_up))
+    body = body.replace(
+        "sys.dm_os_sys_info AS osi",
+        "(SELECT %s sqlserver_start_time = DATEADD(SECOND, -u.wall_s, SYSDATETIME()), "
+        "ms_ticks = u.tick_s * CONVERT(bigint, 1000), sqlserver_start_time_ms_ticks = CONVERT(bigint, 0) "
+        "FROM sys.dm_os_sys_info AS s CROSS JOIN %s.dbo.uptime AS u) AS osi"
+        % ("".join("s.%s, " % c for c in real), db))
+    # Check 2010 also depends on the CPUs and tempdb files of the test server.
+    body, found = re.subn(r"(/\*\s+Check for possible TempDB allocation contention)",
+                          r"SELECT @tempdb_data_file_count = 1, @processors = 8; \1", body)
+    R.check(grp, "setup: check 2010 found in source", found == 1, str(found))
+    drop = ("SET NOCOUNT ON; DROP PROCEDURE IF EXISTS dbo.%s; IF DB_ID('%s') IS NOT NULL BEGIN "
+            "ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%s]; END;"
+            % (name, db, db, db))
+    tmp = os.path.join(tempfile.mkdtemp(prefix="pc_waits_"), "scratch.sql")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n")
+
+    hour = 3600
+    clock = ("DIRTY_PAGE_POLL", "REQUEST_FOR_DEADLOCK_SEARCH", "SQLTRACE_INCREMENTAL_FLUSH_SLEEP")
+
+    def background(seconds, names=clock):
+        return [(w, 1000, seconds * 1000, 0) for w in names]
+
+    def run(waits, wall_s, tick_s=None, memory=(1, 32, 32), deadlocks=0):
+        """Returns the server info text, and the details and priority by check id."""
+        gb = 1024 * 1024
+        counters = [("Memory Manager", "%s Server Memory (KB)" % c, "", v * gb)
+                    for c, v in zip(("Stolen", "Target", "Total"), memory)]
+        counters.append(("Locks", "Number of Deadlocks/sec", "_Total", deadlocks))
+        out, err = _sqlcmd(server, password, (
+            "SET NOCOUNT ON; TRUNCATE TABLE {0}.dbo.waits; TRUNCATE TABLE {0}.dbo.counters; "
+            "TRUNCATE TABLE {0}.dbo.uptime; INSERT {0}.dbo.uptime VALUES ({1}, {2}); "
+            "INSERT {0}.dbo.waits VALUES {3}; INSERT {0}.dbo.counters VALUES {4}; EXECUTE dbo.{5};").format(
+                db, wall_s, wall_s if tick_s is None else tick_s,
+                ", ".join("(N'%s', %d, %d, 0, %d)" % w for w in waits),
+                ", ".join("(N'SQLServer:%s', N'%s', N'%s', %d)" % c for c in counters), name))
+        errors = find_sql_errors(out + chr(10) + err)
+        R.check(grp, "run: no severe SQL error, and it runs to the end",
+                not errors and SERVER_INFO_MARKER in out, str(errors) + err[:200])
+        rows = {}
+        for x in parse_result_rows(out):
+            rows.setdefault(x[0], []).append((x[1], x[7]))
+        return out, rows
+
+    def info(out, label):
+        m = re.search(r"^%s\t(.*?)\s*$" % re.escape(label), out, re.M)
+        return m.group(1) if m else None
+
+    try:
+        _sqlcmd(server, password, drop)
+        out, err = _sqlcmd(server, password, "CREATE DATABASE [%s];" % db)
+        out2, err2 = _sqlcmd(server, password, (
+            "CREATE TABLE {0}.dbo.waits (wait_type nvarchar(60) COLLATE DATABASE_DEFAULT NOT NULL, "
+            "waiting_tasks_count bigint NOT NULL, wait_time_ms bigint NOT NULL, "
+            "max_wait_time_ms bigint NOT NULL, signal_wait_time_ms bigint NOT NULL); "
+            "CREATE TABLE {0}.dbo.counters (object_name nvarchar(128) NOT NULL, counter_name nvarchar(128) NOT NULL, "
+            "instance_name nvarchar(128) NULL, cntr_value bigint NOT NULL); "
+            "CREATE TABLE {0}.dbo.uptime (wall_s integer NOT NULL, tick_s integer NOT NULL);").format(db))
+        errors = find_sql_errors(out + err + out2 + err2)
+        R.check(grp, "setup: scratch database created", not errors, str(errors))
+        cmd = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-b", "-i", tmp]
+        r = subprocess.run(cmd, capture_output=True, timeout=300)
+        R.check(grp, "setup: scratch proc created", r.returncode == 0,
+                (r.stdout or b"").decode("utf-8", errors="replace")[:200])
+
+        # Up 100 hours, cleared 5 hours ago: 1.5 hours of waits are 30%, not 1.5%.
+        load = [("LCK_M_X", 1000000, 5400000, 0), ("SOS_SCHEDULER_YIELD", 1000000, 5400000, 5400000),
+                ("PAGELATCH_EX", 1000000, 360000, 0)]
+        since = "the time since the wait statistics were cleared"
+        out, rows = run(background(5 * hour) + load, 100 * hour)
+        R.check(grp, "cleared: the server info says about when",
+                (info(out, "Wait Statistics Cleared") or "").startswith("About 5.0 hours ago"),
+                str(info(out, "Wait Statistics Cleared")))
+        R.check(grp, "cleared: 6001 uses the time since then",
+                any("LCK_M_X accounts for 30.00%% of %s (" % since in d for _p, d in rows.get("6001", [])),
+                str(rows.get("6001")))
+        R.check(grp, "cleared: 6102 uses the time since then",
+                "30.00%% of %s." % since in str(rows.get("6102")), str(rows.get("6102")))
+        R.check(grp, "cleared: 2010 uses the time since then",
+                "2.00%% of %s)" % since in str(rows.get("2010")), str(rows.get("2010")))
+
+        # Cleared 3 seconds ago: 3 seconds of waits are 5% of a minute, not 100% of 3 seconds.
+        out, rows = run(background(3) + [("LCK_M_X", 10, 3000, 0)], 100 * hour)
+        R.check(grp, "just cleared: percentages use at least a minute",
+                (info(out, "Wait Statistics Cleared") or "").startswith("Less than 1 minute ago")
+                and not re.search(r"accounts for \d{3,}", str(rows.get("6001"))),
+                str(info(out, "Wait Statistics Cleared")) + str(rows.get("6001")))
+
+        # Everything that must not look like a clear. The same waits are 1.5% of the uptime.
+        for label, waits, wall, tick in (
+                ("waits as old as the server", background(100 * hour), 100 * hour, None),
+                ("just over 90% of the uptime", background(91 * hour), 100 * hour, None),
+                ("a slow start", background(200), 480, None),
+                ("a clock moved forward", background(100 * hour), 200 * hour, 100 * hour),
+                ("no background waits", [], 100 * hour, None),
+                ("only one background wait", background(5 * hour, clock[:1]), 100 * hour, None)):
+            out, rows = run(waits + load, wall, tick)
+            R.check(grp, "not cleared: %s" % label,
+                    "Wait Statistics Cleared" not in out and "were cleared" not in out, info(out, "Wait Statistics Cleared"))
+        R.check(grp, "not cleared: 2010 stays quiet at 0.1% of uptime", "2010" not in rows, str(rows.get("2010")))
+
+        # Signal waits: 5 seconds in a day, then 1.2% of a day.
+        out, rows = run([("SOS_SCHEDULER_YIELD", 1000, 5000, 5000)], 24 * hour)
+        ratio = info(out, "Signal Wait Ratio") or ""
+        R.check(grp, "6101: an idle server has no finding", "6101" not in rows, str(rows.get("6101")))
+        R.check(grp, "6101: an idle server has no CPU pressure in the row",
+                ratio.startswith("100.00%") and "pressure" not in ratio, ratio)
+        out, rows = run([("SOS_SCHEDULER_YIELD", 1000, 1036800, 1036800)], 24 * hour)
+        R.check(grp, "6101: signal waits over 1% of uptime are still High",
+                rows.get("6101", [("", "")])[0][0] == "20" and "CPU pressure detected" in out, str(rows.get("6101")))
+
+        # Average waits keep their decimals.
+        out, rows = run([("WRITELOG", 10000000, 9000000, 0)], 24 * hour)
+        R.check(grp, "6001: an average wait of 0.9 ms", "averaging 0.90 ms" in str(rows.get("6001")), str(rows.get("6001")))
+
+        # Page latches in the first hours: 1.4% of 20 minutes is 17 seconds; 0.8% of 40 minutes is 19.2.
+        out, rows = run([("PAGELATCH_UP", 1000, 17000, 0)], 1200)
+        R.check(grp, "2010: 17 seconds in 20 minutes is found", "2010" in rows, str(rows.keys()))
+        out, rows = run([("PAGELATCH_UP", 1000, 19200, 0)], 2400)
+        R.check(grp, "2010: 19 seconds in 40 minutes is not", "2010" not in rows, str(rows.get("2010")))
+
+        # Stolen, target and total memory in GB.
+        for memory, priority, percent in (((2, 32, 6), None, "6.3"), ((2, 6, 32), None, "6.3"),
+                                          ((8, 32, 32), "30", "25.0"), ((12, 32, 32), "20", "37.5")):
+            out, rows = run([("WRITELOG", 1, 1, 0)], 24 * hour, memory=memory)
+            found = rows.get("6002", [(None, "")])[0]
+            row = info(out, "Stolen Memory") or ""
+            share = "(%s%% of the memory that SQL Server can use)" % percent
+            R.check(grp, "6002: stolen %d, target %d, total %d" % memory,
+                    found[0] == priority and share in row and (priority is None or share in found[1]),
+                    str(found) + row)
+
+        # Deadlocks: scaled to a day, but only when there were more than 9.
+        for total, seconds, priority in ((1, 600, None), (9, 600, None), (10, 600, "20"), (10, 24 * hour, "30")):
+            out, rows = run([("WRITELOG", 1, 1, 0)], seconds, deadlocks=total)
+            found = rows.get("5103", [(None, "")])[0]
+            R.check(grp, "5103: %d deadlocks in %d seconds" % (total, seconds), found[0] == priority, str(found))
+    finally:
+        out, err = _sqlcmd(server, password, drop)
+        R.check(grp, "cleanup: scratch database and proc dropped",
+                not find_sql_errors(out + err) and not DB_marker(server, password, db), out + err)
+        try:
+            os.remove(tmp)
+            os.rmdir(os.path.dirname(tmp))
+        except OSError:
+            pass
+
+
 def storage_tests(server, password, R):
     """Slow files, sizes and tempdb. A scratch copy of the proc reads made-up
     file statistics, file lists and settings from tables in a scratch database.
@@ -1434,6 +1601,7 @@ def main():
     scratch_wait_tests(args.server, args.password, R)
     long_name_and_query_store_tests(args.server, args.password, R)
     linux_path_tests(args.server, args.password, R)
+    waits_tests(args.server, args.password, R)
     storage_tests(args.server, args.password, R)
     server_tests(args.server, args.password, R)
     trace_tests(args.server, args.password, R)
