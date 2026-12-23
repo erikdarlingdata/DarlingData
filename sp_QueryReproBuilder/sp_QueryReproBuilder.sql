@@ -1284,7 +1284,7 @@ OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);',
     IF @query_plan_xml IS NULL
     BEGIN
         EXECUTE @database_executesql
-            N'SELECT @view_definition = ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N''DATABASE'', N''VIEW DEFINITION''), 0);',
+            N'SELECT @view_definition = ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N''DATABASE'', N''VIEW DEFINITION''), 0) OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);',
             N'@view_definition bit OUTPUT',
             @view_definition OUTPUT;
 

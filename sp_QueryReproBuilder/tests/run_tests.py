@@ -3228,6 +3228,17 @@ JOIN qrb_window_db.sys.query_store_query_text AS t ON t.query_text_id = q.query_
 WHERE t.query_sql_text LIKE N'%qrb[_]win[_]busy%';
 """
 
+# Texts of the procedure without its mark. A monitoring tool on the server can
+# put its own Query Store queries in any database; those name it as an alias.
+WIN_UNMARKED = """\
+SET NOCOUNT ON;
+SELECT 'UNMARKED', COUNT_BIG(*), MIN(LEFT(t.query_sql_text, 200))
+FROM qrb_window_db.sys.query_store_query_text AS t
+WHERE t.query_sql_text LIKE N'%query[_]store[_]%'
+AND   t.query_sql_text NOT LIKE N'%sp[_]QueryReproBuilder own statement%'
+AND   t.query_sql_text NOT LIKE N'%PerformanceMonitor%';
+"""
+
 WIN_STUB = """\
 USE qrb_window_db;
 GO
@@ -3552,13 +3563,16 @@ def run_window_cases(server, password, only=None, verbose=False):
 
         # The procedure's own statements, run from inside the database
         flush = ";\nEXECUTE sys.sp_query_store_flush_db"
+        mark = "sp_QueryReproBuilder own statement"
         for i in (1, 2, 3):
             out, errs = run(flush, "win_own%d" % i, use="qrb_window_db")
-            check(not errs and busy in out and "query_store_" not in out,
+            check(not errs and busy in out and mark not in out,
                   "default run %d from the database returns the workload, not its own statements" % i,
-                  "errors=%s busy=%s own=%s" % (errs[:2], busy in out, "query_store_" in out))
+                  "errors=%s busy=%s own=%s" % (errs[:2], busy in out, mark in out))
+        unmarked = _run_pipe(server, password, WIN_UNMARKED, "win_unmarked")
+        check("UNMARKED|0|" in unmarked, "every statement of the procedure has the mark", unmarked[:400])
         out, errs = run("%s, @include_maintenance = 1, @top = 500" % db, "win_own_all")
-        check(not errs and "query_store_" in out, "@include_maintenance = 1 keeps them",
+        check(not errs and mark in out, "@include_maintenance = 1 keeps them",
               "errors=%s" % errs[:2])
 
         errs = find_sql_errors(_run_inline(server, password, WIN_STUB, "win_stub"))
