@@ -164,7 +164,7 @@ BEGIN
                 WHEN N'@sort_order' THEN 'the runtime metric you want to prioritize results by'
                 WHEN N'@top' THEN 'the number of queries you want to pull back'
                 WHEN N'@start_date' THEN 'the begin date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
-                WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; an end date at or before @start_date is replaced with one seven days after it, with a message'
+                WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; an end date at or before @start_date is replaced with one seven days after it, with a message. The numbers are those of whole Query Store intervals: an interval that overlaps the dates counts in full'
                 WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results; without it they are in server local time, with the offset of each date on SQL Server 2022 and later and Azure, and with today''s offset on older versions'
                 WHEN N'@execution_count' THEN 'the minimum number of executions a query must have. All of its plans in the time period count (after @execution_type_desc and @workdays), not only the plans that pass the other filters'
                 WHEN N'@duration_ms' THEN 'a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period'
@@ -206,7 +206,7 @@ BEGIN
                 WHEN N'@regression_comparator' THEN 'what difference to use (''relative'' or ''absolute'') when comparing @sort_order''s metric for the normal time period with any regression time period. With ''relative'', a change from 0 shows as NULL and ranks as the biggest regression, and 0 in both periods is 0.'
                 WHEN N'@regression_direction' THEN 'when comparing against any regression baseline, what do you want the results sorted by (''magnitude'', ''improved'', or ''regressed'')?'
                 WHEN N'@include_query_hash_totals' THEN N'will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides'
-                WHEN N'@include_maintenance' THEN N'Set this bit to 1 to add maintenance operations such as index creation to the result set'
+                WHEN N'@include_maintenance' THEN N'Set this bit to 1 to add maintenance operations such as index creation to the result set. The procedure''s own statements are left out with them at 0'
                 WHEN N'@find_high_impact' THEN N'finds the vital few queries consuming disproportionate resources across cpu, duration, reads, writes, memory, and executions'
                 WHEN N'@primary_window' THEN N'with @find_high_impact, restricts results to queries whose majority activity is in this window (business, off-hours, or weekend)'
                 WHEN N'@find_parameter_sensitive' THEN N'finds plan shapes whose runtime metrics swing wildly across executions of the same plan: classic parameter sensitivity'
@@ -361,7 +361,7 @@ BEGIN
     WHERE o.name = N'sp_QuickieStore'
     ORDER BY
         ap.parameter_id
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /*
     Wait categories: Only 2017+
@@ -3065,7 +3065,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
             WHERE s.name = @schema_name
         )
@@ -3091,7 +3091,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3245,7 +3245,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3283,7 +3283,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3322,7 +3322,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3390,7 +3390,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3444,7 +3444,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3494,7 +3494,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3523,7 +3523,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3571,7 +3571,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3600,7 +3600,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3640,7 +3640,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3678,7 +3678,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3712,7 +3712,7 @@ BEGIN
         IF NOT EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
               ON t.schema_id = s.schema_id
@@ -3764,7 +3764,7 @@ BEGIN
         IF EXISTS
         (
             SELECT
-                1/0
+                1/0 /*sp_QuickieStore own statement*/
             FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
             JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
               ON c.object_id = t.object_id
@@ -3808,31 +3808,31 @@ BEGIN
 
         SET @create_sql = N'
     DELETE FROM ' + @log_table_runtime_stats + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_compilation_stats + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_resource_stats + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_wait_stats_by_query + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_wait_stats_total + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_plan_feedback + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_query_hints + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_query_variants + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 
     DELETE FROM ' + @log_table_query_store_options + N'
-    WHERE collection_time < @cleanup_date;
+    WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
         ';
 
         IF @debug = 1
@@ -4077,7 +4077,7 @@ BEGIN
         ) AS a
         CROSS APPLY x.nodes(N'//i') AS t(c)
         WHERE LTRIM(RTRIM(c.value(N'(./text())[1]', N'sysname'))) <> N''
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         /* A blank list (only separators or spaces) means no filter, not a filter that matches nothing */
         IF NOT EXISTS
@@ -4126,7 +4126,7 @@ BEGIN
         ) AS a
         CROSS APPLY x.nodes(N'//i') AS t(c)
         WHERE LTRIM(RTRIM(c.value(N'(./text())[1]', N'sysname'))) <> N''
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         /* Check for databases in both include and exclude lists */
         IF @include_databases IS NOT NULL
@@ -4144,7 +4144,7 @@ BEGIN
                     FROM #include_databases AS id
                     WHERE id.database_name = ed.database_name
                 )
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
             /* If we found any conflicts, raise an error */
             IF LEN(@conflict_list) > 0
@@ -4223,7 +4223,7 @@ BEGIN
             @exclude_databases IS NULL
             OR NOT EXISTS (SELECT 1/0 FROM #exclude_databases AS ed WHERE ed.database_name = d.name)
           )
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /* Track which databases were skipped: the requested ones, or without an include list those with Query Store on */
     IF  @get_all_databases = 1
@@ -4292,7 +4292,7 @@ BEGIN
                   FROM #databases AS db
                   WHERE db.database_name = r.database_name
               )
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
 END;
 ELSE
@@ -4351,7 +4351,7 @@ BEGIN
             @exclude_databases IS NULL
             OR NOT EXISTS (SELECT 1/0 FROM #exclude_databases AS ed WHERE ed.database_name = d.name)
           )
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /* Track which databases were skipped: the requested ones, or without an include list those with Query Store on */
     IF  @get_all_databases = 1
@@ -4413,7 +4413,7 @@ BEGIN
                   FROM #databases AS db
                   WHERE db.database_name = r.database_name
               )
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
 END;
 
@@ -4456,7 +4456,7 @@ BEGIN
         N'
         SELECT
             @server_time_zone =
-                CURRENT_TIMEZONE_ID();
+                CURRENT_TIMEZONE_ID() /*sp_QuickieStore own statement*/;
         ',
         N'@server_time_zone sysname OUTPUT',
         @server_time_zone OUTPUT;
@@ -5074,7 +5074,7 @@ WHERE ao.name IN
           N'query_store_replicas',
           N'query_store_plan_forcing_locations'
       )
-OPTION(RECOMPILE);
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
 SET
     @database_cursor =
@@ -5322,7 +5322,7 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
                 CROSS APPLY ids.nodes(''x'') AS x (x)
         ) AS ids
         WHERE ids.ids IS NOT NULL
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         ',
     @string_split_strings = N'
         SELECT DISTINCT
@@ -5368,7 +5368,7 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
                 CROSS APPLY ids.nodes(''x'') AS x (x)
         ) AS ids
         WHERE ids.ids IS NOT NULL
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         ',
     @troubleshoot_insert = N'
         INSERT
@@ -5384,7 +5384,7 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
             @current_table,
             GETDATE()
         )
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         ',
     @troubleshoot_update = N'
         UPDATE
@@ -5394,7 +5394,7 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
         FROM #troubleshoot_performance AS tp
         WHERE tp.current_table = @current_table
         AND   tp.end_time IS NULL
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         ',
     @troubleshoot_info = N'
         SELECT
@@ -5416,7 +5416,7 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
                     PATH(N''''),
                     TYPE
             ).query(''.[1]'') AS current_query
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         ',
     @rc = 0,
     @em = @expert_mode,
@@ -5528,7 +5528,7 @@ BEGIN
         @collation = ISNULL(@collation, d.collation_name)
     FROM sys.databases AS d
     WHERE d.name = @database_name
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /*
     A database that AUTO_CLOSE has closed has no collation until something
@@ -5551,7 +5551,7 @@ AND   EXISTS
               1/0
           FROM ' + @database_name_quoted + N'.sys.schemas AS s
       )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -5700,7 +5700,7 @@ SELECT
             THEN 0
             ELSE 1
         END
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -5798,7 +5798,7 @@ SELECT
     @interval_length_minutes =
         MAX(dqso.interval_length_minutes)
 FROM ' + @database_name_quoted + N'.sys.database_query_store_options AS dqso
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -5925,7 +5925,7 @@ WHERE dqso.desired_state <> 4
 AND   dqso.readonly_reason <> 8
 AND   dqso.desired_state <> dqso.actual_state
 AND   dqso.actual_state IN (1, 3)
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -6020,7 +6020,7 @@ SELECT
             WHEN @procedure_schema COLLATE ' + @collation + N' = @name_schema
             THEN 0
             ELSE 1
-        END;',
+        END /*sp_QuickieStore own statement*/;',
                 @procedure_schema_named = PARSENAME(@procedure_name_original, 2);
 
             EXECUTE sys.sp_executesql
@@ -6128,7 +6128,7 @@ JOIN ' + @database_name_quoted + N'.sys.schemas AS s
 WHERE s.name = @procedure_schema
 AND   p.name LIKE @procedure_name
 AND   p.type IN (N''P'', N''FN'', N''TF'', N''IF'', N''TR'', N''PC'', N''FS'', N''FT'')
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -6228,7 +6228,7 @@ SELECT
                     ELSE 0
                 END
     ) AS x
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -6292,7 +6292,7 @@ SELECT
             THEN 1
             ELSE 0
         END
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -6575,7 +6575,7 @@ SELECT
             THEN 1
             ELSE 0
         END
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -6745,7 +6745,7 @@ BEGIN
                     THEN 1
                     ELSE 0
                 END
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
 END;
 
@@ -6847,7 +6847,80 @@ WHERE CASE
           THEN 1
           ELSE 0
       END = 1
-OPTION(RECOMPILE);';
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
+
+/*
+The two takeover modes never reach the maintenance filter below, so
+list the procedure's own statements for them here, by the same rule.
+*/
+IF  @include_maintenance = 0
+AND
+(
+     @find_high_impact = 1
+  OR @find_parameter_sensitive = 1
+)
+BEGIN
+    SELECT
+        @sql = @isolation_level;
+
+    SELECT
+        @sql += N'
+SELECT
+    qsp.plan_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+  ON qsq.query_id = qsp.query_id
+WHERE EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+          WHERE qsqt.query_text_id = qsq.query_text_id
+          AND   CHARINDEX(N''/*sp_QuickieStore own statement*/'', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
+      )
+OR    EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.objects AS o
+          WHERE o.object_id = qsq.object_id
+          AND   o.name = N''sp_QuickieStore''
+      )
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #maintenance_plans
+    WITH
+        (TABLOCK)
+    (
+        plan_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    /*From inside the database, the first run cannot list its own plan*/
+    IF DB_ID() = @database_id
+    BEGIN
+        TRUNCATE TABLE
+            #maintenance_plans;
+
+        INSERT
+            #maintenance_plans
+        WITH
+            (TABLOCK)
+        (
+            plan_id
+        )
+        EXECUTE sys.sp_executesql
+            @sql;
+    END;
+END;
 
 IF @find_high_impact = 1
 BEGIN
@@ -7143,7 +7216,7 @@ SELECT
 FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
 WHERE qsrsi.end_time   >  @start_date
 AND   qsrsi.start_time <  @end_date
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -7252,11 +7325,18 @@ WHERE EXISTS
     FROM #hi_intervals AS hi
     WHERE hi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
 )
+AND NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #maintenance_plans AS mp
+    WHERE mp.plan_id = qsrs.plan_id
+)
 GROUP BY
     qsrs.plan_id
 HAVING
     SUM(qsrs.count_executions) > 0
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -7399,7 +7479,7 @@ JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
     ON qsq.query_id = qsp.query_id
 GROUP BY
     qsq.query_hash
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -7745,7 +7825,7 @@ SELECT DISTINCT
 FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
 JOIN #hi_interesting AS i
     ON qsq.query_hash = i.query_hash
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -7837,7 +7917,7 @@ FROM
 JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
     ON qsqt.query_text_id = ranked.query_text_id
 WHERE ranked.rn = 1
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -8079,7 +8159,7 @@ AND   qsrsi.start_time <  @end_date' + @nc10;
             THEN N''Business''
         ELSE N''Off-hours''
     END
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     /*
     With the time zone known, the offset is the one in effect at each interval's
@@ -8248,7 +8328,7 @@ AND   qsrsi.start_time <  @end_date
 GROUP BY
     qsq.query_hash,
     qsws.wait_category_desc
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -8343,7 +8423,7 @@ JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     ON qsq.query_id = qsp.query_id
 JOIN #hi_interesting AS i
     ON qsq.query_hash = i.query_hash
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -8373,7 +8453,7 @@ FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
 JOIN #hi_interesting AS i
     ON qsq.query_hash = i.query_hash
 WHERE qsq.object_id > 0
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -9316,7 +9396,7 @@ FROM
 JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
   ON qsp.plan_id = lp.plan_id
 WHERE lp.n = 1
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -9455,7 +9535,7 @@ ORDER BY
         ELSE N'o.cpu_share'
     END + N' DESC,
     o.query_hash
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -9524,7 +9604,7 @@ OPTION(RECOMPILE);' + @nc10;
             qst.query_capture_mode_desc,
             qst.size_based_cleanup_mode_desc
         FROM #query_store_trouble AS qst
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
 
     /*Exit: go to DEBUG dump or return*/
@@ -9887,7 +9967,7 @@ SELECT
 FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
 WHERE qsrsi.end_time   >  @start_date
 AND   qsrsi.start_time <  @end_date
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -10207,6 +10287,13 @@ FROM
         FROM #ps_intervals AS pi
         WHERE pi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
     )
+    AND NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #maintenance_plans AS mp
+        WHERE mp.plan_id = qsrs.plan_id
+    )
     GROUP BY
         qsq.query_hash,
         qsp.query_plan_hash
@@ -10218,7 +10305,7 @@ CROSS APPLY
     VALUES
         (CONVERT(float, x.n))
 ) AS v (n_float)
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -10526,7 +10613,7 @@ WHERE EXISTS
     WHERE qsrs.plan_id = qsp.plan_id
     AND   qsrs.execution_type = 0
 )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -10626,7 +10713,7 @@ FROM
 JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
     ON qsqt.query_text_id = ranked.query_text_id
 WHERE ranked.rn = 1
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -10713,7 +10800,7 @@ JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq_parent
 WHERE qsq_parent.object_id > 0'
         ELSE N''
     END + N'
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -10785,7 +10872,7 @@ GROUP BY
     s.query_hash,
     s.query_plan_hash,
     qsws.wait_category_desc
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -10889,7 +10976,7 @@ WHERE EXISTS
     WHERE qsqv.query_variant_query_id = s.query_id
     OR    qsqv.parent_query_id = s.query_id
 )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -11484,7 +11571,7 @@ FROM
 JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
   ON qsp.plan_id = lp.plan_id
 WHERE lp.n = 1
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -11620,7 +11707,7 @@ ORDER BY
     o.sort_value DESC,
     o.query_hash,
     o.query_plan_hash
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -11689,7 +11776,7 @@ OPTION(RECOMPILE);' + @nc10;
             qst.query_capture_mode_desc,
             qst.size_based_cleanup_mode_desc
         FROM #query_store_trouble AS qst
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
 
     /*Exit: go to DEBUG dump or return*/
@@ -11711,7 +11798,7 @@ IF @start_date <= @end_date
 BEGIN
     SELECT
         @where_clause += N'AND   qsrs.last_execution_time >= @start_date
-    AND   qsrs.last_execution_time <  @end_date' + @nc10;
+    AND   qsrs.first_execution_time < @end_date' + @nc10;
 END;
 
 /*Other filters*/
@@ -11906,7 +11993,9 @@ In regression mode, @where_clause is also used for the baseline time
 period, so a plan qualifies when it meets @duration_ms in either time
 period. Otherwise a plan that only ran in the baseline period could
 never qualify. The baseline version of the time period filter is made
-the same way @regression_where_clause is made further down.
+with the same REPLACE as @regression_where_clause further down. It
+does not leave out current period rows: the OR with the current period
+gives the same rows either way.
 */
 IF @duration_ms IS NOT NULL
 BEGIN
@@ -11960,7 +12049,7 @@ BEGIN
     )
     GROUP BY
         qsrs.plan_id
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -12093,7 +12182,7 @@ FROM
 ) AS q
 JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
   ON qsp.query_id = q.query_id
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -12193,7 +12282,7 @@ CASE
     ELSE N'<> 0'
 END
 + N'
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -12332,7 +12421,7 @@ BEGIN
 
         /* Execute the dynamic SQL to populate the temporary table */
         SET @dynamic_sql = N'
-        INSERT INTO
+        INSERT INTO /*sp_QuickieStore own statement*/
             ' + @temp_table + N'
         WITH
             (TABLOCK)
@@ -12427,7 +12516,7 @@ BEGIN
                             ON idi.plan_id = qsqv.dispatcher_plan_id
                           WHERE qsqv.query_variant_query_id = qsp.query_id
                       )
-                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+                OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
             END;
             ELSE
 
@@ -12478,7 +12567,7 @@ BEGIN
                       )'
                     ELSE N''
                 END + N'
-                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+                OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
             END;
             ELSE
 
@@ -12511,7 +12600,7 @@ BEGIN
                                     WHERE iqh.query_hash = qsq.query_hash
                                 )
                       )
-                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+                OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
             END;
             ELSE
 
@@ -12536,7 +12625,7 @@ BEGIN
                               END + N'_plan_hashes AS iph
                           WHERE iph.plan_hash = qsp.query_plan_hash
                       )
-                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+                OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
             END;
             ELSE
 
@@ -12575,7 +12664,7 @@ BEGIN
                                         )
                               )
                       )
-                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+                OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
             END;
 
             /* Process secondary sql if defined */
@@ -12738,7 +12827,7 @@ BEGIN
 
         SELECT
             @sql += N'
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -12814,7 +12903,7 @@ BEGIN
 
         SELECT
             @sql += N'
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -12890,7 +12979,7 @@ BEGIN
 
         SELECT
             @sql += N'
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -13006,7 +13095,7 @@ WHERE EXISTS
           ) AS forced
           WHERE forced.query_id = qsp.query_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -13205,7 +13294,7 @@ END;
 
     SELECT
         @sql += N'
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -13371,7 +13460,7 @@ END;
 
     SELECT
         @sql += N'
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -13509,7 +13598,7 @@ GROUP BY
     qsws.plan_id
 HAVING
     SUM(qsws.avg_query_wait_time_ms) > 0
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     END;
 
     IF @debug = 1
@@ -13600,6 +13689,10 @@ first 40 characters, which is not a max type. Every LIKE against
 the upper-cased nvarchar(max) text costs about as much as the
 upper-casing itself, so only the two patterns that can match past
 the start of the text look at all of it.
+
+The procedure's own statements are left out here too: they carry a comment
+in their OPTION clause, which Query Store keeps in the text, and those
+without one belong to the procedure when it is in this database.
 */
 SELECT
     @sql += N'
@@ -13644,11 +13737,20 @@ LEFT JOIN
       AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''(@SAMPLEPERCENT %)CREATE%INDEX%''
     )
     OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN[^A-Z0-9_@#$]%''
+    OR    CHARINDEX(N''/*sp_QuickieStore own statement*/'', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
 ) AS maintenance_texts
   ON maintenance_texts.query_text_id = qsq.query_text_id
 WHERE qsp.is_online_index_plan = 1
 OR    maintenance_texts.query_text_id IS NOT NULL
-OPTION(RECOMPILE);' + @nc10;
+OR    EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.objects AS o
+          WHERE o.object_id = qsq.object_id
+          AND   o.name = N''sp_QuickieStore''
+      )
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -13665,6 +13767,26 @@ WITH
 )
 EXECUTE sys.sp_executesql
     @sql;
+
+/*
+Run from inside the database, the statement above is stored there too,
+and it cannot list its own plan the first time, so list them again.
+*/
+IF DB_ID() = @database_id
+BEGIN
+    TRUNCATE TABLE
+        #maintenance_plans;
+
+    INSERT
+        #maintenance_plans
+    WITH
+        (TABLOCK)
+    (
+        plan_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+END;
 
 IF @troubleshoot_performance = 1
 BEGIN
@@ -13763,7 +13885,7 @@ BEGIN
     ) AS qualifying_queries
     JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp_all
       ON qsp_all.query_id = qualifying_queries.query_id
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -13875,7 +13997,7 @@ regression-baseline counterparts. It works today because the ONLY site
 that introduces those tokens into @where_clause is the date-range
 filter added further up (look for
     "qsrs.last_execution_time >= @start_date
-     AND qsrs.last_execution_time <  @end_date")
+     AND qsrs.first_execution_time < @end_date")
 and that's exactly the fragment we want rewritten for the baseline
 window.
 
@@ -13902,6 +14024,18 @@ SELECT
            '@end_date',
            '@regression_baseline_end_date'
         );
+
+    /*
+    A row that overlaps both periods belongs to the current one, so the
+    baseline leaves it out. Added after the REPLACE so these two dates
+    keep naming the current period.
+    */
+    IF @start_date <= @end_date
+    BEGIN
+        SELECT
+            @regression_where_clause += @nc10 +
+                N'    AND   NOT (qsrs.last_execution_time >= @start_date AND qsrs.first_execution_time < @end_date)' + @nc10;
+    END;
 END;
 
 /*
@@ -14041,7 +14175,7 @@ BEGIN
         AND   plans.passes_filters = 1
     ) AS hashes
     WHERE hashes.ranking <= @top
-    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
+    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807)/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -14331,7 +14465,7 @@ BEGIN
     ) AS counts
       ON counts.query_hash = hashes.query_hash
     WHERE hashes.database_id = @database_id
-    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+    OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -14462,7 +14596,7 @@ BEGIN
             )
     FROM #plan_ids_with_query_hashes AS hashes
     WHERE hashes.database_id = @database_id
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 END;
 IF @sort_order = 'total waits'
 BEGIN
@@ -14538,7 +14672,7 @@ BEGIN
         ' + @where_clause + N' ) )
         AND   CASE
                   WHEN qsrs.last_execution_time >= @start_date
-                  AND  qsrs.last_execution_time < @end_date
+                  AND  qsrs.first_execution_time < @end_date
                   THEN ''No''
                   ELSE ''Yes''
               END = periods.from_regression_baseline'
@@ -14559,7 +14693,7 @@ BEGIN
     ORDER BY
         SUM(qsws.total_query_wait_time_ms) DESC,
         qsws.plan_id
-    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
+    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807)/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @regression_mode = 1
     BEGIN
@@ -14722,7 +14856,7 @@ BEGIN
         ' + @where_clause + N' ) )
         AND   CASE
                   WHEN qsrs.last_execution_time >= @start_date
-                  AND  qsrs.last_execution_time < @end_date
+                  AND  qsrs.first_execution_time < @end_date
                   THEN ''No''
                   ELSE ''Yes''
               END = periods.from_regression_baseline'
@@ -14743,7 +14877,7 @@ BEGIN
     ORDER BY
         SUM(qsws.total_query_wait_time_ms) DESC,
         qsws.plan_id
-    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
+    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807)/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @regression_mode = 1
     BEGIN
@@ -14926,7 +15060,7 @@ BEGIN
         @sql += N'
     GROUP
         BY qsq.query_hash
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -15083,7 +15217,7 @@ BEGIN
         @sql += N'
     GROUP
         BY qsq.query_hash
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -15349,7 +15483,7 @@ BEGIN
             )
     ) AS plans_for_hashes
       ON hashes_with_changes.query_hash = plans_for_hashes.query_hash
-    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
+    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807)/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -15433,7 +15567,7 @@ BEGIN
         plan_id
     FROM #regression_changes
     WHERE database_id = @database_id
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 END;
 ELSE IF @sort_order = 'plan count by hashes'
 BEGIN
@@ -15443,7 +15577,7 @@ BEGIN
         plan_id
     FROM #plan_ids_with_query_hashes
     WHERE database_id = @database_id
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 END;
 ELSE IF @sort_order_is_a_wait = 1
 BEGIN
@@ -15453,7 +15587,7 @@ BEGIN
         plan_id
     FROM #plan_ids_with_total_waits
     WHERE database_id = @database_id
-    OPTION(RECOMPILE);' + @nc10;
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 END;
 ELSE
 BEGIN
@@ -15516,7 +15650,7 @@ BEGIN
     /* plan_id breaks ties, so a rerun keeps the same plans at the cut */
     N' DESC,
         qsrs.plan_id
-    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
+    OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807)/*sp_QuickieStore own statement*/);' + @nc10;
 END;
 
 IF @debug = 1
@@ -15590,7 +15724,7 @@ SELECT
             THEN N',
                     CASE
                         WHEN qsrs.last_execution_time >= @start_date
-                        AND  qsrs.last_execution_time < @end_date
+                        AND  qsrs.first_execution_time < @end_date
                         THEN ''No''
                         ELSE ''Yes''
                     END'
@@ -15711,7 +15845,7 @@ BEGIN
        @sql +=  N'
    CASE
        WHEN qsrs_with_lasts.last_execution_time >= @start_date
-       AND  qsrs_with_lasts.last_execution_time < @end_date
+       AND  qsrs_with_lasts.first_execution_time < @end_date
        THEN ''No''
        ELSE ''Yes''
    END,';
@@ -16011,7 +16145,7 @@ CASE @regression_mode
      WHEN 1
      THEN  N',
    CASE
-       WHEN qsrs_with_lasts.last_execution_time >= @start_date AND qsrs_with_lasts.last_execution_time < @end_date
+       WHEN qsrs_with_lasts.last_execution_time >= @start_date AND qsrs_with_lasts.first_execution_time < @end_date
        THEN ''No''
        ELSE ''Yes''
    END'
@@ -16019,7 +16153,7 @@ CASE @regression_mode
 END
 +
 N'
-OPTION(RECOMPILE, OPTIMIZE FOR (@queries_top = 9223372036854775807));' + @nc10;
+OPTION(RECOMPILE, OPTIMIZE FOR (@queries_top = 9223372036854775807)/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -16214,7 +16348,7 @@ FROM
 ) AS qsrs
 JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
   ON qsp.plan_id = qsrs.plan_id
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -16313,7 +16447,7 @@ WHERE EXISTS
     WHERE qsp2.query_id = qsp.query_id
     AND   qsp2.database_id = @database_id
 )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -16379,7 +16513,7 @@ SET
         )
 FROM #query_store_plan AS qsp
 WHERE qsp.database_id = @database_id
-OPTION(RECOMPILE); /*End getting all plan ids*/
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/); /*End getting all plan ids*/
 
 /*
 This gets some query information
@@ -16495,7 +16629,7 @@ LEFT JOIN
         ELSE N''
     END + N'
 WHERE qsq.n = 1
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -16630,10 +16764,16 @@ BEGIN
     clause and the wait sort order joins.
     */
     AND qsrs.last_execution_time >= @start_date
-    AND qsrs.last_execution_time < @end_date
+    AND qsrs.first_execution_time < @end_date
+    /* A row that overlaps both periods counts for the current one only */
+    AND
+    (
+        @from_regression_baseline = ''No''
+     OR NOT (qsrs.last_execution_time >= @current_start_date AND qsrs.first_execution_time < @current_end_date)
+    )
     GROUP BY
         qsq.query_hash
-    OPTION(RECOMPILE, HASH JOIN);
+    OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);
 ';
 
     IF @debug = 1
@@ -16668,11 +16808,15 @@ BEGIN
       N'@database_id integer,
         @start_date datetimeoffset(7),
         @end_date datetimeoffset(7),
-        @from_regression_baseline varchar(3)',
+        @from_regression_baseline varchar(3),
+        @current_start_date datetimeoffset(7),
+        @current_end_date datetimeoffset(7)',
         @database_id,
         @start_date,
         @end_date,
-        'No';
+        'No',
+        @start_date,
+        @end_date;
 
     /* The baseline rows get their own totals, from the baseline's dates */
     IF @regression_mode = 1
@@ -16703,11 +16847,15 @@ BEGIN
           N'@database_id integer,
             @start_date datetimeoffset(7),
             @end_date datetimeoffset(7),
-            @from_regression_baseline varchar(3)',
+            @from_regression_baseline varchar(3),
+            @current_start_date datetimeoffset(7),
+            @current_end_date datetimeoffset(7)',
             @database_id,
             @regression_baseline_start_date,
             @regression_baseline_end_date,
-            'Yes';
+            'Yes',
+            @start_date,
+            @end_date;
     END;
 
     IF @troubleshoot_performance = 1
@@ -16788,7 +16936,7 @@ WHERE CASE
           THEN 1
           ELSE 0
       END = 1
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -16888,7 +17036,7 @@ CROSS APPLY
 LEFT JOIN #query_text_repairs AS qtr
   ON  qtr.database_id = @database_id
   AND qtr.query_text_id = qsqt.query_text_id
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -16999,7 +17147,7 @@ BEGIN
                   WHERE qsqt.statement_sql_handle = deqs.statement_sql_handle
                   AND   qsqt.database_id = @database_id
               )
-        OPTION(RECOMPILE, HASH JOIN);
+        OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);
 
         INSERT
             #dm_exec_query_stats
@@ -17096,7 +17244,7 @@ BEGIN
         GROUP BY
             deqs.statement_sql_handle,
             deqs.query_hash
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         DROP TABLE #plan_cache_matches;
     END TRY
@@ -17283,7 +17431,7 @@ SELECT
     END
     + N'
 FROM ' + CONVERT(nvarchar(max), @database_name_quoted) + N'.sys.database_query_store_options AS dqso
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -17494,7 +17642,7 @@ FROM
                   ' + @where_clause + N' ) )
                   AND   CASE
                               WHEN qsrs.last_execution_time >= @start_date
-                              AND  qsrs.last_execution_time < @end_date
+                              AND  qsrs.first_execution_time < @end_date
                               THEN ''No''
                               ELSE ''Yes''
                           END = qsrs_plans.from_regression_baseline'
@@ -17511,7 +17659,7 @@ GROUP BY
     qsws_with_lasts.plan_id,
     qsws_with_lasts.wait_category_desc,
     qsws_with_lasts.from_regression_baseline
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -17667,7 +17815,7 @@ WHERE EXISTS
           WHERE plan_force_flat.regressed_plan_id = qsp.plan_id
           AND   qsp.database_id = @database_id
       )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -17756,7 +17904,7 @@ WHERE EXISTS
             AND qsp.database_id = qsq.database_id
           WHERE qsq.context_settings_id = qcs.context_settings_id
       )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
 INSERT
     #query_context_settings
@@ -17894,7 +18042,7 @@ JOIN #query_store_query AS qsq
 JOIN #query_context_settings AS qcs
   ON  qsq.context_settings_id = qcs.context_settings_id
   AND qsq.database_id = qcs.database_id
-OPTION(RECOMPILE);
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
 IF @sql_2022_views = 1
 BEGIN
@@ -17937,7 +18085,7 @@ WHERE EXISTS
           WHERE qspf.plan_id = qsp.plan_id
           AND   qsp.database_id = @database_id
       )
-OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -18012,7 +18160,7 @@ WHERE EXISTS
           WHERE qsqv.query_variant_query_id = qsp.query_id
           AND   qsp.database_id = @database_id
       )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -18095,7 +18243,7 @@ OR    EXISTS
           WHERE qsqv.parent_query_id = qsqh.query_id
           AND   qsqv.database_id = @database_id
       )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -18173,7 +18321,7 @@ WHERE EXISTS
           AND   qspfl.plan_id = qsp.plan_id
           AND   qsp.database_id = @database_id
       )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -18245,7 +18393,7 @@ WHERE EXISTS
           WHERE qspfl.replica_group_id = qsr.replica_group_id
           AND   qspfl.database_id = @database_id
       )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -18325,7 +18473,7 @@ WHERE EXISTS
           WHERE TRY_CAST(datc.type_value AS bigint) = qsp.query_id
           AND   qsp.database_id = @database_id
       )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -18968,7 +19116,7 @@ ORDER BY
              + N' DESC,
     x.database_name,
     x.plan_id
-OPTION(RECOMPILE);' + @nc10
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10
     );
 
     IF @debug = 1
@@ -19096,7 +19244,7 @@ BEGIN
                     qspf.plan_id,
                     qspf.plan_feedback_id,
                     qspf.database_id
-                OPTION(RECOMPILE);' + @nc10;
+                OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
                 IF @debug = 1
                 BEGIN
@@ -19182,7 +19330,7 @@ BEGIN
                     qsqh.query_id,
                     qsqh.query_hint_id,
                     qsqh.database_id
-                OPTION(RECOMPILE);' + @nc10;
+                OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
                 IF @debug = 1
                 BEGIN
@@ -19254,7 +19402,7 @@ BEGIN
                     qsqv.parent_query_id,
                     qsqv.query_variant_query_id,
                     qsqv.database_id
-                OPTION(RECOMPILE);' + @nc10;
+                OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
                 IF @debug = 1
                 BEGIN
@@ -19331,7 +19479,7 @@ BEGIN
                       AND qsr.database_id = qspfl.database_id
                     ORDER BY
                         qsr.replica_group_id
-                    OPTION(RECOMPILE);
+                    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
                 END;
                 ELSE
                 BEGIN
@@ -19366,7 +19514,7 @@ BEGIN
                 FROM #database_automatic_tuning_configurations AS datc
                 ORDER BY
                     datc.[option]
-                OPTION(RECOMPILE);
+                OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
             END;
         END;
     END; /*End 2022 views*/
@@ -19616,7 +19764,7 @@ BEGIN
             WHERE x.n = 1
             ORDER BY
                 x.query_id
-            OPTION(RECOMPILE);' + @nc10;
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
             IF @debug = 1
             BEGIN
@@ -19887,7 +20035,7 @@ BEGIN
             )
             ORDER BY
                 qsq.query_id
-            OPTION(RECOMPILE);' + @nc10
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10
             );
 
             IF @debug = 1
@@ -20093,7 +20241,7 @@ BEGIN
                 ORDER BY
                     qsws.plan_id,
                     qsws.total_query_wait_time_ms DESC
-                OPTION(RECOMPILE);' + @nc10
+                OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10
                 );
 
                 IF @debug = 1
@@ -20356,7 +20504,7 @@ BEGIN
                     END + N'
                 ORDER BY
                     SUM(w.total_query_wait_time_ms) DESC
-                OPTION(RECOMPILE);' + @nc10
+                OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10
                 );
 
                 IF @debug = 1
@@ -20506,7 +20654,7 @@ BEGIN
             N'
             dqso.size_based_cleanup_mode_desc
         FROM #database_query_store_options AS dqso
-        OPTION(RECOMPILE);' + @nc10
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10
         );
 
         IF @debug = 1
@@ -20746,7 +20894,7 @@ BEGIN
         SELECT
             plan_xml = TRY_CAST(qsp.query_plan AS xml)
     ) AS px
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -20870,7 +21018,7 @@ BEGIN
     ) AS rs
       ON  rs.database_id = qsp.database_id
       AND rs.plan_id = qsp.plan_id
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -21003,7 +21151,7 @@ BEGIN
         WHERE sv.stmt_kind = N'StmtCursor'
     ) AS qv
     WHERE ppx.plan_state = 0
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -21112,7 +21260,7 @@ BEGIN
                 r.rel.exist(N'RemoteScan[@RemoteObject = "STREAM"][empty(@RemoteSource)]')
         WHERE ov.physical_op = N'Remote Scan'
     ) AS bl
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     CREATE CLUSTERED INDEX
         c
@@ -21189,7 +21337,7 @@ BEGIN
                 ob.obj.value(N'(@Alias)[1]', N'nvarchar(258)')
     ) AS obv
     WHERE rv.node_id IS NOT NULL
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Give each operator the first object it touches
@@ -21217,7 +21365,7 @@ BEGIN
         ORDER BY
             pob.obj_index
     ) AS po2
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /*
     Mark the scans: row store scans only, not columnstore, and not the system objects in schema sys
@@ -21230,7 +21378,7 @@ BEGIN
     WHERE po.physical_op IN (N'Clustered Index Scan', N'Index Scan', N'Table Scan')
     AND   ISNULL(po.obj_storage, N'') <> N'ColumnStore'
     AND   ISNULL(po.obj_schema, N'') <> N'[sys]'
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /*
     Which operators the plans have at all. The procedure is WITH RECOMPILE, so every statement
@@ -21251,7 +21399,7 @@ BEGIN
         @pp_has_nested_loops =
             ISNULL(MAX(CASE WHEN po.physical_op = N'Nested Loops' THEN 1 ELSE 0 END), 0)
     FROM #plan_operators AS po
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /*
     Parents and children: one row per operator under an operator.
@@ -21364,7 +21512,7 @@ BEGIN
             child_node_id =
                 c.rel.value(N'(@NodeId)[1]', N'integer')
     ) AS cv
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     CREATE CLUSTERED INDEX
         c
@@ -21438,7 +21586,7 @@ BEGIN
         WHERE pv.physical_op = N'Filter'
     ) AS su
     WHERE pq.pred_xml.exist(N'*') = 1
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     The flags look for a function, an implicit conversion, a CASE or COALESCE around a column,
@@ -21534,7 +21682,7 @@ BEGIN
                 END,
             obj_alias = ISNULL(po.obj_alias, N'')
     ) AS so
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     UPDATE
         po
@@ -21557,7 +21705,7 @@ BEGIN
       AND pp.qp_id = po.qp_id
       AND pp.node_id = po.node_id
     WHERE pp.pred_text IS NOT NULL
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /*
     LIKE with a pattern that SQL Server computed somewhere else in the plan (an Expr):
@@ -21602,7 +21750,7 @@ BEGIN
       OR po.pred_text LIKE N'% like CONVERT[_]IMPLICIT(%,[[]Expr[0-9]%]%'
     )
     AND   ps.qp_xml.exist(N'.//DefinedValue[ColumnReference/@Column = sql:column("x.expr_name")]/ScalarOperator[substring(@ScalarString, 1, 2) = "''%" or substring(@ScalarString, 1, 3) = "N''%" or substring(@ScalarString, 1, 17) = "CONVERT_IMPLICIT(" and (contains(@ScalarString, "),''%") or contains(@ScalarString, "),N''%"))]') = 1
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /*
     A written CAST, CONVERT or TRY_CAST does not stop a seek for every pair of types, such as
@@ -21737,7 +21885,7 @@ AND   NOT EXISTS
                )
           )
       )
-OPTION(RECOMPILE);';
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
 
         IF @debug = 1
         BEGIN
@@ -21850,7 +21998,7 @@ OPTION(RECOMPILE);';
         WHERE po.physical_op = N'Filter'
         AND   po.startup_expr = 0
         AND   po.pred_expr_col = 1
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
         WITH XMLNAMESPACES
         (
@@ -21880,7 +22028,7 @@ OPTION(RECOMPILE);';
                 c.col.value(N'(@Column)[1]', N'sysname')
         FROM #plan_filter_parts AS fp
         CROSS APPLY fp.part_xml.nodes(N'.//ColumnReference[not(@Table)][not(substring(@Column, 1, 1) = "@")][not(substring(@Column, 1, 10) = "Opt_Bitmap")]') AS c (col)
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
         WITH XMLNAMESPACES
         (
@@ -21926,7 +22074,7 @@ OPTION(RECOMPILE);';
                   )
         ) AS ps
         CROSS APPLY ps.qp_xml.nodes(N'.//DefinedValue[ScalarOperator]') AS d (def)
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
         /*
         The name and the flags are read from the small copies: the same reads on the plans cost several times as much
@@ -21945,13 +22093,13 @@ OPTION(RECOMPILE);';
             xd.has_base =
                 xd.def_xml.exist(N'DefinedValue/ScalarOperator//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]')
         FROM #plan_expr_defs AS xd
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         DELETE
             xd
         FROM #plan_expr_defs AS xd
         WHERE xd.expr_name IS NULL
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         /*
         A join can output an Expr that no DefinedValue defines: the probe result of a semi join (Nested Loops
@@ -22036,7 +22184,7 @@ OPTION(RECOMPILE);';
                   AND   xd.expr_name = cn.expr_name
               )
         AND   r.rel.exist(N'*/RelOp/OutputList/ColumnReference[not(@Table)][@Column = sql:column("cn.expr_name")]') = 0
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
         WITH XMLNAMESPACES
         (
@@ -22066,7 +22214,7 @@ OPTION(RECOMPILE);';
         CROSS APPLY xd.def_xml.nodes(N'DefinedValue/ScalarOperator//ColumnReference[not(@Table)][not(substring(@Column, 1, 1) = "@")][not(substring(@Column, 1, 10) = "Opt_Bitmap")]') AS c (col)
         /* an operator can pass an Expr on as itself ([Expr1018] = [Expr1018]); that is not a source */
         WHERE c.col.value(N'(@Column)[1]', N'sysname') <> xd.expr_name
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
         /*
         Follow the chains: an Expr built from an aggregate or window Expr is one too, and an Expr built
@@ -22149,7 +22297,7 @@ OPTION(RECOMPILE);';
             c.expr_name,
             c.expr_source
         FROM chain AS c
-        OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1);
+        OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1/*sp_QuickieStore own statement*/);
 
         /*
         A part reads an aggregate or window result when one of its Exprs is an agg Expr: it can only be
@@ -22237,7 +22385,7 @@ OPTION(RECOMPILE);';
                     ELSE 0
                 END
         FROM #plan_filter_parts AS fp
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         /*
         A wide (per index) UPDATE or MERGE plan has a Filter the optimizer adds to test whether the index key
@@ -22285,7 +22433,7 @@ OPTION(RECOMPILE);';
                           )
                       ]'
               ) = 1
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -22332,7 +22480,7 @@ OPTION(RECOMPILE);';
     ) AS cv
     WHERE pp.pred_text LIKE N'%IS NULL%'
     AND   cv.col_ref IS NOT NULL
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     IF @pp_has_anti_join = 1
     BEGIN
@@ -22400,7 +22548,7 @@ OPTION(RECOMPILE);';
                     QUOTENAME(c.col.value(N'(@Column)[1]', N'sysname'))
         ) AS cv
         WHERE cv.col_ref IS NOT NULL
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -22476,7 +22624,7 @@ OPTION(RECOMPILE);';
                     QUOTENAME(c.col.value(N'(@Column)[1]', N'sysname'))
         ) AS cv
         WHERE cv.col_ref IS NOT NULL
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     IF @pp_has_lasj = 1
@@ -22544,7 +22692,7 @@ OPTION(RECOMPILE);';
                     QUOTENAME(c.col.value(N'(@Column)[1]', N'sysname'))
         ) AS cv
         WHERE cv.col_ref IS NOT NULL
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -22600,7 +22748,7 @@ OPTION(RECOMPILE);';
             obj_alias =
                 l.lk.value(N'(Object/@Alias)[1]', N'nvarchar(258)')
     ) AS lv
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     SELECT
         @pp_has_lookup =
@@ -22665,7 +22813,7 @@ OPTION(RECOMPILE);';
                 node_id =
                     m.mg.value(N'(../@NodeId)[1]', N'integer')
         ) AS mv
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     IF @pp_has_top = 1
@@ -22717,7 +22865,7 @@ OPTION(RECOMPILE);';
                 node_id =
                     t.rel.value(N'(@NodeId)[1]', N'integer')
         ) AS tv
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -22790,7 +22938,7 @@ OPTION(RECOMPILE);';
                     c.col.value(N'(@Column)[1]', N'sysname')
         ) AS cv
         WHERE psp.special = 'lookup'
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
         WITH XMLNAMESPACES
         (
@@ -22856,7 +23004,7 @@ OPTION(RECOMPILE);';
         ) AS cv
         WHERE psp.special = 'lookup'
         AND   ISNULL(cv.col_alias, N'') = ISNULL(psp.obj_alias, N'')
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     IF @pp_has_eager_index_spool = 1
@@ -22946,7 +23094,7 @@ OPTION(RECOMPILE);';
                 col_name =
                     c.col.value(N'(@Column)[1]', N'sysname')
         ) AS cv
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     IF @pp_has_eager_index_spool = 1
@@ -23035,7 +23183,7 @@ OPTION(RECOMPILE);';
                 col_name =
                     c.col.value(N'(@Column)[1]', N'sysname')
         ) AS cv
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -23129,7 +23277,7 @@ OPTION(RECOMPILE);';
                 col_name =
                     c.col.value(N'(@Column)[1]', N'sysname')
         ) AS cv
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     UPDATE
@@ -23145,7 +23293,7 @@ OPTION(RECOMPILE);';
       AND psp.qp_id = po.qp_id
       AND psp.node_id = po.node_id
       AND psp.special = 'lookup'
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     UPDATE
         po
@@ -23159,7 +23307,7 @@ OPTION(RECOMPILE);';
       AND psp.qp_id = po.qp_id
       AND psp.node_id = po.node_id
       AND psp.special = 'm2m'
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     UPDATE
         po
@@ -23173,7 +23321,7 @@ OPTION(RECOMPILE);';
       AND psp.qp_id = po.qp_id
       AND psp.node_id = po.node_id
       AND psp.special = 'top1'
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     /*
     Relations: where a scan sits (its parent and its grandparent)
@@ -23267,7 +23415,7 @@ OPTION(RECOMPILE);';
     )
     OR    po.physical_op = N'Top'
     OR    po.logical_op = N'TopN Sort'
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -23329,7 +23477,7 @@ OPTION(RECOMPILE);';
             w.warn.value(N'(@Expression)[1]', N'nvarchar(4000)')
     FROM #plan_statements AS ps
     CROSS APPLY ps.qp_xml.nodes(N'.//PlanAffectingConvert[@ConvertIssue = "Seek Plan"]') AS w (warn)
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     WITH XMLNAMESPACES
     (
@@ -23370,7 +23518,7 @@ OPTION(RECOMPILE);';
             is_clr =
                 u.udf.value(N'(@IsClrFunction)[1]', N'bit')
     ) AS uv
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -23472,7 +23620,7 @@ OPTION(RECOMPILE);';
             n_include =
                 m.mi.value(N'count(ColumnGroup[@Usage = "INCLUDE"]/Column)', N'integer')
     ) AS mv
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -23552,7 +23700,7 @@ OPTION(RECOMPILE);';
                                  )
                             THEN 1
                             ELSE 0
-                        END;
+                        END /*sp_QuickieStore own statement*/;
                 ',
                 N'@rg_maxdop_1 bit OUTPUT',
                 @rg_maxdop_1 = @pp_rg_maxdop_1 OUTPUT;
@@ -23570,7 +23718,7 @@ OPTION(RECOMPILE);';
             (
                 (
                     SELECT
-                        N' UNION ALL SELECT database_id = ' + CONVERT(nvarchar(20), cd.database_id) +
+                        N' UNION ALL SELECT /*sp_QuickieStore own statement*/ database_id = ' + CONVERT(nvarchar(20), cd.database_id) +
                         N', maxdop = CONVERT(integer, dsc.value) FROM ' + QUOTENAME(DB_NAME(cd.database_id)) +
                         N'.sys.database_scoped_configurations AS dsc WHERE dsc.name = N''MAXDOP'''
                     FROM
@@ -23709,7 +23857,7 @@ OPTION(RECOMPILE);';
               WHERE ps.database_id = pf.database_id
               AND   ps.plan_id = pf.plan_id
           )
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 1: eager index spool
@@ -23920,7 +24068,7 @@ OPTION(RECOMPILE);';
         ) AS il
         WHERE po.physical_op = N'Index Spool'
         AND   po.logical_op = N'Eager Spool'
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -24010,7 +24158,7 @@ OPTION(RECOMPILE);';
         AND @pp_rg_maxdop_1 = 0
         )
     )
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 3: scalar UDF
@@ -24102,7 +24250,7 @@ OPTION(RECOMPILE);';
                 )
     ) AS fn
     WHERE fn.function_names IS NOT NULL
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 4: lookup with predicate
@@ -24265,7 +24413,7 @@ OPTION(RECOMPILE);';
     )
     AND   po.pred_text IS NOT NULL
     AND   ISNULL(po.obj_schema, N'') <> N'[sys]'
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 5: NOT IN on nullable column
@@ -24335,7 +24483,7 @@ OPTION(RECOMPILE);';
                     OR qt.query_text LIKE N'%!=ALL--%'
                   )
               )
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
         WITH inner_nodes AS
         (
@@ -24449,7 +24597,7 @@ OPTION(RECOMPILE);';
             i.stmt_id,
             i.qp_id,
             nl.col_ref
-        OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1);
+        OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -24530,7 +24678,7 @@ OPTION(RECOMPILE);';
                 END
     ) AS wc
     WHERE pw.warning_type = 'convert'
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 7: missing index request
@@ -24629,7 +24777,7 @@ OPTION(RECOMPILE);';
       OR pf.avg_duration_ms >= @pp_duration_ms
       OR pf.executions_per_day >= @pp_execs_per_day
     )
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 8: late filter
@@ -24713,7 +24861,7 @@ OPTION(RECOMPILE);';
         AND fc.flag_parts > 0
         )
     )
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 9: scan with residual predicate
@@ -24784,7 +24932,7 @@ OPTION(RECOMPILE);';
     AND   po.pred_text IS NOT NULL
     AND   po.table_cardinality >= @pp_scan_rows
     AND   ISNULL(po.pred_bitmap_only, 0) = 0
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 10: non-SARGable predicate
@@ -24883,7 +25031,7 @@ OPTION(RECOMPILE);';
       OR po.pred_like_lead = 1
       OR po.pred_cast = 1
     )
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 11: table-valued function
@@ -24934,7 +25082,7 @@ OPTION(RECOMPILE);';
     ) AS tn
     WHERE po.physical_op = N'Table-valued function'
     AND   po.obj_schema IS NOT NULL
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 12: TOP over scan
@@ -25068,7 +25216,7 @@ OPTION(RECOMPILE);';
              top_op.logical_op = N'TopN Sort'
           OR sc.pred_text IS NOT NULL
         )
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -25108,7 +25256,7 @@ OPTION(RECOMPILE);';
           AND pf.plan_id = po.plan_id
         WHERE po.physical_op = N'Merge Join'
         AND   po.many_to_many = 1
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -25169,7 +25317,7 @@ OPTION(RECOMPILE);';
         AND rl.gp_op IN (N'Nested Loops', N'Hash Match', N'Merge Join')
         )
     )
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 15: remote query
@@ -25218,7 +25366,7 @@ OPTION(RECOMPILE);';
           )
     /* A bulk load is local */
     AND   ISNULL(po.is_bulk_load, 0) = 0
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 16: wide DML
@@ -25268,7 +25416,7 @@ OPTION(RECOMPILE);';
         pob.obj_schema,
         pob.obj_table,
         pob.obj_index
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     INSERT
         #plan_findings
@@ -25343,7 +25491,7 @@ OPTION(RECOMPILE);';
     JOIN #plan_facts AS pf
       ON  pf.database_id = dm.database_id
       AND pf.plan_id = dm.plan_id
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 17: Standard Edition batch mode DOP 2
@@ -25429,7 +25577,7 @@ OPTION(RECOMPILE);';
                   AND   po.plan_id = pf.plan_id
                   AND   po.exec_mode = N'Batch'
               )
-        OPTION(RECOMPILE, MAXDOP 1);
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -25577,7 +25725,7 @@ OPTION(RECOMPILE);';
         ) AS tn
         /* a Top over a scan with no predicate reads one row each time, as in the empty set check of NOT IN */
         WHERE NOT (c.under_top = 1 AND po.pred_text IS NULL)
-        OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1);
+        OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -25606,7 +25754,7 @@ OPTION(RECOMPILE);';
             N' ms on average to compile. Every recompile pays that again: check why it recompiles, and whether the query can be simpler.'
     FROM #plan_facts AS pf
     WHERE pf.avg_compile_duration_ms >= @pp_compile_ms
-    OPTION(RECOMPILE, MAXDOP 1);
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -25664,7 +25812,7 @@ OPTION(RECOMPILE);';
       AND ps.stmt_id = pfi.stmt_id
       AND ps.qp_id = pfi.qp_id
     WHERE ps.operation_type IS NOT NULL
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     SELECT
         database_name = DB_NAME(fg.database_id),
@@ -25850,7 +25998,7 @@ OPTION(RECOMPILE);';
         fg.query_id,
         fg.plan_id,
         fg.rule_id
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -25903,7 +26051,7 @@ BEGIN
         qst.query_capture_mode_desc,
         qst.size_based_cleanup_mode_desc
     FROM #query_store_trouble AS qst
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 END;
 
 /*
@@ -26396,7 +26544,7 @@ BEGIN
         FROM #databases AS d
         ORDER BY
             d.database_name
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26419,7 +26567,7 @@ BEGIN
         FROM #include_databases AS id
         ORDER BY
             id.database_name
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26442,7 +26590,7 @@ BEGIN
         FROM #exclude_databases AS ed
         ORDER BY
             ed.database_name
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26465,7 +26613,7 @@ BEGIN
         FROM #requested_but_skipped_databases AS rsdb
         ORDER BY
             rsdb.database_name
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26491,7 +26639,7 @@ BEGIN
             FROM #distinct_plans AS dp
             ORDER BY
                 dp.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26514,7 +26662,7 @@ BEGIN
             FROM #procedure_plans AS pp
             ORDER BY
                 pp.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26537,7 +26685,7 @@ BEGIN
             FROM #procedure_object_ids AS poi
             ORDER BY
                 poi.object_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26560,7 +26708,7 @@ BEGIN
             FROM #query_types AS qt
             ORDER BY
                 qt.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26584,7 +26732,7 @@ BEGIN
         FROM #include_plan_ids AS ipi
         ORDER BY
             ipi.plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26607,7 +26755,7 @@ BEGIN
         FROM #all_plan_ids AS api
         ORDER BY
             api.plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26630,7 +26778,7 @@ BEGIN
         FROM #include_query_ids AS iqi
         ORDER BY
             iqi.query_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26653,7 +26801,7 @@ BEGIN
         FROM #include_query_hashes AS iqh
         ORDER BY
             iqh.query_hash
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26679,7 +26827,7 @@ BEGIN
             FROM #plan_ids_having_enough_executions AS plans
             ORDER BY
                 plans.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26702,7 +26850,7 @@ BEGIN
             FROM #plan_ids_having_enough_duration AS plans
             ORDER BY
                 plans.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26725,7 +26873,7 @@ BEGIN
             FROM #plan_ids_with_query_hashes AS hashes
             ORDER BY
                 hashes.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26748,7 +26896,7 @@ BEGIN
             FROM #plan_ids_with_total_waits AS waits
             ORDER BY
                 waits.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26771,7 +26919,7 @@ BEGIN
             FROM #regression_baseline_runtime_stats AS runtime_stats_baseline
             ORDER BY
                runtime_stats_baseline.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26794,7 +26942,7 @@ BEGIN
             FROM #regression_current_runtime_stats AS runtime_stats_current
             ORDER BY
                runtime_stats_current.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26817,7 +26965,7 @@ BEGIN
             FROM #regression_changes AS changes
             ORDER BY
                changes.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -26841,7 +26989,7 @@ BEGIN
         FROM #include_plan_hashes AS iph
         ORDER BY
             iph.plan_hash
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26864,7 +27012,7 @@ BEGIN
         FROM #include_sql_handles AS ish
         ORDER BY
             ish.sql_handle
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26887,7 +27035,7 @@ BEGIN
         FROM #ignore_plan_ids AS ipi
         ORDER BY
             ipi.plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26910,7 +27058,7 @@ BEGIN
         FROM #ignore_query_ids AS iqi
         ORDER BY
             iqi.query_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26933,7 +27081,7 @@ BEGIN
         FROM #ignore_query_hashes AS iqh
         ORDER BY
             iqh.query_hash
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26956,7 +27104,7 @@ BEGIN
         FROM #ignore_plan_hashes AS iph
         ORDER BY
             iph.plan_hash
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -26979,7 +27127,7 @@ BEGIN
         FROM #ignore_sql_handles AS ish
         ORDER BY
             ish.sql_handle
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27002,7 +27150,7 @@ BEGIN
         FROM #query_text_search AS qst
         ORDER BY
             qst.plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27025,7 +27173,7 @@ BEGIN
         FROM #wait_filter AS wf
         ORDER BY
             wf.plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27048,7 +27196,7 @@ BEGIN
         FROM #maintenance_plans AS mp
         ORDER BY
             mp.plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27069,7 +27217,7 @@ BEGIN
                 '#database_query_store_options',
             dqso.*
         FROM #database_query_store_options AS dqso
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27090,7 +27238,7 @@ BEGIN
                 '#query_store_trouble',
             qst.*
         FROM #query_store_trouble AS qst
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27117,7 +27265,7 @@ BEGIN
         FROM #query_store_plan AS qsp
         ORDER BY
             qsp.plan_id, qsp.query_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27135,14 +27283,14 @@ BEGIN
             ppx.plan_id,
             ppx.plan_state
         FROM #plan_parsing_xml AS ppx
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_facts',
             pf.*
         FROM #plan_facts AS pf
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
@@ -27156,21 +27304,21 @@ BEGIN
             ps.operation_type,
             ps.non_parallel_reason
         FROM #plan_statements AS ps
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_operators',
             po.*
         FROM #plan_operators AS po
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_objects',
             pob.*
         FROM #plan_objects AS pob
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
@@ -27191,7 +27339,7 @@ BEGIN
             pp.pred_bitmap_only,
             pp.pred_cast
         FROM #plan_predicates AS pp
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
@@ -27204,28 +27352,28 @@ BEGIN
             psp.special,
             psp.pred_text
         FROM #plan_specials AS psp
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_columns',
             pc.*
         FROM #plan_columns AS pc
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_edges',
             pe.*
         FROM #plan_edges AS pe
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_anti_cols',
             pac.*
         FROM #plan_anti_cols AS pac
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
@@ -27240,14 +27388,14 @@ BEGIN
             fp.part_agg,
             fp.part_flag
         FROM #plan_filter_parts AS fp
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_filter_part_exprs',
             fe.*
         FROM #plan_filter_part_exprs AS fe
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
@@ -27260,63 +27408,63 @@ BEGIN
             xd.is_agg,
             xd.has_base
         FROM #plan_expr_defs AS xd
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_expr_refs',
             er.*
         FROM #plan_expr_refs AS er
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_expr_class',
             ec.*
         FROM #plan_expr_class AS ec
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_relations',
             prl.*
         FROM #plan_relations AS prl
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_warnings',
             pw.*
         FROM #plan_warnings AS pw
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_missing_indexes',
             pmi.*
         FROM #plan_missing_indexes AS pmi
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_database_maxdop',
             pdm.*
         FROM #plan_database_maxdop AS pdm
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_dml_indexes',
             pdi.*
         FROM #plan_dml_indexes AS pdi
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
             table_name =
                 '#plan_findings',
             pfi.*
         FROM #plan_findings AS pfi
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
 
     IF EXISTS
@@ -27334,7 +27482,7 @@ BEGIN
         ORDER BY
             qsq.query_id,
             qsq.query_text_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27357,7 +27505,7 @@ BEGIN
         FROM #query_store_query_text AS qsqt
         ORDER BY
             qsqt.query_text_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27380,7 +27528,7 @@ BEGIN
         FROM #dm_exec_query_stats AS deqs
         ORDER BY
             deqs.statement_sql_handle
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27403,7 +27551,7 @@ BEGIN
         FROM #query_store_runtime_stats AS qsrs
         ORDER BY
             qsrs.plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27430,7 +27578,7 @@ BEGIN
         FROM #query_store_wait_stats AS qsws
         ORDER BY
             qsws.plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27484,7 +27632,7 @@ BEGIN
         FROM #tuning_recommendations AS qstr
         ORDER BY
             qstr.regressed_plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27507,7 +27655,7 @@ BEGIN
         FROM #query_context_settings AS qcs
         ORDER BY
             qcs.context_settings_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27532,7 +27680,7 @@ BEGIN
             FROM #query_store_plan_feedback AS qspf
             ORDER BY
                 qspf.plan_feedback_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27555,7 +27703,7 @@ BEGIN
             FROM #query_store_query_hints AS qsqh
             ORDER BY
                 qsqh.query_hint_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27578,7 +27726,7 @@ BEGIN
             FROM #query_store_query_variant AS qsqv
             ORDER BY
                 qsqv.query_variant_query_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27603,7 +27751,7 @@ BEGIN
                 FROM #query_store_replicas AS qsr
                 ORDER BY
                     qsr.replica_group_id
-                OPTION(RECOMPILE);
+                OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
             END;
             ELSE
             BEGIN
@@ -27626,7 +27774,7 @@ BEGIN
                 FROM #query_store_plan_forcing_locations AS qspfl
                 ORDER BY
                     qspfl.plan_forcing_location_id
-                OPTION(RECOMPILE);
+                OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
             END;
             ELSE
             BEGIN
@@ -27650,7 +27798,7 @@ BEGIN
             FROM #database_automatic_tuning_configurations AS datc
             ORDER BY
                 datc.[option]
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27673,7 +27821,7 @@ BEGIN
             FROM #only_queries_with_hints AS oqwh
             ORDER BY
                 oqwh.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27696,7 +27844,7 @@ BEGIN
             FROM #only_queries_with_feedback AS oqwf
             ORDER BY
                 oqwf.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27719,7 +27867,7 @@ BEGIN
             FROM #only_queries_with_variants AS oqwv
             ORDER BY
                 oqwv.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27743,7 +27891,7 @@ BEGIN
         FROM #forced_plans_failures AS fpf
         ORDER BY
             fpf.plan_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27768,7 +27916,7 @@ BEGIN
         FROM #troubleshoot_performance AS tp
         ORDER BY
             tp.id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27794,7 +27942,7 @@ BEGIN
         FROM #query_hash_totals AS qht
         ORDER BY
             qht.database_id
-        OPTION(RECOMPILE);
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
     ELSE
     BEGIN
@@ -27821,7 +27969,7 @@ BEGIN
             FROM #hi_intervals AS hi
             ORDER BY
                 hi.runtime_stats_interval_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27844,7 +27992,7 @@ BEGIN
             FROM #hi_plan_stats AS ps
             ORDER BY
                 ps.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27867,7 +28015,7 @@ BEGIN
             FROM #hi_query_stats AS qs
             ORDER BY
                 qs.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27899,7 +28047,7 @@ BEGIN
             FROM #hi_scored AS s
             ORDER BY
                 s.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27922,7 +28070,7 @@ BEGIN
             FROM #hi_interesting AS i
             ORDER BY
                 i.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27946,7 +28094,7 @@ BEGIN
             ORDER BY
                 rt.query_hash,
                 rt.rn
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27970,7 +28118,7 @@ BEGIN
             ORDER BY
                 tb.query_hash,
                 tb.time_bucket
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -27993,7 +28141,7 @@ BEGIN
             FROM #hi_primary_window AS pw
             ORDER BY
                 pw.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28016,7 +28164,7 @@ BEGIN
             FROM #hi_query_waits AS qw
             ORDER BY
                 qw.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28040,7 +28188,7 @@ BEGIN
             ORDER BY
                 ws.query_hash,
                 ws.rn
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28063,7 +28211,7 @@ BEGIN
             FROM #hi_query_identifiers AS qi
             ORDER BY
                 qi.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28087,7 +28235,7 @@ BEGIN
             ORDER BY
                 isq.query_hash,
                 isq.query_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28111,7 +28259,7 @@ BEGIN
             ORDER BY
                 isp.query_hash,
                 isp.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28135,7 +28283,7 @@ BEGIN
             ORDER BY
                 iso.query_hash,
                 iso.object_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28158,7 +28306,7 @@ BEGIN
             FROM #hi_output AS o
             ORDER BY
                 o.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28181,7 +28329,7 @@ BEGIN
             FROM #hi_plans AS hp
             ORDER BY
                 hp.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28208,7 +28356,7 @@ BEGIN
             FROM #ps_intervals AS pi
             ORDER BY
                 pi.runtime_stats_interval_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28232,7 +28380,7 @@ BEGIN
             ORDER BY
                 ps.query_hash,
                 ps.query_plan_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28255,7 +28403,7 @@ BEGIN
             FROM #ps_query_rollup AS qr
             ORDER BY
                 qr.query_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28279,7 +28427,7 @@ BEGIN
             ORDER BY
                 i.query_hash,
                 i.query_plan_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28304,7 +28452,7 @@ BEGIN
                 s.query_hash,
                 s.query_plan_hash,
                 s.plan_id
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28328,7 +28476,7 @@ BEGIN
             ORDER BY
                 rt.query_hash,
                 rt.query_plan_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28352,7 +28500,7 @@ BEGIN
             ORDER BY
                 os.query_hash,
                 os.query_plan_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28377,7 +28525,7 @@ BEGIN
                 ws.query_hash,
                 ws.query_plan_hash,
                 ws.rn
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28401,7 +28549,7 @@ BEGIN
             ORDER BY
                 sw.query_hash,
                 sw.query_plan_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28425,7 +28573,7 @@ BEGIN
             ORDER BY
                 vf.query_hash,
                 vf.query_plan_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28449,7 +28597,7 @@ BEGIN
             ORDER BY
                 qi.query_hash,
                 qi.query_plan_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28473,7 +28621,7 @@ BEGIN
             ORDER BY
                 o.query_hash,
                 o.query_plan_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
@@ -28497,7 +28645,7 @@ BEGIN
             ORDER BY
                 pp.query_hash,
                 pp.query_plan_hash
-            OPTION(RECOMPILE);
+            OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
         END;
         ELSE
         BEGIN
