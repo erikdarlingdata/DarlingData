@@ -4442,7 +4442,10 @@ def plan_rules_tests(server, password, R):
 
 # Plan finding shapes (#1095). Each query names itself with a zq_ column alias, which,
 # unlike a comment, is kept when SQL Server parameterizes the statement.
-PS_DB = "fix_dd_1095_qs"
+# 65 characters: a short database name hides dynamic SQL that is cut at 4,000
+PS_DB = "fix_dd_1095_qs_" + "x" * 50
+# set offline before the procedure runs: a plan names a table in it
+PS_OFF_DB = "fix_dd_1095_off"
 PS_LONG = "L" * 124
 
 PS_FIXTURE_SQL = """
@@ -4479,6 +4482,8 @@ CREATE TABLE dbo.h (a integer NOT NULL, st integer NOT NULL);
 INSERT dbo.h WITH (TABLOCK) (a, st) SELECT t.id, t.id % 5 FROM dbo.t AS t;
 CREATE TABLE dbo.{long} (a integer NOT NULL, st integer NOT NULL);
 INSERT dbo.{long} WITH (TABLOCK) (a, st) SELECT h.a, h.st FROM dbo.h AS h;
+CREATE TABLE dbo.nt (nv nvarchar(20) NOT NULL);
+INSERT dbo.nt WITH (TABLOCK) (nv) SELECT t.sd FROM dbo.t AS t;
 """.replace("{long}", PS_LONG)
 
 _PS_APPLY = "OPTION (LOOP JOIN, FORCE ORDER, MAXDOP 1, QUERYTRACEON 8690);"
@@ -4515,6 +4520,18 @@ PS_QUERIES = {
     "neall": ("SELECT zq_neall = COUNT_BIG(*) FROM dbo.h AS f WHERE f.a <>ALL (SELECT t.n FROM dbo.t AS t WHERE t.i > 8);", (5,), ()),
     "longname": ("SELECT zq_longname = SUM(x.m) FROM dbo.h AS o CROSS APPLY (SELECT m = MAX(l.st) FROM dbo." + PS_LONG
                  + " AS l WHERE l.a = o.a) AS x OPTION (LOOP JOIN, MAXDOP 1);", (1,), ()),
+    "otherdb": ("SELECT zq_otherdb = COUNT_BIG(*) FROM " + PS_OFF_DB + ".dbo.o AS s WHERE CAST(s.i AS varchar(10)) = '5';", (10,), ()),
+    "topfirst": ("SELECT zq_topfirst = SUM(x.id) FROM dbo.few AS f OUTER APPLY (SELECT TOP (1) b.id FROM dbo.[Brand Sales] AS b) AS x " + _PS_APPLY, (), (18,)),
+    "topwhere": ("SELECT zq_topwhere = SUM(x.id) FROM dbo.few AS f CROSS APPLY (SELECT TOP (1) b.id FROM dbo.[Brand Sales] AS b WHERE b.b = f.a) AS x " + _PS_APPLY, (18,), ()),
+    "valueside": ("SELECT zq_valueside = COUNT_BIG(*) FROM dbo.t AS s WHERE CONVERT(nvarchar(8), GETDATE(), 112) = s.vs;", (6,), ()),
+    "likenv": ("DECLARE @x varchar(10) = '7'; SELECT zq_likenv = COUNT_BIG(*) FROM dbo.nt AS s WHERE s.nv LIKE '%' + @x + '%';", (10,), ()),
+    "likenvexpr": ("SELECT zq_likenvexpr = SUM(x.c) FROM (SELECT TOP (3) v = '%' + q.sd + '%' FROM dbo.t AS q ORDER BY q.id) AS q "
+                   "CROSS APPLY (SELECT c = COUNT_BIG(*) FROM dbo.nt AS s WHERE s.nv LIKE q.v) AS x OPTION (LOOP JOIN, FORCE ORDER);", (10,), ()),
+    "samecast": ("SELECT zq_samecast = COUNT_BIG(*) FROM dbo.nt AS s WHERE CAST(s.nv AS nvarchar(20)) = N'5';", (), (10,)),
+    "floatside": ("SELECT zq_floatside = COUNT_BIG(*) FROM dbo.[Brand Sales] AS s WHERE s.k = 5e0;", (9, 10), ()),
+    "inhouse": ("SELECT zq_inhouse = COUNT_BIG(*) /* not in-house */ FROM dbo.h AS f WHERE NOT EXISTS "
+                "(SELECT 1/0 FROM dbo.t AS t WHERE t.n = f.a OR t.n IS NULL);", (), (5,)),
+    "notincomment": ("SELECT zq_notincomment = COUNT_BIG(*) FROM dbo.h AS f WHERE f.a NOT IN /* list */ (SELECT t.n FROM dbo.t AS t WHERE t.i > 9);", (5,), ()),
 }
 # a predicate with emoji across the cut: one of the two offsets splits a pair. NCHAR keeps the
 # emoji off the command line, and the subquery keeps the literal in the plan. SQL Server 2017
@@ -4533,6 +4550,12 @@ PS_TEXT = (
     ("written", 6, "written in the query", "implicit conversion"),
     ("written", 10, "an explicit conversion", "an implicit conversion"),
     ("longname", 1, "CREATE INDEX [ix_" + "L" * 119 + "_spool]", "NULL"),
+    ("valueside", 6, "An implicit conversion", "written in the query"),
+    ("likenv", 10, "LIKE starts with a wildcard", "NULL"),
+    ("likenvexpr", 10, "LIKE starts with a wildcard", "NULL"),
+    ("implicit", 10, "a Windows collation can still seek", "NULL"),
+    ("floatside", 9, "a Windows collation can still seek", "would let it seek"),
+    ("isnull", 9, "has to be rewritten", "Windows collation"),
 )
 
 
@@ -4545,7 +4568,10 @@ def plan_shapes_tests(server, password, R):
         return out, pp_sql_errors(out + "\n" + err)
 
     try:
-        for text, database in ((PS_FIXTURE_SQL, "master"), (PS_OBJECTS_SQL, PS_DB)):
+        for text, database in (
+                (PS_FIXTURE_SQL, "master"), (PS_OBJECTS_SQL, PS_DB),
+                ("IF DB_ID(N'{0}') IS NULL CREATE DATABASE {0};".format(PS_OFF_DB), "master"),
+                ("CREATE TABLE dbo.o (i integer NOT NULL); INSERT dbo.o (i) VALUES (5);", PS_OFF_DB)):
             _, errs = sql(text, database=database)
             if errs:
                 R.check(G, "scratch database built", False, str(errs[:2]))
@@ -4565,6 +4591,8 @@ def plan_shapes_tests(server, password, R):
         missing = sorted(set(PS_QUERIES) - set(ids))
         R.check(G, "every query is in Query Store", not missing, "missing: %s" % missing)
 
+        _, errs = sql("ALTER DATABASE %s SET OFFLINE WITH ROLLBACK IMMEDIATE;" % PS_OFF_DB, database="master")
+        R.check(G, "the other database is offline", not errs, str(errs))
         out, combined = run_qs(
             server, password,
             ", @plan_parsing = 1, @top = 1000, @include_query_ids = '%s'"
@@ -4598,6 +4626,10 @@ def plan_shapes_tests(server, password, R):
         _, errs = sql("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
                       "DROP DATABASE %s; END;" % (PS_DB, PS_DB, PS_DB), database="master")
         R.check(G, "scratch database dropped", not errs, str(errs))
+        # back online first, so that the drop removes the files
+        _, errs = sql("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET ONLINE; "
+                      "DROP DATABASE {0}; END;".format(PS_OFF_DB), database="master")
+        R.check(G, "other database dropped", not errs, str(errs))
 
 
 # Parameter, date and Query Store state checks (#1026)
