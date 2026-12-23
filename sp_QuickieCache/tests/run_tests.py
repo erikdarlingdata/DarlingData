@@ -514,7 +514,8 @@ def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
 
     candidates = set()
     for d in DIMENSIONS:
-        ranked = [e for e in entries if e[d] > 0 or d not in ("grant", "spills")]
+        ranked = [e for e in entries
+                  if e[d] > 0 or d not in ("reads", "writes", "grant", "spills")]
         candidates |= {e["key"] for e in sorted(ranked, key=lambda e: -e[d])[:top]}
 
     surfaced = []
@@ -527,7 +528,8 @@ def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
         if not ranks or e["key"] not in candidates:
             continue
         score = rounded(sum(ranks.values()) / len(ranks), 2)
-        if score >= Decimal(threshold):
+        big = ["cpu"] + (["reads"] if totals["reads"] >= 10000 else [])
+        if score >= Decimal(threshold) or any(percent(e[d], totals[d]) >= 20 for d in big):
             names = ("cpu", "duration", "physical reads", "writes", "memory", "spills", "executions")
             signals = [n for n, d in zip(names, DIMENSIONS) if ranks.get(d, 0) >= Decimal("0.80")]
             surfaced.append(dict(
@@ -537,9 +539,13 @@ def expected(rows, top=10, threshold="0.50", min_execs=2, database=None):
     hashes = {e["key"] for e in surfaced if e["kind"] == "statement"}
     plans = set().union(*[e["plans"] for e in surfaced if e["kind"] != "statement"])
     captured = [r for r in statements if "0x%016X" % r["hash"] in hashes or r["plan"] in plans]
-    return dict(entries=len(entries), surfaced=surfaced,
-                captured={d: percent(sum(r[d] for r in captured), totals[d])
-                          for d in ("cpu", "reads", "dur", "grant")})
+    shown = {d: max([percent(sum(r[d] for r in captured), totals[d])]
+                    + [e["shares"][d] for e in surfaced])
+             for d in ("cpu", "reads", "dur", "writes", "grant")}
+    # Reads and writes count from 10,000 pages, grants from 100 MB.
+    counted = [shown[d] for d, least in (("cpu", 0), ("dur", 0), ("reads", 10000),
+                                         ("writes", 10000), ("grant", 100)) if totals[d] >= least]
+    return dict(entries=len(entries), surfaced=surfaced, captured=shown, most=max(counted))
 
 
 SHARE_COLUMNS = ("cpu_share", "duration_share", "reads_share", "writes_share", "grant_share",
@@ -590,7 +596,7 @@ def report_checks(check, name, out, want):
     want_pct = [want["captured"][d] for d in ("cpu", "reads", "dur", "grant")]
     check(name + ": captured", all(abs(g - w) <= 0.011 for g, w in zip(got_pct, want_pct)),
           "got %s, expected %s" % (got_pct, want_pct))
-    most = max(want_pct[0], want_pct[1])
+    most = want["most"]
     profile = "Concentrated" if most >= 50 else "Moderate" if most >= 25 else "Flat"
     check(name + ": profile", summary["workload_profile"].startswith(profile),
           (summary["workload_profile"], profile))
@@ -666,6 +672,83 @@ def group_shares(server, password, R):
             check("@sort_order %s, row %d has the larger share" % (order, winner),
                   [g[0] for g in got] == ["0x%016X" % n for n in (winner, 3 - winner)]
                   and got[0][1] == got[1][1], (out.errors[:2], got))
+
+
+def group_totals(server, password, R):
+    T, check = made(server, password, R, "totals")
+    every = "@impact_threshold = 0"
+
+    def s(number, cpu, execs=10, **more):
+        return row(hash=number, execs=execs, cpu=cpu, dur=cpu, **more)
+
+    def obj(kind, name, plan, cpu, execs=10, **more):
+        return row(kind, plan=plan, obj=name, execs=execs, cpu=cpu, dur=cpu, **more)
+
+    def run(rows, parameters=every):
+        out = T.run_proc(parameters, T.workload(rows))
+        ran(check, "call without error", out, 3)
+        if len(out.sets) != 3:
+            return {}, {}
+        queries = {(int(q["query_hash"], 16) if q["query_type"] == "Statement"
+                    else q["object_name"].split(".")[-1].strip("[]")): q for q in out.sets[1]}
+        return out.sets[0][0], queries
+
+    def share(queries, key):
+        return queries.get(key, {}).get("cpu_share")
+
+    for kind in ("function", "trigger"):
+        _, got = run([s(1, 1000, plan=100), s(2, 900, plan=101), s(3, 1000),
+                      obj("procedure", "dbo.made_caller", 100, 1000),
+                      obj(kind, "dbo.made_nested", 101, 900)])
+        check("a %s's work is counted once" % kind, share(got, 3) == 50.0, share(got, 3))
+    _, got = run([s(1, 10), s(2, 5000, plan=101), obj("function", "dbo.made_nested", 101, 5000)])
+    check("a function with no cached caller is the total",
+          share(got, "made_nested") == 100.0 and share(got, 1) == 0.2,
+          (share(got, "made_nested"), share(got, 1)))
+
+    # 500 runs of an OPTION (RECOMPILE) statement in a loop: one is cached.
+    _, got = run([s(1, 8, execs=1, gen=501, plan=100), s(2, 39),
+                  obj("procedure", "dbo.made_loop", 100, 4075, execs=1)])
+    check("recompiles in a loop are in the total", share(got, 2) == 0.97, share(got, 2))
+    # The branch ran twice in 20 calls; the rest of the gap is a called procedure.
+    _, got = run([s(1, 10, execs=1, gen=3, plan=100), s(2, 980), obj("procedure", "dbo.made_branch", 100, 1200, execs=20)])
+    check("a rare branch adds one run", share(got, 2) == 98.0, share(got, 2))
+    # Recompiled for statistics a quarter of the way back: 50 runs cached of 200.
+    _, got = run([s(1, 500, execs=50, gen=2, plan=100, created=720), s(2, 2000),
+                  obj("procedure", "dbo.made_stats", 100, 9000, execs=200)])
+    check("a statistics recompile is estimated by age", share(got, 2) == 50.0, share(got, 2))
+    _, got = run([s(1, 500, execs=50, gen=2, plan=100), s(2, 1500),
+                  obj("procedure", "dbo.made_old", 100, 9000, execs=200)])
+    check("an old plan generation has nothing missing", share(got, 2) == 75.0, share(got, 2))
+
+    flat = [s(n, 10, execs=5) for n in range(100, 200)]
+    summary, got = run(flat + [obj("procedure", "dbo.made_dynamic", 500, 3000)],
+                       "@impact_threshold = 0.5")
+    check("captured is at least a surfaced row's share",
+          summary.get("cpu_captured_pct", 0) >= share(got, "made_dynamic") > 50,
+          (summary.get("cpu_captured_pct"), share(got, "made_dynamic")))
+
+    summary, _ = run(flat + [s(1, 4000, execs=1)], "@impact_threshold = 0.99")
+    note = "80% of the CPU is in queries that ran fewer than 2 times: lower"
+    check("hidden work: Unclear and the sentence",
+          summary.get("workload_profile", "").startswith("Unclear")
+          and note in summary.get("recommendation", ""), summary)
+
+    summary, _ = run(flat + [s(1, 10, execs=5, reads=2)])
+    check("2 physical reads do not make a profile",
+          summary.get("workload_profile", "").startswith("Flat"), summary.get("workload_profile"))
+    summary, _ = run(flat + [s(1, 10, execs=5, writes=50000)], "@impact_threshold = 0.25")
+    check("writes decide a profile and are named",
+          summary.get("workload_profile", "").startswith("Concentrated")
+          and summary.get("workload_profile", "").endswith("(writes)"), summary.get("workload_profile"))
+
+    _, got = run([s(n, n, execs=n + 2) for n in range(1, 61)], "@top = 3, @impact_threshold = 0")
+    check("no reads or writes add no candidates", sorted(got) == [58, 59, 60], sorted(got))
+
+    _, got = run([s(1, 100, plan=100), obj("procedure", "dbo.made_one", 100, 100)], "")
+    check("one procedure of one statement is listed", sorted(map(str, got)) == ["1", "made_one"], got)
+    check("and says why", all((q["diagnostics"] or "").startswith(
+        "Listed for its share (under @impact_threshold)") for q in got.values()), got)
 
 
 def findings(out):
@@ -825,6 +908,7 @@ def group_lists(server, password, R):
 GROUPS = [
     group_basic,
     group_shares,
+    group_totals,
     group_health,
     group_lists,
 ]

@@ -36,7 +36,8 @@ https://code.erikdarling.com
 Uses the Pareto principle to find the vital few queries consuming
 disproportionate resources across statements, procedures, functions,
 and triggers. Scores across 7 dimensions using PERCENT_RANK and
-surfaces queries with impact_score >= @impact_threshold.
+surfaces queries with impact_score >= @impact_threshold, and those with
+20% or more of the CPU or of the physical reads.
 
 Data sources:
  * sys.dm_exec_query_stats      (statements)
@@ -126,7 +127,7 @@ BEGIN
                     WHEN N'@ignore_system_databases'
                     THEN N'exclude system databases (master, model, msdb, tempdb), unless @database_name names one'
                     WHEN N'@impact_threshold'
-                    THEN N'minimum impact_score to surface in results'
+                    THEN N'minimum impact_score to surface in results; a large CPU or reads share is listed anyway'
                     WHEN N'@find_single_use_plans'
                     THEN N'show single-use plans consuming the most memory (with @find_duplicate_plans = 1 as well, both lists return)'
                     WHEN N'@find_duplicate_plans'
@@ -2341,15 +2342,21 @@ OPTION(RECOMPILE, MAXDOP 1);';
     fewer times than @minimum_execution_count, and so is every statement
     of a collected procedure, function, or trigger.
 
+    A function's or trigger's statement runs inside its caller's statement,
+    which already holds its CPU, duration, reads, and writes, so those
+    rows are marked nested and left out of those four totals. Grants,
+    spills, and executions are kept. INSERT ... EXECUTE can't be told
+    apart from EXECUTE in the DMVs, so its work is counted twice.
+
     The cache keeps only the last execution of a statement that
-    recompiles each time, so its work is nearly all missing, and an
-    object's share of the total came out as 100%. For a statement of an
-    object with plan_generation_num > 1 and fewer executions than the
-    object, the missing executions are estimated at its average. The
-    estimates of one object plan are held to the difference between
-    the object's total and its cached statements, so they are never
-    more than the object really used. Grants and spills have no object
-    total to hold them to, so they get no estimate.
+    recompiles each time. For a statement of an object with
+    plan_generation_num > 1, the missing executions are estimated at its
+    average: with one cached execution, each earlier plan generation
+    after the first was one run; with more, the statement ran as often
+    as the object did over the time since its last compile. The
+    estimates of one object plan are held to the difference between the
+    object's total and its cached statements. Grants and spills have no
+    object total to hold them to, so they get no estimate.
     */
     CREATE TABLE
         #statement_work
@@ -2359,6 +2366,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         plan_handle varbinary(64) NULL,
         sql_handle varbinary(64) NULL,
         in_date_range bit NOT NULL,
+        nested bit NOT NULL,
         execution_count bigint NOT NULL,
         worker_time bigint NOT NULL,
         elapsed_time bigint NOT NULL,
@@ -2378,7 +2386,17 @@ OPTION(RECOMPILE, MAXDOP 1);';
             total_worker_time = SUM(os.total_worker_time),
             total_elapsed_time = SUM(os.total_elapsed_time),
             total_physical_reads = SUM(os.total_physical_reads),
-            total_logical_writes = SUM(os.total_logical_writes)
+            total_logical_writes = SUM(os.total_logical_writes),
+            cached_time = MIN(os.cached_time),
+            nested =
+                MAX
+                (
+                    CASE
+                        WHEN os.query_type IN ('Function', 'Trigger')
+                        THEN 1
+                        ELSE 0
+                    END
+                )
         FROM #dm_exec_object_stats AS os
         GROUP BY
             os.plan_handle,
@@ -2404,6 +2422,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     THEN 1
                     ELSE 0
                 END,
+            nested = ISNULL(op.nested, 0),
             s.execution_count,
             s.total_worker_time,
             s.total_elapsed_time,
@@ -2413,9 +2432,22 @@ OPTION(RECOMPILE, MAXDOP 1);';
             total_spills = ISNULL(s.total_spills, 0),
             missing_executions =
                 CASE
-                    WHEN s.plan_generation_num > 1
+                    WHEN op.plan_handle IS NULL
+                    OR   s.plan_generation_num <= 1
+                    THEN 0
+                    WHEN s.execution_count = 1
+                    AND  s.plan_generation_num > 2
+                    THEN s.plan_generation_num - 2
+                    WHEN s.execution_count > 1
                     AND  s.execution_count < op.execution_count
-                    THEN op.execution_count - s.execution_count
+                    THEN
+                        CASE
+                            WHEN a.by_age <= 0
+                            THEN 0
+                            WHEN a.by_age < op.execution_count - s.execution_count
+                            THEN a.by_age
+                            ELSE op.execution_count - s.execution_count
+                        END
                     ELSE 0
                 END,
             worker_time_gap =
@@ -2454,6 +2486,24 @@ OPTION(RECOMPILE, MAXDOP 1);';
         LEFT JOIN object_plans AS op
           ON  op.plan_handle = s.plan_handle
           AND op.sql_handle = s.sql_handle
+        CROSS APPLY
+        (
+            /* Runs the statement would have had at its rate since it last compiled */
+            SELECT
+                by_age =
+                    s.execution_count * 1.0E0 *
+                    CASE
+                        WHEN DATEDIFF(SECOND, op.cached_time, GETDATE()) > 1
+                        THEN DATEDIFF(SECOND, op.cached_time, GETDATE())
+                        ELSE 1
+                    END /
+                    CASE
+                        WHEN DATEDIFF(SECOND, s.creation_time, GETDATE()) > 1
+                        THEN DATEDIFF(SECOND, s.creation_time, GETDATE())
+                        ELSE 1
+                    END -
+                    s.execution_count
+        ) AS a
     ),
         estimates AS
     (
@@ -2513,6 +2563,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         plan_handle,
         sql_handle,
         in_date_range,
+        nested,
         execution_count,
         worker_time,
         elapsed_time,
@@ -2527,6 +2578,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         es.plan_handle,
         es.sql_handle,
         es.in_date_range,
+        es.nested,
         es.execution_count,
         worker_time =
             es.total_worker_time +
@@ -2603,10 +2655,10 @@ OPTION(RECOMPILE, MAXDOP 1);';
     */
     SELECT
         @statement_rows = COUNT_BIG(*),
-        @total_cpu_ms = ISNULL(SUM(w.worker_time), 0) / 1000.0,
-        @total_duration_ms = ISNULL(SUM(w.elapsed_time), 0) / 1000.0,
-        @total_physical_reads = ISNULL(SUM(w.physical_reads), 0),
-        @total_logical_writes = ISNULL(SUM(w.logical_writes), 0),
+        @total_cpu_ms = ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.worker_time END), 0) / 1000.0,
+        @total_duration_ms = ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.elapsed_time END), 0) / 1000.0,
+        @total_physical_reads = ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.physical_reads END), 0),
+        @total_logical_writes = ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.logical_writes END), 0),
         @total_grant_mb = ISNULL(SUM(w.grant_kb), 0) / 1024.0,
         @total_spills = ISNULL(SUM(w.spills), 0),
         @total_executions = ISNULL(SUM(w.execution_count), 0)
@@ -2630,6 +2682,54 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM #query_stats AS qs
         OPTION(RECOMPILE);
     END;
+
+    /*
+    A function or trigger with no cached caller, such as
+    SET @y = dbo.f(), is in no total above, so no total is lower than the
+    largest one of a function or trigger
+    */
+    WITH
+        nested_objects AS
+    (
+        SELECT
+            cpu_ms = SUM(os.total_worker_time) / 1000.0,
+            duration_ms = SUM(os.total_elapsed_time) / 1000.0,
+            physical_reads = SUM(os.total_physical_reads),
+            logical_writes = SUM(os.total_logical_writes)
+        FROM #dm_exec_object_stats AS os
+        WHERE os.query_type IN ('Function', 'Trigger')
+        GROUP BY
+            os.query_type,
+            os.database_id,
+            os.object_id
+    )
+    SELECT
+        @total_cpu_ms =
+            CASE
+                WHEN MAX(n.cpu_ms) > ISNULL(@total_cpu_ms, 0)
+                THEN MAX(n.cpu_ms)
+                ELSE @total_cpu_ms
+            END,
+        @total_duration_ms =
+            CASE
+                WHEN MAX(n.duration_ms) > ISNULL(@total_duration_ms, 0)
+                THEN MAX(n.duration_ms)
+                ELSE @total_duration_ms
+            END,
+        @total_physical_reads =
+            CASE
+                WHEN MAX(n.physical_reads) > ISNULL(@total_physical_reads, 0)
+                THEN MAX(n.physical_reads)
+                ELSE @total_physical_reads
+            END,
+        @total_logical_writes =
+            CASE
+                WHEN MAX(n.logical_writes) > ISNULL(@total_logical_writes, 0)
+                THEN MAX(n.logical_writes)
+                ELSE @total_logical_writes
+            END
+    FROM nested_objects AS n
+    OPTION(RECOMPILE);
 
     IF @debug = 1
     BEGIN
@@ -2672,7 +2772,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             qs.id
         FROM #query_stats AS qs
         ORDER BY
-            qs.total_cpu_ms DESC
+            qs.total_cpu_ms DESC,
+            qs.id
 
         UNION
 
@@ -2680,23 +2781,28 @@ OPTION(RECOMPILE, MAXDOP 1);';
             qs.id
         FROM #query_stats AS qs
         ORDER BY
-            qs.total_duration_ms DESC
+            qs.total_duration_ms DESC,
+            qs.id
 
         UNION
 
         SELECT TOP (@top)
             qs.id
         FROM #query_stats AS qs
+        WHERE qs.total_physical_reads > 0
         ORDER BY
-            qs.total_physical_reads DESC
+            qs.total_physical_reads DESC,
+            qs.id
 
         UNION
 
         SELECT TOP (@top)
             qs.id
         FROM #query_stats AS qs
+        WHERE qs.total_logical_writes > 0
         ORDER BY
-            qs.total_logical_writes DESC
+            qs.total_logical_writes DESC,
+            qs.id
 
         UNION
 
@@ -2705,7 +2811,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM #query_stats AS qs
         WHERE qs.total_grant_mb > 0
         ORDER BY
-            qs.total_grant_mb DESC
+            qs.total_grant_mb DESC,
+            qs.id
 
         UNION
 
@@ -2714,7 +2821,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM #query_stats AS qs
         WHERE qs.total_spills > 0
         ORDER BY
-            qs.total_spills DESC
+            qs.total_spills DESC,
+            qs.id
 
         UNION
 
@@ -2722,7 +2830,17 @@ OPTION(RECOMPILE, MAXDOP 1);';
             qs.id
         FROM #query_stats AS qs
         ORDER BY
-            qs.total_executions DESC
+            qs.total_executions DESC,
+            qs.id
+
+        UNION
+
+        /* A large share of the workload is listed whatever its score */
+        SELECT
+            qs.id
+        FROM #query_stats AS qs
+        WHERE (@total_cpu_ms > 0 AND qs.total_cpu_ms >= @total_cpu_ms * 0.195)
+        OR    (@total_physical_reads >= 10000 AND qs.total_physical_reads >= @total_physical_reads * 0.195)
     ) AS x
     OPTION(RECOMPILE);
 
@@ -2798,6 +2916,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         /* composite score */
         impact_score decimal(5, 2) NULL,
+        surfaced bit NOT NULL DEFAULT 0,
         high_signals nvarchar(500) NULL,
         diagnostics nvarchar(max) NULL,
 
@@ -3456,12 +3575,42 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @surfaced_cpu_pct decimal(5, 2) = 0,
         @surfaced_reads_pct decimal(5, 2) = 0,
         @surfaced_duration_pct decimal(5, 2) = 0,
-        @surfaced_grant_pct decimal(5, 2) = 0;
+        @surfaced_grant_pct decimal(5, 2) = 0,
+        @surfaced_writes_pct decimal(5, 2) = 0,
+        @hidden_cpu_pct decimal(5, 2) = 0,
+        @hidden_note nvarchar(200) = N'',
+        @profile_floor decimal(5, 2) = 0,
+        @profile_measures nvarchar(200) = N'';
+
+    /*
+    A row surfaces on its score, or on 20% or more of the CPU, or of the
+    physical reads when there are 10,000 pages of them or more
+    */
+    UPDATE
+        s
+    SET
+        s.surfaced = 1,
+        s.diagnostics =
+            CASE
+                WHEN s.impact_score >= @impact_threshold
+                THEN s.diagnostics
+                ELSE N'Listed for its share (under @impact_threshold)' +
+                     ISNULL(N'; ' + s.diagnostics, N'')
+            END
+    FROM #scored AS s
+    WHERE s.impact_score >= @impact_threshold
+    OR    s.cpu_share >= 20.0
+    OR
+    (
+          @total_physical_reads >= 10000
+      AND s.reads_share >= 20.0
+    )
+    OPTION(RECOMPILE);
 
     SELECT
         @surfaced_count = COUNT_BIG(*)
     FROM #scored AS s
-    WHERE s.impact_score >= @impact_threshold
+    WHERE s.surfaced = 1
     OPTION(RECOMPILE);
 
     /*
@@ -3476,28 +3625,28 @@ OPTION(RECOMPILE, MAXDOP 1);';
             @surfaced_cpu_pct =
                 CASE
                     WHEN @total_cpu_ms > 0
-                    AND  ISNULL(SUM(w.worker_time), 0) / 1000.0 >= @total_cpu_ms
+                    AND  ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.worker_time END), 0) / 1000.0 >= @total_cpu_ms
                     THEN 100
                     WHEN @total_cpu_ms > 0
-                    THEN ISNULL(SUM(w.worker_time), 0) / 1000.0 * 100.0 / @total_cpu_ms
+                    THEN ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.worker_time END), 0) / 1000.0 * 100.0 / @total_cpu_ms
                     ELSE 0
                 END,
             @surfaced_reads_pct =
                 CASE
                     WHEN @total_physical_reads > 0
-                    AND  ISNULL(SUM(w.physical_reads), 0) >= @total_physical_reads
+                    AND  ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.physical_reads END), 0) >= @total_physical_reads
                     THEN 100
                     WHEN @total_physical_reads > 0
-                    THEN ISNULL(SUM(w.physical_reads), 0) * 100.0 / @total_physical_reads
+                    THEN ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.physical_reads END), 0) * 100.0 / @total_physical_reads
                     ELSE 0
                 END,
             @surfaced_duration_pct =
                 CASE
                     WHEN @total_duration_ms > 0
-                    AND  ISNULL(SUM(w.elapsed_time), 0) / 1000.0 >= @total_duration_ms
+                    AND  ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.elapsed_time END), 0) / 1000.0 >= @total_duration_ms
                     THEN 100
                     WHEN @total_duration_ms > 0
-                    THEN ISNULL(SUM(w.elapsed_time), 0) / 1000.0 * 100.0 / @total_duration_ms
+                    THEN ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.elapsed_time END), 0) / 1000.0 * 100.0 / @total_duration_ms
                     ELSE 0
                 END,
             @surfaced_grant_pct =
@@ -3507,6 +3656,15 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     THEN 100
                     WHEN @total_grant_mb > 0
                     THEN ISNULL(SUM(w.grant_kb), 0) / 1024.0 * 100.0 / @total_grant_mb
+                    ELSE 0
+                END,
+            @surfaced_writes_pct =
+                CASE
+                    WHEN @total_logical_writes > 0
+                    AND  ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.logical_writes END), 0) >= @total_logical_writes
+                    THEN 100
+                    WHEN @total_logical_writes > 0
+                    THEN ISNULL(SUM(CASE WHEN w.nested = 0 THEN w.logical_writes END), 0) * 100.0 / @total_logical_writes
                     ELSE 0
                 END
         FROM #statement_work AS w
@@ -3521,7 +3679,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     WHERE s.query_type = 'Statement'
                     AND   s.database_id = w.database_id
                     AND   s.query_hash = w.query_hash
-                    AND   s.impact_score >= @impact_threshold
+                    AND   s.surfaced = 1
                 )
         )
         OR EXISTS
@@ -3535,7 +3693,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
               AND os.object_id = s.object_id
             WHERE os.plan_handle = w.plan_handle
             AND   os.sql_handle = w.sql_handle
-            AND   s.impact_score >= @impact_threshold
+            AND   s.surfaced = 1
         )
         OPTION(RECOMPILE);
     END;
@@ -3566,10 +3724,147 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     WHEN ISNULL(SUM(s.grant_share), 0) > 100
                     THEN 100
                     ELSE ISNULL(SUM(s.grant_share), 0)
+                END,
+            @surfaced_writes_pct =
+                CASE
+                    WHEN ISNULL(SUM(s.writes_share), 0) > 100
+                    THEN 100
+                    ELSE ISNULL(SUM(s.writes_share), 0)
                 END
         FROM #scored AS s
-        WHERE s.impact_score >= @impact_threshold
+        WHERE s.surfaced = 1
         OPTION(RECOMPILE);
+    END;
+
+    /* What one surfaced row holds is captured, so no percentage is under its share */
+    SELECT
+        @surfaced_cpu_pct =
+            CASE
+                WHEN MAX(s.cpu_share) > @surfaced_cpu_pct
+                THEN MAX(s.cpu_share)
+                ELSE @surfaced_cpu_pct
+            END,
+        @surfaced_reads_pct =
+            CASE
+                WHEN MAX(s.reads_share) > @surfaced_reads_pct
+                THEN MAX(s.reads_share)
+                ELSE @surfaced_reads_pct
+            END,
+        @surfaced_duration_pct =
+            CASE
+                WHEN MAX(s.duration_share) > @surfaced_duration_pct
+                THEN MAX(s.duration_share)
+                ELSE @surfaced_duration_pct
+            END,
+        @surfaced_grant_pct =
+            CASE
+                WHEN MAX(s.grant_share) > @surfaced_grant_pct
+                THEN MAX(s.grant_share)
+                ELSE @surfaced_grant_pct
+            END,
+        @surfaced_writes_pct =
+            CASE
+                WHEN MAX(s.writes_share) > @surfaced_writes_pct
+                THEN MAX(s.writes_share)
+                ELSE @surfaced_writes_pct
+            END
+    FROM #scored AS s
+    WHERE s.surfaced = 1
+    OPTION(RECOMPILE);
+
+    /*
+    The CPU of statements that @minimum_execution_count left out, and that
+    no listed procedure, function, or trigger holds
+    */
+    WITH
+        hidden AS
+    (
+        SELECT
+            worker_time = SUM(w.worker_time)
+        FROM #statement_work AS w
+        WHERE w.in_date_range = 1
+        AND   w.nested = 0
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #dm_exec_object_stats AS os
+                  JOIN #query_stats AS qs
+                    ON  qs.query_type = os.query_type
+                    AND qs.database_id = os.database_id
+                    AND qs.object_id = os.object_id
+                  WHERE os.plan_handle = w.plan_handle
+                  AND   os.sql_handle = w.sql_handle
+              )
+        GROUP BY
+            w.database_id,
+            w.query_hash
+        HAVING
+            SUM(w.execution_count) < @minimum_execution_count
+    )
+    SELECT
+        @hidden_cpu_pct =
+            CASE
+                WHEN @total_cpu_ms > 0
+                AND  ISNULL(SUM(h.worker_time), 0) / 1000.0 >= @total_cpu_ms
+                THEN 100
+                WHEN @total_cpu_ms > 0
+                THEN ISNULL(SUM(h.worker_time), 0) / 1000.0 * 100.0 / @total_cpu_ms
+                ELSE 0
+            END
+    FROM hidden AS h
+    OPTION(RECOMPILE);
+
+    IF @hidden_cpu_pct >= 25.0
+    BEGIN
+        SELECT
+            @hidden_note =
+                CONVERT(nvarchar(10), CONVERT(integer, @hidden_cpu_pct)) +
+                N'% of the CPU is in queries that ran fewer than ' +
+                CONVERT(nvarchar(20), @minimum_execution_count) +
+                N' times: lower @minimum_execution_count to see them.';
+    END;
+
+    /*
+    The profile: reads and writes count from 10,000 pages, grants from 100 MB
+    */
+    SELECT
+        @profile_floor =
+            CASE
+                WHEN MAX(m.pct) >= 50.0
+                THEN 50.0
+                WHEN MAX(m.pct) >= 25.0
+                THEN 25.0
+                ELSE 0
+            END
+    FROM
+    (
+        VALUES
+            (@surfaced_cpu_pct),
+            (@surfaced_duration_pct),
+            (CASE WHEN @total_physical_reads >= 10000 THEN @surfaced_reads_pct END),
+            (CASE WHEN @total_logical_writes >= 10000 THEN @surfaced_writes_pct END),
+            (CASE WHEN @total_grant_mb >= 100 THEN @surfaced_grant_pct END)
+    ) AS m (pct)
+    OPTION(RECOMPILE);
+
+    IF @profile_floor > 0
+    BEGIN
+        SELECT
+            @profile_measures =
+                N' (' +
+                STUFF
+                (
+                    CASE WHEN @surfaced_cpu_pct >= @profile_floor THEN N', CPU' ELSE N'' END +
+                    CASE WHEN @surfaced_duration_pct >= @profile_floor THEN N', duration' ELSE N'' END +
+                    CASE WHEN @total_physical_reads >= 10000 AND @surfaced_reads_pct >= @profile_floor THEN N', reads' ELSE N'' END +
+                    CASE WHEN @total_logical_writes >= 10000 AND @surfaced_writes_pct >= @profile_floor THEN N', writes' ELSE N'' END +
+                    CASE WHEN @total_grant_mb >= 100 AND @surfaced_grant_pct >= @profile_floor THEN N', memory grants' ELSE N'' END,
+                    1,
+                    2,
+                    N''
+                ) +
+                N')';
     END;
 
     SELECT
@@ -3581,25 +3876,33 @@ OPTION(RECOMPILE, MAXDOP 1);';
         grant_captured_pct = @surfaced_grant_pct,
         workload_profile =
             CASE
-                WHEN @surfaced_cpu_pct >= 50.0
-                OR   @surfaced_reads_pct >= 50.0
-                THEN N'Concentrated — a few queries dominate resource usage'
-                WHEN @surfaced_cpu_pct >= 25.0
-                OR   @surfaced_reads_pct >= 25.0
-                THEN N'Moderate — some clear outliers but workload is spread'
+                WHEN @profile_floor = 50.0
+                THEN N'Concentrated — a few queries dominate resource usage' + @profile_measures
+                WHEN @profile_floor = 25.0
+                THEN N'Moderate — some clear outliers but workload is spread' + @profile_measures
+                WHEN @hidden_note <> N''
+                THEN N'Unclear — much of the CPU is in queries that ran fewer times than @minimum_execution_count'
                 ELSE N'Flat — resource usage is distributed across many queries'
             END,
         recommendation =
             CASE
                 WHEN @surfaced_count = 0
                 THEN N'No high-impact queries found. Try lowering @impact_threshold or @minimum_execution_count.'
-                WHEN @surfaced_cpu_pct >= 50.0
-                OR   @surfaced_reads_pct >= 50.0
+                WHEN @profile_floor = 50.0
                 THEN N'Concentrated workload. Tuning the surfaced queries will have outsized impact.'
-                WHEN @surfaced_cpu_pct >= 25.0
-                OR   @surfaced_reads_pct >= 25.0
+                WHEN @profile_floor = 25.0
                 THEN N'Moderate concentration. Focus on queries with the highest impact_score first.'
+                WHEN @hidden_note <> N''
+                THEN N''
                 ELSE N'Flat workload. Individual query tuning has limited ROI. Consider systemic improvements (indexing strategy, caching, architecture).'
+            END +
+            CASE
+                WHEN @hidden_note = N''
+                THEN N''
+                WHEN @surfaced_count > 0
+                AND  @profile_floor = 0
+                THEN @hidden_note
+                ELSE N' ' + @hidden_note
             END;
 
     /*
@@ -3689,7 +3992,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         ISNULL(s.sample_statement_start, 0),
         ISNULL(s.sample_statement_end, -1)
     ) AS qp
-    WHERE s.impact_score >= @impact_threshold
+    WHERE s.surfaced = 1
     ORDER BY
         s.impact_score DESC,
         CASE @sort_order

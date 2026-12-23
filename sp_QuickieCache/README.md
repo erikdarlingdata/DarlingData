@@ -11,13 +11,17 @@ While QuickieStore digs into Query Store data, QuickieCache uses the same Pareto
 1. **Collects** data from all four plan cache stat DMVs (`dm_exec_query_stats`, `dm_exec_procedure_stats`, `dm_exec_function_stats`, `dm_exec_trigger_stats`)
 2. **Selects candidates** by taking the top N queries per metric dimension (CPU, duration, reads, writes, memory grants, spills, executions) and deduplicating
 3. **Scores** each candidate with `PERCENT_RANK` across all 7 dimensions, only counting dimensions where the query consumes >= 0.1% of the total
-4. **Surfaces** queries with an `impact_score` above the threshold, along with diagnostic signals
+4. **Surfaces** queries with an `impact_score` at or above the threshold, along with diagnostic signals
+
+The `impact_score` is the average of the percentile ranks of the dimensions that count. A row with 20% or more of the CPU, or of the physical reads when there are 10,000 pages of them or more, is listed even when its score is under @impact_threshold, and its diagnostics start with "Listed for its share (under @impact_threshold)".
 
 ## Result Sets
 
-1. **Workload profile summary**: concentration analysis (Concentrated / Moderate / Flat) with recommendations
+1. **Workload profile summary**: concentration analysis (Concentrated / Moderate / Flat / Unclear) with recommendations
 2. **High-impact queries**: Pareto-scored queries with resource shares and diagnostics
 3. **Plan cache health findings**: plan age distribution, single-use plan bloat per database, duplicate plan detection per database, USERSTORE_TOKENPERM memory pressure
+
+The profile is decided on CPU, duration, physical reads, logical writes, and memory grants: 50% or more captured in one of them is Concentrated, 25% or more is Moderate, and both name those measures. Reads and writes count from 10,000 pages, grants from 100 MB. When the profile would be Flat and 25% or more of the CPU is in queries that ran fewer times than @minimum_execution_count, it is Unclear. At 25% or more, every recommendation says so.
 
 When no query matches the filters, only the health findings return.
 
@@ -30,7 +34,8 @@ A single-use plan with no query stats, such as a batch that only calls a procedu
 ## Shares and Captured Percentages
 
 * The share columns (cpu_share and the rest) measure a row against the work of all cached statements in scope, including those run fewer times than @minimum_execution_count.
-* cpu_captured_pct, reads_captured_pct, duration_captured_pct, and grant_captured_pct are the work of each statement that surfaced or that belongs to a surfaced procedure, function, or trigger, counted once. A procedure that only calls others adds nothing of its own.
+* cpu_captured_pct, reads_captured_pct, duration_captured_pct, and grant_captured_pct are the work of each statement that surfaced or that belongs to a surfaced procedure, function, or trigger, counted once. A procedure that only calls others adds nothing of its own. A captured percentage is never under the largest share that one surfaced row has in that measure.
+* A function's or trigger's work is inside its caller's statement, so it is not added to the CPU, duration, read, and write totals a second time. No total is lower than the largest function's or trigger's. INSERT ... EXECUTE can't be told apart from EXECUTE in the DMVs, so its work is counted twice.
 * The cache keeps only the last execution of a statement that recompiles each time. For such a statement in a procedure, function, or trigger, the work of the missing executions is estimated for CPU, duration, physical reads, and writes, and never exceeds what the object itself used. It is not estimated for ad hoc statements, memory grants, or spills. The row for the statement still shows only what the cache holds.
 
 ## Diagnostics Detected
@@ -55,7 +60,7 @@ A single-use plan with no query stats, such as a batch that only calls a procedu
 | @end_date | datetime | only include plans created or cached before this date | NULL |
 | @minimum_execution_count | bigint | minimum execution count to include a query | 2 |
 | @ignore_system_databases | bit | exclude system databases (master, model, msdb, tempdb), unless @database_name names one | 1 |
-| @impact_threshold | decimal(3,2) | minimum impact_score to surface | 0.50 |
+| @impact_threshold | decimal(3,2) | minimum impact_score to surface (a row with a large CPU or reads share is listed anyway) | 0.50 |
 | @find_single_use_plans | bit | show single-use plans consuming the most memory (with @find_duplicate_plans = 1 as well, both lists return) | 0 |
 | @find_duplicate_plans | bit | show query hashes with multiple cached plans (with @find_single_use_plans = 1 as well, both lists return) | 0 |
 | @debug | bit | print diagnostic information | 0 |
