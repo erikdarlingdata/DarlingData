@@ -166,18 +166,18 @@ BEGIN
                 WHEN N'@start_date' THEN 'the begin date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
                 WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; an end date at or before @start_date is replaced with one seven days after it, with a message'
                 WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results; without it they are in server local time, with the offset of each date on SQL Server 2022 and later and Azure, and with today''s offset on older versions'
-                WHEN N'@execution_count' THEN 'the minimum number of executions a query must have'
+                WHEN N'@execution_count' THEN 'the minimum number of executions a query must have. All of its plans in the time period count (after @execution_type_desc and @workdays), not only the plans that pass the other filters'
                 WHEN N'@duration_ms' THEN 'a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period'
                 WHEN N'@execution_type_desc' THEN 'the type of execution you want to filter by (regular, aborted, exception, failed); failed bundles aborted and exception'
                 WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for; without @procedure_name, all procedures in that schema'
                 WHEN N'@procedure_name' THEN 'the name of the programmable object you''re searching for'
-                WHEN N'@include_plan_ids' THEN 'a list of plan ids to search for'
-                WHEN N'@include_query_ids' THEN 'a list of query ids to search for'
-                WHEN N'@include_query_hashes' THEN 'a list of query hashes to search for'
-                WHEN N'@include_plan_hashes' THEN 'a list of query plan hashes to search for'
-                WHEN N'@include_sql_handles' THEN 'a list of sql handles to search for'
-                WHEN N'@ignore_plan_ids' THEN 'a list of plan ids to ignore'
-                WHEN N'@ignore_query_ids' THEN 'a list of query ids to ignore'
+                WHEN N'@include_plan_ids' THEN 'a list of plan ids to search for; on 2022+ a dispatcher plan id covers the plans of its variants. With more than one include list, a plan that matches any of them is returned'
+                WHEN N'@include_query_ids' THEN 'a list of query ids to search for; on 2022+ a parent query id covers its variants. With more than one include list, a plan that matches any of them is returned'
+                WHEN N'@include_query_hashes' THEN 'a list of query hashes to search for. With more than one include list, a plan that matches any of them is returned'
+                WHEN N'@include_plan_hashes' THEN 'a list of query plan hashes to search for. With more than one include list, a plan that matches any of them is returned'
+                WHEN N'@include_sql_handles' THEN 'a list of sql handles to search for. With more than one include list, a plan that matches any of them is returned'
+                WHEN N'@ignore_plan_ids' THEN 'a list of plan ids to ignore; on 2022+ a dispatcher plan id covers the plans of its variants'
+                WHEN N'@ignore_query_ids' THEN 'a list of query ids to ignore; on 2022+ a parent query id covers its variants'
                 WHEN N'@ignore_query_hashes' THEN 'a list of query hashes to ignore'
                 WHEN N'@ignore_plan_hashes' THEN 'a list of query plan hashes to ignore'
                 WHEN N'@ignore_sql_handles' THEN 'a list of sql handles to ignore'
@@ -188,9 +188,9 @@ BEGIN
                 WHEN N'@only_queries_with_hints' THEN 'only return queries with query hints'
                 WHEN N'@only_queries_with_feedback' THEN 'only return queries with query feedback'
                 WHEN N'@only_queries_with_variants' THEN 'only return queries with query variants'
-                WHEN N'@only_queries_with_forced_plans' THEN 'only return queries with forced plans'
-                WHEN N'@only_queries_with_forced_plan_failures' THEN 'only return queries with forced plan failures'
-                WHEN N'@wait_filter' THEN 'wait category to search for; category details are below'
+                WHEN N'@only_queries_with_forced_plans' THEN 'only return queries with forced plans; returns all plans of those queries'
+                WHEN N'@only_queries_with_forced_plan_failures' THEN 'only return queries with forced plan failures; returns all plans of those queries'
+                WHEN N'@wait_filter' THEN 'wait category to search for; category details are below. With @execution_type_desc or @workdays, only waits from executions that pass them count'
                 WHEN N'@query_type' THEN 'filter for only ad hoc queries or only from queries from modules'
                 WHEN N'@expert_mode' THEN 'returns additional columns and results. Memory grants and threads come from this database''s plan cache entries and need VIEW SERVER PERFORMANCE STATE (VIEW SERVER STATE before 2022); queries with the same text and query_hash share the totals'
                 WHEN N'@hide_help_table' THEN 'hides the "bottom table" that shows help and support information'
@@ -589,9 +589,12 @@ BEGIN
            'when using @sort_order = ''plan count by hashes'', results are one row per query hash:' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'the top @top query hashes by how many plan hashes (plan shapes) they have in the time window.' UNION ALL
-    SELECT '    each row shows one representative plan: the plan with the most executions in the window for that' UNION ALL
-    SELECT '    query hash, then the most recently run one. The runtime columns, query text, and query_plan are for' UNION ALL
-    SELECT '    that plan.' UNION ALL
+    SELECT '    the filters choose the query hashes: a hash needs at least one plan that passes them. The plan' UNION ALL
+    SELECT '    hashes are counted over every plan of the hash that ran in the window (time period,' UNION ALL
+    SELECT '    @execution_type_desc, and @workdays).' UNION ALL
+    SELECT '    each row shows one representative plan: of the plans that pass the filters, the one with the most' UNION ALL
+    SELECT '    executions in the window, then the most recently run one. The runtime columns, query text, and' UNION ALL
+    SELECT '    query_plan are for that plan.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'query_hash_from_hash_counting: the query hash' UNION ALL
     SELECT 'plan_hash_count_for_query_hash: distinct plan hashes (plan shapes). The results are ranked on this.' UNION ALL
@@ -600,7 +603,9 @@ BEGIN
     SELECT 'plan_count_reasons: the counts below in words, one sentence for each rule that applies, joined by | .' UNION ALL
     SELECT '    NULL when no rule applies. The rules:' UNION ALL
     SELECT '    more than one query text, and at least half as many texts as query_ids, not counting Parameter' UNION ALL
-    SELECT '        Sensitive Plan variants: the texts differ only in literal values' UNION ALL
+    SELECT '        Sensitive Plan variants: the texts differ only in literal values. When a text starts with a' UNION ALL
+    SELECT '        parameter list, the texts are parameterized already, and differ in the declared parameters' UNION ALL
+    SELECT '        (often the length of a string parameter) or in comments or white space' UNION ALL
     SELECT '    more than one batch, and at least half as many batches as query_ids: the statement uses a temp' UNION ALL
     SELECT '        table or table variable and runs in batches whose text changes' UNION ALL
     SELECT '    more than one context setting: it compiled under different SET options, with the ones that differ' UNION ALL
@@ -1269,6 +1274,7 @@ CREATE TABLE
     context_settings_count_for_query_hash bigint NULL,
     context_settings_that_differ_for_query_hash nvarchar(256) NULL,
     variant_query_count_for_query_hash bigint NULL,
+    has_parameterized_text bit NULL,
     PRIMARY KEY CLUSTERED (database_id, plan_id, query_hash)
 );
 
@@ -2865,6 +2871,7 @@ DECLARE
     @queries_top bigint,
     @nc10 nvarchar(2),
     @where_clause nvarchar(max),
+    @window_clause nvarchar(max),
     @query_text_search_original_value nvarchar(4000),
     @query_text_search_not_original_value nvarchar(4000),
     @procedure_exists bit,
@@ -11650,6 +11657,14 @@ N')' + @nc10;
 END; /*Final end*/
 
 /*
+The filters on the runtime stats rows themselves: time period, execution
+type, and work hours. @execution_count and the 'plan count by hashes'
+ranking and counts read every plan in these rows.
+*/
+SELECT
+    @window_clause = @where_clause;
+
+/*
 @duration_ms filters plans, not intervals.
 A plan qualifies when any one of its runtime stats intervals in the
 time period meets @duration_ms. Every interval of a qualifying plan
@@ -12149,6 +12164,11 @@ BEGIN
 
         /* Secondary processing (for parameters that need to populate plan IDs) */
         IF @requires_secondary_processing = 1
+        OR
+        (
+              @sql_2022_views = 1
+          AND @param_name IN (N'include_plan_ids', N'ignore_plan_ids')
+        )
         BEGIN
             SELECT
                 @current_table = 'inserting #include_plan_ids for ' + @param_name;
@@ -12159,6 +12179,33 @@ BEGIN
             read the in-memory part of a view again for every id in the
             list, about 14 ms each.
             */
+            /*
+            A dispatcher plan (Parameter Sensitive Plan optimization) has no
+            runtime stats, so in a plan id list it stands for the plans of its
+            variants. The list's table holds only the listed plan_ids here.
+            */
+            IF @param_name = 'include_plan_ids'
+            OR @param_name = 'ignore_plan_ids'
+            BEGIN
+                SET @secondary_sql = @isolation_level;
+
+                SELECT @secondary_sql += N'
+                SELECT
+                    qsp.plan_id
+                FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+                WHERE EXISTS
+                      (
+                          SELECT
+                              1/0
+                          FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+                          JOIN ' + @temp_table + N' AS idi
+                            ON idi.plan_id = qsqv.dispatcher_plan_id
+                          WHERE qsqv.query_variant_query_id = qsp.query_id
+                      )
+                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+            END;
+            ELSE
+
             IF @param_name = 'include_query_ids'
             OR @param_name = 'ignore_query_ids'
             BEGIN
@@ -12180,7 +12227,32 @@ BEGIN
                               END +
                               N'_query_ids AS iqi
                           WHERE iqi.query_id = qsp.query_id
-                      )
+                      )' +
+                CASE
+                    WHEN @sql_2022_views = 1
+                    THEN N'
+                /* A parent query_id covers its variants, which have the runtime stats */
+                UNION ALL
+                SELECT
+                    qsp.plan_id
+                FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+                JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+                  ON qsp.query_id = qsqv.query_variant_query_id
+                WHERE EXISTS
+                      (
+                          SELECT
+                              1/0
+                          FROM #' +
+                              CASE
+                                  WHEN @is_include = 1
+                                  THEN N'include'
+                                  ELSE N'ignore'
+                              END +
+                              N'_query_ids AS iqi
+                          WHERE iqi.query_id = qsqv.parent_query_id
+                      )'
+                    ELSE N''
+                END + N'
                 OPTION(RECOMPILE, HASH JOIN);' + @nc10;
             END;
             ELSE
@@ -12659,23 +12731,57 @@ BEGIN
         SET STATISTICS XML ON;
     END;
 
+    /*
+    Every plan of a query that has a forced plan: when forcing fails, the
+    query runs on another of its plans. A forced dispatcher plan (2022+)
+    brings in all of the variants of its query.
+    */
     SELECT
         @sql += N'
-SELECT DISTINCT
+SELECT
     qsp.plan_id
 FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-WHERE qsp.is_forced_plan = 1';
+WHERE EXISTS
+      (
+          SELECT
+              1/0
+          FROM
+          (
+              SELECT
+                  qsf.query_id
+              FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsf
+              WHERE qsf.is_forced_plan = 1' +
+        CASE
+            WHEN @only_queries_with_forced_plan_failures = 1
+            THEN N'
+              AND   qsf.last_force_failure_reason > 0'
+            ELSE N''
+        END +
+        CASE
+            WHEN @sql_2022_views = 1
+            THEN N'
+              UNION ALL
+              SELECT
+                  query_id = qsqv.query_variant_query_id
+              FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsf
+              JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+                ON qsqv.dispatcher_plan_id = qsf.plan_id
+              WHERE qsf.is_forced_plan = 1' +
+                CASE
+                    WHEN @only_queries_with_forced_plan_failures = 1
+                    THEN N'
+              AND   qsf.last_force_failure_reason > 0'
+                    ELSE N''
+                END
+            ELSE N''
+        END;
 
-IF @only_queries_with_forced_plan_failures = 1
-BEGIN
     SELECT
         @sql += N'
-AND   qsp.last_force_failure_reason > 0';
-END;
-
-    SELECT
-        @sql += N'
-OPTION(RECOMPILE);' + @nc10;
+          ) AS forced
+          WHERE forced.query_id = qsp.query_id
+      )
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -13118,14 +13224,9 @@ SELECT
     qsws.plan_id
 FROM  ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
 /*
-Restricting waits to the runtime stats rows the date range
-qualifies keeps the filter from matching queries whose waits
-of this category happened entirely outside of it. Matches the
-date semantics of the main where clause and the wait sort
-order joins.
-In regression mode this table also filters the baseline time
-period, so a plan with waits of this category only in the
-baseline period has to qualify too.
+Only waits of runtime stats rows that pass the time period,
+execution type, and work hours filters count. In regression mode
+a plan with such waits in either time period qualifies.
 */
 JOIN  ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
   ON  qsws.plan_id = qsrs.plan_id
@@ -13135,15 +13236,26 @@ WHERE 1 = 1
 AND
 (
     (
-        qsrs.last_execution_time >= @start_date
-    AND qsrs.last_execution_time <  @end_date
+        1 = 1
+        ' + @window_clause + N'
     )' +
 CASE
     WHEN @regression_mode = 1
     THEN N'
  OR (
-        qsrs.last_execution_time >= @regression_baseline_start_date
-    AND qsrs.last_execution_time <  @regression_baseline_end_date
+        1 = 1
+        ' +
+        REPLACE
+        (
+            REPLACE
+            (
+                @window_clause,
+                '@start_date',
+                '@regression_baseline_start_date'
+            ),
+            '@end_date',
+            '@regression_baseline_end_date'
+        ) + N'
     )'
     ELSE N''
 END
@@ -13193,11 +13305,17 @@ OPTION(RECOMPILE);' + @nc10;
       N'@start_date datetimeoffset(7),
         @end_date datetimeoffset(7),
         @regression_baseline_start_date datetimeoffset(7),
-        @regression_baseline_end_date datetimeoffset(7)',
+        @regression_baseline_end_date datetimeoffset(7),
+        @execution_type_desc nvarchar(60),
+        @work_start_utc time(0),
+        @work_end_utc time(0)',
         @start_date,
         @end_date,
         @regression_baseline_start_date,
-        @regression_baseline_end_date;
+        @regression_baseline_end_date,
+        @execution_type_desc,
+        @work_start_utc,
+        @work_end_utc;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -13374,9 +13492,11 @@ The rows are summed per query, and query_id comes from
 sys.query_store_plan, which has it, instead of a join to
 sys.query_store_query.
 
-The executions are counted in the current time period only, but
-every plan_id of a query that has enough of them goes into the
-table, whether or not that plan ran in the current period. In
+The executions are counted in the current time period only, over
+every plan of the query: the execution type and work hours filters
+apply to them, and the filters that choose plans do not. Every
+plan_id of a query that has enough of them goes into the table,
+whether or not that plan ran in the current period. In
 regression mode this table also filters the baseline time period,
 and a plan that only ran in the baseline would otherwise be
 filtered out of the comparison it belongs in.
@@ -13409,7 +13529,7 @@ BEGIN
        JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
          ON qsp.plan_id = qsrs.plan_id
        WHERE 1 = 1
-       ' + @where_clause
+       ' + @window_clause
          + N'
        GROUP BY
            qsp.query_id
@@ -13599,8 +13719,11 @@ BEGIN
     SELECT
     /*
     One row per query hash: the top @top query hashes by how many
-    plan hashes they have, each with one representative plan. That
-    is the plan with the most executions in the window, then the most
+    plan hashes they have, each with one representative plan. The
+    filters choose the query hashes: a hash needs at least one plan
+    that passes them. The plan hashes are counted over every plan of
+    the hash in the window. The representative is, of the plans that
+    pass, the one with the most executions in the window, then the most
     recently run one, then the highest plan_id. Returning every plan of
     each query hash made a hash with tens of thousands of query_ids
     bring all of their plans along, when the count is the point.
@@ -13635,12 +13758,14 @@ BEGIN
                         PARTITION BY
                             plan_hashes.query_hash
                     ),
+                plan_hashes.passes_filters,
                 plan_rank =
                     ROW_NUMBER() OVER
                     (
                         PARTITION BY
                             plan_hashes.query_hash
                         ORDER BY
+                            plan_hashes.passes_filters DESC,
                             plan_hashes.count_executions DESC,
                             plan_hashes.last_execution_time DESC,
                             plan_hashes.plan_id DESC
@@ -13650,6 +13775,14 @@ BEGIN
                 SELECT
                     qsp.plan_id,
                     qsq.query_hash,
+                    /* The plan level filters, which @where_clause has after the window filters */
+                    passes_filters =
+                        CASE
+                            WHEN 1 = 1
+                            ' + ISNULL(STUFF(@where_clause, 1, LEN(@window_clause), N''), N'') + N'
+                            THEN 1
+                            ELSE 0
+                        END,
                     count_executions =
                         SUM(qsrs.count_executions),
                     last_execution_time =
@@ -13669,15 +13802,18 @@ BEGIN
                 JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
                   ON qsp.plan_id = qsrs.plan_id
                 WHERE 1 = 1
-                ' + @where_clause
+                ' + @window_clause
                   + N'
                 GROUP BY
                     qsq.query_hash,
                     qsp.query_plan_hash,
-                    qsp.plan_id
+                    qsp.plan_id,
+                    qsrs.plan_id
             ) AS plan_hashes
         ) AS plans
+        /* The first plan of a hash passes if any of its plans does */
         WHERE plans.plan_rank = 1
+        AND   plans.passes_filters = 1
     ) AS hashes
     WHERE hashes.ranking <= @top
     OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
@@ -13733,7 +13869,8 @@ BEGIN
 
     /*
     Counts that show why each of those query hashes has so many plans,
-    over every plan of the query hash that ran in the window.
+    over every plan of the query hash that ran in the window, whether or
+    not the plan passes the filters.
     The hash join reads each view once. With few query hashes, nested
     loops read the in-memory parts of sys.query_store_query and
     sys.query_store_plan again for every query of the hashes, and a
@@ -13766,7 +13903,8 @@ BEGIN
         hashes.compatibility_level_count_for_query_hash = counts.compatibility_level_count,
         hashes.context_settings_count_for_query_hash = counts.context_settings_count,
         hashes.context_settings_that_differ_for_query_hash = counts.context_settings_that_differ,
-        hashes.variant_query_count_for_query_hash = counts.variant_query_count
+        hashes.variant_query_count_for_query_hash = counts.variant_query_count,
+        hashes.has_parameterized_text = counts.has_parameterized_text
     FROM #plan_ids_with_query_hashes AS hashes
     JOIN
     (
@@ -13778,6 +13916,8 @@ BEGIN
                 COUNT_BIG(DISTINCT p.query_id),
             query_text_id_count =
                 COUNT_BIG(DISTINCT p.query_text_id),
+            has_parameterized_text =
+                MAX(p.is_parameterized),
             /* Subtracting the flag takes the stand-in value back out, see below */
             batch_sql_handle_count =
                 COUNT_BIG(DISTINCT p.batch_sql_handle) -
@@ -13873,6 +14013,19 @@ BEGIN
                 qsq.query_hash,
                 qsq.query_id,
                 qsq.query_text_id,
+                /* A text that starts with a parameter list. A variant''s text does not count */
+                is_parameterized =
+                    CASE
+                        WHEN parameterized.query_text_id IS NOT NULL' +
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN N'
+                        AND  qsqv.query_variant_query_id IS NULL'
+                ELSE N''
+            END + N'
+                        THEN 1
+                        ELSE 0
+                    END,
                 batch_sql_handle =
                     ISNULL(qsq.batch_sql_handle, 0x),
                 no_batch_sql_handle =
@@ -13914,7 +14067,15 @@ BEGIN
             JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
               ON qsp.query_id = qsq.query_id
             JOIN ' + @database_name_quoted + N'.sys.query_context_settings AS qcs
-              ON qcs.context_settings_id = qsq.context_settings_id' +
+              ON qcs.context_settings_id = qsq.context_settings_id
+            LEFT JOIN
+            (
+                SELECT
+                    qsqt.query_text_id
+                FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+                WHERE qsqt.query_sql_text LIKE N''(@%''
+            ) AS parameterized
+              ON parameterized.query_text_id = qsq.query_text_id' +
             CASE
                 WHEN @sql_2022_views = 1
                 THEN N'
@@ -13936,7 +14097,7 @@ BEGIN
                     1/0
                 FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
                 WHERE qsrs.plan_id = qsp.plan_id
-                ' + @where_clause
+                ' + @window_clause
                   + N'
             )
         ) AS p
@@ -14003,7 +14164,11 @@ BEGIN
                          hashes.query_id_count_for_query_hash - ISNULL(hashes.variant_query_count_for_query_hash, 0)
                     THEN N' | ' +
                          FORMAT(hashes.query_text_id_count_for_query_hash - ISNULL(hashes.variant_query_count_for_query_hash, 0), 'N0') +
-                         N' query texts differ only in literal values. Parameterize them, or use forced parameterization.'
+                         CASE
+                             WHEN hashes.has_parameterized_text = 1
+                             THEN N' query texts are parameterized already. They differ in the declared parameters (often the length of a string parameter) or in comments or white space.'
+                             ELSE N' query texts differ only in literal values. Parameterize them, or use forced parameterization.'
+                         END
                     ELSE N''
                 END +
                 CASE
