@@ -1835,15 +1835,22 @@ HINT_CASES = (
     # The name is 3,802 to 3,999 characters into the module, where one piece of text ends
     ("a name that is added far into a module", "ix33",
      "AS " + " " * 3700 + "DECLARE @s nvarchar(max) = N'SELECT h.a FROM {t} AS h WITH (INDEX(' + QUOTENAME(N'ix33') + N'));'; EXECUTE (@s);", True),
+    ("an index id with the name in a comment", "ix34",
+     "AS SELECT h.a FROM {t} AS h WITH (INDEX(2)) WHERE h.a = 1; /* ix34 */", True),
+    ("a plain word that REPLACE swaps for the name", "ix35",
+     "AS DECLARE @s nvarchar(max) = REPLACE(N'SELECT h.a FROM {t} AS h WITH (INDEX(MY_INDEX));', N'MY_INDEX', N'ix35'); EXECUTE (@s);", True),
+    ("a name elsewhere in a hinted module with REPLACE", "ix36",
+     "AS SELECT n = REPLACE(N'ix36', N'a', N'b'); SELECT h.a FROM {t} AS h WITH (INDEX({w}));", False),
     ("a longer hinted name", "ix31", "INDEX({w})", False),
     ("a column of FORCESEEK", "b", "FORCESEEK({w}(a, b))", False),
 )
 
 # Indexes that a plan names: a plan guide with USE PLAN, and forced plans
 HINT_PLANS = (
-    ("USE PLAN in a plan guide", "ix&]50", "guide", "h.a"),
+    ("USE PLAN in a plan guide", "ix&']50", "guide", "h.a"),
     ("xml escapes in a forced plan", "ix&<51>\"]", "force", "h.a"),
     ("a forced plan nested too deeply for xml", "ix52", "force", "ABS(" * 150 + "h.a" + ")" * 150),
+    ("an apostrophe in a forced plan", "ix'54", "force", "h.a"),
 )
 
 

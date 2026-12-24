@@ -7952,8 +7952,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             WHEN k.token = N''
                             /* A quote means that a string ends here, or that it is doubled */
                             OR   k.token LIKE N'%["'']%'
-                            /* A variable or a placeholder */
-                            OR   k.token LIKE N'[@#$%{<]%'
+                            /* A variable, a placeholder or an index id, which has no name to match */
+                            OR   k.token LIKE N'[0-9@#$%{<]%'
                             THEN 1
                             WHEN n.is_forceseek = 1
                             THEN CASE WHEN f.following LIKE N'(%' THEN 0 ELSE 1 END
@@ -8067,9 +8067,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             /* Showplan: xml escapes, and brackets inside the quotes */
             SELECT
                 index_name =
-                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                         SUBSTRING(n.token, 2, LEN(n.token) - 2),
-                        N']]', N']'), N'&LT;', N'<'), N'&GT;', N'>'), N'&QUOT;', N'"'), N'&AMP;', N'&')
+                        N']]', N']'), N'&LT;', N'<'), N'&GT;', N'>'), N'&QUOT;', N'"'), N'&APOS;', N''''), N'&AMP;', N'&')
             WHERE n.quote = N'"'
             AND   n.token LIKE N'[[]_%]'
         ) AS x
@@ -8078,10 +8078,32 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
         /*
         A hint that did not come out clean, such as one built from parts: the name
-        can be anywhere in that text, so take every word of it. The text is cut into
+        can be anywhere in that text, so take every word of it. REPLACE can swap a
+        plain word in the hint for the name, so a text with REPLACE counts too when
+        its hint names something that is not an index. The text is cut into
         pieces first. A piece starts 3,800 characters after the one before it. The
         rest of its 4,000 is the character before a word and the end of the last word.
         */
+        UPDATE
+            hn
+        SET
+            hn.search_all = 1
+        FROM #hint_name AS hn
+        JOIN #hint_text AS ht
+          ON ht.hint_id = hn.hint_id
+        WHERE hn.search_all = 0
+        AND   hn.index_name NOT LIKE N'[[]%' /* Showplan names come with and without brackets */
+        AND   ht.hint_text LIKE N'%REPLACE[ (]%'
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id
+            WHERE id.database_id = @current_database_id
+            AND   UPPER(id.index_name COLLATE Latin1_General_100_CI_AS) COLLATE Latin1_General_BIN2 = hn.index_name
+        )
+        OPTION(RECOMPILE);
+
         WITH
             pieces AS
         (
@@ -8326,11 +8348,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     (
                         nvarchar(4000),
                         N'Schema="' +
-                        REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.schema_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') +
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.schema_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;'), N'''', N'&apos;') +
                         N'" Table="' +
-                        REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.table_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') +
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.table_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;'), N'''', N'&apos;') +
                         N'" Index="' +
-                        REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.index_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') +
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.index_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;'), N'''', N'&apos;') +
                         N'"'
                     ) COLLATE Latin1_General_BIN2
         ) AS o
