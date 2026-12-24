@@ -15236,7 +15236,7 @@ BEGIN
                      Waits: each plan's total over the period, added up for
                      the query hash. NULL when no plan has a row for the wait.
                      */
-                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'SUM(waits.total_query_wait_time_ms)' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
+                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'CASE WHEN MAX(CASE WHEN waits.total_query_wait_time_ms IS NULL THEN 0 ELSE 1 END) = 1 THEN SUM(ISNULL(waits.total_query_wait_time_ms, 0)) END' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
                 END
                 + N'
             )
@@ -15386,7 +15386,7 @@ BEGIN
                      WHEN 'total log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions)'
                      WHEN 'total tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions)'
                      WHEN 'total rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions)'
-                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'SUM(waits.total_query_wait_time_ms)' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
+                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'CASE WHEN MAX(CASE WHEN waits.total_query_wait_time_ms IS NULL THEN 0 ELSE 1 END) = 1 THEN SUM(ISNULL(waits.total_query_wait_time_ms, 0)) END' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
                 END
                 + N'
             )
