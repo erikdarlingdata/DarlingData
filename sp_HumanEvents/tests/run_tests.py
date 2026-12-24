@@ -1295,12 +1295,12 @@ def group_blocking_sample(server, password, R, caps):
                 "levels=%s" % levels)
 
         out, rows, spids = sample(
-            ", @seconds_sample = 28, @object_name = N'bs_a'",
+            ", @seconds_sample = 28, @object_name = N'[dbo].[bs_a]'",
             [("hold_a", 0, holds("bs_a", 20)), ("hold_b", 0, holds("bs_b", 20)),
              ("vic_a", 1, "UPDATE dbo.bs_a SET v += 1 WHERE id = 1;"),
              ("vic_b", 1, "UPDATE dbo.bs_b SET v += 1 WHERE id = 1;")])
         got = sorted((r["activity"], r["contentious_object"]) for r in rows)
-        R.check(group, "@object_name: key lock blocking on that table, and no other",
+        R.check(group, "@object_name in brackets: key lock blocking on that table, and no other",
                 got == [("blocked", "bs_a"), ("blocking", "bs_a")], "rows=%s" % got)
     finally:
         _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
@@ -4190,7 +4190,7 @@ def group_query_samples(server, password, R, caps):
     workload = [
         (db, deep), (db, adhoc), (db, "EXECUTE dbo.usp_same;"),
         (db2, "EXECUTE dbo.usp_same; EXECUTE dbo.usp_same;"),
-        (db, "EXECUTE s2.usp_same;"), (db, "EXECUTE dbo.usp_dyn;"),
+        (db, "EXECUTE s2.usp_same;"), (db, "EXECUTE dbo.usp_dyn; EXECUTE (N'SELECT MIN(t.x) AS exec_q FROM dbo.t AS t');"),
         (db, "EXECUTE dbo.usp_rows 3;"),
         (db, "EXECUTE dbo.usp_rows 1; EXECUTE dbo.usp_rows 2; EXECUTE dbo.usp_rows 2;"),
         (db, cursor), (db, "WAITFOR DELAY '00:00:00.100';"),
@@ -4252,8 +4252,11 @@ def group_query_samples(server, password, R, caps):
         want = sorted([(db, "usp_same", "1"), (db, "usp_same", "1"), (db2, "usp_same", "2")])
         R.check(G, label + ": one row per database and schema of the same procedure",
                 got == want, detail(rows, text))
-        for name, needle in (("ad hoc query", "AS adhoc_q"), ("dynamic SQL in a procedure", "SUM(t.x) AS s")):
-            found = find(rows, needle)
+        for name, needle in (("ad hoc query", "AS adhoc_q"), ("dynamic SQL in a procedure", "SUM(t.x) AS s"),
+                             ("EXECUTE (N'...') statement", "AS exec_q")):
+            found = [r for r in find(rows, needle) if "EXECUTE (" not in r["statement"]]
+            R.check(G, label + ": the object name of the " + name + " is NULL",
+                    [r["object"] for r in found] == ["NULL"], detail(rows, text))
             R.check(G, label + ": one row for the " + name + ", 1 execution",
                     [r["executions"] for r in found] == ["1"], detail(rows, text))
 
@@ -4303,9 +4306,9 @@ def group_query_samples(server, password, R, caps):
             str(cpu[:8]))
 
     rows, _, text = sample(
-        "@query_duration_ms = 0, @skip_plans = 1, @object_name = N'usp_same', " + mine,
+        "@query_duration_ms = 0, @skip_plans = 1, @object_name = N'[dbo].[usp_same]', " + mine,
         lambda: work(workload))
-    R.check(G, "@object_name with @skip_plans = 1 returns no ad hoc query",
+    R.check(G, "@object_name in brackets with @skip_plans = 1 returns the procedure and no ad hoc query",
             len(rows) == 3 and {r["object"] for r in rows} == {"usp_same"}, detail(rows, text))
 
     # ----- real RPC calls -------------------------------------------------
@@ -4359,6 +4362,8 @@ def group_query_samples(server, password, R, caps):
     work([(db, deep), (db, adhoc)])
     arrived = _f1039_wait(
         lambda: logged("k.statement LIKE N''%AS adhoc[_]q%''") not in ("-1", "0"), 60, collector)
+    labeled = logged("k.object_name = N''Dynamic SQL''")
+    R.check(G, "no logged statement has the object name Dynamic SQL", labeled == "0", str(labeled))
     out = _f1039_stop(server, password, collector, host)
     R.check(G, "logging goes on past a plan too deep for xml",
             arrived and "Msg 6335" not in out, out[-400:])
@@ -4502,6 +4507,7 @@ def group_compiles_and_waits(server, password, R, caps):
     7. A sample of WAITFOR waits leaves out the procedure's own wait.
     8. On 2012 a wait counts once with @gimme_danger = 1.
     9. @wait_type = NULL is the default list.
+    10. @object_name takes brackets, a schema and a database (issue #1211).
     4 and 8 use a copy of the procedure with only the version probe forced."""
     G = "CompilesAndWaits"
     db = "sp_HumanEvents_test_1059"
@@ -4735,6 +4741,50 @@ def group_compiles_and_waits(server, password, R, caps):
                 message in out and bool(events), out[-300:])
         out, events, pred = keeper("dbo.sp_HumanEvents", "waits")
         R.check(G, "6: waits without @object_name say nothing", message not in out, out[-300:])
+
+        # ----- 10: brackets, a schema or a database in @object_name -------
+        in_schema = "The schema in @object_name is not used"
+        in_database = "The database in @object_name"
+        for event_type, typed, bare, messages in (
+                ("query", "p1", "p1", ()),
+                ("query", "[p1]", "p1", ()),
+                ("query", '"p1"', "p1", ()),
+                ("query", "dbo.p1", "p1", (in_schema,)),
+                ("query", "[x].[dbo].[p1]", "p1", (in_schema, in_database)),
+                ("query", "[a.b]", "a.b", ()),
+                ("query", "[a]]b]", "a]b", ()),
+                ("query", "a]b", "a]b", ()),
+                ("query", "a.b.c.d.e", "a.b.c.d.e", ()),
+                ("compiles", "[p1]", "p1", ()),
+                ("recompiles", "[dbo].[p1]", "p1", (in_schema,))):
+            out, events, pred = keeper("dbo.sp_HumanEvents", event_type,
+                                       ", @object_name = N'" + typed + "'")
+            names = set(re.findall(r"\[object_name\]=N'(.*?)'", pred))
+            said = tuple(m for m in (in_schema, in_database) if m in out)
+            R.check(G, "10: %s, @object_name = %s" % (event_type, typed),
+                    names == {bare} and said == messages, "%s %s %s" % (names, said, out[-300:]))
+
+        run("CREATE TABLE dbo.t1211 (id integer NOT NULL); CREATE TABLE dbo.[a.b] (id integer NOT NULL); "
+            "EXECUTE (N'CREATE SCHEMA s1211;'); EXECUTE (N'CREATE TABLE s1211.t1211 (id integer NOT NULL);');", db)
+        in_db = ", @database_name = N'" + db + "'"
+        for typed, extra, table in (
+                ("t1211", in_db, "dbo.t1211"),
+                ("[t1211]", in_db, "dbo.t1211"),
+                ("[t1211]", in_db + ", @object_schema = N's1211'", "s1211.t1211"),
+                ("s1211.t1211", in_db, "s1211.t1211"),
+                (db + ".s1211.t1211", "", "s1211.t1211"),
+                ("a.b", in_db, "dbo.[a.b]"),
+                ("[a.b]", in_db, "dbo.[a.b]")):
+            out, events, pred = keeper("dbo.sp_HumanEvents", "blocking",
+                                       ", @object_name = N'" + typed + "'" + extra)
+            oid = value("SELECT 'RESULT|v|' + CONVERT(varchar(11), OBJECT_ID(N'" + table + "'));", db)
+            R.check(G, "10: blocking, @object_name = %s finds %s" % (typed, table),
+                    bool(oid) and re.search(r"object_id\D{0,5}\(?%s\)" % oid, pred) is not None,
+                    "%s %s %s" % (oid, pred[-300:], out[-300:]))
+        out, events, pred = keeper("dbo.sp_HumanEvents", "blocking",
+                                   ", @object_name = N'master.dbo.t1211'" + in_db)
+        R.check(G, "10: blocking, another database in @object_name is refused",
+                "Use the same database in both" in out and not events, out[-300:])
 
         # ----- 7: the procedure's own WAITFOR -----------------------------
         waits = [(db, "WAITFOR DELAY '00:00:00.100'; " * 10)]

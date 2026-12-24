@@ -155,7 +155,7 @@ BEGIN
                 WHEN N'@session_id' THEN N'(inclusive) filter to only a specific session id, or a sample of session ids'
                 WHEN N'@sample_divisor' THEN N'the divisor for session ids when sampling a workload, e.g. SPID % 5'
                 WHEN N'@username' THEN N'(inclusive) filter to only a specific user'
-                WHEN N'@object_name' THEN N'(inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. It does not apply to waits'
+                WHEN N'@object_name' THEN N'(inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. Brackets are fine. A schema in the name is only used with blocking events. It does not apply to waits'
                 WHEN N'@object_schema' THEN N'(inclusive) the schema of the object you want to filter to; only needed with blocking events'
                 WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected. has no effect when @skip_plans = 1, and a warning says so'
                 WHEN N'@seconds_sample' THEN N'the duration in seconds to run the event session for'
@@ -567,6 +567,8 @@ DECLARE
     @rds_file_note nvarchar(200) = N'',
     @rds_ring_note nvarchar(200) = N'',
     @fully_formed_babby nvarchar(1000) = N'',
+    @object_name_schema sysname, /*the schema and database written in @object_name, if any*/
+    @object_name_database sysname,
     @s_out integer,
     @s_sql nvarchar(max) = N'',
     @s_params nvarchar(max) = N'',
@@ -1095,6 +1097,50 @@ SET @fully_formed_babby =
         N'.' +
         QUOTENAME(@object_name);
 
+/*
+Events have the bare object name, so take brackets and a schema or database off.
+PARSENAME gives NULL for text it can't split, which then stays as it is.
+A blocking filter looks the table up, so text that finds one stays too, and a
+schema or database in the name says where to look.
+*/
+IF  @object_name LIKE N'%[[."]%'
+AND PARSENAME(LTRIM(RTRIM(@object_name)), 1) IS NOT NULL
+AND
+(
+     @event_type NOT LIKE N'%lock%'
+  OR
+  (
+        OBJECT_ID(@fully_formed_babby) IS NULL
+    AND PARSENAME(LTRIM(RTRIM(@object_name)), 4) IS NULL
+  )
+)
+BEGIN
+    SET @object_name_schema = PARSENAME(LTRIM(RTRIM(@object_name)), 2);
+    SET @object_name_database = PARSENAME(LTRIM(RTRIM(@object_name)), 3);
+    SET @object_name = PARSENAME(LTRIM(RTRIM(@object_name)), 1);
+
+    IF @event_type LIKE N'%lock%'
+    BEGIN
+        IF  @database_name <> N''
+        AND @object_name_database IS NOT NULL
+        AND ISNULL(DB_ID(@object_name_database), -1) <> ISNULL(DB_ID(@database_name), -2)
+        BEGIN
+            RAISERROR(N'@object_name is in database %s, but @database_name is %s. Use the same database in both.', 11, 1, @object_name_database, @database_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        SET @object_schema = ISNULL(@object_name_schema, @object_schema);
+        SET @database_name = ISNULL(@object_name_database, @database_name);
+
+        SET @fully_formed_babby =
+                QUOTENAME(@database_name) +
+                N'.' +
+                QUOTENAME(@object_schema) +
+                N'.' +
+                QUOTENAME(@object_name);
+    END;
+END;
+
 /*Some sanity checking*/
 IF @debug = 1 BEGIN RAISERROR(N'Sanity checking event types', 0, 1) WITH NOWAIT; END;
 /* You can only do this right now. */
@@ -1450,6 +1496,26 @@ IF  @event_type LIKE N'%wait%'
 AND @object_name <> N''
 BEGIN
     RAISERROR(N'@object_name does not apply to waits, because wait events have no object name. sp_HumanEvents collects waits for every object.', 0, 1) WITH NOWAIT;
+END;
+
+IF  @event_type NOT LIKE N'%lock%'
+AND @event_type NOT LIKE N'%wait%'
+BEGIN
+    IF @object_name_schema IS NOT NULL
+    BEGIN
+        RAISERROR(N'The schema in @object_name is not used, because the events are filtered on the name alone. Objects named %s in other schemas are collected too.', 0, 1, @object_name) WITH NOWAIT;
+    END;
+
+    IF  @object_name_database IS NOT NULL
+    AND
+    (
+         DB_ID(@object_name_database) IS NULL
+      OR DB_ID(@database_name) IS NULL
+      OR DB_ID(@object_name_database) <> DB_ID(@database_name)
+    )
+    BEGIN
+        RAISERROR(N'The database in @object_name (%s) is not used. To filter on a database, use @database_name.', 0, 1, @object_name_database) WITH NOWAIT;
+    END;
 END;
 
 /*
@@ -2722,7 +2788,17 @@ BEGIN
                 ),
             event_type = oa.c.value('@name', 'sysname'),
             database_name = oa.c.value('(action[@name="database_name"]/value/text())[1]', 'sysname'),
-            object_name = oa.c.value('(data[@name="object_name"]/value/text())[1]', 'sysname'),
+            /*
+            Plan events say "Dynamic SQL" for every statement outside a module.
+            Statement events say it for EXECUTE (N'...') but not for sp_executesql.
+            Neither tells dynamic SQL from an ad hoc batch, so it isn't shown.
+            */
+            object_name =
+                NULLIF
+                (
+                    oa.c.value('(data[@name="object_name"]/value/text())[1]', 'sysname'),
+                    N'Dynamic SQL'
+                ),
             object_id = oa.c.value('(data[@name="object_id"]/value/text())[1]', 'bigint'),
             sql_text = oa.c.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'),
             statement = oa.c.value('(data[@name="statement"]/value/text())[1]', 'nvarchar(max)'),
@@ -2762,17 +2838,16 @@ BEGIN
         q.*,
         /*
         The group key, next to the hashes. Ad hoc statements have no object
-        name in the statement events and "Dynamic SQL" in the plan events.
-        An object id tells same-named modules of two schemas apart; for ad
+        name. An object id tells same-named modules of two schemas apart; for ad
         hoc text it differs from one text to the next, so it isn't used there.
         */
         group_database =
             ISNULL(q.database_name, N''),
         group_object =
-            ISNULL(NULLIF(q.object_name, N'Dynamic SQL'), N''),
+            ISNULL(q.object_name, N''),
         group_object_id =
             CASE
-                WHEN ISNULL(NULLIF(q.object_name, N'Dynamic SQL'), N'') = N''
+                WHEN ISNULL(q.object_name, N'') = N''
                 THEN 0
                 ELSE ISNULL(q.object_id, 0)
             END
@@ -6832,7 +6907,7 @@ OR    (x.waittime IS NOT NULL AND x2.wait_time IS NULL);
         ),
     event_type = oa.c.value(''@name'', ''sysname''),
     database_name = oa.c.value(''(action[@name="database_name"]/value/text())[1]'', ''sysname''),
-    [object_name] = oa.c.value(''(data[@name="object_name"]/value/text())[1]'', ''sysname''),
+    [object_name] = NULLIF(oa.c.value(''(data[@name="object_name"]/value/text())[1]'', ''sysname''), N''Dynamic SQL''),
     sql_text = oa.c.value(''(action[@name="sql_text"]/value/text())[1]'', ''nvarchar(max)''),
     statement = oa.c.value(''(data[@name="statement"]/value/text())[1]'', ''nvarchar(max)''),
     [showplan_xml] = oa.c.query(''(data[@name="showplan_xml"]/value/*)[1]''),
