@@ -103,7 +103,7 @@ BEGIN
                     WHEN N'@custom_query_filter'
                     THEN 'custom LIKE pattern for query text filtering; also applied when @cleanup_targets = all. slower than the built-in targets'
                     WHEN N'@dedupe_by'
-                    THEN 'deduplication strategy: all, query_hash, plan_hash, none. note: hash dedup removes ALL copies of duplicated hashes, not all-but-one. with a text filter, it only removes copies that match the filter. the variant queries of one parameter sensitive or optional parameter query count as one query. a query with a forced plan or a hint is never removed, protects its whole family of variants, and does not count as a copy'
+                    THEN 'deduplication strategy: all, query_hash, plan_hash, none. note: hash dedup removes ALL copies of duplicated hashes, not all-but-one. with a text filter, it only removes copies that match the filter. the variant queries of one parameter sensitive or optional parameter query count as one query. a query with a forced plan or a hint is never removed, protects its whole family of variants, and does not count as a copy. a parameter sensitive parent with no variants left is removed when another query shares its query_hash, but does not make that query a copy'
                     WHEN N'@min_age_days'
                     THEN 'only remove queries whose last execution is older than this many days; NULL = no age filter. the query and its plans are all checked. a compile counts as a run. one variant that is too new when the list is built keeps its whole family. a query that runs again during a removal is skipped. a value above 36500 counts as 36500'
                     WHEN N'@report_only'
@@ -305,6 +305,8 @@ SOFTWARE.
         @text_target_count bigint = 0,
         @query_hash_dupe_count bigint = 0,
         @plan_hash_dupe_count bigint = 0,
+        @empty_parent_count bigint = 0,
+        @member_filters nvarchar(max) = N'',
         @removal_count bigint = 0,
         @remove_sql nvarchar(max) = N'',
         @error_message nvarchar(4000) = N'',
@@ -863,6 +865,16 @@ SELECT
         total_queries bigint NOT NULL
     );
 
+    /*
+    PSP parents with only a dispatcher plan and no variants left
+    */
+    CREATE TABLE
+        #empty_parents
+    (
+        query_id bigint NOT NULL PRIMARY KEY,
+        query_hash binary(8) NOT NULL
+    );
+
     CREATE TABLE
         #plan_hash_dupes
     (
@@ -1347,6 +1359,132 @@ OPTION(RECOMPILE' + @dedupe_join_hint + N');';
                 qd.*
             FROM #query_hash_dupes AS qd;
         END;
+
+        /*
+        Step 2b: Find empty parents. Query Store's own cleanup can remove the
+        variants of a family and leave the parent with only its dispatcher
+        plan. Step 2 does not count such a parent, so it never makes another
+        query a duplicate. It goes on the list by itself when any other query
+        shares its query_hash.
+        */
+        IF @has_query_variants = 1
+        BEGIN
+            SELECT
+                @member_filters = N'
+AND   NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM #protected_queries AS pq
+          WHERE pq.query_id = qsq.query_id
+      )
+AND   qsq.initial_compile_start_time <= @list_started' +
+                CASE
+                    WHEN @no_text_filter = 0
+                    THEN N'
+AND   EXISTS
+      (
+          SELECT
+              1/0
+          FROM #text_targets AS tt
+          WHERE tt.query_text_id = qsq.query_text_id
+      )'
+                    ELSE N''
+                END;
+
+            SELECT
+                @sql = N'
+INSERT
+    #empty_parents
+WITH
+    (TABLOCK)
+(
+    query_id,
+    query_hash
+)
+SELECT
+    qsq.query_id,
+    qsq.query_hash
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+WHERE EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+          WHERE qsp.query_id = qsq.query_id
+          GROUP BY
+              qsp.query_id
+          HAVING
+              MIN(ISNULL(qsp.plan_type, 0)) = 1
+          AND MAX(ISNULL(qsp.plan_type, 0)) = 1
+      )
+AND   NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM #query_variants AS qv
+          WHERE qv.parent_query_id = qsq.query_id
+      )' + @member_filters + N'
+OPTION(RECOMPILE, HASH JOIN);';
+
+            IF @debug = 1
+            BEGIN
+                RAISERROR('/* Step 2b: Find PSP parents with no variants left */', 0, 1) WITH NOWAIT;
+                PRINT @sql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @sql,
+                N'@list_started datetimeoffset(7)',
+                @list_started;
+
+            SELECT
+                @empty_parent_count = ROWCOUNT_BIG();
+        END;
+
+        IF @empty_parent_count > 0
+        BEGIN
+            SELECT
+                @sql = N'
+DELETE
+    ep
+FROM #empty_parents AS ep
+WHERE NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    WHERE qsq.query_hash = ep.query_hash
+    AND   qsq.query_id <> ep.query_id' + @member_filters + N'
+)
+OPTION(RECOMPILE, HASH JOIN);';
+
+            IF @debug = 1
+            BEGIN
+                RAISERROR('/* Step 2b: Drop the ones that share a query_hash with nothing */', 0, 1) WITH NOWAIT;
+                PRINT @sql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @sql,
+                N'@list_started datetimeoffset(7)',
+                @list_started;
+
+            SELECT
+                @empty_parent_count -= ROWCOUNT_BIG();
+
+            IF @empty_parent_count > 0
+            BEGIN
+                RAISERROR('Found %I64d PSP parent queries with no variants left that share a query hash', 0, 1, @empty_parent_count) WITH NOWAIT;
+            END;
+
+            IF @debug = 1
+            BEGIN
+                SELECT
+                    ep.*
+                FROM #empty_parents AS ep;
+            END;
+        END;
     END;
 
     /*
@@ -1432,6 +1570,7 @@ OPTION(RECOMPILE' + @dedupe_join_hint + N');';
     IF  @no_dedupe = 0
     AND @query_hash_dupe_count = 0
     AND @plan_hash_dupe_count = 0
+    AND @empty_parent_count = 0
     BEGIN
         RAISERROR('No duplicates found.', 0, 1) WITH NOWAIT;
         GOTO compact_tables;
@@ -1642,8 +1781,26 @@ OPTION(RECOMPILE, HASH JOIN);';
           )';
         END;
 
+        IF @empty_parent_count > 0
+        BEGIN
+            IF LEN(@dedupe_candidates) > 0
+            BEGIN
+                SELECT
+                    @dedupe_candidates += N'
+
+    UNION ALL
+';
+            END;
+
+            SELECT
+                @dedupe_candidates += N'
+    SELECT
+        ep.query_id
+    FROM #empty_parents AS ep';
+        END;
+
         /*
-        DISTINCT because a query can be in both lists, and in the plan
+        DISTINCT because a query can be in more than one list, and in the plan
         hash list once per plan.
 
         With a text filter, the duplicate hashes come from queries that

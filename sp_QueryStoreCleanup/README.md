@@ -58,6 +58,8 @@ The `@dedupe_by` parameter controls how duplicates are identified after text fil
 
 On SQL Server 2022 or later, a parameter sensitive plan (PSP) query, or an optional parameter plan query (SQL Server 2025), has one variant query per plan, each with its own `query_id` and the same `query_hash`. The variants of one parent count as one query, so a family of variants is not a duplicate of itself. It is still a duplicate when another query shares its hash, and then its variants are removed too.
 
+Query Store's own cleanup can remove all the variants and leave the parent behind, with no history of its own. With `all` or `query_hash`, such a parent is removed when any other query shares its `query_hash`, but it never makes that other query a duplicate.
+
 With a text filter, deduplication only looks at queries that match the filter, and only removes those. A query that does not match is never removed, even when it shares a hash with one that does. With `@cleanup_targets = 'none'` there is no text filter, so every copy of a duplicated hash is removed.
 
 ### Splitting a Long Removal
