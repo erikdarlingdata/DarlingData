@@ -144,7 +144,7 @@ Warnings are displayed in the executable_query script header and indicate potent
 * **truncated parameter value**: A compiled parameter value is as long as a plan keeps, and its type can hold more. It was probably cut off
 * **parameter value not in plan**: The plan holds no usable value: one too long for the plan or encrypted, an image value, or a cut vector value. It is ? and must be typed in
 * **OPTIMIZE FOR value**: The query has OPTIMIZE FOR with a value for this parameter, so the repro has the hint's value. Query Store does not keep the one that the query ran with
-* **changed parameter value**: The procedure or other module assigns to this parameter, so the query may have run with another value than the one in the repro. Modules over 1 MB of text (1,048,576 characters) are not checked
+* **changed parameter value**: The procedure or other module assigns to this parameter, so the query may have run with another value than the one in the repro. For a plan passed in `@query_plan_xml`, a statement in the plan does. Modules over 1 MB of text (1,048,576 characters) are not checked
 * **spatial parameter SRID**: A geography or geometry parameter value is in the plan as text with no SRID. The repro uses the type default (4326 for geography, 0 for geometry). If the original was different, set the SRID by hand
 * **sql_variant parameter**: A sql_variant parameter value is in the plan as text with no base type. The repro binds it as nvarchar. If the original was another type, such as int or datetime, change it by hand
 * **dispatcher plan**: The plan is a dispatcher plan for parameter sensitive plan optimization. No executable query can be made for it, so the warning lists the variant query ids to use
@@ -170,7 +170,7 @@ Warnings are displayed in the executable_query script header and indicate potent
 
 ## Notes
 
-* By default the procedure returns 10 plans (set @top to change that). When you name plans or queries with an @include_ list or @procedure_name, every match comes back. Index and statistics maintenance plans, and the procedure's own statements, are left out unless you name plans or queries or set @include_maintenance = 1.
+* By default the procedure returns 10 plans (set @top to change that). When you name plans or queries with an @include_ list or @procedure_name, every match comes back. A message names the plan and query ids from your lists that are in Query Store but have no runtime stats in the time window. Index and statistics maintenance plans, and the procedure's own statements, are left out unless you name plans or queries or set @include_maintenance = 1.
 * The **executable_query** column is displayed as XML with a processing instruction wrapper (`<?_ ... ?>`). Click on it in SSMS to view the formatted, executable script.
 * For queries with parameters, the script generates `EXECUTE sys.sp_executesql` statements with proper parameter declarations and values.
 * For queries without parameters, the script contains just the query text with context settings.
@@ -185,6 +185,8 @@ Warnings are displayed in the executable_query script header and indicate potent
 - The script is built for the first statement with its own query plan that is not an IF or WHILE condition or a cursor, with that statement's parameters.
 - A parameter with no compiled value gets its runtime value when the plan has one (actual plans), with a warning. With neither, it is ?.
 - A plan holds only the first 3,999 characters of a statement. A warning says so when the text is that long.
+- With the whole plan of a procedure or batch, a warning names each parameter that an earlier statement assigns to. In a WHILE loop, a later statement of the same loop counts too. An assignment after the first 3,999 characters of a statement is not seen.
+- There is no such warning for the plan of one statement, which holds nothing about the statements before it, or for dynamic SQL that assigns to its own parameter when it comes from Query Store or from the plan of one statement.
 - A BEGIN that opens a block, BEGIN TRY, BEGIN CATCH, END, END TRY, END CATCH, or ELSE before the statement is left out of the script.
 - Without `@database_name`, the script uses the database that the objects in the plan are in, when that is one database that can be used here, and the statement names one of its tables or the current database is a system database. Otherwise it uses the current database. A warning names both databases when they differ, and says that the database is a guess when the plan does not give one. On Azure SQL Database there is no `USE`, only the warning.
 - `embedded_constants` holds the constants of the statement that the script is for, not of the other statements.

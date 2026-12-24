@@ -3921,6 +3921,44 @@ AND   t.query_sql_text NOT LIKE N'%sp[_]QueryReproBuilder own statement%'
 AND   t.query_sql_text NOT LIKE N'%PerformanceMonitor%';
 """
 
+# Query Store can miss what runs right after it is cleared: wait for one statement
+WIN_WARM = """\
+GO
+DECLARE @i integer = 0;
+WHILE @i < 60
+AND   NOT EXISTS
+(
+    SELECT 1/0 FROM sys.query_store_query_text AS t
+    JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+    JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+    JOIN sys.query_store_runtime_stats AS r ON r.plan_id = p.plan_id
+    WHERE t.query_sql_text LIKE N'%AS qrb[_]win[_]warm%'
+)
+BEGIN
+    EXECUTE sys.sp_executesql N'SELECT c = COUNT_BIG(*) FROM dbo.w_t AS qrb_win_warm OPTION(RECOMPILE);';
+    EXECUTE sys.sp_query_store_flush_db;
+    WAITFOR DELAY '00:00:00.500';
+    SELECT @i += 1;
+END;
+GO
+"""
+
+WIN_BUSY_AGAIN = """\
+SELECT COUNT_BIG(*) FROM dbo.w_t AS qrb_win_busy WHERE qrb_win_busy.c > 0;
+GO
+EXECUTE sys.sp_query_store_flush_db;
+"""
+
+WIN_IDS = """\
+SET NOCOUNT ON;
+SELECT TOP (1) 'IDS', p.plan_id, p.query_id
+FROM qrb_window_db.sys.query_store_plan AS p
+JOIN qrb_window_db.sys.query_store_query AS q ON q.query_id = p.query_id
+JOIN qrb_window_db.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+WHERE t.query_sql_text LIKE N'%qrb[_]win[_]busy%'
+AND   t.query_sql_text NOT LIKE N'%query[_]store%';
+"""
+
 WIN_STUB = """\
 USE qrb_window_db;
 GO
@@ -4509,6 +4547,43 @@ def run_window_cases(server, password, only=None, verbose=False):
         out, run_errs = run(db + ", @top = 500, @include_maintenance = 1", "win_stub_all")
         check(not run_errs and "qrb_win_stub" in out, "@include_maintenance = 1 shows it",
               "errors=%s" % run_errs[:2])
+
+        # A first run: the store has no statement of the procedure yet. This run
+        # has the procedure in the database, so its static statements are there too.
+        with open(os.path.join(HERE, "..", "sp_QueryReproBuilder.sql"), encoding="utf-8-sig") as f:
+            errs = find_sql_errors(_run_inline(
+                server, password, "ALTER DATABASE qrb_window_db SET QUERY_STORE CLEAR;\nGO\nUSE qrb_window_db;\nGO\n"
+                + f.read() + WIN_WARM, "win_first_setup"))
+        out, run_errs = run(flush, "win_first", use="qrb_window_db")
+        check(not errs and not run_errs and "qrb_win_warm" in out and mark not in out
+              and "#maintenance_plans" not in out,
+              "a first run with the procedure in the database does not return its own statements",
+              "errors=%s workload=%s" % ((errs + run_errs)[:2], "qrb_win_warm" in out))
+        _run_inline(server, password, "USE qrb_window_db;\nGO\nDROP PROCEDURE dbo.sp_QueryReproBuilder;\n"
+                    "ALTER DATABASE qrb_window_db SET QUERY_STORE CLEAR;\n" + WIN_WARM + WIN_BUSY_AGAIN, "win_first_drop")
+
+        # Ids that are in Query Store with no runtime stats in the window
+        found = re.search(r"IDS\|(\d+)\|(\d+)", _run_pipe(server, password, WIN_IDS, "win_ids"))
+        plan_id, query_id = found.groups() if found else ("0", "0")
+        no_stats = "have no runtime stats from 2000-01-01 "
+        old = ", @start_date = '2000-01-01', @end_date = '2000-01-02'"
+        for args, ending, label in (
+                ("@include_plan_ids = '%s, 999999999'" % plan_id, ": plan %s" % plan_id,
+                 "a plan id with no stats in the window is named, and one that is not there is not"),
+                ("@include_query_ids = '%s, 999999999'" % query_id, ": query %s" % query_id, "a query id is named too"),
+                ("@include_plan_ids = '%s', @include_query_ids = '%s'" % (plan_id, query_id),
+                 ": plan %s, query %s" % (plan_id, query_id), "both lists give one message")):
+            out, errs = run("%s, %s%s" % (db, args, old), "win_no_stats")
+            lines = [x.strip() for x in out.splitlines() if no_stats in x]
+            check(found and not errs and len(lines) == 1 and lines[0].endswith(ending), label,
+                  "errors=%s lines=%s" % (errs[:2], lines))
+            out, errs = run("%s, %s" % (db, args), "win_has_stats")
+            check(found and not errs and "have no runtime stats" not in out and busy in out,
+                  "no message when they have stats: %s" % args.split()[0], "errors=%s" % errs[:2])
+        out, errs = run("%s, @include_plan_ids = '%s', @query_text_search = N'qrb_no_such_text'" % (db, plan_id),
+                        "win_other_filter")
+        check(not errs and "have no runtime stats" not in out,
+              "no message for a plan with stats that another filter left out", "errors=%s" % errs[:2])
     finally:
         _run_inline(server, password, WIN_TEARDOWN, "win_teardown")
 
@@ -4522,6 +4597,131 @@ def run_window_cases(server, password, only=None, verbose=False):
         if verbose:
             for _n, _ok, label, _d in results:
                 print("        - %s" % label)
+    return results, None
+
+
+# Issue 1232: the whole cached plan of a procedure, with a statement that
+# assigns to a parameter. (name, body, whether the script must warn for @a).
+# The script is for the first statement with a plan, marked q.
+PA_Q = "SELECT /* q */ c = COUNT_BIG(*) FROM dbo.pt AS t WHERE t.a = @a;"
+PA_MODULES = [
+    ("set", "SET @a = @a + 100; " + PA_Q, True),
+    ("select", "DECLARE @x integer; SELECT @x = 1, @a = @a + 1; " + PA_Q, True),
+    ("compound", "SET @a += 1; " + PA_Q, True),
+    ("lower", "set @a=5; " + PA_Q, True),
+    ("in_if", "IF @a = 5 BEGIN SET @a = 6; END; " + PA_Q, True),
+    ("in_else", "IF @a = 6 SELECT @a = 5 ELSE BEGIN IF @a = 5 SET @a = 7; END; " + PA_Q, True),
+    ("in_while", "DECLARE @i integer = 0; WHILE @i < 2 BEGIN SET @i += 1; SET @a = @i; END; " + PA_Q, True),
+    ("both_in_if", "IF @a = 5 BEGIN SET @a = 6; " + PA_Q + " END;", True),
+    ("next_pass", "DECLARE @i integer = 0; WHILE @i < 2 BEGIN SET @i += 1; " + PA_Q + " SET @a = 6; END;", True),
+    ("fetch", "DECLARE @c cursor; SET @c = CURSOR LOCAL FOR SELECT t.a FROM dbo.pt AS t; OPEN @c; "
+     "FETCH NEXT FROM @c INTO @a; " + PA_Q, True),
+    ("output", "EXECUTE dbo.pa_adds @a = @a OUTPUT; " + PA_Q, True),
+    ("after", PA_Q + " SET @a = 6;", False),
+    ("after_in_if", "IF @a = 5 BEGIN " + PA_Q + " SET @a = 6; END;", False),
+    ("after_loop", "DECLARE @i integer = 0; WHILE @i < 2 BEGIN SET @i += 1; " + PA_Q + " END; SET @a = 6;", False),
+    ("compare", "DECLARE @x integer; IF @a = 5 SET @x = 1; SET @x = CASE WHEN @a = 5 THEN 1 ELSE 2 END; " + PA_Q, False),
+    ("other_name", "DECLARE @a2 integer, @ab integer; SET @a2 = @a; SELECT @ab = @a; " + PA_Q, False),
+    ("text", "DECLARE @x nvarchar(50); SET @x = N'SET @a = 1'; SET @x /* SET @a = 2 */ = N''; " + PA_Q, False),
+    ("callee", "EXECUTE dbo.pa_adds @a = 1; " + PA_Q, False),
+    ("long_before", "DECLARE @x nvarchar(max); SET @x = N'" + "y" * 5000 + "'; SET @a = 6; " + PA_Q, True),
+    ("long_other", "DECLARE @x nvarchar(max); SET @x = N'" + "y" * 5000 + "'; " + PA_Q, False),
+    ("none", PA_Q, False),
+]
+PA_TEARDOWN = """\
+IF DB_ID(N'qrb_assign_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_assign_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_assign_db;
+END;
+"""
+PA_SETUP = PA_TEARDOWN + """\
+CREATE DATABASE qrb_assign_db;
+GO
+USE qrb_assign_db;
+GO
+CREATE TABLE dbo.pt (a integer NOT NULL);
+INSERT dbo.pt (a) VALUES (1), (5), (9);
+GO
+CREATE PROCEDURE dbo.pa_adds (@a integer OUTPUT) AS SET @a = @a + 1;
+GO
+""" + "".join("CREATE PROCEDURE dbo.pa_%s (@a integer) AS\nBEGIN\n    SET NOCOUNT ON;\n    %s\nEND;\nGO\n"
+              % (name, body) for name, body, _w in PA_MODULES)
+PA_WARNING = "A statement in the plan assigns a value to "
+PA_RUN = """\
+SET NOCOUNT ON;
+USE qrb_assign_db;
+GO
+EXECUTE dbo.pa_%s @a = 5;
+GO
+DECLARE @x xml =
+(
+    SELECT TOP (1) p.query_plan
+    FROM sys.dm_exec_procedure_stats AS s
+    CROSS APPLY sys.dm_exec_query_plan(s.plan_handle) AS p
+    WHERE s.database_id = DB_ID() AND s.object_id = OBJECT_ID(N'dbo.pa_%s')
+);
+EXECUTE dbo.sp_QueryReproBuilder @query_plan_xml = @x;
+"""
+
+
+def pa_stmt(text, inside=""):
+    return '<StmtSimple StatementText="%s">%s</StmtSimple>' % (xesc(text), inside)
+
+
+def pa_plans():
+    """Plans that a cached procedure plan does not give: (name, plan, warns)"""
+    q, params = "SELECT x = 1 WHERE 1 = @ab", [("@ab", "int", "(5)")]
+    called = "<StoredProc ProcName=\"p\"><Statements>%s</Statements></StoredProc>"
+    fetch = "FETCH NEXT FROM c /*%s*/ INTO @ab" % ("x" * (4000 - len("FETCH NEXT FROM c /**/ INTO @ab")))
+    plan = make_plan(q, params)
+    whole = plan[plan.index("<StmtSimple"):plan.index("</Statements>")]
+    return [
+        ("batch", make_plan(q, params, stmt_pre=pa_stmt("SET @ab = 6")), True),
+        ("other_batch", make_plan(q, params).replace(
+            "<Batch>", "<Batch><Statements>" + pa_stmt("SET @ab = 6") + "</Statements></Batch><Batch>", 1), False),
+        ("called_before", make_plan(q, params, stmt_pre=pa_stmt(
+            "EXECUTE p", called % pa_stmt("SET @ab = 6"))), False),
+        ("in_called", plan.replace(whole, pa_stmt("SET @ab = 6") + pa_stmt("EXECUTE p", called % whole)), False),
+        ("in_called_own", plan.replace(whole, pa_stmt(
+            "EXECUTE p", called % (pa_stmt("SET @ab = 6") + whole))), True),
+        # The text is cut inside @abc
+        ("cut_name", make_plan(q, params, stmt_pre=pa_stmt(fetch)), False),
+        ("runtime_value", make_plan(q, params, stmt_pre=pa_stmt("SET @ab = 6")).replace(
+            "ParameterCompiledValue", "ParameterRuntimeValue"), False),
+    ]
+
+
+def run_plan_assignment_cases(server, password, only=None, verbose=False):
+    """Returns (results, setup error or None)."""
+    prefix = "planassign:"
+    modules = [m for m in PA_MODULES if not only or only in prefix + m[0]]
+    plans = [p for p in pa_plans() if not only or only in prefix + "xml_" + p[0]]
+    if not modules and not plans:
+        return [], None
+    results = []
+
+    def check(name, out, script, warns):
+        errs = find_sql_errors(out)
+        count = out.count(PA_WARNING)
+        ok = script and not errs and (count > 0) == warns
+        results.append((prefix + name, ok, "warning: %s" % warns, ""))
+        print("%s  %s%s" % ("PASS" if ok else "FAIL", prefix, name))
+        if not ok:
+            print("        - warnings=%d wanted=%s script=%s errors=%s" % (count, warns, script, errs[:2]))
+
+    try:
+        errs = find_sql_errors(_run_inline(server, password, PA_SETUP, "pa_setup"))
+        if errs:
+            return [], "could not build the assignment fixture: %s" % errs[:2]
+        for name, _body, warns in modules:
+            out = _run_pipe(server, password, PA_RUN % (name, name), "pa_run")
+            check(name, out, any("/* q */" in r for r in re.findall(r"<\?_(.*?)\?>", out, re.DOTALL)), warns)
+        for name, plan, warns in plans:
+            gen = generate(server, password, plan)
+            check("xml_" + name, gen["raw"], gen["repro"] is not None, warns)
+    finally:
+        _run_inline(server, password, PA_TEARDOWN, "pa_teardown")
     return results, None
 
 
@@ -4834,6 +5034,13 @@ def main():
         print("ERROR: " + vars_setup_error)
         sys.exit(1)
     results.extend(vars_results)
+
+    pa_results, pa_setup_error = run_plan_assignment_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if pa_setup_error:
+        print("ERROR: " + pa_setup_error)
+        sys.exit(1)
+    results.extend(pa_results)
 
     psp_results, psp_setup_error = run_psp_cases(
         args.server, args.password, only=args.only, verbose=args.verbose)
