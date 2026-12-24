@@ -248,6 +248,10 @@ Cases for issue #1059: statements stay apart in compile and recompile samples an
 
 Cases for issue #1058: one-shot query samples and logging with a plan too deep for `xml`, one row per database and object, statements without a plan, events without a query hash, `@object_name` without plans, the prepared-statement RPC list, `avg_rows` and the memory sort order without plans. The RPC cases need `pyodbc` with ODBC Driver 17, and are left out without them.
 
+## QuerySampleMessages group
+
+Cases for issues #1201 and #1202: a query sample keeps the actual plan apart from the rest of its event, an unknown `@query_sort_order` sorts by cpu, no NULL aggregate warning, and what the dropped events warnings say for a plan or a statement that is too big for a 4 MB session. It takes about two minutes.
+
 ## Startup group
 
 Cases for issue #1061: runs that start at the same moment or from another caller, sessions left by an earlier request, a keeper definition that SQL Server refuses, NULL settings, SET ROWCOUNT, .xel files, and the installer. It creates and drops a login and a database, and takes about a minute.

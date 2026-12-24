@@ -200,7 +200,7 @@ BEGIN
                 WHEN N'@exclude_databases' THEN 'comma-separated (or one per line) list of databases to exclude (only when @get_all_databases = 1)'
                 WHEN N'@workdays' THEN 'use this to filter out weekends and after-hours queries'
                 WHEN N'@work_start' THEN 'use this to set a specific start of your work days'
-                WHEN N'@work_end' THEN 'use this to set a specific end of your work days'
+                WHEN N'@work_end' THEN 'use this to set a specific end of your work days; this time itself is not part of the work day, so use 00:00 for midnight'
                 WHEN N'@regression_baseline_start_date' THEN 'the begin date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
                 WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; the baseline period cannot overlap the current period, and without @start_date the current period starts at this date if it is later than the default start'
                 WHEN N'@regression_comparator' THEN 'what difference to use (''relative'' or ''absolute'') when comparing @sort_order''s metric for the normal time period with any regression time period. With ''relative'', a change from 0 shows as NULL and ranks as the biggest regression, and 0 in both periods is 0.'
@@ -395,6 +395,7 @@ BEGIN
            'results returned at the end of the procedure:' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'Runtime Stats: data from query_store_runtime_stats, along with query plan, query text, wait stats (2017+, when enabled), and parent object' UNION ALL
+    SELECT '    top_waits: top 5 Query Store wait categories for this plan with total wait time in ms' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'Compilation Stats (expert mode only): data from query_store_query about compilation metrics' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
@@ -423,6 +424,7 @@ BEGIN
     SELECT '    10 non-SARGable predicate, 11 table-valued function, 12 TOP over scan, 13 many-to-many merge join,' UNION ALL
     SELECT '    14 table variable, 15 remote query, 16 wide DML, 17 Standard Edition batch mode DOP 2, 18 scan on inner side of nested loops,' UNION ALL
     SELECT '    19 long compile' UNION ALL
+    SELECT 'advice to change a system table (schema sys) is left out' UNION ALL
     SELECT 'no row means the rule did not fire, or the plan did not have the attribute the rule reads (older builds omit some)' UNION ALL
     SELECT 'cannot be combined with @find_high_impact, @find_parameter_sensitive, the @regression_ parameters or @log_to_table' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
@@ -439,7 +441,8 @@ BEGIN
     SELECT '    query-hash include/ignore lists (@include_query_hashes, @ignore_query_hashes), which filter before' UNION ALL
     SELECT '    the top-N picks so filtered-out hashes do not consume slots. Shares and percentiles are still' UNION ALL
     SELECT '    computed over the FULL workload: ignoring a query does not change what percent of the server' UNION ALL
-    SELECT '    another query consumed. Results here are query_hash-grained, so the plan-hash lists and the other' UNION ALL
+    SELECT '    another query consumed. With @include_maintenance = 0 the full workload is the one without' UNION ALL
+    SELECT '    maintenance queries, so shares are of the total without them. Results here are query_hash-grained, so the plan-hash lists and the other' UNION ALL
     SELECT '    filter parameters do not apply.' UNION ALL
     SELECT '    @top is per resource dimension (top N by cpu, by duration, by reads, etc., unioned), so the result' UNION ALL
     SELECT '    set typically contains several times @top rows.' UNION ALL
@@ -531,13 +534,14 @@ BEGIN
     SELECT '    include/ignore lists (@include_query_hashes, @ignore_query_hashes, @include_plan_hashes,' UNION ALL
     SELECT '    @ignore_plan_hashes), which filter shapes before the top-N cut. The other filter parameters' UNION ALL
     SELECT '    (@procedure_name, @query_text_search, the id-based lists, etc.) do not apply here.' UNION ALL
+    SELECT '    Maintenance queries are left out unless @include_maintenance = 1.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'database_name: the database being analyzed' UNION ALL
     SELECT 'start_date, end_date: the time window analyzed' UNION ALL
     SELECT 'object_name: the stored procedure, function, or trigger this query belongs to, or "Adhoc" for ad hoc SQL' UNION ALL
     SELECT 'query_sql_text: representative query text (the most-executed query_id in this shape)' UNION ALL
     SELECT 'query_plan: the most recently executed plan (XML) for this shape' UNION ALL
-    SELECT 'top_waits: top 3 Query Store wait categories for this shape (SQL 2017+ with wait stats enabled, omitted otherwise)' UNION ALL
+    SELECT 'top_waits: top 3 Query Store wait categories for this shape with total wait time in ms (SQL 2017+ with wait stats enabled, omitted otherwise)' UNION ALL
     SELECT 'query_hash, query_plan_hash: the grouping keys' UNION ALL
     SELECT 'query_count, plan_count: distinct query_ids and plan_ids that make up this shape' UNION ALL
     SELECT 'shapes_for_query_hash: how many distinct plan shapes this query_hash has in the time window.' UNION ALL
@@ -550,6 +554,8 @@ BEGIN
     SELECT '    multiplied by the log of the total work the shape did in the window for that metric. Volatility alone' UNION ALL
     SELECT '    is scale-blind (a 3ms query that sometimes hits 60ms would outrank a 2 second query that sometimes' UNION ALL
     SELECT '    hits 40 seconds), so a shape has to be both volatile and expensive to rank highly.' UNION ALL
+    SELECT '    A shape with 1,000 or more executions whose swing in that metric comes from one slow execution' UNION ALL
+    SELECT '    sorts after all the others, and shows only when there is room in @top.' UNION ALL
     SELECT '    volatility_score is the raw coefficient of variation: the stdev is properly combined across runtime' UNION ALL
     SELECT '    stat intervals, weighted by executions, so one weird interval does not dominate.' UNION ALL
     SELECT '    0 = perfectly stable, 1 = the stdev equals the average, bigger = wilder.' UNION ALL
@@ -558,6 +564,8 @@ BEGIN
     SELECT '    ratios cap at 9999+, and "rows flat" means the shape never returned a row):' UNION ALL
     SELECT '    parameter sensitive (cpu Nx, rows Nx) - big cpu swings while rows barely move. The plan does wildly' UNION ALL
     SELECT '        different amounts of work for similar-sized results: the strongest sniffing signal.' UNION ALL
+    SELECT '    one slow execution (cpu Nx) - the same swings, but one execution among 1,000 or more explains them.' UNION ALL
+    SELECT '        A statistics update or a cold read does this too, so it does not show parameter sensitivity.' UNION ALL
     SELECT '    row driven (cpu Nx, rows Nx) - cpu swings of 20x or more that track row count swings. Work scales with' UNION ALL
     SELECT '        honest data volume, so this is probably not a parameter sensitivity problem. Needs a max cpu of 10 ms.' UNION ALL
     SELECT '    mixed swings (cpu Nx, rows Nx) - cpu moves more than the row count swings alone explain, but not' UNION ALL
@@ -2980,7 +2988,8 @@ DECLARE
     @procedure_name_is_pattern bit,
     @procedure_schema_named sysname,
     @procedure_schema_differs bit,
-    @procedure_permission_note nvarchar(400);
+    @procedure_permission_note nvarchar(400),
+    @procedure_schema_note nvarchar(200);
 
 /* Validate logging parameters */
 IF @log_to_table = 1
@@ -6093,6 +6102,20 @@ SELECT
                     N'This login may not be allowed to see the procedure. VIEW DEFINITION in database ' +
                     @database_name +
                     N' is needed.'
+            END,
+        /* No schema in either parameter. A name found whole can have a dot in it, which is not a schema */
+        @procedure_schema_note =
+            CASE
+                WHEN @procedure_schema_original IS NULL
+                AND
+                (
+                     PARSENAME(@procedure_name_original, 2) IS NULL
+                  OR @procedure_name = @procedure_name_original
+                )
+                THEN
+                    NCHAR(10) +
+                    N'No schema was given, so only dbo was searched. Use @procedure_schema or schema.name for another one'
+                ELSE N''
             END;
 
     IF  @procedure_name_is_pattern = 1
@@ -6344,10 +6367,10 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     AND @get_all_databases = 1
     )
     BEGIN
-        RAISERROR('The stored procedure %s does not appear to have any entries in Query Store for database %s
-Check that you spelled everything correctly and you''re in the right database
+        RAISERROR('The stored procedure %s in schema %s does not appear to have any entries in Query Store for database %s
+Check that you spelled everything correctly and you''re in the right database%s
 We will skip this database and continue%s',
-                       10, 1, @procedure_name, @database_name, @procedure_permission_note) WITH NOWAIT;
+                       10, 1, @procedure_name, @procedure_schema, @database_name, @procedure_schema_note, @procedure_permission_note) WITH NOWAIT;
         /* Skipped databases are listed as skipped in the results footer, not as processed */
         INSERT
             #requested_but_skipped_databases
@@ -6381,9 +6404,9 @@ We will skip this database and continue%s',
     AND @get_all_databases = 0
     )
         BEGIN
-            RAISERROR('The stored procedure %s does not appear to have any entries in Query Store for database %s
-Check that you spelled everything correctly and you''re in the right database%s',
-                       10, 1, @procedure_name, @database_name, @procedure_permission_note) WITH NOWAIT;
+            RAISERROR('The stored procedure %s in schema %s does not appear to have any entries in Query Store for database %s
+Check that you spelled everything correctly and you''re in the right database%s%s',
+                       10, 1, @procedure_name, @procedure_schema, @database_name, @procedure_schema_note, @procedure_permission_note) WITH NOWAIT;
 
         IF @get_all_databases = 0
         BEGIN
@@ -6850,34 +6873,75 @@ WHERE CASE
 OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
 
 /*
-The two takeover modes never reach the maintenance filter below, so
-list the procedure's own statements for them here, by the same rule.
-*/
-IF  @include_maintenance = 0
-AND
-(
-     @find_high_impact = 1
-  OR @find_parameter_sensitive = 1
-)
-BEGIN
-    SELECT
-        @sql = @isolation_level;
+This matches the maintenance patterns directly, under a binary
+collation on upper-cased text, the same way the text search does.
+Nine NOT LIKEs on every query text under the column's linguistic
+collation took most of the run time of a default run on a big
+Query Store.
 
-    SELECT
-        @sql += N'
+The patterns that only look at the start of the text test the
+first 40 characters, which is not a max type. Every LIKE against
+the upper-cased nvarchar(max) text costs about as much as the
+upper-casing itself, so only the two patterns that can match past
+the start of the text look at all of it.
+
+The procedure's own statements are left out here too: they carry a comment
+in their OPTION clause, which Query Store keeps in the text, and those
+without one belong to the procedure when it is in this database.
+
+Normal mode, @find_high_impact and @find_parameter_sensitive all run this text.
+*/
+DECLARE
+    @maintenance_plans_sql nvarchar(max);
+
 SELECT
-    qsp.plan_id
+    @maintenance_plans_sql = N'
+SELECT DISTINCT
+   qsp.plan_id
 FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
 JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
   ON qsq.query_id = qsp.query_id
-WHERE EXISTS
-      (
-          SELECT
-              1/0
-          FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
-          WHERE qsqt.query_text_id = qsq.query_text_id
-          AND   CHARINDEX(N''/*sp_QuickieStore own statement*/'', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
-      )
+/*
+The text patterns are matched in here so that each text is tested once,
+before the join, and not once for each of its plans.
+*/
+LEFT JOIN
+(
+    SELECT
+        qsqt.query_text_id
+    FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+    CROSS APPLY
+    (
+        SELECT
+            query_sql_text_start =
+                UPPER(CONVERT(nvarchar(40), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2
+    ) AS u
+    WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
+    OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
+    OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
+    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS[^A-Z0-9_@#$]%''
+    OR    u.query_sql_text_start LIKE N''DBCC%''
+    OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
+    /* The internal query of DBCC CHECKCONSTRAINTS */
+    OR    u.query_sql_text_start LIKE N''(@PRIV[_]CC[_]%''
+    OR    u.query_sql_text_start LIKE N''WAITFOR%''
+    OR
+    (
+          u.query_sql_text_start LIKE N''CREATE%''
+      AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''CREATE%INDEX%''
+    )
+    /* The statistics part of an index build has a parameter list in front of CREATE */
+    OR
+    (
+          u.query_sql_text_start LIKE N''(@SAMPLEPERCENT %''
+      AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''(@SAMPLEPERCENT %)CREATE%INDEX%''
+    )
+    OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN[^A-Z0-9_@#$]%''
+    OR    CHARINDEX(N''/*sp_QuickieStore own statement*/'', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
+) AS maintenance_texts
+  ON maintenance_texts.query_text_id = qsq.query_text_id
+WHERE qsp.is_online_index_plan = 1
+OR    maintenance_texts.query_text_id IS NOT NULL
 OR    EXISTS
       (
           SELECT
@@ -6887,6 +6951,34 @@ OR    EXISTS
           AND   o.name = N''sp_QuickieStore''
       )
 OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
+
+/*
+The two takeover modes never reach the maintenance filter below, so
+list the maintenance plans for them here, with the same text.
+*/
+IF  @include_maintenance = 0
+AND
+(
+     @find_high_impact = 1
+  OR @find_parameter_sensitive = 1
+)
+BEGIN
+    SELECT
+        @current_table = 'inserting #maintenance_plans',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += @maintenance_plans_sql;
 
     IF @debug = 1
     BEGIN
@@ -6920,6 +7012,23 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         EXECUTE sys.sp_executesql
             @sql;
     END;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
 END;
 
 IF @find_high_impact = 1
@@ -6947,6 +7056,7 @@ BEGIN
         min_memory_mb decimal(38, 6) NULL,
         max_memory_mb decimal(38, 6) NULL,
         max_dop bigint NULL,
+        total_dop decimal(38, 6) NULL, /* avg_dop times executions, for the weighted average */
         total_tempdb_mb decimal(38, 6) NOT NULL DEFAULT (0),
         total_rows bigint NOT NULL DEFAULT (0)
     );
@@ -6981,6 +7091,7 @@ BEGIN
         min_memory_mb decimal(38, 6) NULL,
         max_memory_mb decimal(38, 6) NULL,
         max_dop bigint NULL,
+        avg_dop decimal(38, 6) NULL,
         total_tempdb_mb decimal(38, 6) NOT NULL DEFAULT (0),
         avg_tempdb_mb decimal(38, 6) NULL,
         total_rows bigint NOT NULL DEFAULT (0),
@@ -7305,7 +7416,9 @@ SELECT
     max_memory_mb =
         MAX(qsrs.max_query_max_used_memory * 8.0 / 1024.0),
     max_dop =
-        MAX(qsrs.max_dop),' +
+        MAX(qsrs.max_dop),
+    total_dop =
+        SUM(qsrs.avg_dop * qsrs.count_executions),' +
     CASE
         WHEN @new = 1
         THEN N'
@@ -7365,6 +7478,7 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
         min_memory_mb,
         max_memory_mb,
         max_dop,
+        total_dop,
         total_tempdb_mb,
         total_rows
     )
@@ -7462,6 +7576,9 @@ SELECT
         MAX(ps.max_memory_mb),
     max_dop =
         MAX(ps.max_dop),
+    avg_dop =
+        SUM(ps.total_dop) /
+        NULLIF(SUM(ps.total_executions), 0),
     total_tempdb_mb =
         SUM(ps.total_tempdb_mb),
     avg_tempdb_mb =
@@ -7516,6 +7633,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         min_memory_mb,
         max_memory_mb,
         max_dop,
+        avg_dop,
         total_tempdb_mb,
         avg_tempdb_mb,
         total_rows,
@@ -8782,7 +8900,11 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                 (
                     N' | ' +
                     CASE
-                        WHEN s.max_dop > 1
+                        /*
+                        The average DOP over all executions: one parallel run
+                        does not make a serial query a parallel one.
+                        */
+                        WHEN s.avg_dop >= 1.5
                          AND s.avg_duration_ms > 0
                         THEN N'parallel efficiency (' +
                              CONVERT
@@ -8794,21 +8916,21 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                                      IIF
                                      (
                                          (CONVERT(float, s.avg_cpu_ms) / NULLIF(s.avg_duration_ms, 0) - 1.0) /
-                                         NULLIF(s.max_dop - 1.0, 0) * 100.0 > 100.0,
+                                         NULLIF(s.avg_dop - 1.0, 0) * 100.0 > 100.0,
                                          100.0,
                                          IIF
                                          (
                                              (CONVERT(float, s.avg_cpu_ms) / NULLIF(s.avg_duration_ms, 0) - 1.0) /
-                                             NULLIF(s.max_dop - 1.0, 0) * 100.0 < 0.0,
+                                             NULLIF(s.avg_dop - 1.0, 0) * 100.0 < 0.0,
                                              0.0,
                                              (CONVERT(float, s.avg_cpu_ms) / NULLIF(s.avg_duration_ms, 0) - 1.0) /
-                                             NULLIF(s.max_dop - 1.0, 0) * 100.0
+                                             NULLIF(s.avg_dop - 1.0, 0) * 100.0
                                          )
                                      )
                                  )
                              ) +
-                             N'% @ DOP ' +
-                             CONVERT(nvarchar(10), s.max_dop) +
+                             N'% @ avg DOP ' +
+                             CONVERT(nvarchar(20), CONVERT(decimal(10, 1), s.avg_dop)) +
                              N')'
                     END,
                     N''
@@ -9696,6 +9818,8 @@ BEGIN
     (
         query_hash binary(8) NOT NULL,
         query_plan_hash binary(8) NOT NULL,
+        one_slow_cpu_execution bit NOT NULL,
+        one_slow_ranked_execution bit NOT NULL,
         PRIMARY KEY CLUSTERED
             (query_hash, query_plan_hash)
     );
@@ -9821,6 +9945,7 @@ BEGIN
         rows_volatility decimal(19, 4) NULL,
         last_execution_time datetimeoffset(7) NULL,
         variance_metrics xml NULL,
+        one_slow_ranked_execution bit NOT NULL,
         sort_value float NULL,
         PRIMARY KEY CLUSTERED
             (query_hash, query_plan_hash)
@@ -10409,17 +10534,104 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
     for variance to mean anything, and must have done a measurable amount
     of work at least once. @duration_ms takes over the work floor when set.
     The hash-based include and ignore lists filter here, before the top-N.
+
+    A shape whose swing comes from one slow execution among thousands sorts
+    last: a statistics update or a cold read gives the same numbers.
+    executions * variance / (max - average)^2 is about 1 when one execution
+    explains all of the variance, and 0 when there is no variance. Every other
+    slow execution adds the square of its share: one at half the excess of the
+    slowest adds 0.25, and one at a tenth adds 0.01. So the limit is close to 1:
+    at 1.25, 24 executions at a tenth of the slowest would count as nothing.
+    Under 1,000 executions, a rare slow value can be real sensitivity.
     */
     INSERT
         #ps_interesting WITH (TABLOCK)
     (
         query_hash,
-        query_plan_hash
+        query_plan_hash,
+        one_slow_cpu_execution,
+        one_slow_ranked_execution
     )
     SELECT TOP (@top)
         ps.query_hash,
-        ps.query_plan_hash
+        ps.query_plan_hash,
+        sf.one_slow_cpu_execution,
+        sf.one_slow_ranked_execution
     FROM #ps_shape_stats AS ps
+    CROSS APPLY
+    (
+        SELECT
+            cpu_slow_executions =
+                ps.total_executions *
+                POWER(CONVERT(float, ps.cpu_volatility) * ps.avg_cpu_ms, 2) /
+                NULLIF(POWER(CONVERT(float, ps.max_cpu_ms) - ps.avg_cpu_ms, 2), 0),
+            ranked_slow_executions =
+                ps.total_executions *
+                POWER(rm.volatility * rm.average, 2) /
+                NULLIF(POWER(rm.maximum - rm.average, 2), 0)
+        FROM
+        (
+            SELECT
+                volatility =
+                    CONVERT
+                    (
+                        float,
+                        CASE @ps_rank_metric
+                            WHEN N'duration' THEN ps.duration_volatility
+                            WHEN N'physical reads' THEN ps.physical_reads_volatility
+                            WHEN N'writes' THEN ps.writes_volatility
+                            WHEN N'memory' THEN ps.memory_volatility
+                            WHEN N'rows' THEN ps.rows_volatility
+                            WHEN N'tempdb' THEN ps.tempdb_volatility
+                            ELSE ps.cpu_volatility
+                        END
+                    ),
+                average =
+                    CONVERT
+                    (
+                        float,
+                        CASE @ps_rank_metric
+                            WHEN N'duration' THEN ps.avg_duration_ms
+                            WHEN N'physical reads' THEN ps.avg_physical_reads_mb
+                            WHEN N'writes' THEN ps.avg_writes_mb
+                            WHEN N'memory' THEN ps.avg_memory_mb
+                            WHEN N'rows' THEN ps.avg_rows
+                            WHEN N'tempdb' THEN ps.avg_tempdb_mb
+                            ELSE ps.avg_cpu_ms
+                        END
+                    ),
+                maximum =
+                    CASE @ps_rank_metric
+                        WHEN N'duration' THEN CONVERT(float, ps.max_duration_ms)
+                        WHEN N'physical reads' THEN CONVERT(float, ps.max_physical_reads_mb)
+                        WHEN N'writes' THEN CONVERT(float, ps.max_writes_mb)
+                        WHEN N'memory' THEN CONVERT(float, ps.max_memory_mb)
+                        WHEN N'rows' THEN CONVERT(float, ps.max_rows)
+                        WHEN N'tempdb' THEN CONVERT(float, ps.max_tempdb_mb)
+                        ELSE CONVERT(float, ps.max_cpu_ms)
+                    END
+        ) AS rm
+    ) AS se
+    CROSS APPLY
+    (
+        SELECT
+            one_slow_cpu_execution =
+                CASE
+                    WHEN ps.total_executions >= 1000
+                    AND  se.cpu_slow_executions >= 0.5
+                    AND  se.cpu_slow_executions < 1.05
+                    THEN 1
+                    ELSE 0
+                END,
+            one_slow_ranked_execution =
+                CASE
+                    WHEN ps.total_executions >= 1000
+                    AND  se.ranked_slow_executions >= 0.5
+                    AND  se.ranked_slow_executions < 1.05
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS sf
     WHERE ps.total_executions >= @ps_min_executions
     AND
     (
@@ -10484,6 +10696,7 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
         WHERE igp.plan_hash = ps.query_plan_hash
     )
     ORDER BY
+        sf.one_slow_ranked_execution,
         CASE @ps_rank_metric
             WHEN N'duration' THEN ps.duration_volatility
             WHEN N'physical reads' THEN ps.physical_reads_volatility
@@ -11149,6 +11362,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         rows_volatility,
         last_execution_time,
         variance_metrics,
+        one_slow_ranked_execution,
         sort_value
     )
     SELECT
@@ -11187,6 +11401,17 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                 (
                     N' | ' +
                     CASE
+                        WHEN sw.cpu_ratio >= 20
+                         AND ps.max_cpu_ms >= 10
+                         AND sw.cpu_ratio >= sw.rows_ratio * 10
+                         AND i.one_slow_cpu_execution = 1
+                        THEN N'one slow execution (cpu ' +
+                             CASE
+                                 WHEN sw.cpu_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.cpu_ratio))
+                             END +
+                             N'x)'
                         WHEN sw.cpu_ratio >= 20
                          AND ps.max_cpu_ms >= 10
                          AND sw.cpu_ratio >= sw.rows_ratio * 10
@@ -11410,6 +11635,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                 PATH(N'metrics'),
                 TYPE
         ),
+        i.one_slow_ranked_execution,
         /*
         The same work-weighted volatility expression that picked the top-N
         in step 3, kept so the final result set presents in rank order.
@@ -11704,6 +11930,7 @@ LEFT JOIN #ps_plans AS qp
   ON  qp.query_hash = o.query_hash
   AND qp.query_plan_hash = o.query_plan_hash
 ORDER BY
+    o.one_slow_ranked_execution,
     o.sort_value DESC,
     o.query_hash,
     o.query_plan_hash
@@ -11903,6 +12130,7 @@ BEGIN
     the local time of the row. Local time can repeat or skip an hour at a change,
     so the hour test is on the local time, not on a UTC window shifted by one offset.
     The work hours can span local midnight, which the second branch covers.
+    The row's time is not rounded, and the end of the work day is not part of it.
     */
     IF @utc_offset_case IS NOT NULL
     BEGIN
@@ -11914,11 +12142,14 @@ BEGIN
         IF @local_work_start < @local_work_end
         BEGIN
             SELECT
-                @where_clause += N'AND   CONVERT(time(0), DATEADD(MINUTE, ' +
+                @where_clause += N'AND   CONVERT(time(7), DATEADD(MINUTE, ' +
                                  REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
-                                 N', qsrs.last_execution_time)) BETWEEN ''' +
+                                 N', qsrs.last_execution_time)) >= ''' +
                                  CONVERT(nvarchar(8), @local_work_start, 108) +
-                                 N''' AND ''' +
+                                 N'''' + @nc10 +
+                                 N'AND   CONVERT(time(7), DATEADD(MINUTE, ' +
+                                 REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
+                                 N', qsrs.last_execution_time)) < ''' +
                                  CONVERT(nvarchar(8), @local_work_end, 108) +
                                  N'''' + @nc10;
         END;
@@ -11927,12 +12158,12 @@ BEGIN
             SELECT
                 @where_clause += N'AND
 (' + @nc10 +
-N'      CONVERT(time(0), DATEADD(MINUTE, ' +
+N'      CONVERT(time(7), DATEADD(MINUTE, ' +
                 REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
-                N', qsrs.last_execution_time)) BETWEEN ''' + CONVERT(nvarchar(8), @local_work_start, 108) + N''' AND ''23:59:59'' ' + @nc10 +
-N'   OR CONVERT(time(0), DATEADD(MINUTE, ' +
+                N', qsrs.last_execution_time)) >= ''' + CONVERT(nvarchar(8), @local_work_start, 108) + N'''' + @nc10 +
+N'   OR CONVERT(time(7), DATEADD(MINUTE, ' +
                 REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
-                N', qsrs.last_execution_time)) BETWEEN ''00:00:00'' AND ''' + CONVERT(nvarchar(8), @local_work_end, 108) + N'''' + @nc10 +
+                N', qsrs.last_execution_time)) < ''' + CONVERT(nvarchar(8), @local_work_end, 108) + N'''' + @nc10 +
 N')' + @nc10;
         END;
     END;
@@ -11945,25 +12176,25 @@ N')' + @nc10;
           depending on local TZ, work time might span midnight UTC;
           account for that by splitting the interval into before/after midnight.
           for example:
-              [09:00 - 17:00] PST
-           =  [17:00 - 01:00] UTC
-           =  [17:00 - 00:00) + [00:00 - 01:00] UTC
+              [09:00 - 17:00) PST
+           =  [17:00 - 01:00) UTC
+           =  [17:00 - 00:00) + [00:00 - 01:00) UTC
 
-          NB: because we don't have the benefit of the context of what day midnight
-          is occurring on, we have to rely on the behavior from the documentation of
-          the time DT of higher to lower precision resulting in truncation to split
-          the interval. i.e. 23:59:59.9999999 -> 23:59:59. which should make that
-          value safe to use as the endpoint for our "before midnight" interval.
+          NB: the row's time is compared as it is. Converting it to time(0)
+          rounds, it does not truncate: 08:59:59.997 becomes 09:00:00, the
+          start of the work day. Only the last half second
+          before midnight stays at 23:59:59.
         */
         IF @work_start_utc < @work_end_utc
         SELECT
-            @where_clause += N'AND   CONVERT(time(0), qsrs.last_execution_time) BETWEEN @work_start_utc AND @work_end_utc' + @nc10;
+            @where_clause += N'AND   CONVERT(time(7), qsrs.last_execution_time) >= @work_start_utc
+AND   CONVERT(time(7), qsrs.last_execution_time) < @work_end_utc' + @nc10;
         ELSE
         SELECT
             @where_clause += N'AND
 (' + @nc10 +
-N'      CONVERT(time(0), qsrs.last_execution_time) BETWEEN @work_start_utc AND ''23:59:59'' ' + @nc10 +
-N'   OR CONVERT(time(0), qsrs.last_execution_time) BETWEEN ''00:00:00'' AND @work_end_utc' + @nc10 +
+N'      CONVERT(time(7), qsrs.last_execution_time) >= @work_start_utc' + @nc10 +
+N'   OR CONVERT(time(7), qsrs.last_execution_time) < @work_end_utc' + @nc10 +
 N')' + @nc10;
     END; /*Work hours*/
 END; /*Final end*/
@@ -13677,80 +13908,8 @@ BEGIN
     SET STATISTICS XML ON;
 END;
 
-/*
-This matches the maintenance patterns directly, under a binary
-collation on upper-cased text, the same way the text search does.
-Nine NOT LIKEs on every query text under the column's linguistic
-collation took most of the run time of a default run on a big
-Query Store.
-
-The patterns that only look at the start of the text test the
-first 40 characters, which is not a max type. Every LIKE against
-the upper-cased nvarchar(max) text costs about as much as the
-upper-casing itself, so only the two patterns that can match past
-the start of the text look at all of it.
-
-The procedure's own statements are left out here too: they carry a comment
-in their OPTION clause, which Query Store keeps in the text, and those
-without one belong to the procedure when it is in this database.
-*/
 SELECT
-    @sql += N'
-SELECT DISTINCT
-   qsp.plan_id
-FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-  ON qsq.query_id = qsp.query_id
-/*
-The text patterns are matched in here so that each text is tested once,
-before the join, and not once for each of its plans.
-*/
-LEFT JOIN
-(
-    SELECT
-        qsqt.query_text_id
-    FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
-    CROSS APPLY
-    (
-        SELECT
-            query_sql_text_start =
-                UPPER(CONVERT(nvarchar(40), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2
-    ) AS u
-    WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
-    OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
-    OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
-    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS[^A-Z0-9_@#$]%''
-    OR    u.query_sql_text_start LIKE N''DBCC%''
-    OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
-    /* The internal query of DBCC CHECKCONSTRAINTS */
-    OR    u.query_sql_text_start LIKE N''(@PRIV[_]CC[_]%''
-    OR    u.query_sql_text_start LIKE N''WAITFOR%''
-    OR
-    (
-          u.query_sql_text_start LIKE N''CREATE%''
-      AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''CREATE%INDEX%''
-    )
-    /* The statistics part of an index build has a parameter list in front of CREATE */
-    OR
-    (
-          u.query_sql_text_start LIKE N''(@SAMPLEPERCENT %''
-      AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''(@SAMPLEPERCENT %)CREATE%INDEX%''
-    )
-    OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN[^A-Z0-9_@#$]%''
-    OR    CHARINDEX(N''/*sp_QuickieStore own statement*/'', qsqt.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
-) AS maintenance_texts
-  ON maintenance_texts.query_text_id = qsq.query_text_id
-WHERE qsp.is_online_index_plan = 1
-OR    maintenance_texts.query_text_id IS NOT NULL
-OR    EXISTS
-      (
-          SELECT
-              1/0
-          FROM ' + @database_name_quoted + N'.sys.objects AS o
-          WHERE o.object_id = qsq.object_id
-          AND   o.name = N''sp_QuickieStore''
-      )
-OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
+    @sql += @maintenance_plans_sql;
 
 IF @debug = 1
 BEGIN
@@ -18910,26 +19069,12 @@ SELECT
                             CONVERT
                             (
                                 varchar(20),
-                                SUM
-                                (
-                                    CONVERT
-                                    (
-                                        bigint,
-                                        qsws.avg_query_wait_time_ms
-                                    )
-                                )
+                                SUM(qsws.total_query_wait_time_ms)
                             ) + '
                                  ELSE N'
                             FORMAT
                             (
-                                SUM
-                                (
-                                    CONVERT
-                                    (
-                                        bigint,
-                                        qsws.avg_query_wait_time_ms
-                                    )
-                                ),
+                                SUM(qsws.total_query_wait_time_ms),
                                 ''N0''
                             ) + '
                             END + N' '' ms)''
@@ -18945,7 +19090,7 @@ SELECT
                        GROUP BY
                            qsws.wait_category_desc
                        ORDER BY
-                           SUM(qsws.avg_query_wait_time_ms) DESC,
+                           SUM(qsws.total_query_wait_time_ms) DESC,
                            qsws.wait_category_desc
                        FOR XML
                            PATH(''''),
@@ -22813,6 +22958,9 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                 node_id =
                     m.mg.value(N'(../@NodeId)[1]', N'integer')
         ) AS mv
+        /* Leave out a join that reads system tables (schema sys) and no other table: nobody can index those */
+        WHERE m.mg.exist(N'.//Object[@Schema = "[sys]"]') = 0
+        OR    m.mg.exist(N'.//Object[@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@" or substring(@Table, 1, 2) = "[#"][not(@Schema = "[sys]")]') = 1
         OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
@@ -23864,6 +24012,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
     The finding is the index the spool is building on the fly, scripted.
     The key is the spool's seek columns (equality first, each column once) and the
     INCLUDE is its other output columns of the same table; computed columns are left out.
+    Spools over system tables (schema sys) are left out.
     */
     IF @pp_has_eager_index_spool = 1
     BEGIN
@@ -24066,8 +24215,67 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                         N''
                     )
         ) AS il
+        /*
+        No seek column names a table: take the schema from the first output column that has one,
+        or from the first object below the spool (NodeIds count up in plan order)
+        */
+        OUTER APPLY
+        (
+            SELECT TOP (1)
+                src.table_schema
+            FROM
+            (
+                SELECT
+                    source_rank = 1,
+                    source_ord = pc.col_ord,
+                    table_schema = pc.col_schema
+                FROM #plan_columns AS pc
+                WHERE pc.database_id = po.database_id
+                AND   pc.plan_id = po.plan_id
+                AND   pc.stmt_id = po.stmt_id
+                AND   pc.qp_id = po.qp_id
+                AND   pc.node_id = po.node_id
+                AND   pc.col_role = 'output'
+
+                UNION ALL
+
+                SELECT
+                    source_rank = 2,
+                    source_ord = below.node_id,
+                    table_schema = below.obj_schema
+                FROM #plan_operators AS below
+                WHERE below.database_id = po.database_id
+                AND   below.plan_id = po.plan_id
+                AND   below.stmt_id = po.stmt_id
+                AND   below.qp_id = po.qp_id
+                AND   below.node_id > po.node_id
+                AND   below.obj_table IS NOT NULL
+            ) AS src
+            WHERE sk.col_table IS NULL
+            ORDER BY
+                src.source_rank,
+                src.source_ord
+        ) AS ch
         WHERE po.physical_op = N'Index Spool'
         AND   po.logical_op = N'Eager Spool'
+        /* Nobody can create an index on a system table */
+        AND   ISNULL
+              (
+                  CASE
+                      WHEN sk.col_table IS NOT NULL
+                      THEN sk.col_schema
+                      ELSE ch.table_schema
+                  END,
+                  N''
+              ) <> N'[sys]'
+        /* The table functions behind the DMVs have no database or schema in the plan */
+        AND   NOT
+              (
+                  sk.col_table IS NOT NULL
+              AND sk.col_database IS NULL
+              AND sk.col_schema IS NULL
+              AND REPLACE(sk.col_table, N'[', N'') NOT LIKE N'[@#]%'
+              )
         OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
     END;
 
@@ -24602,6 +24810,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
 
     /*
     Rule 6: implicit conversion prevents seek
+    A warning is left out when a conversion in it is around a column of a system table (schema sys)
+    and none is around any other column: nobody can change that data type.
     */
     INSERT
         #plan_findings
@@ -24677,12 +24887,100 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                     ELSE 0
                 END
     ) AS wc
+    CROSS APPLY
+    (
+        /*
+        The first [name] after each conversion is its column: [database].[schema].[table].[column],
+        or [alias].[column] when the table has an alias. An alias counts as a system table
+        when every object with that alias in the statement is one.
+        */
+        SELECT
+            system_columns =
+                ISNULL(SUM(CASE WHEN cn.is_system = 1 THEN 1 ELSE 0 END), 0),
+            other_columns =
+                ISNULL(SUM(CASE WHEN cn.is_system = 0 AND cn.name_text NOT LIKE N'[[]@%' AND cn.name_text NOT LIKE N'[[]Expr[0-9]%' THEN 1 ELSE 0 END), 0)
+        FROM
+        (
+            SELECT TOP (LEN(pw.detail))
+                n =
+                    ROW_NUMBER() OVER
+                    (
+                        ORDER BY
+                            1/0
+                    )
+            FROM sys.all_columns AS ac
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_objects AS pob
+                      WHERE pob.database_id = pw.database_id
+                      AND   pob.plan_id = pw.plan_id
+                      AND   pob.stmt_id = pw.stmt_id
+                      AND   pob.qp_id = pw.qp_id
+                      AND   pob.obj_schema = N'[sys]'
+                  )
+        ) AS p
+        CROSS APPLY
+        (
+            SELECT
+                name_text =
+                    SUBSTRING(pw.detail, NULLIF(CHARINDEX(N'[', pw.detail, p.n), 0), 600)
+        ) AS nt
+        CROSS APPLY
+        (
+            SELECT
+                first_end =
+                    CHARINDEX(N'].[', nt.name_text)
+        ) AS fe
+        CROSS APPLY
+        (
+            SELECT
+                nt.name_text,
+                is_system =
+                    CASE
+                        WHEN fe.first_end = 0
+                        THEN 0
+                        WHEN SUBSTRING(nt.name_text, fe.first_end, 9) = N'].[sys].['
+                        THEN 1
+                        /* Three or more parts, and the second one is not sys */
+                        WHEN SUBSTRING(nt.name_text, CHARINDEX(N']', nt.name_text, fe.first_end + 1), 3) = N'].['
+                        THEN 0
+                        WHEN
+                        (
+                            SELECT
+                                MIN(CASE WHEN pob.obj_schema = N'[sys]' THEN 1 ELSE 0 END)
+                            FROM #plan_objects AS pob
+                            WHERE pob.database_id = pw.database_id
+                            AND   pob.plan_id = pw.plan_id
+                            AND   pob.stmt_id = pw.stmt_id
+                            AND   pob.qp_id = pw.qp_id
+                            AND   pob.obj_alias = LEFT(nt.name_text, fe.first_end)
+                        ) = 1
+                        THEN 1
+                        ELSE 0
+                    END
+        ) AS cn
+        WHERE cn.name_text IS NOT NULL
+        AND
+        (
+             SUBSTRING(pw.detail, p.n, 17) = N'CONVERT_IMPLICIT('
+          OR SUBSTRING(pw.detail, p.n, 8) = N'CONVERT('
+          OR SUBSTRING(pw.detail, p.n, 9) = N'TRY_CAST('
+        )
+    ) AS cc
     WHERE pw.warning_type = 'convert'
+    AND NOT
+    (
+        cc.system_columns > 0
+    AND cc.other_columns = 0
+    )
     OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
     Rule 7: missing index request
-    Only for plans that are expensive or run a lot, by Query Store's numbers
+    Only for plans that are expensive or run a lot, by Query Store's numbers.
+    Requests on system tables (schema sys) are left out.
     */
     INSERT
         #plan_findings
@@ -24777,6 +25075,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
       OR pf.avg_duration_ms >= @pp_duration_ms
       OR pf.executions_per_day >= @pp_execs_per_day
     )
+    AND   ISNULL(pmi.mi_schema, N'') <> N'[sys]'
     OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
@@ -25037,7 +25336,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
     Rule 11: table-valued function
     A table-valued function operator with a schema is a function you wrote
     (built in functions have none); inline functions are expanded and do not show up.
-    A CLR function and a multi-statement T-SQL function look the same in the plan
+    A CLR function and a multi-statement T-SQL function look the same in the plan.
+    The ones that SQL Server ships (schema sys) are left out
     */
     INSERT
         #plan_findings
@@ -25081,7 +25381,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                 po.obj_table
     ) AS tn
     WHERE po.physical_op = N'Table-valued function'
-    AND   po.obj_schema IS NOT NULL
+    AND   po.obj_schema <> N'[sys]'
     OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
@@ -25221,6 +25521,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
 
     /*
     Rule 13: many-to-many merge join
+    The m2m pass leaves out the ones that only read system tables.
     */
     IF @pp_has_merge_join = 1
     BEGIN
@@ -25371,7 +25672,9 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
     /*
     Rule 16: wide DML
     One INSERT, UPDATE, DELETE or MERGE statement that maintains many indexes.
-    An object with no table name is not one of yours: a cursor worktable ([CWT_PrimaryKey]) is left out
+    An object with no table name is not one of yours: a cursor worktable ([CWT_PrimaryKey]) is left out,
+    and so are system tables (schema sys). The XML and spatial indexes of your own tables are stored
+    in internal tables in schema sys, so those count.
     */
     INSERT
         #plan_dml_indexes
@@ -25401,6 +25704,12 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
       AND po.node_id = pob.node_id
     WHERE pob.obj_index IS NOT NULL
     AND   pob.obj_table IS NOT NULL
+    AND
+    (
+         ISNULL(pob.obj_schema, N'') <> N'[sys]'
+      OR pob.obj_table LIKE N'[[]xml[_]index[_]nodes[_]%'
+      OR pob.obj_table LIKE N'[[]extended[_]index[_]%'
+    )
     AND
     (
          po.physical_op LIKE N'%Insert'
