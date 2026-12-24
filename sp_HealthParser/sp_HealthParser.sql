@@ -110,7 +110,7 @@ BEGIN
                     WHEN N'@end_date' THEN N'latest date to show data for; a value without an offset (or with +00:00) is server local time, like the output; converted to UTC internally'
                     WHEN N'@warnings_only' THEN N'only show rows where a warning or error was reported (the blocked process report is not filtered); memory broker rows count as a warning only when the notification is SHRINK'
                     WHEN N'@database_name' THEN N'database name to show blocking events, deadlocks and their plans for'
-                    WHEN N'@wait_duration_ms' THEN N'minimum wait duration'
+                    WHEN N'@wait_duration_ms' THEN N'minimum wait duration; also the minimum average for waits by duration, so waits with a large total and a short average show only in waits by count'
                     WHEN N'@wait_round_interval_minutes' THEN N'interval to round minutes to for wait stats'
                     WHEN N'@skip_locks' THEN N'skip the blocking and deadlocking section'
                     WHEN N'@skip_waits' THEN N'skip the wait stats section'
@@ -134,7 +134,7 @@ BEGIN
                     WHEN N'@end_date' THEN N'a reasonable date'
                     WHEN N'@warnings_only' THEN N'NULL, 0, 1'
                     WHEN N'@database_name' THEN N'the name of a database'
-                    WHEN N'@wait_duration_ms' THEN N'the minimum duration of a wait for queries with interesting waits'
+                    WHEN N'@wait_duration_ms' THEN N'the minimum duration of a wait for queries with interesting waits, and the minimum average wait for waits by duration'
                     WHEN N'@wait_round_interval_minutes' THEN N'interval to round minutes to for top wait stats by count and duration'
                     WHEN N'@skip_locks' THEN N'0 or 1'
                     WHEN N'@skip_waits' THEN N'0 or 1'
@@ -264,14 +264,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @temp_table sysname,
         @insert_list sysname,
         @collection_sql nvarchar(max),
-        @one_pass_template nvarchar(max) = N'',
-        @copy_template nvarchar(max) = N'',
-        @object_list nvarchar(max) = N'',
-        @event_tables integer = 0,
-        @busy_event_tables integer = 0,
-        @one_pass bit = 0,
         @ring_buffer_events integer,
         @ring_buffer_shown integer,
+        @ring_buffer_oldest datetime2(7), /*UTC*/
+        @ring_buffer_oldest_local nvarchar(19),
         /*
         Log to table stuff.
 
@@ -701,63 +697,6 @@ AND   ca.utc_timestamp < @end_date';
             '{cross_apply}',
             @cross_apply
         );
-
-    /*
-    When more than one event type is needed, the files are read once
-    for all of them into #xe_events, and @copy_template moves each type
-    into its own table. Same filters and conversion as @sql_template.
-    */
-    SELECT
-        @one_pass_template = N'
-    INSERT INTO
-        #xe_events
-    WITH
-        (TABLOCK)
-    (
-        object_name,
-        event_data
-    )
-    SELECT
-        xml.object_name,
-        event_data =
-            ISNULL
-            (
-                xml.event_data,
-                CONVERT(xml, N''<event>event</event>'')
-            )
-    FROM
-    (
-        SELECT
-            fx.object_name,
-            event_data =
-                TRY_CAST(fx.event_data AS xml)
-        FROM sys.fn_xe_file_target_read_file(@file_pattern, NULL, NULL, NULL) AS fx
-        WHERE fx.object_name IN ({object_list}) ' +
-        @time_filter + N'
-    ) AS xml
-    ' +
-    REPLACE
-    (
-        @cross_apply,
-        '{object_name}',
-        'event_data'
-    ) + N'
-    OPTION(RECOMPILE);
-',
-        @copy_template = N'
-    INSERT INTO
-        {temp_table}
-    WITH
-        (TABLOCK)
-    (
-        {insert_list}
-    )
-    SELECT
-        xe.event_data
-    FROM #xe_events AS xe
-    WHERE xe.object_name = N''{object_name}''
-    OPTION(RECOMPILE);
-';
 
     /*If any parameters that expect non-NULL default values get passed in with NULLs, fix them*/
     SELECT
@@ -2010,13 +1949,6 @@ AND   ca.utc_timestamp < @end_date';
     );
 
     CREATE TABLE
-        #xe_events
-    (
-        object_name sysname NOT NULL,
-        event_data xml NOT NULL
-    );
-
-    CREATE TABLE
         #x
     (
         x xml NOT NULL
@@ -2262,100 +2194,12 @@ AND   ca.utc_timestamp < @end_date';
     AND @use_ring_buffer = 0
     BEGIN
         /*
-        A pass that filters on one object_name has the filter pushed into
-        the file reader, which skips the other events: about 2 s for a
-        rare event type, and nearly 4 s for the two that fire every
-        minute or five (sp_server_diagnostics_component_result and the
-        scheduler monitor), on a week of files. A pass over a list of
-        names reads every event, 6 to 7 s whatever the list. So read
-        everything in one pass into #xe_events, and copy each type into
-        its own table, only when that replaces three or more passes, or
-        both busy ones. Otherwise keep one pass per event type. The
-        default run used to read the files seven times.
+        Read the files once for each event type. The file reader applies a
+        filter on one object_name itself and skips the other events. It does
+        not do that for a list of names (IN or OR): it builds every event,
+        which takes minutes when system_health is full of events that are
+        not used here. So never put more than one name in a read.
         */
-        SELECT
-            @event_tables = COUNT_BIG(DISTINCT ca.temp_table)
-        FROM @collection_areas AS ca
-        WHERE ca.should_collect = 1;
-
-        SELECT
-            @busy_event_tables = COUNT_BIG(DISTINCT ca.temp_table)
-        FROM @collection_areas AS ca
-        WHERE ca.should_collect = 1
-        AND   ca.temp_table IN
-              (
-                  N'#sp_server_diagnostics_component_result',
-                  N'#scheduler_monitor'
-              );
-
-        IF @event_tables >= 3
-        OR @busy_event_tables = 2
-        BEGIN
-            SELECT
-                @object_list =
-                    STUFF
-                    (
-                        (
-                            SELECT
-                                N', N''' + ca.object_name + N''''
-                            FROM @collection_areas AS ca
-                            WHERE ca.should_collect = 1
-                            GROUP BY
-                                ca.object_name
-                            ORDER BY
-                                ca.object_name
-                            FOR XML
-                                PATH(N''),
-                                TYPE
-                        ).value(N'./text()[1]', N'nvarchar(max)'),
-                        1,
-                        2,
-                        N''
-                    );
-
-            SET
-                @collection_sql =
-                    REPLACE
-                    (
-                        @one_pass_template,
-                        '{object_list}',
-                        @object_list
-                    );
-
-            IF @debug = 1
-            BEGIN
-                RAISERROR('Collecting all event types in one pass for dates between %s and %s', 0, 1, @start_date_debug, @end_date_debug) WITH NOWAIT;
-                PRINT @collection_sql;
-                SET STATISTICS XML ON;
-            END;
-
-            EXECUTE sys.sp_executesql
-                @collection_sql,
-                @params,
-                @start_date,
-                @end_date,
-                @file_pattern;
-
-            SELECT
-                @read_error = @@ERROR;
-
-            IF @debug = 1
-            BEGIN
-                SET STATISTICS XML OFF;
-            END;
-
-            IF @read_error IN (297, 300)
-            BEGIN
-                RAISERROR('This login cannot read the system_health session. It needs the %s permission.', 16, 1, @permission_name) WITH NOWAIT;
-                RETURN;
-            END;
-
-            /* The loop below now copies from #xe_events instead of reading the files */
-            SELECT
-                @sql_template = @copy_template,
-                @one_pass = 1;
-        END;
-
         OPEN @collection_cursor;
 
         FETCH NEXT
@@ -2438,12 +2282,6 @@ AND   ca.utc_timestamp < @end_date';
                 @insert_list;
         END;
 
-        /* Each event type has its own copy now */
-        IF @one_pass = 1
-        BEGIN
-            TRUNCATE TABLE #xe_events;
-        END;
-
         IF @debug = 1
         BEGIN
             RAISERROR('Data collection complete', 0, 0) WITH NOWAIT;
@@ -2510,6 +2348,47 @@ AND   ca.utc_timestamp < @end_date';
             BEGIN
                 RAISERROR('Warning: the system_health ring buffer output was cut off. It returned %i of its %i events, and the newest events are the ones missing.', 0, 1, @ring_buffer_shown, @ring_buffer_events) WITH NOWAIT;
             END;
+        END;
+
+        /*Say so when the window starts before the oldest event in the buffer*/
+        SELECT
+            @ring_buffer_oldest = MIN(e.x.value('@timestamp', 'datetime2(7)'))
+        FROM #x AS x
+        CROSS APPLY x.x.nodes('/RingBufferTarget/event') AS e(x)
+        OPTION(RECOMPILE);
+
+        IF @ring_buffer_oldest > @start_date
+        BEGIN
+            SELECT
+                @ring_buffer_oldest_local =
+                    CONVERT
+                    (
+                        nvarchar(19),
+                        CASE
+                            WHEN @server_time_zone IS NULL
+                            THEN
+                                DATEADD
+                                (
+                                    MINUTE,
+                                    DATEDIFF
+                                    (
+                                        MINUTE,
+                                        GETUTCDATE(),
+                                        SYSDATETIME()
+                                    ),
+                                    @ring_buffer_oldest
+                                )
+                            ELSE
+                                CONVERT
+                                (
+                                    datetime2(7),
+                                    @ring_buffer_oldest AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                                )
+                        END,
+                        121
+                    );
+
+            RAISERROR('Warning: the oldest event in the system_health ring buffer is from %s (server local time), which is after the start of the window. Nothing before that time is included.', 0, 1, @ring_buffer_oldest_local) WITH NOWAIT;
         END;
 
         IF @debug = 1
@@ -2901,7 +2780,12 @@ AND   ca.utc_timestamp < @end_date';
         (
             (
                     w.x.exist('(action[@name="session_id"]/value/text())[.= 0]') = 0
-                AND w.x.exist('(action[@name="sql_text"]/value/text())') = 1
+                AND
+                (
+                        w.x.exist('(action[@name="sql_text"]/value/text())') = 1
+                    /* A background session that waits for a lock has no text */
+                     OR w.x.exist('(data[@name="wait_type"]/text/text())[substring(., 1, 4) = "LCK_"]') = 1
+                )
             )
             /* A request that waits for a worker has no session and no text yet */
          OR w.x.exist('(data[@name="wait_type"]/text/text())[.= "SOS_WORKER"]') = 1
@@ -3984,15 +3868,28 @@ AND   ca.utc_timestamp < @end_date';
             longestPendingRequests_filePath =
                 ISNULL(i.longestPendingRequests_filePath, 'N/A')
         INTO #i
-        FROM #io AS i
+        FROM
+        (
+            SELECT
+                io.*,
+                snapshot_longest_ms =
+                    MAX(io.longestPendingRequests_duration_ms) OVER
+                    (
+                        PARTITION BY
+                            io.event_time_utc
+                    )
+            FROM #io AS io
+        ) AS i
         /*
-        Keep a snapshot when a request was pending, the state is not CLEAN,
-        or the interval counters moved. A WARNING snapshot with no pending
-        request at that moment is still an io finding.
+        Keep a snapshot when the state is not CLEAN or the interval counters
+        moved. A WARNING snapshot with no pending request at that moment is
+        still an io finding. Most CLEAN snapshots have a short pending
+        request, so those need one of at least 100 ms.
         */
         WHERE
         (
-             i.longestPendingRequests_duration_ms IS NOT NULL
+             i.snapshot_longest_ms >= 100
+          OR (i.state IS NULL AND i.longestPendingRequests_duration_ms IS NOT NULL)
           OR i.state <> N'CLEAN'
           OR i.intervalLongIos > 0
           OR i.ioLatchTimeouts > 0
@@ -4030,7 +3927,7 @@ AND   ca.utc_timestamp < @end_date';
                                  RTRIM(CONVERT(date, @end_date_local)) +
                                  ' with @warnings_only set to ' +
                                  RTRIM(@warnings_only) +
-                                 '.'
+                                 '. CLEAN snapshots with only pending requests under 100 ms are left out.'
                             ELSE 'no io issues found!'
                         END;
                 RAISERROR('No io data found', 0, 0) WITH NOWAIT;

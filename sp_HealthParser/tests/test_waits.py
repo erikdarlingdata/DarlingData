@@ -38,16 +38,21 @@ def queries_tests(T, R):
              text="SELECT 3;", name="wait_info_external"),
         wait("2026-11-10T01:00:06", "PREEMPTIVE_OS_FILEOPS", 61000, session=0,
              text="SELECT 4;", name="wait_info_external"),
+        wait("2026-11-10T01:00:07", "LCK_M_IX", 19000, session=0),
+        wait("2026-11-10T01:00:08", "PAGELATCH_EX", 20000, session=63),
+        wait("2026-11-10T01:00:09", "LCK_M_SCH_M", 100, session=64),
     ])
-    expected = [("LCK_M_U", "18000"), ("PREEMPTIVE_OS_FILEOPS", "60000"), ("SOS_WORKER", "225000")]
+    expected = [("LCK_M_S", "17000"), ("LCK_M_U", "18000"), ("PREEMPTIVE_OS_FILEOPS", "60000"), ("SOS_WORKER", "225000")]
     for label, parameters in (("waits only", DAY), ("all areas", ALL)):
         found, out = T.run(parameters)
         R.check(G, label + ": no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
-        R.check(G, label + ": worker and preemptive waits are shown, others stay out",
+        R.check(G, label + ": worker, preemptive and background lock waits are shown, others stay out",
                 significant(found) == expected, significant(found))
     rows = {r["wait_type"]: r for r in found.get("queries with significant waits", [])}
     R.check(G, "a worker wait has no query text",
             "SOS_WORKER" in rows and rows["SOS_WORKER"]["query_text"] is None, rows.get("SOS_WORKER"))
+    R.check(G, "a background lock wait has no query text",
+            "LCK_M_S" in rows and rows["LCK_M_S"]["query_text"] is None, rows.get("LCK_M_S"))
     external = rows.get("PREEMPTIVE_OS_FILEOPS", {})
     R.check(G, "a preemptive wait has its text and no signal duration or resource",
             "SELECT 3;" in str(external.get("query_text")) and external.get("signal_duration_ms") is None
@@ -72,9 +77,10 @@ def ring_buffer_tests(T, R):
     events = (wait("2026-11-10T01:00:00", "LCK_M_U", 18000, session=61, text="SELECT 2;"),
               wait("2026-11-10T01:00:05", "PREEMPTIVE_OS_FILEOPS", 60000, session=62,
                    text="SELECT 3;", name="wait_info_external"))
+    # The oldest event is not the first one.
     T.sql("CREATE TABLE dbo.hp_ring (target_data nvarchar(max) NOT NULL);\n"
           "INSERT dbo.hp_ring VALUES (N'<RingBufferTarget truncated=\"0\">%s</RingBufferTarget>');"
-          % "".join(e[2] for e in events).replace("'", "''"))
+          % "".join(e[2] for e in reversed(events)).replace("'", "''"))
     errors = find_sql_errors(T.sql(text))
     out = T.sql("TRUNCATE TABLE dbo.hp_results;\nEXECUTE dbo.sp_HealthParser_ring "
                 "@use_ring_buffer = 1, %s;" % DAY)
@@ -85,6 +91,14 @@ def ring_buffer_tests(T, R):
                   "N'queries with significant waits' ORDER BY w.wait_type", DATABASE)
     R.check(G, "both events are collected from the ring buffer",
             [r["wait_type"] for r in rows] == ["LCK_M_U", "PREEMPTIVE_OS_FILEOPS"], rows)
+    text = "the oldest event in the system_health ring buffer is from "
+    R.check(G, "a window that starts before the oldest event says so, in local time",
+            text + T.local("2026-11-10T01:00:00").replace("T", " ") in out, out[-900:])
+    inside = T.local("2026-11-10T01:00:02").replace("T", " ")
+    out = T.sql("EXECUTE dbo.sp_HealthParser_ring @use_ring_buffer = 1, @what_to_check = 'waits', "
+                "@start_date = '%s', @end_date = '2026-11-12';" % inside)
+    R.check(G, "a window that starts after the oldest event has no such line",
+            text not in out and not find_sql_errors(out), out[-900:])
 
 
 def snapshot(utc, by_count, by_duration):

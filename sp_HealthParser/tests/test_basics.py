@@ -1,5 +1,7 @@
 """The harness itself, and results that no other file covers."""
 
+import re
+
 from run_tests import diagnostics_event, find_sql_errors, plain_event
 
 DAY = "@start_date = '2026-11-09', @end_date = '2026-11-12'"
@@ -44,3 +46,88 @@ def scheduler_monitor_tests(T, R):
     rows = found.get("scheduler monitor health", [])
     R.check(G, "@warnings_only = 1 keeps the busy sample only",
             [r["sql_cpu_utilization"] for r in rows] == [95], rows)
+
+
+def io_rule_tests(T, R):
+    """A CLEAN snapshot needs a pending request of 100 ms, or a counter that moved (#1218)."""
+    G = "IORule"
+    def io(minute, state, durations, long_ios=0, timeouts=0):
+        return diagnostics_event(
+            "2026-11-10T01:%02d:00" % minute, "IO_SUBSYSTEM", state,
+            '<ioSubsystem ioLatchTimeouts="%d" intervalLongIos="%d" totalLongIos="40">'
+            '<longestPendingRequests>%s</longestPendingRequests></ioSubsystem>'
+            % (timeouts, long_ios, "".join(
+                '<pendingRequest duration="%d" filePath="D:\\%d_%d.mdf" offset="1" handle="0x1"/>'
+                % (d, minute, i) for i, d in enumerate(durations))))
+    def files(found):
+        return sorted(r["longestPendingRequests_filePath"].replace("D:\\", "").replace(".mdf", "")
+                      for r in found.get("potential io issues", []))
+    T.events([io(1, "CLEAN", [99]), io(2, "CLEAN", [100]), io(3, "CLEAN", [5, 250]),
+              io(4, "CLEAN", [5], long_ios=1), io(5, "CLEAN", [5], timeouts=1),
+              io(6, "WARNING", [5]), io(7, "WARNING", []), io(8, "CLEAN", [])])
+    found, out = T.run("@what_to_check = 'disk', " + DAY)
+    R.check(G, "only quiet CLEAN snapshots are left out, and a kept one is whole",
+            files(found) == ["2_0", "3_0", "3_1", "4_0", "5_0", "6_0", "N/A"]
+            and not find_sql_errors(out), (files(found), find_sql_errors(out)[:2]))
+    T.events([io(1, "CLEAN", [99])])
+    found, out = T.run("@what_to_check = 'disk', " + DAY)
+    R.check(G, "the message states the rule", not found and "no io issues found" in out
+            and "under 100 ms are left out" in out, out[-600:])
+
+
+SCHEDULER = ["scheduler_monitor_%s_ring_buffer_recorded" % n for n in (
+    "deadlock", "non_yielding", "non_yielding_iocp", "non_yielding_rm", "stalled_dispatcher",
+    "system_health")]
+DIAGNOSTICS = "sp_server_diagnostics_component_result"
+READS = {
+    "cpu": SCHEDULER + [DIAGNOSTICS],
+    "disk": [DIAGNOSTICS],
+    "locking": [DIAGNOSTICS, "xml_deadlock_report"],
+    "memory": [DIAGNOSTICS, "memory_broker_ring_buffer_recorded",
+               "memory_node_oom_ring_buffer_recorded"],
+    "system": SCHEDULER + [DIAGNOSTICS, "error_reported"],
+    "waits": [DIAGNOSTICS, "wait_info", "wait_info_external"],
+}
+READS["all"] = sorted({name for names in READS.values() for name in names})
+
+
+def file_read_tests(T, R):
+    """The file reader filters one event name itself, but not a list of names (#1217)."""
+    G = "FileReads"
+    utc = "2026-11-10T01:00:00"
+    T.events([
+        diagnostics_event(utc, "IO_SUBSYSTEM", "WARNING",
+                          '<ioSubsystem ioLatchTimeouts="1" intervalLongIos="1" totalLongIos="1"/>'),
+        plain_event("scheduler_monitor_system_health_ring_buffer_recorded", utc, {
+            "id": 0, "process_utilization": 95, "system_idle": 3, "memory_utilization": 100}),
+        plain_event("scheduler_monitor_deadlock_ring_buffer_recorded", utc, {
+            "id": 0, "opcode": ("0", "Begin")}),
+        plain_event("memory_broker_ring_buffer_recorded", utc, {
+            "id": 0, "broker": "MEMORYBROKER_FOR_CACHE", "notification": "SHRINK"}),
+        plain_event("wait_info", utc, {"wait_type": (1, "LCK_M_X"), "duration": 20000},
+                    {"session_id": 60, "sql_text": "SELECT 1;"}),
+        plain_event("error_reported", utc, {"error_number": 50000, "severity": 20, "state": 1,
+                                            "message": "made up"}, package="sqlserver"),
+    ] + [plain_event("security_error_ring_buffer_recorded", utc, {"id": i}) for i in range(50)])
+    everything, _ = T.run(DAY)
+    seen = {}
+    for area, names in READS.items():
+        parameters = "@what_to_check = '%s', %s" % (area, DAY)
+        found, out = T.run(parameters)
+        R.check(G, area + ": no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
+        if area != "all":
+            seen.update(found)
+            R.check(G, area + ": the same rows as the default run",
+                    all(everything.get(f) == rows for f, rows in found.items()), found)
+        out = T.run(parameters + ", @debug = 1")[1]
+        filters = re.findall(r"^\s*WHERE fx\.object_name (.*?)\s*$", out, re.M)
+        R.check(G, area + ": each event name has a read of its own",
+                sorted(filters) == sorted("= N'%s'" % n for n in names), filters)
+    R.check(G, "the areas together show what the default run shows",
+            len(everything) >= 5 and seen == everything, (list(everything), list(seen)))
+
+
+def help_tests(T, R):
+    out = T.run("@help = 1")[1]
+    R.check("Help", "@wait_duration_ms is also the minimum average for waits by duration",
+            "minimum average for waits by duration" in out, "")
