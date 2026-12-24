@@ -5695,6 +5695,7 @@ def text_sort_expert_tests(server, password, R):
     try:
         out, err = _sqlcmd(server, password, TS_CREATE_SQL)
         errs = find_sql_errors(out + "\n" + err)
+        errs += qs_warm_up(server, password, TS_DB)
         for db, sql in ((TS_OTHER_DB, TS_OTHER_SQL), (TS_DB, TS_WORK_SQL)):
             path = None
             try:
