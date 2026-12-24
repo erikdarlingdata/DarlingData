@@ -257,6 +257,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @timestamp_utc_mode tinyint,
         @sql_template nvarchar(max) = N'',
         @time_filter nvarchar(max) = N'',
+        @error_filter nvarchar(max) = N'',
         @cross_apply nvarchar(max) = N'',
         @collection_cursor CURSOR,
         @area_name varchar(20),
@@ -519,7 +520,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             {object_name} =
                 TRY_CAST(fx.event_data AS xml)
         FROM sys.fn_xe_file_target_read_file(@file_pattern, NULL, NULL, NULL) AS fx
-        WHERE fx.object_name = N''{object_name}'' {time_filter}
+        WHERE fx.object_name = N''{object_name}'' {time_filter}{error_filter}
     ) AS xml
     {cross_apply}
     OPTION(RECOMPILE);
@@ -2161,6 +2162,34 @@ AND   ca.utc_timestamp < @end_date';
         OPTION(RECOMPILE);
     END;
 
+    /*
+    Errors that are always left out. The file read leaves them out as text,
+    before the conversion to XML: reset connections can log them by the ten
+    thousand. Only the first element, error_number, is compared, with its
+    white space removed. The filter on #error_reported below handles the
+    ring buffer, and any event that is written in another way.
+    */
+    IF @what_to_check IN ('all', 'system')
+    BEGIN
+        INSERT
+            #ignore_errors
+        (
+            error_number
+        )
+        VALUES
+            (17830),
+            (18056);
+
+        SELECT
+            @error_filter += N'
+        AND   REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(nvarchar(500), fx.event_data) COLLATE Latin1_General_BIN2, NCHAR(13), N''''), NCHAR(10), N''''), NCHAR(9), N''''), N'' '', N'''')
+                  NOT LIKE N''%<dataname="error_number"><value>' +
+                  CONVERT(nvarchar(11), ie.error_number) +
+                  N'</value>%'''
+        FROM #ignore_errors AS ie
+        OPTION(RECOMPILE);
+    END;
+
     /* First, ensure we're working with the correct collection areas */
     IF @debug = 1
     BEGIN
@@ -2221,15 +2250,24 @@ AND   ca.utc_timestamp < @end_date';
                         (
                             REPLACE
                             (
-                                @sql_template,
-                                '{object_name}',
-                                @object_name
+                                REPLACE
+                                (
+                                    @sql_template,
+                                    '{object_name}',
+                                    @object_name
+                                ),
+                                '{temp_table}',
+                                @temp_table
                             ),
-                            '{temp_table}',
-                            @temp_table
+                            '{insert_list}',
+                            @insert_list
                         ),
-                        '{insert_list}',
-                        @insert_list
+                        '{error_filter}',
+                        CASE
+                            WHEN @object_name = N'error_reported'
+                            THEN @error_filter
+                            ELSE N''
+                        END
                     );
 
             IF @debug = 1
@@ -3561,6 +3599,19 @@ AND   ca.utc_timestamp < @end_date';
                                  @what_to_check
                             WHEN @skip_waits = 1
                             THEN 'waits skipped, @skip_waits set to 1'
+                            WHEN EXISTS
+                                 (
+                                     SELECT
+                                         1/0
+                                     FROM #topwaits_duration AS td
+                                 )
+                            THEN 'no wait type had an average wait of at least ' +
+                                 RTRIM(@wait_duration_ms) +
+                                 'ms between ' +
+                                 RTRIM(CONVERT(date, @start_date_local)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date_local)) +
+                                 '. A lower @wait_duration_ms shows more, and waits by count lists the waits with short averages.'
                             WHEN @what_to_check IN ('all', 'waits')
                             THEN 'no significant waits found between ' +
                                  RTRIM(CONVERT(date, @start_date_local)) +
@@ -3617,7 +3668,28 @@ AND   ca.utc_timestamp < @end_date';
                 END,'
                         ELSE N''
                     END + N'
-                t.wait_type,
+                t.wait_type,' +
+                CASE
+                    WHEN @log_to_table = 1
+                    THEN N''
+                    ELSE N'
+                waits =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                t.waits
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),'
+                END + N'
                 average_wait_time_ms =
                     REPLACE
                     (
@@ -6189,15 +6261,6 @@ AND   ca.utc_timestamp < @end_date';
         BEGIN
             RAISERROR('Parsing error_reported data', 0, 0) WITH NOWAIT;
         END;
-
-        INSERT
-            #ignore_errors
-        (
-            error_number
-        )
-        VALUES
-            (17830),
-            (18056);
 
         SELECT
             event_time =

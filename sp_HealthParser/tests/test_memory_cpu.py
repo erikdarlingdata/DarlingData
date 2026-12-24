@@ -1,6 +1,8 @@
 """Memory, CPU, scheduler and severe error results (#1107)."""
 
-from run_tests import DATABASE, diagnostics_event, find_sql_errors, plain_event
+import re
+
+from run_tests import DATABASE, FILE_READ, SOURCE, diagnostics_event, find_sql_errors, plain_event
 
 DAY = "@start_date = '2026-11-09', @end_date = '2026-11-12'"
 
@@ -159,6 +161,35 @@ def error_tests(T, R):
     R.check(G, "the message names the left out errors",
             "17830" in out and "18056" in out and "no severe errors found" in out,
             out[-900:])
+
+
+def ignored_error_tests(T, R):
+    G = "IgnoredErrors"
+    def error(number, message, minute=0):
+        return plain_event("error_reported", "2026-11-10T01:%02d:00" % minute, {
+            "error_number": number, "severity": 20, "state": 1, "message": message},
+            package="sqlserver")
+    spaced = error(17830, "spaced")
+    spaced = (spaced[0], spaced[1], spaced[2].replace("><", ">\r\n\t <"))
+    T.events([error(17830, "reset"), error(18056, "reset"), spaced,
+              error(50001, "17830"), error(50002, '<data name="error_number"><value>17830</value>'),
+              error(178301, "longer"), error(1783, "shorter"), error(50003, "18056 17830")])
+    for area in ("system", "all"):
+        parameters = "@what_to_check = '%s', %s, @debug = 1" % (area, DAY)
+        found, out = T.run(parameters)
+        R.check(G, area + ": no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
+        R.check(G, area + ": only the two numbers are left out",
+                sorted(r["error_number"] for r in found.get("severe errors reported", []))
+                == [1783, 50001, 50002, 50003, 178301], found.get("severe errors reported"))
+    # A copy that counts what the file read kept, before the later filter.
+    text = open(SOURCE, encoding="utf-8-sig").read()
+    text = FILE_READ.sub("dbo.hp_events", text).replace("dbo.sp_HealthParser", "dbo.sp_HealthParser_raw")
+    text, n = re.subn(r"/\*Parse error_reported data\*/",
+                      "SELECT 'KEPT|' + RTRIM(COUNT_BIG(*)) FROM #error_reported AS er;", text)
+    out = T.sql(text) + T.sql("EXECUTE dbo.sp_HealthParser_raw @what_to_check = 'system', %s;" % DAY)
+    kept = re.search(r"KEPT\|(\d+)", out)
+    R.check(G, "they are left out in the file read, before the conversion",
+            n == 1 and kept and kept.group(1) == "5", (n, out[-500:]))
 
 
 def shared_committed_tests(T, R):

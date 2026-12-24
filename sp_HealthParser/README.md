@@ -45,7 +45,7 @@ Queries with significant waits also shows waits with no query text when they are
 
 Potential I/O issues leaves out a snapshot that is CLEAN, with no long I/Os in its interval and no latch timeouts, unless its longest pending request took at least 100 ms.
 
-In memory conditions, `locked_pages_allocated` and `large_pages_allocated` are in KB, in the results and in the log table.
+In memory conditions, the columns with `page` in their name that do not end in `_gb` (`locked_pages_allocated`, `large_pages_allocated`, `pages_allocated`, `pages_reserved`, `pages_free`, `pages_in_use` and `page_alloc_potential`) are in KB, not in pages, in the results and in the log table.
 
 With `@use_ring_buffer = 1`, and always on Azure SQL Managed Instance, a message gives the time of the oldest event in the ring buffer when the window starts before it.
 

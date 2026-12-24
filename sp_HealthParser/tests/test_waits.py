@@ -138,6 +138,14 @@ def snapshot_tests(T, R):
     R.check(G, "waits by duration takes the newest snapshot, also when it is under the minimum",
             sorted(r[0:1] + r[2:] for r in rows)
             == [("LCK_M_X", 1900, 3000), ("WRITELOG", 700, 800)], rows)
+    R.check(G, "waits by duration shows the count right after the wait type",
+            [r[:2] for r in sorted(rows)] == [("LCK_M_X", 30), ("WRITELOG", 40)]
+            and all(list(r)[2:4] == ["wait_type", "waits"] for r in found["waits by duration"]),
+            found.get("waits by duration"))
+    out = T.run(DAY + ", @wait_duration_ms = 5000")[1]
+    R.check(G, "averages under the minimum: the message says so",
+            "no wait type had an average wait of at least 5000ms between 2026-11-09" in out
+            and "waits by count lists" in out, out[-900:])
     R.check(G, "waits by duration is sorted by the average wait, longest first",
             [r[0] for r in rows] == ["LCK_M_X", "WRITELOG"], rows)
 
