@@ -25573,7 +25573,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
     Rule 16: wide DML
     One INSERT, UPDATE, DELETE or MERGE statement that maintains many indexes.
     An object with no table name is not one of yours: a cursor worktable ([CWT_PrimaryKey]) is left out,
-    and so are system tables (schema sys)
+    and so are system tables (schema sys). The XML and spatial indexes of your own tables are stored
+    in internal tables in schema sys, so those count.
     */
     INSERT
         #plan_dml_indexes
@@ -25603,7 +25604,12 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
       AND po.node_id = pob.node_id
     WHERE pob.obj_index IS NOT NULL
     AND   pob.obj_table IS NOT NULL
-    AND   ISNULL(pob.obj_schema, N'') <> N'[sys]'
+    AND
+    (
+         ISNULL(pob.obj_schema, N'') <> N'[sys]'
+      OR pob.obj_table LIKE N'[[]xml[_]index[_]nodes[_]%'
+      OR pob.obj_table LIKE N'[[]extended[_]index[_]%'
+    )
     AND
     (
          po.physical_op LIKE N'%Insert'

@@ -8010,6 +8010,13 @@ EXECUTE(N'CREATE PROCEDURE dbo.ft_sys_convert AS BEGIN SET NOCOUNT ON; DECLARE @
 EXECUTE(N'CREATE PROCEDURE dbo.ft_user_convert AS BEGIN SET NOCOUNT ON; DECLARE @c bigint, @x sql_variant = N''5''; SELECT @c = COUNT_BIG(*) FROM dbo.ft_n AS o WHERE o.v = @x; END;');
 EXECUTE(N'CREATE PROCEDURE dbo.ft_both_convert AS BEGIN SET NOCOUNT ON; DECLARE @c bigint, @x sql_variant = N''5''; SELECT @c = COUNT_BIG(*) FROM dbo.ft_n AS n CROSS JOIN sys.schemas AS s WHERE n.v = @x; END;');
 EXECUTE(N'CREATE PROCEDURE dbo.ft_sys_merge AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM sys.all_objects AS o INNER MERGE JOIN sys.all_columns AS c ON c.max_length = o.schema_id OPTION (MAXDOP 1); END;');
+SET QUOTED_IDENTIFIER ON;
+CREATE TABLE dbo.ft_xml (id integer NOT NULL CONSTRAINT ft_xml_pk PRIMARY KEY, b integer NOT NULL INDEX ft_xml_b, x xml NULL, g geometry NULL);
+CREATE PRIMARY XML INDEX ft_xml_1 ON dbo.ft_xml (x);
+CREATE XML INDEX ft_xml_2 ON dbo.ft_xml (x) USING XML INDEX ft_xml_1 FOR PATH;
+CREATE XML INDEX ft_xml_3 ON dbo.ft_xml (x) USING XML INDEX ft_xml_1 FOR VALUE;
+CREATE SPATIAL INDEX ft_xml_4 ON dbo.ft_xml (g) WITH (BOUNDING_BOX = (0, 0, 10, 10));
+EXECUTE(N'CREATE PROCEDURE dbo.ft_user_wide AS BEGIN SET NOCOUNT ON; INSERT dbo.ft_xml (id, b, x, g) SELECT n.id, 1, CONVERT(xml, N''<a b="1"/>''), geometry::Point(1, 1, 0) FROM dbo.ft_n AS n WHERE n.id < 5; END;');
 EXECUTE(N'CREATE PROCEDURE dbo.ft_user_merge AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM dbo.ft_n AS o INNER MERGE JOIN sys.all_columns AS c ON c.max_length = o.id OPTION (MAXDOP 1); END;');
 """
 
@@ -8051,6 +8058,7 @@ EXECUTE dbo.ft_user_convert;
 EXECUTE dbo.ft_both_convert;
 EXECUTE dbo.ft_sys_merge;
 EXECUTE dbo.ft_user_merge;
+EXECUTE dbo.ft_user_wide;
 EXECUTE sys.sp_query_store_flush_db;
 SELECT 'DOP|' + OBJECT_NAME(q.object_id) + '|' + CONVERT(varchar(20), MAX(r.max_dop))
 FROM sys.query_store_query AS q
@@ -8065,7 +8073,8 @@ SET NOCOUNT ON;
 SELECT TOP (1) 'PLAN|' + CONVERT(varchar(20), q.query_id) + '|' +
     CONVERT(varchar(1), CASE WHEN p.query_plan LIKE N'%PhysicalOp="Index Spool" LogicalOp="Eager Spool"%' THEN 1 ELSE 0 END) +
     CONVERT(varchar(1), CASE WHEN p.query_plan LIKE N'%ConvertIssue="Seek Plan"%' THEN 1 ELSE 0 END) +
-    CONVERT(varchar(1), CASE WHEN p.query_plan LIKE N'%ManyToMany="1"%' THEN 1 ELSE 0 END)
+    CONVERT(varchar(1), CASE WHEN p.query_plan LIKE N'%ManyToMany="1"%' THEN 1 ELSE 0 END) +
+    CONVERT(varchar(1), CASE WHEN p.query_plan LIKE N'%xml_index_nodes_%' AND p.query_plan LIKE N'%extended_index_%' THEN 1 ELSE 0 END)
 FROM sys.query_store_query AS q
 JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
 WHERE q.object_id = OBJECT_ID(N'dbo.{proc}')
@@ -8099,7 +8108,8 @@ def field_fix_tests(server, password, R):
         dops = dict(re.findall(r"DOP\|(\w+)\|(\d+)", out))
 
         # 1. Plan parsing. The first digit of the shape is an eager index spool,
-        # the second a seek plan conversion, the third a many-to-many merge join.
+        # the second a seek plan conversion, the third a many-to-many merge join,
+        # the fourth writes to an XML and a spatial index of a user table.
         for proc, rule, position, expected in (
                 ("ft_sys_spool", 1, 0, False),
                 ("ft_user_spool", 1, 0, True),
@@ -8107,9 +8117,10 @@ def field_fix_tests(server, password, R):
                 ("ft_user_convert", 6, 1, True),
                 ("ft_both_convert", 6, 1, True),
                 ("ft_sys_merge", 13, 2, False),
-                ("ft_user_merge", 13, 2, True)):
+                ("ft_user_merge", 13, 2, True),
+                ("ft_user_wide", 16, 3, True)):
             out, _ = _sqlcmd(server, password, FT_PLAN_SQL.format(proc=proc), database=FT_DB)
-            m = re.search(r"PLAN\|(\d+)\|(\d)(\d)(\d)", out)
+            m = re.search(r"PLAN\|(\d+)\|(\d)(\d)(\d)(\d)", out)
             shape = m is not None and m.group(2 + position) == "1"
             if not shape and not expected:
                 print("  [note] %s: no such shape in the plan of %s here, rule %d not checked"
