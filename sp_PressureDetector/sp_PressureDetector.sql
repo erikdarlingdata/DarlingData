@@ -1983,6 +1983,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
                        (w2.waiting_tasks_count_n - w.waiting_tasks_count_n) > 0
                     OR (w2.wait_time_ms - w.wait_time_ms) > 0
                   )
+                /*
+                Background tasks sleep all the time in short waits. Show
+                SLEEP_TASK only when it averages 1,000 ms or more in the
+                sample, the same limit as without a sample.
+                */
+                WHERE
+                (
+                     w.wait_type <> N'SLEEP_TASK'
+                  OR (w2.wait_time_ms - w.wait_time_ms) >=
+                         1000. * (w2.waiting_tasks_count_n - w.waiting_tasks_count_n)
+                )
                 ORDER BY
                     wait_time_seconds DESC
                 OPTION(MAXDOP 1, RECOMPILE);

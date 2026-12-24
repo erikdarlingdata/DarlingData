@@ -624,6 +624,14 @@ CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS RETURN;
     check("no clear gives no message",
           not out.errors and not cleared(out) and list(found) == ["LCK_M_X"],
           (out.errors[:3], cleared(out), list(found)))
+    # Short background sleeps are not hash spills
+    for label, count, wait_ms, expected in (("short sleeps are left out of a sample", 200, 10000, []),
+                                            ("long sleeps are shown in a sample", 2, 5000, ["SLEEP_TASK"])):
+        between("UPDATE dbo.wdp_waits SET waiting_tasks_count = waiting_tasks_count + %d, "
+                "wait_time_ms = wait_time_ms + %d WHERE wait_type = N'SLEEP_TASK';" % (count, wait_ms))
+        out = T.run_proc(skip + ", @sample_seconds = 1", waits)
+        found = wait_rows(out)
+        check(label, not out.errors and list(found) == expected, (out.errors[:3], list(found)))
     between("UPDATE dbo.wdp_waits SET waiting_tasks_count = 3, wait_time_ms = 4500, "
             "max_wait_time_ms = 4000, signal_wait_time_ms = 9 WHERE wait_type = N'LCK_M_S';")
     out = T.run_proc(skip + ", @sample_seconds = 1", waits)
