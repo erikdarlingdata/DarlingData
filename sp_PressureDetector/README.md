@@ -21,6 +21,8 @@ All you need to do is hit F5 to get information about:
 
 Permissions: VIEW SERVER STATE (on SQL Server 2022 and later, VIEW SERVER PERFORMANCE STATE is enough), and VIEW ANY DEFINITION for file names and database size.
 
+In the blocking chains, `used_memory` is a number of 8 KB pages: the memory granted to a running request, or the session's memory when it has no active request (a sleeping session).
+
 ## Install with sqlcmd
 
 You can install the procedure with sqlcmd instead of opening the .sql file. The target database must already exist. Run this from this folder:
