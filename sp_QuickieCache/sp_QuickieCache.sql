@@ -64,7 +64,7 @@ ALTER PROCEDURE
     @start_date datetime = NULL, /*only include plans created after this date*/
     @end_date datetime = NULL, /*only include plans created before this date*/
     @minimum_execution_count bigint = 2, /*noise floor for single-exec queries*/
-    @ignore_system_databases bit = 1, /*exclude master, model, msdb, tempdb, unless @database_name names one*/
+    @ignore_system_databases bit = 1, /*exclude master, model, msdb, tempdb, and rdsadmin on Amazon RDS, unless @database_name names one*/
     @impact_threshold decimal(3, 2) = 0.50, /*minimum impact_score to surface (0.00-1.00)*/
     @find_single_use_plans bit = 0, /*show single-use plans consuming the most memory*/
     @find_duplicate_plans bit = 0, /*show query hashes with multiple cached plans*/
@@ -133,7 +133,7 @@ BEGIN
                     WHEN N'@minimum_execution_count'
                     THEN N'minimum execution count to include a query, or a query hash in the duplicate plans list'
                     WHEN N'@ignore_system_databases'
-                    THEN N'exclude system databases (master, model, msdb, tempdb), unless @database_name names one'
+                    THEN N'exclude system databases (master, model, msdb, tempdb, and rdsadmin on Amazon RDS), unless @database_name names one'
                     WHEN N'@impact_threshold'
                     THEN N'minimum impact_score to surface in results; a large CPU or reads share is listed anyway'
                     WHEN N'@find_single_use_plans'
@@ -289,7 +289,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     DECLARE
         @has_spills bit = 0,
         @has_memory_grants bit = 0,
-        @database_id integer = NULL;
+        @database_id integer = NULL,
+        /* Amazon RDS keeps its own code in rdsadmin; -1 is no database */
+        @rdsadmin_database_id integer = ISNULL(DB_ID(N'rdsadmin'), -1);
 
     IF EXISTS
     (
@@ -351,6 +353,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         is searched even with @ignore_system_databases = 1
         */
         IF @database_id <= 4
+        OR @database_id = @rdsadmin_database_id
         BEGIN
             SELECT
                 @ignore_system_databases = 0;
@@ -367,6 +370,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     IF @top < 1
     BEGIN
         RAISERROR(N'@top must be at least 1.', 16, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    IF @start_date >= @end_date
+    BEGIN
+        RAISERROR(N'@start_date must be before @end_date.', 16, 1) WITH NOWAIT;
         RETURN;
     END;
 
@@ -628,7 +637,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WHERE cp.cacheobjtype = N'Compiled Plan'
         AND   cp.objtype IN (N'Adhoc', N'Prepared')
         AND   cp.usecounts = 1
-        AND   (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4))
+        AND   (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4, @rdsadmin_database_id))
         AND   ISNULL(CONVERT(integer, pa.value), 0) < 32761
         AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
         OPTION(RECOMPILE, MAXDOP 1);
@@ -926,20 +935,29 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 from the same multi-statement batch the same sample text.
                 */
                 sample_query_text =
-                    MAX
+                    NULLIF
                     (
-                        SUBSTRING
+                        MAX
                         (
-                            st.text,
-                            (qs.statement_start_offset / 2) + 1,
+                            /* The text of an encrypted module is NULL */
+                            ISNULL
                             (
-                                CASE qs.statement_end_offset
-                                    WHEN -1
-                                    THEN DATALENGTH(st.text)
-                                    ELSE qs.statement_end_offset
-                                END - qs.statement_start_offset
-                            ) / 2 + 1
-                        )
+                                SUBSTRING
+                                (
+                                    st.text,
+                                    (qs.statement_start_offset / 2) + 1,
+                                    (
+                                        CASE qs.statement_end_offset
+                                            WHEN -1
+                                            THEN DATALENGTH(st.text)
+                                            ELSE qs.statement_end_offset
+                                        END - qs.statement_start_offset
+                                    ) / 2 + 1
+                                ),
+                                N''
+                            )
+                        ),
+                        N''
                     ),
                 sort_plan_count =
                     COUNT_BIG(DISTINCT qs.plan_handle),
@@ -998,7 +1016,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 WHERE pa.attribute = N'dbid'
             ) AS pa
             CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st
-            WHERE (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4))
+            WHERE (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4, @rdsadmin_database_id))
             AND   ISNULL(CONVERT(integer, pa.value), 0) < 32761
             AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
             GROUP BY
@@ -1259,7 +1277,7 @@ WHERE ISNULL(CONVERT(integer, pa.value), 0) < 32761' +
     CASE
         WHEN @ignore_system_databases = 1
         THEN N'
-AND   ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4)'
+AND   ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4, @rdsadmin_database_id)'
         ELSE N''
     END +
     CASE
@@ -1292,8 +1310,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
     EXECUTE sys.sp_executesql
         @sql,
-        N'@database_id integer',
-        @database_id;
+        N'@database_id integer, @rdsadmin_database_id integer',
+        @database_id,
+        @rdsadmin_database_id;
 
     IF @debug = 1
     BEGIN
@@ -1388,7 +1407,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     ) AS pa
     WHERE cp.cacheobjtype IN (N'Compiled Plan', N'Compiled Plan Stub')
     AND   pa.value IS NOT NULL
-    AND   (@ignore_system_databases = 0 OR CONVERT(integer, pa.value) NOT IN (1, 2, 3, 4))
+    AND   (@ignore_system_databases = 0 OR CONVERT(integer, pa.value) NOT IN (1, 2, 3, 4, @rdsadmin_database_id))
     AND   CONVERT(integer, pa.value) < 32761
     AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
     OPTION(RECOMPILE);
@@ -1707,7 +1726,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
       ON hp.plan_handle = cp.plan_handle
     WHERE cp.cacheobjtype = N'Compiled Plan'
     AND   pa.value IS NOT NULL
-    AND   (@ignore_system_databases = 0 OR CONVERT(integer, pa.value) NOT IN (1, 2, 3, 4))
+    AND   (@ignore_system_databases = 0 OR CONVERT(integer, pa.value) NOT IN (1, 2, 3, 4, @rdsadmin_database_id))
     AND   CONVERT(integer, pa.value) < 32761
     AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
     GROUP BY
@@ -1846,11 +1865,16 @@ OPTION(RECOMPILE, MAXDOP 1);';
     same for all plans of the object; all other plans are one group.
     That includes Parameter Sensitive Plan variants, which have 0x02
     handles even when they come from different procedures.
+
+    A hash with more than 5 plans for each distinct sql_handle is copies of
+    one text (or of a few), compiled again for other sessions. Parameters
+    cannot merge those, so they get their own finding, and never priority 1.
     */
     CREATE TABLE
         #quickie_cache_duplicate_plans
     (
         database_id integer NOT NULL,
+        is_same_text bit NOT NULL,
         duplicate_hashes bigint NOT NULL,
         duplicate_plans bigint NOT NULL,
         pct_duplicate decimal(5, 2) NOT NULL
@@ -1862,12 +1886,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (TABLOCK)
     (
         database_id,
+        is_same_text,
         duplicate_hashes,
         duplicate_plans,
         pct_duplicate
     )
     SELECT
         d.database_id,
+        d.is_same_text,
         d.duplicate_hashes,
         d.duplicate_plans,
         pct_duplicate =
@@ -1876,32 +1902,54 @@ OPTION(RECOMPILE, MAXDOP 1);';
     (
         SELECT
             s.database_id,
+            x.is_same_text,
             duplicate_hashes = COUNT_BIG(DISTINCT s.query_hash),
             duplicate_plans = COUNT_BIG(DISTINCT s.plan_handle)
         FROM
         (
             SELECT
-                s.database_id,
-                s.query_hash,
-                o.object_handle
-            FROM #quickie_cache_dm_exec_query_stats AS s
-            CROSS APPLY
+                p.database_id,
+                p.query_hash,
+                p.object_handle,
+                is_same_text =
+                    CASE
+                        WHEN COUNT_BIG(*) > COUNT_BIG(DISTINCT p.sql_handle) * 5
+                        THEN 1
+                        ELSE 0
+                    END
+            FROM
             (
+                /* One row for each plan of a hash */
                 SELECT
-                    object_handle =
-                        CASE
-                            WHEN SUBSTRING(s.sql_handle, 1, 1) = 0x03
-                            THEN s.sql_handle
-                            ELSE 0x00
-                        END
-            ) AS o
-            WHERE s.query_hash <> 0x0000000000000000
+                    s.database_id,
+                    s.query_hash,
+                    o.object_handle,
+                    s.plan_handle,
+                    sql_handle = MIN(s.sql_handle)
+                FROM #quickie_cache_dm_exec_query_stats AS s
+                CROSS APPLY
+                (
+                    SELECT
+                        object_handle =
+                            CASE
+                                WHEN SUBSTRING(s.sql_handle, 1, 1) = 0x03
+                                THEN s.sql_handle
+                                ELSE 0x00
+                            END
+                ) AS o
+                WHERE s.query_hash <> 0x0000000000000000
+                GROUP BY
+                    s.database_id,
+                    s.query_hash,
+                    o.object_handle,
+                    s.plan_handle
+            ) AS p
             GROUP BY
-                s.database_id,
-                s.query_hash,
-                o.object_handle
+                p.database_id,
+                p.query_hash,
+                p.object_handle
             HAVING
-                COUNT_BIG(DISTINCT s.plan_handle) > 5
+                COUNT_BIG(*) > 5
         ) AS x
         JOIN #quickie_cache_dm_exec_query_stats AS s
           ON  s.database_id = x.database_id
@@ -1913,7 +1961,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
                       ELSE 0x00
                   END
         GROUP BY
-            s.database_id
+            s.database_id,
+            x.is_same_text
     ) AS d
     JOIN
     (
@@ -1928,8 +1977,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
     OPTION(RECOMPILE);
 
     /*
-    The five worst databases, severe first. Severe needs at least 50
-    duplicate plans.
+    The five worst databases for each kind, severe first. Severe needs at
+    least 50 duplicate plans of many texts.
     */
     INSERT
         #quickie_cache_plan_cache_health
@@ -1940,54 +1989,79 @@ OPTION(RECOMPILE, MAXDOP 1);';
         priority,
         details
     )
-    SELECT TOP (5)
+    SELECT
         finding_group =
             CASE
-                WHEN v.is_severe = 1
+                WHEN x.is_severe = 1
                 THEN N'Severe Plan Duplication'
                 ELSE N'Plan Duplication'
             END,
         finding =
             CASE
-                WHEN v.is_severe = 1
+                WHEN x.is_same_text = 1
+                THEN N'Duplicate plans of the same query text'
+                WHEN x.is_severe = 1
                 THEN N'Massive duplicate plan compilation'
                 ELSE N'Notable duplicate plan compilation'
             END,
-        database_name = DB_NAME(dp.database_id),
+        database_name = DB_NAME(x.database_id),
         priority =
             CASE
-                WHEN v.is_severe = 1
+                WHEN x.is_severe = 1
                 THEN 1
                 ELSE 254
             END,
         details =
-            FORMAT(dp.duplicate_hashes, N'N0') +
+            FORMAT(x.duplicate_hashes, N'N0') +
             N' query hashes with more than 5 plans in this database, totaling ' +
-            FORMAT(dp.duplicate_plans, N'N0') + N' plans (' +
-            CONVERT(nvarchar(10), dp.pct_duplicate) +
+            FORMAT(x.duplicate_plans, N'N0') + N' plans (' +
+            CONVERT(nvarchar(10), x.pct_duplicate) +
             N'% of its plans with execution stats). ' +
-            N'Most likely unparameterized queries. SET option differences between sessions can also cause this. Consider Forced Parameterization.'
-    FROM #quickie_cache_duplicate_plans AS dp
-    CROSS APPLY
+            CASE
+                WHEN x.is_same_text = 1
+                THEN N'These are copies of the same query text, compiled again for different sessions. ' +
+                     N'Likely causes: different SET options, a temp table made in an earlier batch, or a different default schema. ' +
+                     N'Forced Parameterization does not help.'
+                ELSE N'Most likely unparameterized queries. SET option differences between sessions can also cause this. Consider Forced Parameterization.'
+            END
+    FROM
     (
         SELECT
-            is_severe =
-                CASE
-                    WHEN dp.pct_duplicate > 75
-                    AND  dp.duplicate_plans >= 50
-                    THEN 1
-                    ELSE 0
-                END
-    ) AS v
-    WHERE dp.pct_duplicate > 5
+            dp.*,
+            v.is_severe,
+            n =
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        dp.is_same_text
+                    ORDER BY
+                        v.is_severe DESC,
+                        dp.duplicate_plans DESC,
+                        dp.database_id
+                )
+        FROM #quickie_cache_duplicate_plans AS dp
+        CROSS APPLY
+        (
+            SELECT
+                is_severe =
+                    CASE
+                        WHEN dp.is_same_text = 0
+                        AND  dp.pct_duplicate > 75
+                        AND  dp.duplicate_plans >= 50
+                        THEN 1
+                        ELSE 0
+                    END
+        ) AS v
+        WHERE dp.pct_duplicate > 5
+    ) AS x
+    WHERE x.n <= 5
     ORDER BY
-        v.is_severe DESC,
-        dp.duplicate_plans DESC,
-        dp.database_id
+        x.is_same_text,
+        x.n
     OPTION(RECOMPILE);
 
     /*
-    One row for the databases over the limit that are not shown.
+    One row for each kind for the databases over the limit that are not shown.
     */
     INSERT
         #quickie_cache_plan_cache_health
@@ -1997,40 +2071,72 @@ OPTION(RECOMPILE, MAXDOP 1);';
         priority,
         details
     )
-    SELECT TOP (1)
+    SELECT
         finding_group = N'Plan Duplication',
-        finding = N'More databases with duplicate plans',
+        finding =
+            CASE
+                WHEN y.is_same_text = 1
+                THEN N'More databases with duplicate plans of the same query text'
+                ELSE N'More databases with duplicate plans'
+            END,
         priority = 254,
         details =
-            FORMAT(COUNT_BIG(*) OVER (), N'N0') +
+            FORMAT(y.databases, N'N0') +
             N' more databases are over the limit and not shown. The highest percentage among them is ' +
-            CONVERT(nvarchar(10), x.pct_duplicate) + N'%, in ' +
-            ISNULL(DB_NAME(x.database_id), N'database id ' + CONVERT(nvarchar(11), x.database_id)) +
+            CONVERT(nvarchar(10), y.pct_duplicate) + N'%, in ' +
+            ISNULL(DB_NAME(y.database_id), N'database id ' + CONVERT(nvarchar(11), y.database_id)) +
             N'. Use @database_name to see one of them.'
     FROM
     (
         SELECT
-            dp.database_id,
-            dp.pct_duplicate,
-            n =
+            x.database_id,
+            x.is_same_text,
+            x.pct_duplicate,
+            databases =
+                COUNT_BIG(*) OVER
+                (
+                    PARTITION BY
+                        x.is_same_text
+                ),
+            highest =
                 ROW_NUMBER() OVER
                 (
+                    PARTITION BY
+                        x.is_same_text
                     ORDER BY
-                        CASE
-                            WHEN dp.pct_duplicate > 75
-                            AND  dp.duplicate_plans >= 50
-                            THEN 1
-                            ELSE 0
-                        END DESC,
-                        dp.duplicate_plans DESC,
-                        dp.database_id
+                        x.pct_duplicate DESC,
+                        x.n
                 )
-        FROM #quickie_cache_duplicate_plans AS dp
-        WHERE dp.pct_duplicate > 5
-    ) AS x
-    WHERE x.n > 5
+        FROM
+        (
+            SELECT
+                dp.database_id,
+                dp.is_same_text,
+                dp.pct_duplicate,
+                n =
+                    ROW_NUMBER() OVER
+                    (
+                        PARTITION BY
+                            dp.is_same_text
+                        ORDER BY
+                            CASE
+                                WHEN dp.is_same_text = 0
+                                AND  dp.pct_duplicate > 75
+                                AND  dp.duplicate_plans >= 50
+                                THEN 1
+                                ELSE 0
+                            END DESC,
+                            dp.duplicate_plans DESC,
+                            dp.database_id
+                    )
+            FROM #quickie_cache_duplicate_plans AS dp
+            WHERE dp.pct_duplicate > 5
+        ) AS x
+        WHERE x.n > 5
+    ) AS y
+    WHERE y.highest = 1
     ORDER BY
-        x.pct_duplicate DESC
+        y.is_same_text
     OPTION(RECOMPILE);
 
     /*
@@ -2615,6 +2721,7 @@ SELECT
     os.last_execution_time
 FROM {view} AS os
 WHERE os.database_id > CASE WHEN @ignore_system_databases = 1 THEN 4 ELSE 0 END
+AND   (@ignore_system_databases = 0 OR os.database_id <> @rdsadmin_database_id)
 AND   os.database_id < 32761
 AND   os.database_id = ISNULL(@database_id, os.database_id)
 OPTION(RECOMPILE, MAXDOP 1);';
@@ -2635,10 +2742,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
     EXECUTE sys.sp_executesql
         @sql,
-        N'@query_type varchar(20), @database_id integer, @ignore_system_databases bit',
+        N'@query_type varchar(20), @database_id integer, @ignore_system_databases bit, @rdsadmin_database_id integer',
         'Procedure',
         @database_id,
-        @ignore_system_databases;
+        @ignore_system_databases,
+        @rdsadmin_database_id;
 
     /*
     sys.dm_exec_function_stats is available starting SQL Server 2016, so
@@ -2665,10 +2773,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
         EXECUTE sys.sp_executesql
             @sql,
-            N'@query_type varchar(20), @database_id integer, @ignore_system_databases bit',
+            N'@query_type varchar(20), @database_id integer, @ignore_system_databases bit, @rdsadmin_database_id integer',
             'Function',
             @database_id,
-            @ignore_system_databases;
+            @ignore_system_databases,
+            @rdsadmin_database_id;
     END;
 
     SELECT
@@ -2687,10 +2796,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
 
     EXECUTE sys.sp_executesql
         @sql,
-        N'@query_type varchar(20), @database_id integer, @ignore_system_databases bit',
+        N'@query_type varchar(20), @database_id integer, @ignore_system_databases bit, @rdsadmin_database_id integer',
         'Trigger',
         @database_id,
-        @ignore_system_databases;
+        @ignore_system_databases,
+        @rdsadmin_database_id;
 
     /*
     Name the statement rows of procedures, functions, and triggers. The
@@ -3860,6 +3970,206 @@ OPTION(RECOMPILE, MAXDOP 1);';
         OPTION(RECOMPILE);
     END;
 
+    /*
+    The elapsed time of a module also has time that no cached statement
+    holds: WAITFOR, a restore, a call into a database that is left out.
+    A module with more elapsed time than all the cached statements together
+    surely has such time. Its duration share is then the time in its own
+    cached statements and in those of the modules that its text names, and
+    that theirs name.
+    */
+    CREATE TABLE
+        #quickie_cache_outside_time
+    (
+        id integer NOT NULL,
+        held_duration_ms decimal(38, 2) NOT NULL
+    );
+
+    CREATE TABLE
+        #quickie_cache_module_calls
+    (
+        id integer NOT NULL,
+        database_id integer NOT NULL,
+        object_id integer NOT NULL,
+        call_level integer NOT NULL
+    );
+
+    IF @statement_rows > 0
+    BEGIN
+        INSERT
+            #quickie_cache_module_calls
+        WITH
+            (TABLOCK)
+        (
+            id,
+            database_id,
+            object_id,
+            call_level
+        )
+        SELECT
+            qs.id,
+            qs.database_id,
+            qs.object_id,
+            call_level = 0
+        FROM #quickie_cache_query_stats AS qs
+        WHERE qs.query_type <> 'Statement'
+        AND   qs.total_duration_ms > @total_duration_ms
+        OPTION(RECOMPILE);
+    END;
+
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #quickie_cache_module_calls AS mc
+    )
+    BEGIN
+        DECLARE
+            @call_level integer = 0,
+            @call_rows bigint = 1;
+
+        /* The modules with the most elapsed time, the only ones worth finding */
+        CREATE TABLE
+            #quickie_cache_called_modules
+        (
+            database_id integer NOT NULL,
+            object_id integer NOT NULL,
+            object_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
+            name_pattern nvarchar(600) COLLATE Latin1_General_100_BIN2 NOT NULL
+        );
+
+        INSERT
+            #quickie_cache_called_modules
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            object_id,
+            object_name,
+            name_pattern
+        )
+        SELECT TOP (200)
+            os.database_id,
+            os.object_id,
+            n.object_name,
+            name_pattern =
+                N'%[^A-Z0-9_@#$]' +
+                REPLACE(REPLACE(REPLACE(n.object_name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') +
+                N'[^A-Z0-9_@#$]%'
+        FROM
+        (
+            SELECT
+                os.database_id,
+                os.object_id,
+                total_elapsed_time = SUM(os.total_elapsed_time)
+            FROM #quickie_cache_dm_exec_object_stats AS os
+            GROUP BY
+                os.database_id,
+                os.object_id
+        ) AS os
+        CROSS APPLY
+        (
+            SELECT
+                object_name = UPPER(OBJECT_NAME(os.object_id, os.database_id) COLLATE Latin1_General_100_BIN2)
+        ) AS n
+        WHERE n.object_name IS NOT NULL
+        ORDER BY
+            os.total_elapsed_time DESC
+        OPTION(RECOMPILE);
+
+        WHILE @call_rows > 0
+        AND   @call_level < 32
+        BEGIN
+            INSERT
+                #quickie_cache_module_calls
+            WITH
+                (TABLOCK)
+            (
+                id,
+                database_id,
+                object_id,
+                call_level
+            )
+            SELECT DISTINCT
+                mc.id,
+                cm.database_id,
+                cm.object_id,
+                call_level = @call_level + 1
+            FROM #quickie_cache_module_calls AS mc
+            CROSS APPLY
+            (
+                SELECT TOP (1)
+                    os.sql_handle
+                FROM #quickie_cache_dm_exec_object_stats AS os
+                WHERE os.database_id = mc.database_id
+                AND   os.object_id = mc.object_id
+                ORDER BY
+                    os.cached_time DESC
+            ) AS h
+            CROSS APPLY sys.dm_exec_sql_text(h.sql_handle) AS st
+            CROSS APPLY
+            (
+                SELECT
+                    module_text = UPPER(N' ' + st.text + N' ' COLLATE Latin1_General_100_BIN2)
+            ) AS x
+            JOIN #quickie_cache_called_modules AS cm
+              /* CHARINDEX first: it is much cheaper than LIKE */
+              ON CASE
+                     WHEN CHARINDEX(cm.object_name, x.module_text) = 0
+                     THEN 0
+                     WHEN x.module_text LIKE cm.name_pattern
+                     THEN 1
+                     ELSE 0
+                 END = 1
+            WHERE mc.call_level = @call_level
+            AND   NOT EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #quickie_cache_module_calls AS mc2
+                      WHERE mc2.id = mc.id
+                      AND   mc2.database_id = cm.database_id
+                      AND   mc2.object_id = cm.object_id
+                  )
+            OPTION(RECOMPILE);
+
+            SELECT
+                @call_rows = ROWCOUNT_BIG(),
+                @call_level += 1;
+        END;
+
+        INSERT
+            #quickie_cache_outside_time
+        WITH
+            (TABLOCK)
+        (
+            id,
+            held_duration_ms
+        )
+        SELECT
+            mc.id,
+            held_duration_ms =
+                SUM(ISNULL(w.elapsed_time, 0)) / 1000.0
+        FROM
+        (
+            /* A plan counts once for each module over the total */
+            SELECT DISTINCT
+                mc.id,
+                os.plan_handle,
+                os.sql_handle
+            FROM #quickie_cache_module_calls AS mc
+            JOIN #quickie_cache_dm_exec_object_stats AS os
+              ON  os.database_id = mc.database_id
+              AND os.object_id = mc.object_id
+        ) AS mc
+        LEFT JOIN #quickie_cache_statement_work AS w
+          ON  w.plan_handle = mc.plan_handle
+          AND w.sql_handle = mc.sql_handle
+        GROUP BY
+            mc.id
+        OPTION(RECOMPILE);
+    END;
+
     IF @debug = 1
     BEGIN
         SELECT
@@ -4350,6 +4660,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         An object row is measured against those totals too, and an
         object can call into a database the filters left out, so a
         share is held at 100 rather than overflowing decimal(5, 2).
+        The duration of an object with more time than all the statements
+        together is the time that statements hold.
         */
         cpu_share =
             CASE
@@ -4363,10 +4675,10 @@ OPTION(RECOMPILE, MAXDOP 1);';
         duration_share =
             CASE
                 WHEN @total_duration_ms > 0
-                AND  r.total_duration_ms >= @total_duration_ms
+                AND  ISNULL(ot.held_duration_ms, r.total_duration_ms) >= @total_duration_ms
                 THEN 100.00
                 WHEN @total_duration_ms > 0
-                THEN CONVERT(decimal(5, 2), r.total_duration_ms * 100.0 / @total_duration_ms)
+                THEN CONVERT(decimal(5, 2), ISNULL(ot.held_duration_ms, r.total_duration_ms) * 100.0 / @total_duration_ms)
                 ELSE 0
             END,
         reads_share =
@@ -4477,6 +4789,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         sample_statement_start = r.sample_statement_start,
         sample_statement_end = r.sample_statement_end
     FROM ranked AS r
+    LEFT JOIN #quickie_cache_outside_time AS ot
+      ON ot.id = r.id
     WHERE EXISTS
     (
         SELECT
@@ -5147,8 +5461,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             END,
         @surfaced_grant_pct =
             CASE
-                WHEN MAX(s.grant_share) > @surfaced_grant_pct
-                THEN MAX(s.grant_share)
+                WHEN MAX(ISNULL(s.grant_share, 0)) > @surfaced_grant_pct
+                THEN MAX(ISNULL(s.grant_share, 0))
                 ELSE @surfaced_grant_pct
             END,
         @surfaced_writes_pct =
@@ -5230,9 +5544,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
         VALUES
             (@surfaced_cpu_pct),
             (@surfaced_duration_pct),
-            (CASE WHEN @total_physical_reads >= 10000 THEN @surfaced_reads_pct END),
-            (CASE WHEN @total_logical_writes >= 10000 THEN @surfaced_writes_pct END),
-            (CASE WHEN @total_grant_mb >= 100 THEN @surfaced_grant_pct END)
+            (CASE WHEN @total_physical_reads >= 10000 THEN @surfaced_reads_pct ELSE 0 END),
+            (CASE WHEN @total_logical_writes >= 10000 THEN @surfaced_writes_pct ELSE 0 END),
+            (CASE WHEN @total_grant_mb >= 100 THEN @surfaced_grant_pct ELSE 0 END)
     ) AS m (pct)
     OPTION(RECOMPILE);
 

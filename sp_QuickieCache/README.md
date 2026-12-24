@@ -29,6 +29,8 @@ When a row has more than one plan, its text, plan, and object name are those of 
 
 A database is reported for duplicate plans when more than 5% of its own plans with execution stats belong to query hashes with more than 5 plans in that database, and as severe, priority 1, above 75%. Plans of different procedures, functions or triggers that share a statement are not duplicates, except for Parameter Sensitive Plan variants, which all count as one group. Priority 1 and the severe finding names also need at least 50 plans: recent plans are judged on the plans with execution stats, the other two findings on the single-use or duplicate plans.
 
+Query hashes with more than 5 plans for each distinct query text get their own finding, "Duplicate plans of the same query text", which is never priority 1. The same text was compiled again for different sessions: because of different SET options, a temp table made in an earlier batch, or a different default schema. Forced Parameterization does not help with those. Each of the two duplicate plan findings has its own plan count and percentage, and shows up to 5 databases.
+
 With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure returns only that list and skips the three result sets above. The lists are the largest single-use ad hoc and prepared plans by cached size, or query hashes with more than one cached plan per database. With both set to 1, it returns both lists, single-use plans first. In the duplicate list, plans of different procedures, functions or triggers that share a statement are not duplicates of each other.
 
 A single-use plan with no query stats, such as a batch that only calls a procedure, is listed with no times or hashes. @start_date and @end_date leave those plans out, because their compile time is unknown.
@@ -36,6 +38,7 @@ A single-use plan with no query stats, such as a batch that only calls a procedu
 ## Shares and Captured Percentages
 
 * The share columns (cpu_share and the rest) measure a row against the work of all cached statements in scope, including those run fewer times than @minimum_execution_count.
+* A module's elapsed time also has time that no cached statement holds, such as WAITFOR, a restore, or work in a database that is left out. When a procedure, function, or trigger has more elapsed time than all the cached statements together, its duration_share is the time in its own cached statements and in those of the modules that it calls by name. Dynamic SQL that it runs is not added. Its total duration, percentile rank, and Wait-bound label still use the whole elapsed time. Below that total, the DMVs don't show which part is outside the statements, so the share is the whole elapsed time.
 * cpu_captured_pct, reads_captured_pct, duration_captured_pct, and grant_captured_pct are the work of each statement that surfaced or that belongs to a surfaced procedure, function, or trigger, counted once. A procedure that only calls others adds nothing of its own. A captured percentage is never under the largest share that one surfaced row has in that measure.
 * A function's, trigger's, or INSERT ... EXECUTE procedure's work is also inside its caller's statement. The CPU, duration, read, and write that a cached caller is shown to hold is taken from the module's statements, so it counts once. A caller is found by the module's name in the text of the 1,000 statements with the most CPU (for a trigger, by any data change), and only the 20 largest modules with 1% or more of a measure are looked at. A function called through a view or with SET still counts by itself, and so does any module whose caller is not cached.
 * The cache keeps only the last execution of a statement that recompiles each time. For such a statement in a procedure, function, or trigger, the work of the missing executions is estimated for CPU, duration, physical reads, and writes, and never exceeds what the object itself used. It is not estimated for ad hoc statements, memory grants, or spills. The row for the statement still shows only what the cache holds.
@@ -59,9 +62,9 @@ A single-use plan with no query stats, such as a batch that only calls a procedu
 | @sort_order | varchar | secondary sort after impact_score | cpu |
 | @database_name | sysname | filter to a specific database | NULL |
 | @start_date | datetime | only include plans created or cached on or after this date | NULL |
-| @end_date | datetime | only include plans created or cached before this date | NULL |
+| @end_date | datetime | only include plans created or cached before this date; must be later than @start_date | NULL |
 | @minimum_execution_count | bigint | minimum execution count to include a query, or a query hash in the duplicate plans list | 2 |
-| @ignore_system_databases | bit | exclude system databases (master, model, msdb, tempdb), unless @database_name names one | 1 |
+| @ignore_system_databases | bit | exclude system databases (master, model, msdb, tempdb, and rdsadmin on Amazon RDS), unless @database_name names one | 1 |
 | @impact_threshold | decimal(3,2) | minimum impact_score to surface (a row with a large CPU or reads share is listed anyway) | 0.50 |
 | @find_single_use_plans | bit | show single-use plans consuming the most memory (with @find_duplicate_plans = 1 as well, both lists return) | 0 |
 | @find_duplicate_plans | bit | show query hashes with multiple cached plans (with @find_single_use_plans = 1 as well, both lists return) | 0 |

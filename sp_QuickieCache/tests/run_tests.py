@@ -492,7 +492,9 @@ def group_basic(server, password, R):
             ("@impact_threshold = 1.01", "@impact_threshold must be"),
             ("@impact_threshold = -0.01", "@impact_threshold must be"),
             ("@top = 0", "@top must be"),
-            ("@sort_order = 'nope'", "@sort_order must be")):
+            ("@sort_order = 'nope'", "@sort_order must be"),
+            ("@start_date = '20260102', @end_date = '20260101'", "@start_date must be before"),
+            ("@start_date = '20260101', @end_date = '20260101'", "@start_date must be before")):
         out = T.run_proc(parameters)
         check("bad value: " + parameters,
               len(out.sets) == 0 and len(out.errors) == 1 and text in out.errors[0]["text"],
@@ -965,8 +967,26 @@ def group_findings(server, password, R):
     out = run(copies(1, 3) + copies(10, 3, objtype="Proc", sql=900))
     check("3 ad hoc and 3 procedure plans are under the limit", part(out, "duplicat") == [], names(out, "duplicat"))
     got = part(run(copies(1, 6) + copies(10, 6, objtype="Proc", sql=900) + copies(20, 2, objtype="Proc", sql=901)), "duplicat")
-    check("a hash in two groups counts once", len(got) == 1
-          and got[0]["details"].startswith("1 query hashes with more than 5 plans in this database, totaling 12 plans"), got)
+    check("a hash in two groups: many texts, and one procedure's text", [
+          (g["finding"], g["details"].split(" (")[0]) for g in got] == [
+          (finding, "1 query hashes with more than 5 plans in this database, totaling 6 plans") for finding in
+          ("Notable duplicate plan compilation", "Duplicate plans of the same query text")], got)
+    got = part(run(copies(1, 12) + copies(10, 6, objtype="Proc", sql=900, start=2)), "duplicat")
+    check("a plan counts once for each kind", [g["details"].split("totaling ")[1].split(" ")[0] for g in got]
+          == ["12", "6"], got)
+
+    # Copies of one text are not unparameterized queries.
+    for name, rows, same in (
+            ("60 plans of one text", copies(1, 60, sql=900), True),
+            ("60 plans of 11 texts", [dict(r, sql=900 + i % 11) for i, r in enumerate(copies(1, 60))], True),
+            ("60 plans of 12 texts", [dict(r, sql=900 + i % 12) for i, r in enumerate(copies(1, 60))], False)):
+        got = part(run(rows), "plan")
+        got = [g for g in got if g["finding_group"].endswith("Duplication")]
+        check(name, len(got) == 1 and got[0]["priority"] == (254 if same else 1)
+              and got[0]["finding"] == ("Duplicate plans of the same query text" if same
+                                        else "Massive duplicate plan compilation")
+              and ("Forced Parameterization does not help" in got[0]["details"]) == same
+              and ("Consider Forced Parameterization" in got[0]["details"]) != same, got)
 
     # The stubs of optimize for ad hoc workloads.
     out = run(plans(1, 11) + plans(100, 9, execs=1), stubs=range(100, 109))
@@ -1114,6 +1134,129 @@ def group_lists(server, password, R):
         found = list(hashes(parameters))
         # With the old plan left out, hashes 2 and 3 have two plans each and CPU decides.
         check("duplicates " + parameters, found == want, "got %s, expected %s" % (found, want))
+
+
+def group_outside(server, password, R):
+    """Time of a module that no cached statement holds."""
+    T, check = made(server, password, R, "outside")
+
+    def module(name, plan, own, elapsed, text, cpu=1, kind="procedure"):
+        """An object row, and its one statement when own is not 0."""
+        statement = [row(hash=plan, plan=plan, obj=name, cpu=cpu, dur=own, text=text)] if own else []
+        return statement + [row(kind, plan=plan, obj=name, cpu=cpu, dur=elapsed, text=text)]
+
+    def run(rows):
+        out = T.run_proc("@impact_threshold = 0, @top = 500", T.workload(rows))
+        ran(check, "call without error", out, 3)
+        if len(out.sets) != 3:
+            return {}, {}
+        return out.sets[0][0], {q["object_name"].split(".")[-1].strip("[]"): q
+                                for q in out.sets[1] if q["query_type"] != "Statement"}
+
+    def share(got, name):
+        return got.get(name, {}).get("duration_share")
+
+    flat = [row(hash=n, cpu=10, dur=10) for n in range(200, 299)]
+    waiter = module("dbo.made_waiter", 100, 10, 10000,
+                    "CREATE PROCEDURE dbo.made_waiter AS SELECT 1; WAITFOR DELAY '00:01';")
+    _, got = run(flat + waiter)
+    check("a waiting procedure has its statements' share", share(got, "made_waiter") == 1.0, got)
+    check("its total and its label stay", 'duration total_ms="10000.00"'
+          in str(got.get("made_waiter", {}).get("resource_metrics"))
+          and "Wait-bound" in str(got.get("made_waiter", {}).get("diagnostics")), got)
+
+    # Only the waiting procedure surfaces.
+    out = T.run_proc("@impact_threshold = 0.3", T.workload(flat + waiter))
+    ran(check, "only the waiting procedure", out, 3)
+    summary = out.sets[0][0]
+    check("the profile is not concentrated on duration", summary["surfaced_entries"] >= 1
+          and summary["duration_captured_pct"] < 25 and summary["workload_profile"].startswith("Flat"), summary)
+
+    _, got = run(flat[:1] + module("dbo.made_caller", 101, 0, 1100,
+                                   "CREATE PROC dbo.made_caller AS EXEC [dbo].[Made_Middle];")
+                 + module("dbo.made_middle", 102, 0, 1090, "CREATE PROC dbo.made_middle AS EXEC dbo.made_inner;")
+                 + module("dbo.made_inner", 103, 990, 1050, "CREATE PROC dbo.made_inner AS SELECT 1;"))
+    check("a caller has the share of the procedures it calls",
+          [share(got, "made_" + n) for n in ("caller", "middle", "inner")] == [99.0] * 3, got)
+
+    _, got = run(flat + module("dbo.made_caller", 101, 0, 11000,
+                               "CREATE PROC dbo.made_caller AS EXEC dbo.made_waiter;") + waiter)
+    check("a caller of a waiting procedure", share(got, "made_caller") == 1.0, got)
+
+    # Two procedures that call each other, and a name inside a longer name
+    _, got = run(flat + module("dbo.made_ping", 101, 10, 9000, "CREATE PROC dbo.made_ping AS EXEC dbo.made_pong;")
+                 + module("dbo.made_pong", 102, 20, 9000, "CREATE PROC dbo.made_pong AS EXEC dbo.made_ping;")
+                 + module("dbo.made_pon", 103, 500, 9000, "CREATE PROC dbo.made_pon AS SELECT 1;"))
+    check("procedures that call each other", share(got, "made_ping") == share(got, "made_pong") == 1.97, got)
+
+    _, got = run(flat + module("dbo.made_normal", 101, 500, 600, "CREATE PROC dbo.made_normal AS SELECT 1;"))
+    check("a normal procedure keeps its number", share(got, "made_normal") == 40.27, got)
+
+
+def group_warnings(server, password, R):
+    """No 'Null value is eliminated by an aggregate' message."""
+    T, check = made(server, password, R, "warnings")
+    rows = [row(hash=1, plan=10 + i, sql=9, cpu=10, dur=10, objtype="Proc") for i in range(2)]
+    rows += [row(hash=2, cpu=5, dur=5), row("procedure", plan=10, sql=9, obj="dbo.made_p", cpu=10, dur=10)]
+    proc = T.workload(rows)
+    T.sql("ALTER TABLE dbo.made_texts ALTER COLUMN text nvarchar(max) NULL;\nGO\n"
+          "UPDATE dbo.made_texts SET text = NULL WHERE handle IN (%s, %s);"
+          % (handle("0300", 9), handle("0600", 9)))
+    for parameters in ("", "@impact_threshold = 0", "@find_single_use_plans = 1",
+                       "@find_duplicate_plans = 1"):
+        for name, target in (("made", proc), ("live", PROCEDURE)):
+            out = T.run_proc(parameters, target)
+            check("%s %s" % (name, parameters or "default call"), not out.errors
+                  and not [m for m in out.messages if m["number"] == 8153 or "Null value" in m["text"]],
+                  out.messages[:4])
+    out = T.run_proc("@find_duplicate_plans = 1", proc)
+    check("the text of an encrypted module stays empty", len(out.sets) == 1 and len(out.sets[0]) == 1
+          and "?>" in (out.sets[0][0]["sample_query_text"] or "?>"), out.sets)
+
+
+def group_rdsadmin(server, password, R):
+    """A copy with another name in place of rdsadmin: a real one makes other procedures see RDS."""
+    T, check = made(server, password, R, "rdsadmin")
+    rds = DATABASE + "_rds"
+    drop = ("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK "
+            "IMMEDIATE; DROP DATABASE %s; END;" % (rds, rds, rds))
+    rows = [row(hash=1, cpu=10, dur=10)]
+    rows += [row(hash=2, plan=10 + i, cpu=10, dur=10, execs=1, db=rds) for i in range(8)]
+    rows += [row(hash=3, plan=30, cpu=10, dur=10, db="msdb")]
+    rows += [row(kind, plan=40 + i, obj="dbo.made_rds_%s" % kind, cpu=10, dur=10, db=rds)
+             for i, kind in enumerate(OBJECT_KINDS)]
+
+    def seen(parameters, proc):
+        out = T.run_proc("@impact_threshold = 0, @minimum_execution_count = 1" + parameters, proc)
+        ran(check, "report" + parameters, out, 3)
+        if len(out.sets) != 3:
+            return None
+        return (sorted({q["database_name"] for q in out.sets[1]}),
+                sorted({q["query_type"] for q in out.sets[1]}),
+                sorted({f["database_name"] for f in out.sets[2] if f["database_name"]}))
+
+    try:
+        T.sql(drop, "master")
+        T.sql("CREATE DATABASE %s;" % rds, "master")
+        kinds = ["Function", "Procedure", "Statement", "Trigger"]
+        proc = T.workload(rows, {"N'rdsadmin'": "N'%s'" % rds}, "qc_rds")
+        got = seen("", proc)
+        check("left out by default", got == ([DATABASE], ["Statement"], []), got)
+        got = seen(", @database_name = N'%s'" % rds, proc)
+        check("named in @database_name", got == ([rds], kinds, [rds]), got)
+        got = seen(", @ignore_system_databases = 0", proc)
+        check("with system databases", got and got[0] == sorted([DATABASE, rds, "msdb"]), got)
+        for mode in ("@find_single_use_plans = 1", "@find_duplicate_plans = 1"):
+            for more, there in (("", False), (", @database_name = N'%s'" % rds, True)):
+                out = T.run_proc(mode + more, proc)
+                ran(check, mode + more, out, 1)
+                names = {r["database_name"] for s in out.sets for r in s}
+                check("list: " + mode + more, (rds in names) == there, names)
+        got = seen("", T.workload(rows, {"N'rdsadmin'": "N'no_such_database_qc'"}, "qc_no_rds"))
+        check("no such database: nothing else is left out",
+              got and got[:2] == (sorted([DATABASE, rds]), kinds), got)
+    finally:
+        T.sql(drop, "master")
 
 
 def set_text(T, number, text):
@@ -1404,6 +1547,9 @@ GROUPS = [
     group_findings,
     group_lists,
     group_text,
+    group_outside,
+    group_warnings,
+    group_rdsadmin,
 ]
 
 
@@ -1411,13 +1557,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
     ap.add_argument("--password", default="L!nt0044")
+    ap.add_argument("--groups", default="", help="only these groups, for example: basic,health")
     args = ap.parse_args()
+    groups = [g for g in GROUPS if not args.groups or g.__name__[6:] in args.groups.split(",")]
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     print("Running sp_QuickieCache assertion tests against %s..." % args.server)
     R = Results()
     try:
-        for function in GROUPS:
+        for function in groups:
             start = time.monotonic()
             try:
                 function(args.server, args.password, R)
