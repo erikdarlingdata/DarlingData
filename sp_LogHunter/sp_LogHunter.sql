@@ -713,7 +713,7 @@ BEGIN
             ('log shipping'), ('user-specified certificate'), ('has expired'), ('has been suspended'), ('timeout has occurred'), ('out of memory'),
             ('Could not load the DLL'), ('minimal configuration'), ('is unavailable because'), ('deferred transactions'), ('connection has been lost'),
             ('safe boot mode'), ('BEGIN TRANSACTION'), ('Long Sync IO'), ('shutdown has been initiated'), ('SQL Server shutdown due to'),
-            ('Deadlock encountered'), ('deadlock-list'), ('deadlock victim')
+            ('Deadlock encountered'), ('deadlock-list'), ('deadlock victim'), ('sidelist aborted'), ('Execution aborted')
     ) AS v (search_string)
     WHERE @custom_message_only = 0
     OPTION(RECOMPILE);
@@ -1087,6 +1087,13 @@ BEGIN
         OR    el.text LIKE N'[[]DISK_SPACE_TO_RESERVE_PROPERTY]%'
         OR    el.text LIKE N'[[]CFabricCommonUtils::GetFabricPropertyInternalWithRef]%'
         OR    el.text LIKE N'CHECKDB for database % finished without errors%'
+        /*Not with "found 10 errors" or "repaired 10 errors". A repair in emergency mode has a text before DBCC, and stays*/
+        OR    el.text LIKE N'DBCC CHECK% found 0 errors and repaired 0 errors.%'
+        /*Every new log file starts with these*/
+        OR    el.text LIKE N'Attempting to cycle error log.%'
+        OR    el.text LIKE N'The error log has been reinitialized.%'
+        OR    el.text LIKE N'The service account is ''%''. This is an informational message; no user action is required.%'
+        OR    el.text LIKE N'Logging SQL Server messages in file ''%'
         OR    el.text LIKE N'Parallel redo is shutdown for database%'
         /*SQL Server puts this sentence on some lines about real trouble too, so keep those*/
         OR
@@ -1132,6 +1139,118 @@ BEGIN
                   N'The Service Broker endpoint is in disabled or stopped state.'
               )
     )
+    OPTION(RECOMPILE);
+
+    /*
+    A snapshot backup writes that I/O is frozen, that it was resumed, and on SQL
+    Server 2022 and later a third line. They go when I/O was resumed within 10
+    seconds. Writes wait during a freeze, so one that took longer or has no
+    resume stays, with its other lines. A resume without a freeze goes: the
+    freeze was before the window.
+
+    The id is the order of the log. The time is not, when the clock is set back.
+    */
+    WITH
+        snapshot_lines AS
+    (
+        SELECT
+            el.id,
+            el.log_date,
+            l.line_type,
+            database_name =
+                CASE l.line_type
+                    WHEN 'freeze'
+                    THEN SUBSTRING
+                         (
+                             el.text,
+                             LEN(N'I/O is frozen on database ?'),
+                             CHARINDEX(N'. No user action is required. However, if I/O is not resumed', el.text) -
+                             LEN(N'I/O is frozen on database ?')
+                         )
+                    WHEN 'resume'
+                    THEN SUBSTRING
+                         (
+                             el.text,
+                             LEN(N'I/O was resumed on database ?'),
+                             CHARINDEX(N'. No user action is required.', el.text) -
+                             LEN(N'I/O was resumed on database ?')
+                         )
+                    WHEN 'session'
+                    THEN SUBSTRING
+                         (
+                             el.text,
+                             LEN(N'Database ''?'),
+                             CHARINDEX(N''' originally suspended for snapshot backup in session ', el.text) -
+                             LEN(N'Database ''?')
+                         )
+                /*Both lines have the same spelling of the name, so names that differ in case are two databases*/
+                END COLLATE Latin1_General_100_BIN2
+        FROM #error_log AS el
+        CROSS APPLY
+        (
+            SELECT
+                line_type =
+                    CASE
+                        WHEN el.text LIKE N'I/O is frozen on database %. No user action is required. However, if I/O is not resumed%'
+                        THEN 'freeze'
+                        WHEN el.text LIKE N'I/O was resumed on database %. No user action is required.%'
+                        THEN 'resume'
+                        WHEN el.text LIKE N'Database ''%'' originally suspended for snapshot backup in session % successfully resumed in session %'
+                        THEN 'session'
+                    END
+        ) AS l
+        WHERE l.line_type IS NOT NULL
+    ),
+        snapshots AS
+    (
+        SELECT
+            sl.id,
+            sl.log_date,
+            sl.line_type,
+            sl.database_name,
+            /*The last freeze of the database up to this line*/
+            freeze_id =
+                MAX(CASE WHEN sl.line_type = 'freeze' THEN sl.id END) OVER
+                (
+                    PARTITION BY
+                        sl.database_name
+                    ORDER BY
+                        sl.id
+                    ROWS UNBOUNDED PRECEDING
+                )
+        FROM snapshot_lines AS sl
+    ),
+        snapshot_times AS
+    (
+        SELECT
+            s.id,
+            s.freeze_id,
+            freeze_date =
+                MAX(CASE WHEN s.line_type = 'freeze' THEN s.log_date END) OVER
+                (
+                    PARTITION BY
+                        s.database_name,
+                        s.freeze_id
+                ),
+            resume_date =
+                MIN(CASE WHEN s.line_type = 'resume' THEN s.log_date END) OVER
+                (
+                    PARTITION BY
+                        s.database_name,
+                        s.freeze_id
+                )
+        FROM snapshots AS s
+    )
+    UPDATE
+        el
+    SET
+        el.is_canned = 0
+    FROM #error_log AS el
+    JOIN snapshot_times AS st
+      ON st.id = el.id
+    WHERE st.freeze_id IS NULL
+    /*Not DATEDIFF, which counts the seconds that start in between*/
+    OR    st.resume_date <= DATEADD(SECOND, 10, st.freeze_date)
     OPTION(RECOMPILE);
 
     /*
