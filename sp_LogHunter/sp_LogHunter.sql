@@ -1146,10 +1146,11 @@ BEGIN
 
     /*
     A snapshot backup writes that I/O is frozen, that it was resumed, and on SQL
-    Server 2022 and later a third line. They go when I/O was resumed within 10
-    seconds. Writes wait during a freeze, so one that took longer or has no
-    resume stays, with its other lines. A resume without a freeze goes: the
-    freeze was before the window.
+    Server 2022 and later a third line. They go when I/O was resumed within 2
+    seconds. Writes wait during a freeze, and a long one is often a sign of a bad
+    snapshot setup, so one that took longer or has no resume stays, with its
+    other lines. A resume without a freeze stays too: the freeze was before the
+    window, so nothing says how long it took.
 
     The id is the order of the log. The time is not, when the clock is set back.
     */
@@ -1251,9 +1252,10 @@ BEGIN
     FROM #error_log AS el
     JOIN snapshot_times AS st
       ON st.id = el.id
-    WHERE st.freeze_id IS NULL
     /*Not DATEDIFF, which counts the seconds that start in between*/
-    OR    st.resume_date <= DATEADD(SECOND, 10, st.freeze_date)
+    WHERE st.resume_date <= DATEADD(SECOND, 2, st.freeze_date)
+    /*The clock was set back during the freeze, so its length is not known*/
+    AND   st.resume_date >= st.freeze_date
     OPTION(RECOMPILE);
 
     /*
