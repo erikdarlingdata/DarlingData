@@ -141,9 +141,9 @@ BEGIN
         t.name,
         description =
             CASE ap.name
-                WHEN N'@event_type' THEN N'used to pick which session you want to run'
+                WHEN N'@event_type' THEN N'used to pick which session you want to run. statements that compile on every run because of OPTION (RECOMPILE) are in "recompiles", not in "compiles"'
                 WHEN N'@query_duration_ms' THEN N'(>=) used to set a minimum query duration (milliseconds) to collect data for; 0 removes the floor and collects every duration'
-                WHEN N'@query_sort_order' THEN 'when you use the "query" event, lets you choose which metrics to sort results by. "memory" needs actual plans, so with @skip_plans = 1 the results are sorted by cpu'
+                WHEN N'@query_sort_order' THEN 'when you use the "query" event, lets you choose which metrics to sort results by. "memory" needs actual plans, so with @skip_plans = 1 the results are sorted by cpu. an unknown value sorts by cpu'
                 WHEN N'@skip_plans' THEN 'when you use the "query" event, lets you skip collecting actual execution plans'
                 WHEN N'@keep_prepare_rpc' THEN N'when you use the "query" event, adds a result set of the prepared-statement RPC calls (sp_prepare, sp_prepexec, sp_execute, sp_unprepare, the sp_cursor procedures, and sp_describe_undeclared_parameters) that are normally filtered out; the only reliable way to tell whether a client driver is preparing and reusing statements, e.g. pyodbc''s fast_executemany. these calls almost always finish in well under a millisecond, so you have to lower @query_duration_ms (to 0, or a fractional value like 0.1) to get any rows back; at the default of 500 the event session filters them out before they are ever collected'
                 WHEN N'@blocking_duration_ms' THEN N'(>=) used to set a minimum blocking duration to collect data for'
@@ -155,7 +155,7 @@ BEGIN
                 WHEN N'@session_id' THEN N'(inclusive) filter to only a specific session id, or a sample of session ids'
                 WHEN N'@sample_divisor' THEN N'the divisor for session ids when sampling a workload, e.g. SPID % 5'
                 WHEN N'@username' THEN N'(inclusive) filter to only a specific user'
-                WHEN N'@object_name' THEN N'(inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. It does not apply to waits'
+                WHEN N'@object_name' THEN N'(inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. Brackets are fine. A schema in the name is only used with blocking events. It does not apply to waits'
                 WHEN N'@object_schema' THEN N'(inclusive) the schema of the object you want to filter to; only needed with blocking events'
                 WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected. has no effect when @skip_plans = 1, and a warning says so'
                 WHEN N'@seconds_sample' THEN N'the duration in seconds to run the event session for'
@@ -415,7 +415,8 @@ CREATE TABLE
 CREATE TABLE
     #human_events_xml
 (
-    human_events_xml xml
+    human_events_xml xml,
+    showplan_xml xml /*only for query samples: the actual plan, which is then not in human_events_xml*/
 );
 
 CREATE TABLE
@@ -566,6 +567,8 @@ DECLARE
     @rds_file_note nvarchar(200) = N'',
     @rds_ring_note nvarchar(200) = N'',
     @fully_formed_babby nvarchar(1000) = N'',
+    @object_name_schema sysname, /*the schema and database written in @object_name, if any*/
+    @object_name_database sysname,
     @s_out integer,
     @s_sql nvarchar(max) = N'',
     @s_params nvarchar(max) = N'',
@@ -592,6 +595,10 @@ DECLARE
     @no_hash_events bigint = 0,
     @no_hash_duration_ms nvarchar(30) = N'',
     @dropped_events bigint = 0,
+    @dropped_too_big bit = 0,
+    @largest_dropped_bytes bigint = 0,
+    @dropped_incomplete nvarchar(100) = N'',
+    @dropped_advice nvarchar(200) = N'',
     @events_lost bit = 0,
     @view_tracker bit,
     @spe nvarchar(max) = N'.sys.sp_executesql ',
@@ -1090,6 +1097,48 @@ SET @fully_formed_babby =
         N'.' +
         QUOTENAME(@object_name);
 
+/*
+Events have the bare object name, so take brackets and a schema or database off.
+PARSENAME gives NULL for text it can't split, which then stays as it is. So
+does the name of an object that really has a dot or a bracket in it, which
+takes @database_name to know. For a blocking filter, a schema or database in
+the name says where to look.
+*/
+IF  @object_name LIKE N'%[[."]%'
+AND PARSENAME(LTRIM(RTRIM(@object_name)), 1) IS NOT NULL
+AND OBJECT_ID(@fully_formed_babby) IS NULL
+AND
+(
+     @event_type NOT LIKE N'%lock%'
+  OR PARSENAME(LTRIM(RTRIM(@object_name)), 4) IS NULL
+)
+BEGIN
+    SET @object_name_schema = PARSENAME(LTRIM(RTRIM(@object_name)), 2);
+    SET @object_name_database = PARSENAME(LTRIM(RTRIM(@object_name)), 3);
+    SET @object_name = PARSENAME(LTRIM(RTRIM(@object_name)), 1);
+
+    IF @event_type LIKE N'%lock%'
+    BEGIN
+        IF  @database_name <> N''
+        AND @object_name_database IS NOT NULL
+        AND ISNULL(DB_ID(@object_name_database), -1) <> ISNULL(DB_ID(@database_name), -2)
+        BEGIN
+            RAISERROR(N'@object_name is in database %s, but @database_name is %s. Use the same database in both.', 11, 1, @object_name_database, @database_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        SET @object_schema = ISNULL(@object_name_schema, @object_schema);
+        SET @database_name = ISNULL(@object_name_database, @database_name);
+
+        SET @fully_formed_babby =
+                QUOTENAME(@database_name) +
+                N'.' +
+                QUOTENAME(@object_schema) +
+                N'.' +
+                QUOTENAME(@object_name);
+    END;
+END;
+
 /*Some sanity checking*/
 IF @debug = 1 BEGIN RAISERROR(N'Sanity checking event types', 0, 1) WITH NOWAIT; END;
 /* You can only do this right now. */
@@ -1180,8 +1229,8 @@ IF @query_sort_order NOT IN
     N'event_time'
 )
 BEGIN
-   RAISERROR(N'That sort order (%s) you chose is so out of this world that i''m ignoring it', 0, 1, @query_sort_order) WITH NOWAIT;
-   SET @query_sort_order = N'avg cpu';
+   RAISERROR(N'That sort order (%s) you chose is so out of this world that i''m ignoring it. Sorting by cpu.', 0, 1, @query_sort_order) WITH NOWAIT;
+   SET @query_sort_order = N'cpu';
 END;
 
 /* The memory grant comes from the actual plan event, which @skip_plans = 1 turns off */
@@ -1445,6 +1494,26 @@ IF  @event_type LIKE N'%wait%'
 AND @object_name <> N''
 BEGIN
     RAISERROR(N'@object_name does not apply to waits, because wait events have no object name. sp_HumanEvents collects waits for every object.', 0, 1) WITH NOWAIT;
+END;
+
+IF  @event_type NOT LIKE N'%lock%'
+AND @event_type NOT LIKE N'%wait%'
+BEGIN
+    IF @object_name_schema IS NOT NULL
+    BEGIN
+        RAISERROR(N'The schema in @object_name is not used, because the events are filtered on the name alone. Objects named %s in other schemas are collected too. If the name itself has a dot, put it in brackets.', 0, 1, @object_name) WITH NOWAIT;
+    END;
+
+    IF  @object_name_database IS NOT NULL
+    AND
+    (
+         DB_ID(@object_name_database) IS NULL
+      OR DB_ID(@database_name) IS NULL
+      OR DB_ID(@object_name_database) <> DB_ID(@database_name)
+    )
+    BEGIN
+        RAISERROR(N'The database in @object_name (%s) is not used. To filter on a database, use @database_name.', 0, 1, @object_name_database) WITH NOWAIT;
+    END;
 END;
 
 /*
@@ -2547,16 +2616,54 @@ buffers are full, and the ring buffer removes the oldest ones when it is full.
 IF @azure = 0
 BEGIN
     SELECT
-        @dropped_events = s.dropped_event_count
+        @dropped_events = s.dropped_event_count,
+        @largest_dropped_bytes = s.largest_event_dropped_size,
+        @dropped_too_big =
+            CASE
+                WHEN s.largest_event_dropped_size > s.regular_buffer_size
+                AND  s.largest_event_dropped_size > s.large_buffer_size
+                THEN 1
+                ELSE 0
+            END
     FROM sys.dm_xe_sessions AS s
     WHERE s.name = @session_name;
 END;
 ELSE
 BEGIN
     SELECT
-        @dropped_events = s.dropped_event_count
+        @dropped_events = s.dropped_event_count,
+        @largest_dropped_bytes = s.largest_event_dropped_size,
+        @dropped_too_big =
+            CASE
+                WHEN s.largest_event_dropped_size > s.regular_buffer_size
+                AND  s.largest_event_dropped_size > s.large_buffer_size
+                THEN 1
+                ELSE 0
+            END
     FROM sys.dm_xe_database_sessions AS s
     WHERE s.name = @session_name;
+END;
+
+/*
+An event bigger than every buffer never fits, so event_file can't help. In a
+sample with plans that is nearly always a plan event, which no count uses.
+*/
+IF  @dropped_events > 0
+AND @dropped_too_big = 1
+AND @skip_plans = 0
+AND LOWER(@event_type) LIKE N'%quer%'
+BEGIN
+    SET @dropped_advice =
+        CASE
+            WHEN @rds = 1
+            THEN N'Use @skip_plans = 1 if you don''t need plans.'
+            ELSE N'Use a larger @max_memory_kb, or @skip_plans = 1 if you don''t need plans.'
+        END;
+
+    RAISERROR(N'Warning: session %s dropped %I64d events. The largest was %I64d bytes, too big for the session, so it was most likely an actual plan. Lost plan events leave out plans and memory grants, not executions. If other events were lost too, counts and totals are too low. %s', 10, 1, @session_name, @dropped_events, @largest_dropped_bytes, @dropped_advice) WITH NOWAIT;
+
+    /* said already, so the next check is only about the ring buffer */
+    SET @dropped_events = 0;
 END;
 
 IF  @dropped_events > 0
@@ -2571,23 +2678,55 @@ OR  EXISTS
           x.x.value('(/RingBufferTarget/@eventCount)[1]', 'bigint')
 )
 BEGIN
-    RAISERROR(N'Warning: session %s dropped events, so counts and totals are not complete. Use @target_output = N''event_file'' (not on Azure SQL Database or Managed Instance), a shorter @seconds_sample, or tighter filters.%s', 10, 1, @session_name, @rds_ring_note) WITH NOWAIT;
+    SELECT
+        /* with plans on, the lost events can all be plan events */
+        @dropped_incomplete =
+            CASE
+                WHEN @skip_plans = 0
+                AND  LOWER(@event_type) LIKE N'%quer%'
+                THEN N'counts, totals or plans are not complete'
+                ELSE N'counts and totals are not complete'
+            END,
+        @dropped_advice =
+            CASE
+                WHEN LOWER(@target_output) = N'ring_buffer'
+                THEN N'@target_output = N''event_file'' (not on Azure SQL Database or Managed Instance), '
+                ELSE N''
+            END;
+
+    RAISERROR(N'Warning: session %s dropped events, so %s. Use %sa shorter @seconds_sample, or tighter filters.%s', 10, 1, @session_name, @dropped_incomplete, @dropped_advice, @rds_ring_note) WITH NOWAIT;
 END;
 
 
 /*
 Parse XML events based on target output type
 ring_buffer wraps events in RingBufferTarget node, event_file does not
+
+Every .value() call reads its whole xml document again, so a query sample
+keeps the actual plan apart from the rest of the event.
 */
 IF LOWER(@target_output) = N'ring_buffer'
 BEGIN
     INSERT
         #human_events_xml WITH(TABLOCK)
     (
-        human_events_xml
+        human_events_xml,
+        showplan_xml
     )
     SELECT
-        human_events_xml = e.x.query('.')
+        human_events_xml =
+            CASE
+                WHEN @skip_plans = 0
+                AND  LOWER(@event_type) LIKE N'%quer%'
+                THEN e.x.query('<event>{@*, *[not(@name = "showplan_xml")]}</event>')
+                ELSE e.x.query('.')
+            END,
+        showplan_xml =
+            CASE
+                WHEN @skip_plans = 0
+                AND  LOWER(@event_type) LIKE N'%quer%'
+                THEN e.x.query('(data[@name = "showplan_xml"]/value/*)[1]')
+            END
     FROM #x AS x
     CROSS APPLY x.x.nodes('/RingBufferTarget/event') AS e(x);
 END;
@@ -2596,10 +2735,23 @@ BEGIN
     INSERT
         #human_events_xml WITH(TABLOCK)
     (
-        human_events_xml
+        human_events_xml,
+        showplan_xml
     )
     SELECT
-        human_events_xml = e.x.query('.')
+        human_events_xml =
+            CASE
+                WHEN @skip_plans = 0
+                AND  LOWER(@event_type) LIKE N'%quer%'
+                THEN e.x.query('<event>{@*, *[not(@name = "showplan_xml")]}</event>')
+                ELSE e.x.query('.')
+            END,
+        showplan_xml =
+            CASE
+                WHEN @skip_plans = 0
+                AND  LOWER(@event_type) LIKE N'%quer%'
+                THEN e.x.query('(data[@name = "showplan_xml"]/value/*)[1]')
+            END
     FROM #x AS x
     CROSS APPLY x.x.nodes('/event') AS e(x);
 END;
@@ -2634,11 +2786,21 @@ BEGIN
                 ),
             event_type = oa.c.value('@name', 'sysname'),
             database_name = oa.c.value('(action[@name="database_name"]/value/text())[1]', 'sysname'),
-            object_name = oa.c.value('(data[@name="object_name"]/value/text())[1]', 'sysname'),
+            /*
+            Plan events say "Dynamic SQL" for every statement outside a module.
+            Statement events say it for EXECUTE (N'...') but not for sp_executesql.
+            Neither tells dynamic SQL from an ad hoc batch, so it isn't shown.
+            */
+            object_name =
+                NULLIF
+                (
+                    oa.c.value('(data[@name="object_name"]/value/text())[1]', 'sysname'),
+                    N'Dynamic SQL'
+                ),
             object_id = oa.c.value('(data[@name="object_id"]/value/text())[1]', 'bigint'),
             sql_text = oa.c.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'),
             statement = oa.c.value('(data[@name="statement"]/value/text())[1]', 'nvarchar(max)'),
-            showplan_xml = CASE WHEN @skip_plans = 0 THEN oa.c.query('(data[@name="showplan_xml"]/value/*)[1]') ELSE N'<skip>Skipped Plans</skip>' END,
+            showplan_xml = CASE WHEN @skip_plans = 0 THEN xet.showplan_xml ELSE N'<skip>Skipped Plans</skip>' END,
             cpu_ms = oa.c.value('(data[@name="cpu_time"]/value/text())[1]', 'bigint') / 1000.,
             logical_reads = (oa.c.value('(data[@name="logical_reads"]/value/text())[1]', 'bigint') * 8) / 1024.,
             physical_reads = (oa.c.value('(data[@name="physical_reads"]/value/text())[1]', 'bigint') * 8) / 1024.,
@@ -2674,17 +2836,16 @@ BEGIN
         q.*,
         /*
         The group key, next to the hashes. Ad hoc statements have no object
-        name in the statement events and "Dynamic SQL" in the plan events.
-        An object id tells same-named modules of two schemas apart; for ad
+        name. An object id tells same-named modules of two schemas apart; for ad
         hoc text it differs from one text to the next, so it isn't used there.
         */
         group_database =
             ISNULL(q.database_name, N''),
         group_object =
-            ISNULL(NULLIF(q.object_name, N'Dynamic SQL'), N''),
+            ISNULL(q.object_name, N''),
         group_object_id =
             CASE
-                WHEN ISNULL(NULLIF(q.object_name, N'Dynamic SQL'), N'') = N''
+                WHEN ISNULL(q.object_name, N'') = N''
                 THEN 0
                 ELSE ISNULL(q.object_id, 0)
             END
@@ -2784,163 +2945,161 @@ BEGIN
         AND   q1.showplan_xml.exist('/ShowPlanXML/BatchSequence/Batch/Statements/StmtSimple/@StatementText') = 0;
     END;
 
+    /*
+    Statement events have the executions and their metrics, plan events have
+    the plans and memory grants. Each kind has its own aggregate: counting both
+    doubles the executions, and one aggregate over both reads the NULLs of
+    metrics that the other kind has, which raises a warning on every sample.
+    */
     WITH
-        query_agg AS
+        executions AS
     (
-       SELECT
-           q.query_plan_hash_signed,
-           q.query_hash_signed,
-           q.group_database,
-           q.group_object,
-           q.group_object_id,
-           plan_handle = q.plan_handle,
-           /*
-           Only this branch holds real execution events; the showplan
-           branch below contributes memory numbers for the same hash
-           group. The executions count has to see the difference, or
-           collecting plans doubles it.
-           */
-           is_execution = 1,
-           has_plan = 0,
-           /*totals*/
-           total_cpu_ms = ISNULL(q.cpu_ms, 0.),
-           total_logical_reads = ISNULL(q.logical_reads, 0.),
-           total_physical_reads = ISNULL(q.physical_reads, 0.),
-           total_duration_ms = ISNULL(q.duration_ms, 0.),
-           total_writes = ISNULL(q.writes, 0.),
-           total_spills_mb = ISNULL(q.spills_mb, 0.),
-           total_used_memory_mb = NULL,
-           total_granted_memory_mb = NULL,
-           total_rows = ISNULL(q.row_count, 0.),
-           /*averages*/
-           avg_cpu_ms = ISNULL(q.cpu_ms, 0.),
-           avg_logical_reads = ISNULL(q.logical_reads, 0.),
-           avg_physical_reads = ISNULL(q.physical_reads, 0.),
-           avg_duration_ms = ISNULL(q.duration_ms, 0.),
-           avg_writes = ISNULL(q.writes, 0.),
-           avg_spills_mb = ISNULL(q.spills_mb, 0.),
-           avg_used_memory_mb = NULL,
-           avg_granted_memory_mb = NULL,
-           avg_rows = CONVERT(decimal(19,0), ISNULL(q.row_count, 0))
-       FROM #queries AS q
-       WHERE q.event_type <> N'query_post_execution_showplan'
-
-       UNION ALL
-
-       SELECT
-           q.query_plan_hash_signed,
-           q.query_hash_signed,
-           q.group_database,
-           q.group_object,
-           q.group_object_id,
-           q.plan_handle,
-           is_execution = 0,
-           has_plan =
-               CASE
-                   WHEN q.showplan_xml.exist('*') = 1
-                   THEN 1
-                   ELSE 0
-               END,
-           /*totals*/
-           total_cpu_ms = NULL,
-           total_logical_reads = NULL,
-           total_physical_reads = NULL,
-           total_duration_ms = NULL,
-           total_writes = NULL,
-           total_spills_mb = NULL,
-           total_used_memory_mb = ISNULL(q.used_memory_mb, 0.),
-           total_granted_memory_mb = ISNULL(q.granted_memory_mb, 0.),
-           total_rows = NULL,
-           /*averages*/
-           avg_cpu_ms = NULL,
-           avg_logical_reads = NULL,
-           avg_physical_reads = NULL,
-           avg_duration_ms = NULL,
-           avg_writes = NULL,
-           avg_spills_mb = NULL,
-           avg_used_memory_mb = ISNULL(q.used_memory_mb, 0.),
-           avg_granted_memory_mb = ISNULL(q.granted_memory_mb, 0.),
-           avg_rows = NULL
-       FROM #queries AS q
-       WHERE q.event_type = N'query_post_execution_showplan'
+        SELECT
+            q.query_plan_hash_signed,
+            q.query_hash_signed,
+            q.group_database,
+            q.group_object,
+            q.group_object_id,
+            /* NULL sorts lowest here too, without a NULL in the aggregate */
+            plan_handle = NULLIF(MAX(ISNULL(q.plan_handle, 0x)), 0x),
+            total_cpu_ms = SUM(ISNULL(q.cpu_ms, 0.)),
+            total_logical_reads_mb = SUM(ISNULL(q.logical_reads, 0.)),
+            total_physical_reads_mb = SUM(ISNULL(q.physical_reads, 0.)),
+            total_duration_ms = SUM(ISNULL(q.duration_ms, 0.)),
+            total_writes_mb = SUM(ISNULL(q.writes, 0.)),
+            total_spills_mb = SUM(ISNULL(q.spills_mb, 0.)),
+            total_rows = SUM(ISNULL(q.row_count, 0.)),
+            avg_cpu_ms = AVG(ISNULL(q.cpu_ms, 0.)),
+            avg_logical_reads_mb = AVG(ISNULL(q.logical_reads, 0.)),
+            avg_physical_reads_mb = AVG(ISNULL(q.physical_reads, 0.)),
+            avg_duration_ms = AVG(ISNULL(q.duration_ms, 0.)),
+            avg_writes_mb = AVG(ISNULL(q.writes, 0.)),
+            avg_spills_mb = AVG(ISNULL(q.spills_mb, 0.)),
+            avg_rows = AVG(CONVERT(decimal(19,0), ISNULL(q.row_count, 0))),
+            executions =
+                SUM
+                (
+                    CONVERT
+                    (
+                        bigint,
+                        CASE
+                            WHEN q.plan_handle IS NOT NULL
+                            THEN 1
+                            ELSE 0
+                        END
+                    )
+                )
+        FROM #queries AS q
+        WHERE q.event_type <> N'query_post_execution_showplan'
+        GROUP BY
+            q.query_plan_hash_signed,
+            q.query_hash_signed,
+            q.group_database,
+            q.group_object,
+            q.group_object_id
+    ),
+        plans AS
+    (
+        SELECT
+            p.query_plan_hash_signed,
+            p.query_hash_signed,
+            p.group_database,
+            p.group_object,
+            p.group_object_id,
+            has_plan = MAX(p.has_plan),
+            plan_handle = NULLIF(MAX(ISNULL(p.plan_handle, 0x)), 0x),
+            captured_plan_handle =
+                NULLIF
+                (
+                    MAX
+                    (
+                        CASE
+                            WHEN p.has_plan = 1
+                            THEN ISNULL(p.plan_handle, 0x)
+                            ELSE 0x
+                        END
+                    ),
+                    0x
+                ),
+            total_used_memory_mb = SUM(ISNULL(p.used_memory_mb, 0.)),
+            total_granted_memory_mb = SUM(ISNULL(p.granted_memory_mb, 0.)),
+            avg_used_memory_mb = AVG(ISNULL(p.used_memory_mb, 0.)),
+            avg_granted_memory_mb = AVG(ISNULL(p.granted_memory_mb, 0.))
+        FROM
+        (
+            SELECT
+                q.query_plan_hash_signed,
+                q.query_hash_signed,
+                q.group_database,
+                q.group_object,
+                q.group_object_id,
+                q.plan_handle,
+                q.used_memory_mb,
+                q.granted_memory_mb,
+                has_plan =
+                    CASE
+                        WHEN q.showplan_xml.exist('*') = 1
+                        THEN 1
+                        ELSE 0
+                    END
+            FROM #queries AS q
+            WHERE q.event_type = N'query_post_execution_showplan'
+        ) AS p
+        GROUP BY
+            p.query_plan_hash_signed,
+            p.query_hash_signed,
+            p.group_database,
+            p.group_object,
+            p.group_object_id
     )
     SELECT
-        qa.query_plan_hash_signed,
-        qa.query_hash_signed,
-        qa.group_database,
-        qa.group_object,
-        qa.group_object_id,
-        has_plan = MAX(qa.has_plan),
+        query_plan_hash_signed = ISNULL(e.query_plan_hash_signed, p.query_plan_hash_signed),
+        query_hash_signed = ISNULL(e.query_hash_signed, p.query_hash_signed),
+        group_database = ISNULL(e.group_database, p.group_database),
+        group_object = ISNULL(e.group_object, p.group_object),
+        group_object_id = ISNULL(e.group_object_id, p.group_object_id),
+        has_plan = ISNULL(p.has_plan, 0),
         /*
         One hash pair can have several plan handles, and only some of them
         have a captured plan (@requested_memory_mb filters the plan events).
         The join below keeps one handle, so take one that has a plan.
         */
         plan_handle =
-            ISNULL
-            (
-                MAX
-                (
-                    CASE
-                        WHEN qa.has_plan = 1
-                        THEN qa.plan_handle
-                    END
-                ),
-                MAX(qa.plan_handle)
-            ),
-        total_cpu_ms = SUM(qa.total_cpu_ms),
-        total_logical_reads_mb = SUM(qa.total_logical_reads),
-        total_physical_reads_mb = SUM(qa.total_physical_reads),
-        total_duration_ms = SUM(qa.total_duration_ms),
-        total_writes_mb = SUM(qa.total_writes),
-        total_spills_mb = SUM(qa.total_spills_mb),
-        total_used_memory_mb = SUM(qa.total_used_memory_mb),
-        total_granted_memory_mb = SUM(qa.total_granted_memory_mb),
-        total_rows = SUM(qa.total_rows),
-        avg_cpu_ms = AVG(qa.avg_cpu_ms),
-        avg_logical_reads_mb = AVG(qa.avg_logical_reads),
-        avg_physical_reads_mb = AVG(qa.avg_physical_reads),
-        avg_duration_ms = AVG(qa.avg_duration_ms),
-        avg_writes_mb = AVG(qa.avg_writes),
-        avg_spills_mb = AVG(qa.avg_spills_mb),
-        avg_used_memory_mb = AVG(qa.avg_used_memory_mb),
-        avg_granted_memory_mb = AVG(qa.avg_granted_memory_mb),
-        avg_rows = AVG(qa.avg_rows),
-        /*
-        Counts only rows from the execution branch, exactly as
-        COUNT_BIG(plan_handle) did before plan collection added the
-        showplan branch — which doubled this number whenever
-        @skip_plans = 0, because both branches carry a plan_handle.
-        Written as SUM over 1s and 0s so no NULL ever reaches the
-        aggregate.
-
-        The CONVERT to bigint matches the shape the logged Queries
-        views use, SUM(CONVERT(bigint, ...)), and keeps the running
-        total off integer, which SUM over an integer literal would
-        overflow past 2.1 billion rows.
-        */
-        executions =
-            SUM
-            (
-                CONVERT
-                (
-                    bigint,
-                    CASE
-                        WHEN qa.is_execution = 1
-                        AND  qa.plan_handle IS NOT NULL
-                        THEN 1
-                        ELSE 0
-                    END
-                )
-            )
+            CASE
+                WHEN p.captured_plan_handle IS NOT NULL
+                THEN p.captured_plan_handle
+                WHEN e.plan_handle > p.plan_handle
+                OR   p.plan_handle IS NULL
+                THEN e.plan_handle
+                ELSE p.plan_handle
+            END,
+        e.total_cpu_ms,
+        e.total_logical_reads_mb,
+        e.total_physical_reads_mb,
+        e.total_duration_ms,
+        e.total_writes_mb,
+        e.total_spills_mb,
+        p.total_used_memory_mb,
+        p.total_granted_memory_mb,
+        e.total_rows,
+        e.avg_cpu_ms,
+        e.avg_logical_reads_mb,
+        e.avg_physical_reads_mb,
+        e.avg_duration_ms,
+        e.avg_writes_mb,
+        e.avg_spills_mb,
+        p.avg_used_memory_mb,
+        p.avg_granted_memory_mb,
+        e.avg_rows,
+        executions = ISNULL(e.executions, 0)
     INTO #totals
-    FROM query_agg AS qa
-    GROUP BY
-        qa.query_plan_hash_signed,
-        qa.query_hash_signed,
-        qa.group_database,
-        qa.group_object,
-        qa.group_object_id;
+    FROM executions AS e
+    FULL JOIN plans AS p
+      ON  p.query_plan_hash_signed = e.query_plan_hash_signed
+      AND p.query_hash_signed = e.query_hash_signed
+      AND p.group_database = e.group_database
+      AND p.group_object = e.group_object
+      AND p.group_object_id = e.group_object_id;
 
     IF @debug = 1 BEGIN SELECT N'#totals' AS table_name, * FROM #totals AS t; END;
 
@@ -6746,7 +6905,7 @@ OR    (x.waittime IS NOT NULL AND x2.wait_time IS NULL);
         ),
     event_type = oa.c.value(''@name'', ''sysname''),
     database_name = oa.c.value(''(action[@name="database_name"]/value/text())[1]'', ''sysname''),
-    [object_name] = oa.c.value(''(data[@name="object_name"]/value/text())[1]'', ''sysname''),
+    [object_name] = NULLIF(oa.c.value(''(data[@name="object_name"]/value/text())[1]'', ''sysname''), N''Dynamic SQL''),
     sql_text = oa.c.value(''(action[@name="sql_text"]/value/text())[1]'', ''nvarchar(max)''),
     statement = oa.c.value(''(data[@name="statement"]/value/text())[1]'', ''nvarchar(max)''),
     [showplan_xml] = oa.c.query(''(data[@name="showplan_xml"]/value/*)[1]''),

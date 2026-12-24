@@ -39,7 +39,15 @@ The blocking results name the batch times `last_batch_started` and `last_batch_c
 
 The plan results name the database of an ad hoc or prepared plan in `plan_database_name`: a plan from another database than the process can be the plan of the same text there.
 
-Waits by count and waits by duration show SQL Server's non-preemptive top waits only, and leave out its preemptive list.
+Waits by count and waits by duration show SQL Server's non-preemptive top waits only, and leave out its preemptive list. Waits by duration keeps only waits with an average of at least `@wait_duration_ms`. A wait with a large total and a short average shows in waits by count.
+
+Queries with significant waits also shows waits with no query text when they are lock waits of a session other than session 0 (a background session, for example), or waits for a worker.
+
+Potential I/O issues leaves out a snapshot that is CLEAN, with no long I/Os in its interval and no latch timeouts, unless its longest pending request took at least 100 ms.
+
+In memory conditions, the columns with `page` in their name that do not end in `_gb` (`locked_pages_allocated`, `large_pages_allocated`, `pages_allocated`, `pages_reserved`, `pages_free`, `pages_in_use` and `page_alloc_potential`) are in KB, not in pages, in the results and in the log table.
+
+With `@use_ring_buffer = 1`, and always on Azure SQL Managed Instance, a message gives the time of the oldest event in the ring buffer when the window starts before it.
 
 ## Parameters
 
@@ -50,7 +58,7 @@ Waits by count and waits by duration show SQL Server's non-preemptive top waits 
 | @end_date                    | datetimeoffset | latest date to show data for. A value without an offset (or with +00:00) is server local time, like the output. It is converted to UTC internally | a reasonable date                                                     | current date    |
 | @warnings_only               | bit            | only show rows where a warning or error was reported (the blocked process report is not filtered). Memory broker rows count as a warning only when the notification is SHRINK. | NULL, 0, 1                                                            | 0               |
 | @database_name               | sysname        | database name to show blocking events, deadlocks and their plans for| the name of a database                                                | NULL            |
-| @wait_duration_ms            | bigint         | minimum wait duration                                               | the minimum duration of a wait for queries with interesting waits     | 500             |
+| @wait_duration_ms            | bigint         | minimum wait duration. Also the minimum average for waits by duration, so waits with a large total and a short average show only in waits by count | the minimum duration of a wait for queries with interesting waits, and the minimum average wait for waits by duration | 500             |
 | @wait_round_interval_minutes | bigint         | interval to round minutes to for wait stats                         | interval to round minutes to for top wait stats by count and duration | 60              |
 | @skip_locks                  | bit            | skip the blocking and deadlocking section                           | 0 or 1                                                                | 0               |
 | @skip_waits                  | bit            | skip the wait stats section                                         | 0 or 1                                                                | 0               |

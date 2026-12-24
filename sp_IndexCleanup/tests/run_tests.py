@@ -1577,10 +1577,6 @@ CREATE INDEX ix_a ON dbo.k_filtered (a) WHERE b > 0;""",
 ALTER TABLE dbo.k_unique ADD CONSTRAINT uq_k_unique UNIQUE (a, b);
 CREATE UNIQUE INDEX ix_a ON dbo.k_unique (a);""",
         {"uq_k_unique", "ix_a"}),
-    "k_same_keys": ("""CREATE TABLE dbo.k_same_keys (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
-ALTER TABLE dbo.k_same_keys ADD CONSTRAINT pk_k_same_keys PRIMARY KEY NONCLUSTERED (a, b);
-CREATE INDEX ix_ab ON dbo.k_same_keys (a, b);""",
-        {"pk_k_same_keys", "ix_ab"}),
     "k_clustered": ("""CREATE TABLE dbo.k_clustered (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
 ALTER TABLE dbo.k_clustered ADD CONSTRAINT pk_k_clustered PRIMARY KEY CLUSTERED (a, b);
 CREATE INDEX ix_a ON dbo.k_clustered (a);""",
@@ -1595,6 +1591,98 @@ ALTER INDEX uq_k_disabled ON dbo.k_disabled DISABLE;""",
 ALTER TABLE dbo.k_partitioned ADD CONSTRAINT pk_k_partitioned PRIMARY KEY NONCLUSTERED (a, b) ON ps_d (b);
 CREATE INDEX ix_a ON dbo.k_partitioned (a) ON [PRIMARY];""",
         {"pk_k_partitioned", "ix_a"}),
+    # k_same_*: the same keys as a constraint that stays (issue #1222)
+    "k_same_keys": ("""CREATE TABLE dbo.k_same_keys (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_keys ADD CONSTRAINT pk_k_same_keys PRIMARY KEY NONCLUSTERED (a, b DESC);
+CREATE INDEX ix_ab ON dbo.k_same_keys (a, b DESC);""",
+        {"pk_k_same_keys"}),
+    "k_same_fk": ("""CREATE TABLE dbo.k_same_fk (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_fk ADD CONSTRAINT uq_k_same_fk UNIQUE (a);
+CREATE INDEX ix_a ON dbo.k_same_fk (a);
+CREATE TABLE dbo.k_same_fk_child (a integer NOT NULL REFERENCES dbo.k_same_fk (a));""",
+        {"uq_k_same_fk"}),
+    # A clustered index that is not unique: its key is in every index
+    "k_same_cluster": ("""CREATE TABLE dbo.k_same_cluster (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+CREATE CLUSTERED INDEX cx ON dbo.k_same_cluster (c);
+ALTER TABLE dbo.k_same_cluster ADD CONSTRAINT pk_k_same_cluster PRIMARY KEY NONCLUSTERED (a);
+CREATE INDEX ix_a ON dbo.k_same_cluster (a) INCLUDE (c);""",
+        {"cx", "pk_k_same_cluster"}),
+    "k_same_page": ("""CREATE TABLE dbo.k_same_page (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_page ADD CONSTRAINT pk_k_same_page PRIMARY KEY NONCLUSTERED (a) WITH (DATA_COMPRESSION = PAGE);
+CREATE INDEX ix_a_1 ON dbo.k_same_page (a);
+CREATE INDEX ix_a_2 ON dbo.k_same_page (a);""",
+        {"pk_k_same_page"}),
+    # Sparse columns rule out compression
+    "k_same_sparse": ("""CREATE TABLE dbo.k_same_sparse (a integer NOT NULL, b integer SPARSE NULL);
+ALTER TABLE dbo.k_same_sparse ADD CONSTRAINT pk_k_same_sparse PRIMARY KEY NONCLUSTERED (a);
+CREATE INDEX ix_a ON dbo.k_same_sparse (a);""",
+        {"pk_k_same_sparse"}),
+    "k_same_chain": ("""CREATE TABLE dbo.k_same_chain (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_chain ADD CONSTRAINT pk_k_same_chain PRIMARY KEY NONCLUSTERED (a, b);
+CREATE INDEX ix_a ON dbo.k_same_chain (a);
+CREATE INDEX ix_ab ON dbo.k_same_chain (a, b);""",
+        {"pk_k_same_chain"}),
+    # Uses the partition scheme of d_aligned, with one partition of the primary key compressed
+    "k_same_mixed": ("""CREATE TABLE dbo.k_same_mixed (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_mixed ADD CONSTRAINT pk_k_same_mixed PRIMARY KEY NONCLUSTERED (a, b) WITH (DATA_COMPRESSION = PAGE ON PARTITIONS (1)) ON ps_d (b);
+CREATE INDEX ix_ab ON dbo.k_same_mixed (a, b) ON ps_d (b);""",
+        {"pk_k_same_mixed"}),
+    # A wider plain index takes the narrow one, as before
+    "k_same_wider": ("""CREATE TABLE dbo.k_same_wider (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_wider ADD CONSTRAINT pk_k_same_wider PRIMARY KEY NONCLUSTERED (a);
+CREATE INDEX ix_a ON dbo.k_same_wider (a);
+CREATE INDEX ix_ab ON dbo.k_same_wider (a, b);""",
+        {"pk_k_same_wider", "ix_ab"}),
+    # The index becomes unique in place of the other constraint, as before
+    "k_same_replaces": ("""CREATE TABLE dbo.k_same_replaces (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_replaces ADD CONSTRAINT pk_k_same_replaces PRIMARY KEY NONCLUSTERED (a);
+ALTER TABLE dbo.k_same_replaces ADD CONSTRAINT uq_k_same_replaces UNIQUE (a);
+CREATE INDEX ix_a ON dbo.k_same_replaces (a);""",
+        {"pk_k_same_replaces", "ix_a"}),
+    # No advice for the index from here on
+    "k_same_missing": ("""CREATE TABLE dbo.k_same_missing (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_missing ADD CONSTRAINT pk_k_same_missing PRIMARY KEY NONCLUSTERED (a);
+CREATE INDEX ix_a ON dbo.k_same_missing (a) INCLUDE (b);""",
+        {"pk_k_same_missing", "ix_a"}),
+    "k_same_cluster_missing": ("""CREATE TABLE dbo.k_same_cluster_missing (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+CREATE CLUSTERED INDEX cx ON dbo.k_same_cluster_missing (c);
+ALTER TABLE dbo.k_same_cluster_missing ADD CONSTRAINT pk_k_same_cluster_missing PRIMARY KEY NONCLUSTERED (a);
+CREATE INDEX ix_a ON dbo.k_same_cluster_missing (a) INCLUDE (b, c);""",
+        {"cx", "pk_k_same_cluster_missing", "ix_a"}),
+    "k_same_fk_missing": ("""CREATE TABLE dbo.k_same_fk_missing (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_fk_missing ADD CONSTRAINT uq_k_same_fk_missing UNIQUE (a);
+CREATE INDEX ix_a ON dbo.k_same_fk_missing (a) INCLUDE (b);
+CREATE TABLE dbo.k_same_fk_missing_child (a integer NOT NULL REFERENCES dbo.k_same_fk_missing (a));""",
+        {"uq_k_same_fk_missing", "ix_a"}),
+    "k_same_desc": ("""CREATE TABLE dbo.k_same_desc (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_desc ADD CONSTRAINT pk_k_same_desc PRIMARY KEY NONCLUSTERED (a);
+CREATE INDEX ix_a ON dbo.k_same_desc (a DESC);""",
+        {"pk_k_same_desc", "ix_a"}),
+    "k_same_order": ("""CREATE TABLE dbo.k_same_order (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_order ADD CONSTRAINT pk_k_same_order PRIMARY KEY NONCLUSTERED (a, b);
+CREATE INDEX ix_ba ON dbo.k_same_order (b, a);""",
+        {"pk_k_same_order", "ix_ba"}),
+    "k_same_filtered": ("""CREATE TABLE dbo.k_same_filtered (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_filtered ADD CONSTRAINT pk_k_same_filtered PRIMARY KEY NONCLUSTERED (a);
+CREATE INDEX ix_a ON dbo.k_same_filtered (a) WHERE a > 0;""",
+        {"pk_k_same_filtered", "ix_a"}),
+    "k_same_unique": ("""CREATE TABLE dbo.k_same_unique (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_unique ADD CONSTRAINT pk_k_same_unique PRIMARY KEY NONCLUSTERED (a);
+CREATE UNIQUE INDEX ix_a ON dbo.k_same_unique (a);""",
+        {"pk_k_same_unique", "ix_a"}),
+    "k_same_disabled": ("""CREATE TABLE dbo.k_same_disabled (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_disabled ADD CONSTRAINT pk_k_same_disabled PRIMARY KEY NONCLUSTERED (a);
+CREATE INDEX ix_a ON dbo.k_same_disabled (a);
+ALTER INDEX pk_k_same_disabled ON dbo.k_same_disabled DISABLE;""",
+        {"ix_a"}),
+    "k_same_clustered": ("""CREATE TABLE dbo.k_same_clustered (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_clustered ADD CONSTRAINT pk_k_same_clustered PRIMARY KEY CLUSTERED (a);
+CREATE INDEX ix_a ON dbo.k_same_clustered (a);""",
+        {"pk_k_same_clustered", "ix_a"}),
+    "k_same_partitioned": ("""CREATE TABLE dbo.k_same_partitioned (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_partitioned ADD CONSTRAINT pk_k_same_partitioned PRIMARY KEY NONCLUSTERED (a, b) ON ps_d (b);
+CREATE INDEX ix_ab ON dbo.k_same_partitioned (a, b) ON [PRIMARY];""",
+        {"pk_k_same_partitioned", "ix_ab"}),
 }
 
 # One line per index: table|index|unique|disabled|clustered|key column ids|include column ids
@@ -1665,6 +1753,16 @@ def run_dedupe_tests(server, password):
                     not errors and found and not any(r.get("script_type") == "DISABLE SCRIPT" for r in found),
                     "; ".join(errors[:3]))
 
+        # The same for a primary key on the same keys, and for a table under the size filters
+        for args in ("@min_reads = 1", "@min_rows = 1", "@min_size_gb = 1"):
+            out = run_text(server, password,
+                           "SELECT n = COUNT_BIG(*) FROM dbo.k_same_keys AS k WITH (INDEX (ix_ab));\nGO\n"
+                           + procedure.rstrip(";") + ", @table_name = N'k_same_keys', %s;" % args, DEDUPE_DB)
+            errors = find_sql_errors(out)
+            assert_test("23o: no advice for an index on the primary key's keys with %s" % args,
+                        not errors and "DISABLE;" not in out
+                        and ("\tix_ab\t" in out) == (args == "@min_reads = 1"), "; ".join(errors[:3]))
+
         out = run_text(server, password, wide + procedure, DEDUPE_DB)
         errors = find_sql_errors(out)
         rows = parse_output(out)
@@ -1710,15 +1808,52 @@ def run_dedupe_tests(server, password):
         for table, index, target in (("k_uc", "ix_a_1", "uq_k_uc"), ("k_uc", "ix_a_inc", "uq_k_uc"),
                                      ("k_pk", "ix_a", "pk_k_pk"), ("k_chain", "ix_a", "uq_k_chain"),
                                      ("k_chain", "ix_ab", "uq_k_chain"), ("k_twins", "ix_a", "uq_k_twins_1"),
-                                     ("k_replaced", "ix_a", "ix_ab")):
+                                     ("k_replaced", "ix_a", "ix_ab"), ("k_same_chain", "ix_a", "pk_k_same_chain"),
+                                     ("k_same_wider", "ix_a", "ix_ab")):
             found = find_rows(rows, table_name=table, index_name=index, script_type="DISABLE SCRIPT")
             assert_test("23l: %s: %s is a Key Subset of %s" % (table, index, target),
                         len(found) == 1 and found[0].get("consolidation_rule") == "Key Subset"
                         and found[0].get("target_index_name") == target, str(found)[:300])
+        for table, index, target in (("k_same_keys", "ix_ab", "pk_k_same_keys"), ("k_same_fk", "ix_a", "uq_k_same_fk"),
+                                     ("k_same_cluster", "ix_a", "pk_k_same_cluster"),
+                                     ("k_same_page", "ix_a_1", "pk_k_same_page"),
+                                     ("k_same_page", "ix_a_2", "pk_k_same_page"),
+                                     ("k_same_chain", "ix_ab", "pk_k_same_chain"),
+                                     ("k_same_mixed", "ix_ab", "pk_k_same_mixed")):
+            found = find_rows(rows, table_name=table, index_name=index, script_type="DISABLE SCRIPT")
+            assert_test("23p: %s: %s is a Key Duplicate of %s" % (table, index, target),
+                        len(found) == 1 and found[0].get("consolidation_rule") == "Key Duplicate"
+                        and found[0].get("target_index_name") == target, str(found)[:300])
+
+        # A primary key that is a target always has a row, and counts in the summary of its table
+        for table, losers, expected in (
+                ("k_pk", "ix_a", {"COMPRESSION SCRIPT"}),
+                ("k_same_keys", "ix_ab", {"COMPRESSION SCRIPT"}),
+                ("k_same_page", "ix_a_1, ix_a_2", {"KEPT"}),
+                ("k_same_sparse", "ix_a", {"COMPRESSION INELIGIBLE", "KEPT"}),
+                ("k_same_chain", "ix_a, ix_ab", {"COMPRESSION SCRIPT"}),
+                ("k_same_mixed", "ix_ab", {"COMPRESSION SCRIPT - PARTITION"})):
+            found = find_rows(rows, table_name=table, index_name="pk_" + table)
+            assert_test("23q: the row of pk_%s names the indexes it supersedes" % table,
+                        found and {r.get("script_type") for r in found} == expected
+                        and all(r.get("superseded_info") == "Supersedes " + losers for r in found),
+                        str([(r.get("script_type"), r.get("superseded_info")) for r in found]))
+            line = next((x for x in out.splitlines()
+                         if x.startswith("TABLE\t") and "\t%s\t" % table in x), "")
+            gone = losers.count(",") + 1
+            assert_test("23r: the summary of %s counts the primary key" % table,
+                        "\t1\t%d\t%d\t0\t" % (gone + 1, gone) in line
+                        and "\t%.1f%%\t" % (100.0 * gone / (gone + 1)) in line, line[:300])
+        page = find_rows(rows, table_name="k_same_page", index_name="pk_k_same_page")
+        assert_test("23s: a compressed primary key gets no script",
+                    page and all(r.get("script") in ("", "NULL") for r in page), str(page)[:300])
+        bare = find_rows(rows, table_name="k_same_missing", index_name="pk_k_same_missing")
+        assert_test("23t: a primary key that replaces nothing supersedes nothing",
+                    bare and all(r.get("superseded_info") == "N/A" for r in bare), str(bare)[:300])
         touched = [r["script"] for r in scripts
                    if r.get("script_type") in ("MERGE SCRIPT", "DISABLE SCRIPT", "DISABLE CONSTRAINT SCRIPT")
                    and re.search(r"\[(uq|pk)_k_\w+\]", r["script"])
-                   and not re.search(r"DROP CONSTRAINT \[uq_k_(twins_2|replaced|replaces_a)\]", r["script"])]
+                   and not re.search(r"DROP CONSTRAINT \[uq_k_(twins_2|replaced|replaces_a|same_replaces)\]", r["script"])]
         assert_test("23m: no script for a constraint that takes an index's place",
                     not touched, "; ".join(touched[:3]))
         text = superseded("k_uc", "uq_k_uc")

@@ -5293,15 +5293,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     there is to find. An index can take the place of another on the same table
     and filter when its keys start with the other's keys, in the same
     directions. A unique index only gives way to a unique index on the same
-    keys. A unique constraint or a nonclustered primary key is a target only for
-    an index on fewer keys, and only when it already has all of its columns.
+    keys. A unique constraint or a nonclustered primary key is a target only when
+    it already has all of the index's columns.
 
     1. Of the indexes on the same keys and filter, one is the head.
     2. The head stays when nothing wider can take its place.
     3. Every other index points at an index that stays, so there are no chains.
     4. Unique constraints go to the head on their keys, or to one constraint.
-    5. A head that a wider constraint covers goes to that constraint, along with
-       every index that points at the head.
+    5. A head that a constraint on the same or wider keys covers goes to that
+       constraint, along with every index that points at the head.
     */
     INSERT INTO
         #dedupe_index
@@ -5728,7 +5728,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
     /*
     A nonunique, unfiltered head that stays, and every index that points at it,
-    go to a wider unique constraint or nonclustered primary key that starts with
+    go to a unique constraint or nonclustered primary key that has or starts with
     the same keys. A constraint can't take includes, so it has to have every
     column of all of them already. The clustered index keys are in every index.
     Only a constraint that itself stays counts.
@@ -5749,7 +5749,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WHERE c.scope_hash = head.scope_hash
         AND   c.is_unique_constraint = 1
         AND   c.target_hash IS NULL
-        AND   LEFT(c.key_columns, LEN(head.key_columns) + 2) COLLATE Latin1_General_BIN2 = head.key_columns + N', '
+        AND   LEFT(c.key_columns + N', ', LEN(head.key_columns) + 2) COLLATE Latin1_General_BIN2 = head.key_columns + N', '
         AND   NOT EXISTS
         (
             /* A column of the head, or of an index that points at it, that the constraint lacks */
@@ -5798,6 +5798,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             CASE
                 WHEN di.is_unique_constraint = 1
                 THEN N'Unique Constraint Replacement'
+                /* A primary key has no real hashes here, so compare the keys */
+                WHEN t.is_unique_constraint = 1
+                AND  t.key_columns COLLATE Latin1_General_BIN2 = di.key_columns
+                THEN N'Key Duplicate'
                 WHEN di.key_filter_hash <> t.key_filter_hash
                 THEN N'Key Subset'
                 WHEN di.exact_match_hash = t.exact_match_hash
@@ -7295,7 +7299,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     AND   ia.database_id = @current_database_id
     OPTION(RECOMPILE);
 
-    /* Add clustered indexes to #index_analysis specifically for compression purposes */
+    /*
+    Add clustered indexes and primary keys to #index_analysis for compression.
+    A primary key that takes the place of other indexes is added even when it
+    can't be compressed, so that the results show it and the summary counts it.
+    */
     IF @debug = 1
     BEGIN
         RAISERROR('Adding clustered indexes to #index_analysis for compression', 0, 0) WITH NOWAIT;
@@ -7318,7 +7326,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         key_columns,
         included_columns,
         filter_definition,
-        original_index_definition
+        original_index_definition,
+        superseded_by
     )
     SELECT
         fo.database_id,
@@ -7394,7 +7403,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ELSE N' UNIQUE '
                     END +
                     CASE
-                        WHEN ce.index_id = 1
+                        WHEN fo.index_id = 1
                         THEN N'CLUSTERED'
                         ELSE N'NONCLUSTERED'
                     END
@@ -7533,17 +7542,48 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 END +
                 N';'
             ELSE N''
-        END
+        END,
+        superseded_by = N'Supersedes ' + sp.loser_part
     FROM #filtered_objects AS fo
     JOIN #index_details AS id
       ON  id.database_id = fo.database_id
       AND id.object_id = fo.object_id
       AND id.index_id = fo.index_id
       AND id.key_ordinal = 1 /* Only need one row per index */
-    JOIN #compression_eligibility AS ce
+    /* An index that is already compressed has no row here */
+    LEFT JOIN #compression_eligibility AS ce
       ON  ce.database_id = fo.database_id
       AND ce.object_id = fo.object_id
       AND ce.index_id = fo.index_id
+    OUTER APPLY
+    (
+        /* The indexes disabled in favor of this primary key */
+        SELECT
+            loser_part =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' +
+                            ia_loser.index_name
+                        FROM #dedupe_index AS di
+                        JOIN #index_analysis AS ia_loser
+                          ON ia_loser.index_hash = di.index_hash
+                        WHERE di.target_hash = id.index_hash
+                        AND   id.is_primary_key = 1
+                        AND   ia_loser.action = N'DISABLE'
+                        ORDER BY
+                            ia_loser.index_name
+                        FOR
+                            XML
+                            PATH(''),
+                            TYPE
+                    ).value('text()[1]', 'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+    ) AS sp
     LEFT JOIN
     (
         /* One row per index carrying its storage/partition layout */
@@ -7573,8 +7613,32 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
          fo.index_id = 1 /* Clustered indexes only */
       OR id.is_primary_key = 1
     )
-    AND   (ce.can_compress = 1 OR ce.read_only_filegroup = 1) /* Only those eligible for compression */
-    AND   fo.can_compress = 1 /* One #filtered_objects row per index, not one per partition compression mix */
+    /* Only those eligible for compression, and primary keys that take the place of others */
+    AND
+    (
+         ce.can_compress = 1
+      OR ce.read_only_filegroup = 1
+      OR sp.loser_part IS NOT NULL
+    )
+    /* One #filtered_objects row per index, not one per partition compression mix */
+    AND
+    (
+         fo.can_compress = 1
+      OR
+      (
+            sp.loser_part IS NOT NULL
+        AND NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #filtered_objects AS fo_other
+                WHERE fo_other.database_id = fo.database_id
+                AND   fo_other.object_id = fo.object_id
+                AND   fo_other.index_id = fo.index_id
+                AND   fo_other.can_compress = 1
+            )
+      )
+    )
     AND   fo.database_id = @current_database_id
     /* Only add if not already in #index_analysis */
     AND   NOT EXISTS
