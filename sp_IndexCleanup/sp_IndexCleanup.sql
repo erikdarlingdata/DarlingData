@@ -8076,6 +8076,95 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WHERE n.token IS NOT NULL
         OPTION(RECOMPILE, MAXRECURSION 0);
 
+        /*
+        A hint that did not come out clean, such as one built from parts: the name
+        can be anywhere in that text, so take every word of it. The text is cut into
+        pieces first. A piece starts 3,800 characters after the one before it. The
+        rest of its 4,000 is the character before a word and the end of the last word.
+        */
+        WITH
+            pieces AS
+        (
+            SELECT
+                ht.hint_id,
+                piece_start = CONVERT(bigint, 0),
+                piece = CONVERT(nvarchar(4000), N' ' + SUBSTRING(ht.hint_text, 1, 3999))
+            FROM #hint_text AS ht
+            WHERE EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #hint_name AS hn
+                WHERE hn.hint_id = ht.hint_id
+                AND   hn.search_all = 1
+            )
+
+            UNION ALL
+
+            SELECT
+                p.hint_id,
+                piece_start = CONVERT(bigint, p.piece_start + 3800),
+                piece = CONVERT(nvarchar(4000), SUBSTRING(ht.hint_text, p.piece_start + 3800, 4000))
+            FROM pieces AS p
+            JOIN #hint_text AS ht
+              ON ht.hint_id = p.hint_id
+            /* More than the 3,801 characters in which a word is looked for */
+            WHERE DATALENGTH(p.piece) > 7602
+        ),
+            digits AS
+        (
+            SELECT
+                v.d
+            FROM
+            (
+                VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)
+            ) AS v (d)
+        ),
+            positions AS
+        (
+            /* The second to the 3,801st character of a piece */
+            SELECT
+                position =
+                    d1.d + d2.d * 10 + d3.d * 100 + d4.d * 1000 + 2
+            FROM digits AS d1
+            CROSS JOIN digits AS d2
+            CROSS JOIN digits AS d3
+            CROSS JOIN digits AS d4
+            WHERE d4.d * 10 + d3.d < 38
+        )
+        INSERT INTO
+            #hint_name
+        WITH
+            (TABLOCK)
+        (
+            hint_id,
+            index_name,
+            search_all
+        )
+        SELECT DISTINCT
+            p.hint_id,
+            w.word,
+            search_all = 0
+        FROM pieces AS p
+        CROSS JOIN positions AS n
+        CROSS APPLY
+        (
+            SELECT
+                word =
+                    CONVERT
+                    (
+                        nvarchar(200),
+                        SUBSTRING
+                        (
+                            p.piece,
+                            n.position,
+                            PATINDEX(N'%[^A-Z0-9_@#$]%', SUBSTRING(p.piece, n.position, 199) + N' ') - 1
+                        )
+                    )
+        ) AS w
+        WHERE SUBSTRING(p.piece, n.position - 1, 2) LIKE N'[^A-Z0-9_@#$][A-Z0-9_@#$]'
+        OPTION(RECOMPILE, MAXRECURSION 0);
+
         INSERT INTO
             #index_hint
         WITH
@@ -8109,8 +8198,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         OPTION(RECOMPILE);
 
         /*
-        A hint that did not come out clean, such as one built from parts: look for
-        the whole name anywhere in that text, with no identifier character beside it
+        A name with a space or another special character is not one word.
+        Look for it in the same texts, with no word character beside it.
         */
         INSERT INTO
             #index_hint
@@ -8135,7 +8224,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ) AS n
         JOIN #hint_text AS h
           ON CHARINDEX(n.name, h.hint_text) > 0
-        WHERE EXISTS
+        WHERE n.name LIKE N'%[^A-Z0-9_@#$]%'
+        AND   EXISTS
         (
             SELECT
                 1/0

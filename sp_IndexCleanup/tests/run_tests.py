@@ -1832,6 +1832,9 @@ HINT_CASES = (
     ("a name elsewhere in a hinted module", "ix29",
      "AS SELECT n = N'ix29'; SELECT h.a FROM {t} AS h WITH (INDEX({w})); /* ix29 */", False),
     ("a name in a module that only has CHARINDEX", "ix30", "AS SELECT n = CHARINDEX(N'ix30', N'a');", False),
+    # The name is 3,802 to 3,999 characters into the module, where one piece of text ends
+    ("a name that is added far into a module", "ix33",
+     "AS " + " " * 3700 + "DECLARE @s nvarchar(max) = N'SELECT h.a FROM {t} AS h WITH (INDEX(' + QUOTENAME(N'ix33') + N'));'; EXECUTE (@s);", True),
     ("a longer hinted name", "ix31", "INDEX({w})", False),
     ("a column of FORCESEEK", "b", "FORCESEEK({w}(a, b))", False),
 )
