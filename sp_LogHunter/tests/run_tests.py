@@ -57,6 +57,9 @@ also checks the messages about permissions and dates.
 A fifth group, Healthy, uses made-up logs for the lines of snapshot backups, new
 log files and clean DBCC checks, which must go only when nothing is wrong.
 
+A sixth group, Archives, uses made-up archives whose reported dates are an hour
+off, as they are after a clock change.
+
 SIDE EFFECT: this harness writes lines to the SQL Server error log (the
 markers). That cannot be undone without cycling the log, which would be far more
 disruptive than the lines, so the harness does not try. The marker text is
@@ -659,7 +662,7 @@ def validation_tests(server, password, R):
                 "no warning for language_id %s" % other)
 
 
-def run_fake_log(server, password, lines, args="", before="", after=""):
+def run_fake_log(server, password, lines, args="", before="", after="", archives=None):
     """Run a temporary copy of the installed procedure on a made-up log.
 
     Each line is (process_info, text) or (process_info, text, seconds), and the
@@ -667,24 +670,41 @@ def run_fake_log(server, password, lines, args="", before="", after=""):
     with the same seconds have the same log_date. The text FAIL makes the read
     fail, and DOOM makes it fail in a way that dooms an open transaction. A read
     in either direction ends at the text STOP, as on Linux at some lines.
+
+    `archives` lists when archives 1, 2, ... ended, as sp_enumerrorlogs reports
+    it. A line can then name its archive as a fourth value, and all seconds count
+    from @t, midnight yesterday, which is where a run with @days_back = 1 starts.
     """
     values = ", ".join(
-        "(DATEADD(MILLISECOND, %d, DATEADD(SECOND, %d, @t)), N'%s', N'%s')"
+        "(DATEADD(MILLISECOND, %d, DATEADD(SECOND, %d, @t)), N'%s', N'%s', %d)"
         % (round((l[2] if len(l) > 2 else 0) * 1000) % 1000,
-           round((l[2] if len(l) > 2 else 0) * 1000) // 1000, _esc(l[0]), _esc(l[1])) for l in lines)
+           round((l[2] if len(l) > 2 else 0) * 1000) // 1000, _esc(l[0]), _esc(l[1]),
+           l[3] if len(l) > 3 else 0) for l in lines)
+    start = "DATEADD(MINUTE, -10, GETDATE())"
+    fake_enum = ""
+    call = "@first_log_only = 1"
+    if archives is not None:
+        start = "CONVERT(date, DATEADD(DAY, -1, GETDATE()))"
+        fake_enum = (
+            "CREATE TABLE #fake_archives (archive integer, log_date datetime, log_size bigint); "
+            "INSERT #fake_archives (archive, log_date, log_size) VALUES (0, GETDATE(), 0)%s; "
+            "EXECUTE (N'CREATE PROCEDURE #fake_enum AS SELECT a.archive, a.log_date, a.log_size FROM #fake_archives AS a;'); "
+            % "".join(", (%d, DATEADD(SECOND, %d, @t), 0)" % (i, at) for i, at in enumerate(archives, 1)))
+        call = "@first_log_only = 0"
     sql = """
 SET NOCOUNT ON; SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON;
-CREATE TABLE #fake (id integer IDENTITY, log_date datetime, process_info nvarchar(100), text nvarchar(4000));
+CREATE TABLE #fake (id integer IDENTITY, log_date datetime, process_info nvarchar(100), text nvarchar(4000), archive integer);
 /*A whole second, so that a test can say where the seconds start*/
-DECLARE @t datetime = CONVERT(varchar(19), DATEADD(MINUTE, -10, GETDATE()), 126);
-INSERT #fake (log_date, process_info, text) VALUES %s;
+DECLARE @t datetime = CONVERT(varchar(19), %s, 126);
+INSERT #fake (log_date, process_info, text, archive) VALUES %s;
+%s
 EXECUTE (N'CREATE PROCEDURE #fake_read @log integer, @type integer, @text nvarchar(4000), @text2 nvarchar(4000),
     @from nvarchar(30), @to nvarchar(30), @order nvarchar(10) AS
 IF EXISTS (SELECT 1/0 FROM #fake AS f WHERE f.text = N''FAIL'') RAISERROR(N''the fake read failed'', 16, 1);
 IF EXISTS (SELECT 1/0 FROM #fake AS f WHERE f.text = N''DOOM'') SELECT f.log_date, f.process_info, CONVERT(nvarchar(10), CONVERT(integer, f.text)) FROM #fake AS f;
 /*On Linux only a read from the start ends the last line with a line feed*/
 SELECT f.log_date, f.process_info, f.text + CASE WHEN @order = N''ASC'' AND f.text = N''corrupt last'' THEN NCHAR(10) ELSE N'''' END FROM #fake AS f
-WHERE @log = 0 AND (@text IS NULL OR CHARINDEX(@text, f.text) > 0) AND f.log_date >= @from AND f.log_date <= @to
+WHERE f.archive = @log AND (@text IS NULL OR CHARINDEX(@text, f.text) > 0) AND f.log_date >= @from AND f.log_date <= @to
 AND NOT EXISTS (SELECT 1/0 FROM #fake AS s WHERE s.text = N''STOP'' AND ((@order = N''ASC'' AND s.id <= f.id) OR (@order = N''DESC'' AND s.id >= f.id)))
 ORDER BY CASE WHEN @order = N''DESC'' THEN -f.id ELSE f.id END;');
 DECLARE @d nvarchar(max) = OBJECT_DEFINITION(OBJECT_ID(N'dbo.sp_LogHunter'));
@@ -692,13 +712,14 @@ DECLARE @d nvarchar(max) = OBJECT_DEFINITION(OBJECT_ID(N'dbo.sp_LogHunter'));
 SET @d = REPLACE(@d, N'N''master.dbo.xp_readerrorlog'',', N'N''@real'',');
 SET @d = REPLACE(@d, N'master.dbo.xp_readerrorlog', N'#fake_read');
 SET @d = REPLACE(@d, N'N''@real'',', N'N''master.dbo.xp_readerrorlog'',');
+IF OBJECT_ID(N'tempdb..#fake_archives') IS NOT NULL SET @d = REPLACE(@d, N'EXECUTE sys.sp_enumerrorlogs', N'EXECUTE #fake_enum');
 /*The second read, from the end of the file, is only for Linux*/
 SET @d = REPLACE(@d, N'SERVERPROPERTY(N''PathSeparator'')', N'N''/''');
 SET @d = STUFF(@d, CHARINDEX(N'dbo.sp_LogHunter', @d), 16, N'#lh_copy');
 SET @d = STUFF(@d, 1, CHARINDEX(N'PROCEDURE', @d) - 1, N'CREATE ');
 EXECUTE (@d);
-%s EXECUTE #lh_copy @first_log_only = 1%s; %s
-""" % (values, before, ", " + args if args else "", after)
+%s EXECUTE #lh_copy %s%s; %s
+""" % (start, values, fake_enum, before, call, ", " + args if args else "", after)
     return _sqlcmd(server, password, sql)
 
 
@@ -1043,6 +1064,15 @@ def healthy_lines_tests(server, password, R):
     maker = ("s1", "System Manufacturer: 'x', System Model: 'y'.")
     sidelist = ("s1", "[VersionCleaner][DbId:5]: Cleanup of sidelist aborted due to timeout 5 minutes.")
     aborted = ("s1", "Background task: DbId 5, Msg 3602, Level 25, State 124, Execution aborted.")
+    # "This an" is how SQL Server spells it.
+    single_user = ("s1", "SQL Server started in single-user mode. This an informational message only. "
+                         "No user action is required.")
+    lock_timeout = [("s1", "Error: 1222, Severity: 16, State: 18."), ("s1", "Lock request time out period exceeded.")]
+
+    def flag(what, number):
+        return ("s1", "DBCC TRACE%s %d, server process ID (SPID) 51. This is an informational message only; no user "
+                      "action is required." % (what, number))
+
     reused = snapshot("a", 0, 1) + snapshot("a", 100, 200) + snapshot("a", 300, 301) + [frozen("a", 400)] \
         + snapshot("a", 500, 501)
 
@@ -1093,12 +1123,62 @@ def healthy_lines_tests(server, password, R):
          [dbcc("CHECKDB (a)", 0, 0)]),
         ("cleanup of the version store that gave up is found", [sidelist], "", [sidelist]),
         ("error of a background task in one line is found", [aborted], "", [aborted]),
+        ("trace flags are found, except 3604",
+         [flag("ON", 1222), flag("OFF", 1222), flag("ON", 3604), flag("OFF", 3604)], "",
+         [flag("ON", 1222), flag("OFF", 1222)]),
+        ("a start in single-user mode is found", [single_user], "", [single_user]),
+        ("error 1222 is found, with its Error line", lock_timeout, "", lock_timeout),
     ]
     for name, lines, args, expected in cases:
         out, err = run_fake_log(server, password, [control] + lines, args)
         rows = clean_run(R, grp, name, out, err)
         got = [r[3] for r in rows][::-1]
         R.check(grp, name, got == [control[1]] + [line[1] for line in expected], "got %s" % str(got)[:400])
+
+
+def archive_tests(server, password, R):
+    """Which archives are read, when a clock change puts their dates an hour off."""
+    grp = "Archives"
+    minute, hour = 60, 3600
+    dates = "@start_date = @s, @end_date = @e"
+
+    def window(start, end):
+        return "DECLARE @s datetime = DATEADD(SECOND, %d, @t), @e datetime = DATEADD(SECOND, %d, @t);" % (start, end)
+
+    cases = [
+        # (name, arguments, before, reported ends of the archives, lines, expected files, expected lines)
+        ("@days_back: an archive reported an hour early is read",
+         "@days_back = 1", "", [-30 * minute, -48 * hour],
+         [("s1", "corrupt a", 30 * minute, 1)], [1, 0], ["corrupt a"]),
+        ("@days_back: an archive that ended 62 minutes before the window is not read",
+         "@days_back = 1", "", [-62 * minute], [("s1", "corrupt a", 0, 0)], [0], ["corrupt a"]),
+        ("@start_date: an archive reported an hour early is read",
+         dates, window(3 * hour, 3 * hour + 34 * minute), [2 * hour + 32 * minute, -48 * hour],
+         [("s1", "corrupt a", 3 * hour + 32 * minute, 1)], [1, 0], ["corrupt a"]),
+        ("@start_date: an archive reported an hour and 59 seconds early is read",
+         dates, window(3 * hour + 30, 4 * hour), [2 * hour, -48 * hour],
+         [("s1", "corrupt a", 3 * hour + 59, 1)], [1, 0], ["corrupt a"]),
+        ("@start_date: an archive that ended 62 minutes before the window is not read",
+         dates, window(3 * hour, 4 * hour), [3 * hour - 62 * minute],
+         [("s1", "corrupt a", 3 * hour, 0)], [0], ["corrupt a"]),
+        ("@end_date: an archive whose start is reported an hour late is read",
+         dates, window(3 * hour, 3 * hour + 30 * minute), [9 * hour, 4 * hour + 10 * minute],
+         [("s1", "corrupt b", 3 * hour + 5 * minute, 2), ("s1", "corrupt a", 3 * hour + 15 * minute, 1)],
+         [2, 1], ["corrupt a", "corrupt b"]),
+        ("@end_date: an archive that began 61 minutes after the window is not read",
+         dates, window(3 * hour, 3 * hour + 30 * minute), [9 * hour, 4 * hour + 31 * minute],
+         [("s1", "corrupt b", 3 * hour + 5 * minute, 2)], [2], ["corrupt b"]),
+    ]
+    for name, args, before, archives, lines, files, expected in cases:
+        out, err = run_fake_log(server, password, lines, args + ", @debug = 1", before, "", archives)
+        rows = clean_run(R, grp, name, out, err)
+        # The read of every line has NULL as its text; the canary searches have a text.
+        read = [int(n) for n in re.findall(r"@c: EXECUTE #fake_read (\d+), 1, NULL", out + err)]
+        # The current log starts after the window of the @end_date cases, so only the archives count.
+        if "@end_date" in name:
+            read = [n for n in read if n > 0]
+        got = [r[3] for r in rows]
+        R.check(grp, name, read == files and got == expected, "read files %s, got %s" % (read, got))
 
 
 def preflight(server, password):
@@ -1137,6 +1217,7 @@ def main():
     read_tests(args.server, args.password, R)
     lines_tests(args.server, args.password, R)
     healthy_lines_tests(args.server, args.password, R)
+    archive_tests(args.server, args.password, R)
     date_range_tests(args.server, args.password, R)
     generated_command_tests(args.server, args.password, R)
     validation_tests(args.server, args.password, R)

@@ -569,20 +569,19 @@ BEGIN
             e WITH(TABLOCKX)
         FROM #enum AS e
         /*
-        The one-minute grace is not slop. sp_enumerrorlogs reports each
-        archive's last write truncated to the MINUTE, and the file's real
-        final entry lands somewhere in the following 59 seconds - so the
-        reported stamp always understates when the file actually ends.
-        Comparing it exactly prunes archives that really do reach into
-        the window. Since enum <= true_end < enum + 60s, one minute is
-        exactly enough.
+        sp_enumerrorlogs can report an archive's last write too early, for
+        two reasons. It cuts the time down to the minute. And it uses the
+        current UTC offset, so after the clocks go back, a log that ended
+        in summer time is reported one hour before its last line. 61
+        minutes cover both. An archive that is kept for nothing costs one
+        read, which filters by date.
 
         The search below starts at midnight @days_back days ago, so compare
         against that date, not against now minus the days: an archive that
         rolled between midnight and the current time of day still holds
         entries inside the search window.
         */
-        WHERE DATEADD(MINUTE, 1, e.log_date) < CONVERT(date, DATEADD(DAY, @days_back, SYSDATETIME()))
+        WHERE DATEADD(MINUTE, 61, e.log_date) < CONVERT(date, DATEADD(DAY, @days_back, SYSDATETIME()))
         AND   e.archive > 0
         OPTION(RECOMPILE);
     END;
@@ -629,13 +628,16 @@ BEGIN
         AND
         (
               /*
-              Ended before we started looking. The +1 minute is the same
-              truncation grace as above: sp_enumerrorlogs rounds each
-              archive's last write DOWN to the minute.
+              Ended before we started looking, with the same 61 minutes
+              as above.
               */
-              DATEADD(MINUTE, 1, e.log_date) < @start_date
-              /*Or did not begin until after we stopped*/
-           OR prior.starts_at > @end_date
+              DATEADD(MINUTE, 61, e.log_date) < @start_date
+              /*
+              Or did not begin until after we stopped. In summer time, a log
+              that ended in winter time is reported one hour too late. The
+              cut to the minute only makes it earlier, so 60 is enough here.
+              */
+           OR DATEADD(MINUTE, -60, prior.starts_at) > @end_date
         )
         OPTION(RECOMPILE);
     END;
@@ -657,7 +659,7 @@ BEGIN
 
     /*
     insert some canary values for things that we should always hit. look a little further back for these,
-    but only in the files that reach into the window. SQL Server writes the version line at the top of
+    but only in the files that can reach into the window. SQL Server writes the version line at the top of
     every new log, so older files add little.
     */
     INSERT
@@ -713,7 +715,8 @@ BEGIN
             ('log shipping'), ('user-specified certificate'), ('has expired'), ('has been suspended'), ('timeout has occurred'), ('out of memory'),
             ('Could not load the DLL'), ('minimal configuration'), ('is unavailable because'), ('deferred transactions'), ('connection has been lost'),
             ('safe boot mode'), ('BEGIN TRANSACTION'), ('Long Sync IO'), ('shutdown has been initiated'), ('SQL Server shutdown due to'),
-            ('Deadlock encountered'), ('deadlock-list'), ('deadlock victim'), ('sidelist aborted'), ('Execution aborted')
+            ('Deadlock encountered'), ('deadlock-list'), ('deadlock victim'), ('sidelist aborted'), ('Execution aborted'),
+            ('DBCC TRACEON'), ('DBCC TRACEOFF'), ('single-user mode'), ('Lock request time out')
     ) AS v (search_string)
     WHERE @custom_message_only = 0
     OPTION(RECOMPILE);
