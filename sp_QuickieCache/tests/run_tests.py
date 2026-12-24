@@ -780,6 +780,74 @@ def group_totals(server, password, R):
               [filler, caller(text, 900)] + fn)
     for text in ("SELECT [dbo].[made_fa] (1);", 'SELECT "dbo"."made_fa"(1);'):
         total("a quoted function name: " + text, 1000, [filler, caller(text, 900)] + fn)
+    # A caller has to be able to reach the module: 1000 is a caller, 1900 is not.
+    T.sql("IF SCHEMA_ID(N's2') IS NULL EXECUTE(N'CREATE SCHEMA s2;');")
+    q = DATABASE
+    for text, db, held in (
+            ("SELECT s2.made_fa(1);", None, False),
+            ("SELECT [s2].[made_fa] (1);", None, False),
+            ("SELECT made_fa(1);", None, False),
+            ("SELECT s2.made_fa(1), dbo.made_fa(1);", None, True),
+            ("SELECT dbo.made_fa(1), s2.made_fa(1);", None, True),
+            ("SELECT [dbo] . [made_fa] (1);", None, True),
+            ("SELECT\tdbo\r\n  .\tmade_fa\r\n(1);", None, True),
+            ('SELECT[dbo]."made_fa"(1);', None, True),
+            ("SELECT %s.dbo.made_fa(1);" % q, None, True),
+            ("SELECT otherdb.dbo.made_fa(1);", None, False),
+            ("SELECT dbo.made_fa(1);", "master", False),
+            ("SELECT %s.dbo.made_fa(1);" % q, "master", True),
+            ("SELECT [%s] . [dbo] . [made_fa] (1);" % q, "master", True),
+            ("SELECT %s.s2.made_fa(1), dbo.made_fa(1);" % q, "master", False)):
+        total("function from %s: %s" % (db or "its database", text), 1000 if held else 1900,
+              [filler, caller(text, 900, db=db)] + fn, every + ", @ignore_system_databases = 0")
+    for text, held in (("SELECT * FROM made_ms(1);", True), ("SELECT * FROM s2.made_ms(1);", False),
+                       ("SELECT * FROM %s..made_ms(1);" % q, True)):
+        total("table function: " + text, 1000 if held else 1900,
+              [filler, caller(text, 900), s(101, 900, plan=101, obj="dbo.made_ms")])
+    for text, db, held in (
+            ("INSERT #t EXEC made_ie;", None, True),
+            ("INSERT #t EXECUTE [made_ie] @a = 1;", None, True),
+            ("INSERT #t EXEC[dbo].[made_ie];", None, True),
+            ("INSERT #t EXEC s2.made_ie;", None, False),
+            ("INSERT #t EXEC made_ie;", "master", False),
+            ("INSERT #t EXEC dbo.made_ie;", "master", False),
+            ("INSERT #t EXEC %s..made_ie;" % q, "master", True),
+            ('INSERT #t EXEC "%s"."dbo"."made_ie";' % q, "master", True),
+            ("INSERT #t EXEC linked.%s.dbo.made_ie;" % q, None, False)):
+        total("procedure from %s: %s" % (db or "its database", text), 900 if held else 1700,
+              [filler, caller(text, 800, db=db)] + proc, every + ", @ignore_system_databases = 0")
+    for text, db, held in (
+            ("UPDATE made_tt SET c = 1;", None, True),
+            ("DELETE t FROM [dbo].[made_tt] AS t;", None, True),
+            ("UPDATE s2.made_tt SET c = 1 WHERE made_tt.c = 2;", None, False),
+            ("UPDATE dbo.made_tt SET c = 1;", "master", False),
+            ("UPDATE %s.dbo.made_tt SET c = 1;" % q, "master", True)):
+        total("trigger from %s: %s" % (db or "its database", text), 800 if held else 1400,
+              [filler, caller(text, 700, db=db)] + trigger, every + ", @ignore_system_databases = 0")
+    # After USE, a plan keeps the database that the batch started in.
+    both = every + ", @ignore_system_databases = 0"
+    for start, held in (("USE %s; " % q, True), ("use [%s]\r\n" % q, True), ("SELECT used = 1; ", False),
+                        ("SELECT c FROM dbo.reuse; ", False)):
+        total("a batch that starts with: " + start.strip(), 1000 if held else 1900,
+              [filler, caller(start + "SELECT dbo.made_fa(1);", 900, db="master", start=2 * len(start))] + fn, both)
+    total("USE after the call", 1900,
+          [filler, caller("SELECT dbo.made_fa(1); USE %s;" % q, 900, db="master")] + fn, both)
+    # A synonym with the module's name, in the caller's database.
+    T.sql("USE tempdb; DROP SYNONYM IF EXISTS dbo.made_fa, dbo.made_ie; "
+          "CREATE SYNONYM dbo.made_fa FOR {0}.dbo.made_fa; CREATE SYNONYM dbo.made_ie FOR {0}.dbo.made_ie;".format(q))
+    try:
+        total("a function through a synonym", 1000,
+              [filler, caller("SELECT dbo.made_fa(1);", 900, db="tempdb")] + fn, both)
+        total("a function of another schema than the synonym", 1900,
+              [filler, caller("SELECT s2.made_fa(1);", 900, db="tempdb")] + fn, both)
+        total("a procedure through a synonym", 900,
+              [filler, caller("INSERT #t EXECUTE made_ie;", 800, db="tempdb")] + proc, both)
+    finally:
+        T.sql("USE tempdb; DROP SYNONYM IF EXISTS dbo.made_fa, dbo.made_ie;")
+    # A module of another schema, and one with a bracket, a dot and a space in its name.
+    odd = module("function", "s2.[made ]].fb]", 101, 900)
+    for text, held in (("SELECT s2.[made ]].fb](1);", True), ("SELECT dbo.[made ]].fb](1);", False)):
+        total("an odd name: " + text, 1000 if held else 1900, [filler, caller(text, 900)] + odd)
     # One run of a caller holds no more than one average run of the module.
     total("a caller holds at most an average run for each of its runs", 1720,
           [filler, caller("INSERT dbo.t (c) VALUES (N'EXEC dbo.made_ie');", 900, execs=1)] + proc)
@@ -1095,6 +1163,23 @@ def group_lists(server, password, R):
             ("@end_date = '20210101'", [80])):
         got = sizes(parameters)[1]
         check("single-use " + parameters, got == want, "got %s, expected %s" % (got, want))
+
+    # The plan comes back as XML, as text when it can't be XML, and as NULL when there is none.
+    T.sql("CREATE OR ALTER FUNCTION dbo.made_plans (@handle varbinary(64), @start integer, @end integer) "
+          "RETURNS TABLE AS RETURN SELECT query_plan = CASE @handle WHEN %s THEN N'<a><RelOp/></a>' "
+          "WHEN %s THEN REPLICATE(CONVERT(nvarchar(max), N'<RelOp>'), 200) "
+          "+ REPLICATE(CONVERT(nvarchar(max), N'</RelOp>'), 200) END;" % (handle("0600", 2), handle("0600", 3)))
+    plans = T.workload(rows, {"sys.dm_exec_text_query_plan": "dbo.made_plans"}, "qc_made_plans")
+    for parameters, sets, index in (("@find_single_use_plans = 1", 1, 0),
+                                    ("@impact_threshold = 0, @minimum_execution_count = 1", 3, 1)):
+        out = T.run_proc(parameters, plans)
+        ran(check, "plans " + parameters, out, sets)
+        found = {r["query_hash"]: r["query_plan"] for r in out.sets[index]} if len(out.sets) == sets else {}
+        one, two, three = (found.get("0x%016X" % n) for n in (1, 2, 3))
+        check("a plan as XML, " + parameters, two == "<a><RelOp /></a>", two)
+        check("a plan too deep for XML, " + parameters, (three or "").startswith("<?query_plan --")
+              and "This is a huge query plan." in three and three.count("\n<RelOp>") == 200, (three or "")[:300])
+        check("no plan, " + parameters, not one or one == "<?query_plan ?>", one)
 
     def dup(number, plan_number, cpu, **more):
         # One handle per hash: plans of one object, not of several.

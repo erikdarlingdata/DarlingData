@@ -425,6 +425,19 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         query_text nvarchar(max) COLLATE Latin1_General_BIN2 NULL
     );
 
+    /*
+    The plans that a list shows. TRY_CAST is written once, into this table:
+    a CASE that tests and then returns it converts a large plan each time.
+    A plan that is not here as XML is NULL, and the list shows its text.
+    */
+    CREATE TABLE
+        #quickie_cache_list_plans
+    (
+        list_key integer NULL,
+        plan_handle varbinary(64) NULL,
+        query_plan xml NULL
+    );
+
     DECLARE
         @clean_texts nvarchar(max) = N'
     DECLARE
@@ -732,6 +745,26 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             @surrogate_high_at_end,
             @surrogate_low_at_start;
 
+        INSERT
+            #quickie_cache_list_plans
+        WITH
+            (TABLOCK)
+        (
+            plan_handle,
+            query_plan
+        )
+        SELECT
+            lt.plan_handle,
+            TRY_CAST(qp.query_plan AS xml)
+        FROM #quickie_cache_list_texts AS lt
+        OUTER APPLY sys.dm_exec_text_query_plan
+        (
+            lt.plan_handle,
+            0,
+            -1
+        ) AS qp
+        OPTION(RECOMPILE, MAXDOP 1);
+
         SELECT TOP (@top)
             database_name =
                 DB_NAME(sup.database_id),
@@ -775,10 +808,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ),
             query_plan =
                 CASE
-                    WHEN TRY_CAST(qp.query_plan AS xml) IS NOT NULL
-                    THEN TRY_CAST(qp.query_plan AS xml)
-                    WHEN TRY_CAST(qp.query_plan AS xml) IS NULL
-                    THEN
+                    WHEN lp.query_plan IS NOT NULL
+                    THEN lp.query_plan
+                    ELSE
                     (
                         SELECT
                             [processing-instruction(query_plan)] =
@@ -788,6 +820,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                 NCHAR(13) + NCHAR(10) +
                                 REPLACE(qp.query_plan, N'<RelOp', NCHAR(13) + NCHAR(10) + N'<RelOp') +
                                 NCHAR(13) + NCHAR(10) COLLATE Latin1_General_Bin2
+                        FROM (SELECT x = 1) AS x
+                        OUTER APPLY sys.dm_exec_text_query_plan
+                        (
+                            sup.plan_handle,
+                            0,
+                            -1
+                        ) AS qp
                         FOR
                             XML
                             PATH(N''),
@@ -823,12 +862,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 idle_minutes =
                     DATEDIFF(SECOND, sus.last_execution_time, GETDATE()) / 60
         ) AS ages
-        OUTER APPLY sys.dm_exec_text_query_plan
-        (
-            sup.plan_handle,
-            0,
-            -1
-        ) AS qp
+        JOIN #quickie_cache_list_plans AS lp
+          ON lp.plan_handle = sup.plan_handle
         /* Honor @start_date / @end_date the same as the statement /
            procedure / function / trigger paths below — the filters
            were documented as applying to all modes, but this
@@ -867,6 +902,111 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     */
     IF @find_duplicate_plans = 1
     BEGIN
+        /*
+        One read of the DMV, without the texts: at 10 KB for each statement
+        they are most of what a sort or a spool would write to tempdb.
+        */
+        CREATE TABLE
+            #quickie_cache_duplicate_statements
+        (
+            query_hash binary(8) NOT NULL,
+            database_id integer NULL,
+            module_handle varbinary(64) NULL,
+            plan_handle varbinary(64) NOT NULL,
+            sql_handle varbinary(64) NOT NULL,
+            statement_start_offset integer NOT NULL,
+            statement_end_offset integer NOT NULL,
+            execution_count bigint NOT NULL,
+            total_worker_time bigint NOT NULL,
+            total_elapsed_time bigint NOT NULL,
+            total_logical_reads bigint NOT NULL,
+            total_logical_writes bigint NOT NULL,
+            total_physical_reads bigint NOT NULL,
+            total_rows bigint NULL,
+            min_rows bigint NULL,
+            max_rows bigint NULL,
+            creation_time datetime NULL,
+            size_in_bytes integer NOT NULL,
+            INDEX c CLUSTERED (query_hash, database_id)
+        );
+
+        INSERT
+            #quickie_cache_duplicate_statements
+        WITH
+            (TABLOCK)
+        (
+            query_hash,
+            database_id,
+            module_handle,
+            plan_handle,
+            sql_handle,
+            statement_start_offset,
+            statement_end_offset,
+            execution_count,
+            total_worker_time,
+            total_elapsed_time,
+            total_logical_reads,
+            total_logical_writes,
+            total_physical_reads,
+            total_rows,
+            min_rows,
+            max_rows,
+            creation_time,
+            size_in_bytes
+        )
+        SELECT
+            qs.query_hash,
+            pa.value,
+            module_handle =
+                CASE
+                    WHEN SUBSTRING(qs.sql_handle, 1, 1) = 0x03
+                    THEN qs.sql_handle
+                END,
+            qs.plan_handle,
+            qs.sql_handle,
+            qs.statement_start_offset,
+            qs.statement_end_offset,
+            qs.execution_count,
+            qs.total_worker_time,
+            qs.total_elapsed_time,
+            qs.total_logical_reads,
+            qs.total_logical_writes,
+            qs.total_physical_reads,
+            qs.total_rows,
+            qs.min_rows,
+            qs.max_rows,
+            qs.creation_time,
+            cp.size_in_bytes
+        FROM sys.dm_exec_query_stats AS qs
+        JOIN sys.dm_exec_cached_plans AS cp
+          ON cp.plan_handle = qs.plan_handle
+        CROSS APPLY
+        (
+            SELECT TOP (1)
+                value = CONVERT(integer, pa.value)
+            FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa
+            WHERE pa.attribute = N'dbid'
+        ) AS pa
+        WHERE qs.query_hash <> 0x0000000000000000
+        /*
+        Honor @start_date / @end_date the same as the single-use-plans /
+        statement / procedure / function / trigger paths - this mode
+        was missed when those were fixed to stop silently ignoring them.
+        */
+        AND   (@start_date IS NULL OR qs.creation_time >= @start_date)
+        AND   (@end_date   IS NULL OR qs.creation_time <  @end_date)
+        AND   (@ignore_system_databases = 0 OR ISNULL(pa.value, 0) NOT IN (1, 2, 3, 4, @rdsadmin_database_id))
+        AND   ISNULL(pa.value, 0) < 32761
+        AND   (@database_id IS NULL OR pa.value = @database_id)
+        /* A statement whose text is gone has nothing to show */
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM sys.dm_exec_sql_text(qs.sql_handle) AS st
+              )
+        OPTION(RECOMPILE, MAXDOP 1);
+
         SELECT
             d.*,
             list_key =
@@ -880,8 +1020,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             */
             SELECT TOP (@top)
                 database_name =
-                    DB_NAME(CONVERT(integer, pa.value)),
+                    DB_NAME(qs.database_id),
                 qs.query_hash,
+                qs.database_id,
+                qs.module_handle,
                 plan_count =
                     CONVERT(nvarchar(40), FORMAT(COUNT_BIG(DISTINCT qs.plan_handle), N'N0')),
                 total_executions =
@@ -919,7 +1061,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             (
                                 CASE
                                     WHEN qs.plan_row = 1
-                                    THEN CONVERT(bigint, cp.size_in_bytes)
+                                    THEN CONVERT(bigint, qs.size_in_bytes)
                                     ELSE 0
                                 END
                             ) / 1048576.0,
@@ -930,35 +1072,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     MIN(qs.creation_time),
                 newest_plan =
                     MAX(qs.creation_time),
-                /*
-                The statement, not the batch: MAX(st.text) gave every hash
-                from the same multi-statement batch the same sample text.
-                */
-                sample_query_text =
-                    NULLIF
-                    (
-                        MAX
-                        (
-                            /* The text of an encrypted module is NULL */
-                            ISNULL
-                            (
-                                SUBSTRING
-                                (
-                                    st.text,
-                                    (qs.statement_start_offset / 2) + 1,
-                                    (
-                                        CASE qs.statement_end_offset
-                                            WHEN -1
-                                            THEN DATALENGTH(st.text)
-                                            ELSE qs.statement_end_offset
-                                        END - qs.statement_start_offset
-                                    ) / 2 + 1
-                                ),
-                                N''
-                            )
-                        ),
-                        N''
-                    ),
                 sort_plan_count =
                     COUNT_BIG(DISTINCT qs.plan_handle),
                 sort_cpu =
@@ -966,21 +1079,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             FROM
             (
                 SELECT
-                    qs0.query_hash,
-                    qs0.plan_handle,
-                    qs0.sql_handle,
-                    qs0.statement_start_offset,
-                    qs0.statement_end_offset,
-                    qs0.execution_count,
-                    qs0.total_worker_time,
-                    qs0.total_elapsed_time,
-                    qs0.total_logical_reads,
-                    qs0.total_logical_writes,
-                    qs0.total_physical_reads,
-                    qs0.total_rows,
-                    qs0.min_rows,
-                    qs0.max_rows,
-                    qs0.creation_time,
+                    ds.*,
                     /*
                     Numbers the statement rows of one plan inside one
                     query hash, after the date filters, so the size of
@@ -990,42 +1089,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ROW_NUMBER() OVER
                         (
                             PARTITION BY
-                                qs0.query_hash,
-                                qs0.plan_handle
+                                ds.query_hash,
+                                ds.plan_handle
                             ORDER BY
-                                qs0.statement_start_offset,
-                                qs0.statement_end_offset
+                                ds.statement_start_offset,
+                                ds.statement_end_offset
                         )
-                FROM sys.dm_exec_query_stats AS qs0
-                WHERE qs0.query_hash <> 0x0000000000000000
-                /*
-                Honor @start_date / @end_date the same as the single-use-plans /
-                statement / procedure / function / trigger paths - this mode
-                was missed when those were fixed to stop silently ignoring them.
-                */
-                AND   (@start_date IS NULL OR qs0.creation_time >= @start_date)
-                AND   (@end_date   IS NULL OR qs0.creation_time <  @end_date)
+                FROM #quickie_cache_duplicate_statements AS ds
             ) AS qs
-            JOIN sys.dm_exec_cached_plans AS cp
-              ON cp.plan_handle = qs.plan_handle
-            CROSS APPLY
-            (
-                SELECT TOP (1)
-                    value = CONVERT(integer, pa.value)
-                FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa
-                WHERE pa.attribute = N'dbid'
-            ) AS pa
-            CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st
-            WHERE (@ignore_system_databases = 0 OR ISNULL(CONVERT(integer, pa.value), 0) NOT IN (1, 2, 3, 4, @rdsadmin_database_id))
-            AND   ISNULL(CONVERT(integer, pa.value), 0) < 32761
-            AND   (@database_id IS NULL OR CONVERT(integer, pa.value) = @database_id)
             GROUP BY
                 qs.query_hash,
-                pa.value,
-                CASE
-                    WHEN SUBSTRING(qs.sql_handle, 1, 1) = 0x03
-                    THEN qs.sql_handle
-                END
+                qs.database_id,
+                qs.module_handle
             HAVING
                 COUNT_BIG(DISTINCT qs.plan_handle) > 1
             AND SUM(qs.execution_count) >= @minimum_execution_count
@@ -1048,8 +1123,46 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
         SELECT
             d.list_key,
-            d.sample_query_text
+            t.sample_query_text
         FROM #quickie_cache_duplicate_rows AS d
+        CROSS APPLY
+        (
+            /*
+            The statement, not the batch: MAX(st.text) gave every hash
+            from the same multi-statement batch the same sample text.
+            */
+            SELECT
+                sample_query_text =
+                    NULLIF
+                    (
+                        MAX
+                        (
+                            /* The text of an encrypted module is NULL */
+                            ISNULL
+                            (
+                                SUBSTRING
+                                (
+                                    st.text,
+                                    (ds.statement_start_offset / 2) + 1,
+                                    (
+                                        CASE ds.statement_end_offset
+                                            WHEN -1
+                                            THEN DATALENGTH(st.text)
+                                            ELSE ds.statement_end_offset
+                                        END - ds.statement_start_offset
+                                    ) / 2 + 1
+                                ),
+                                N''
+                            )
+                        ),
+                        N''
+                    )
+            FROM #quickie_cache_duplicate_statements AS ds
+            CROSS APPLY sys.dm_exec_sql_text(ds.sql_handle) AS st
+            WHERE ds.query_hash = d.query_hash
+            AND   ISNULL(ds.database_id, -1) = ISNULL(d.database_id, -1)
+            AND   ISNULL(ds.module_handle, 0x) = ISNULL(d.module_handle, 0x)
+        ) AS t
         OPTION(RECOMPILE, MAXDOP 1);
 
         EXECUTE sys.sp_executesql
@@ -3426,7 +3539,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
     shown to hold. A caller is a statement of another batch or object
     that names it: a function's name has to be followed by a parenthesis,
     a procedure's name has to come after INSERT and EXEC, and a trigger's
-    caller is a data change that names the trigger's table or view. Only
+    caller is a data change that names the trigger's table or view. The
+    text must be able to reach the module: a name with another schema is not
+    a call of it, and from another database the name has to come with the
+    module's database. A name alone counts in the module's own database,
+    but not for a scalar function, which is always called with a schema. Only
     the first 4,000 characters of a caller are read. For a trigger or a
     procedure one caller holds at most an average run for each of its own
     runs. Without such a caller, as with a view or SET, the work counts by
@@ -3444,10 +3561,16 @@ OPTION(RECOMPILE, MAXDOP 1);';
         logical_writes bigint NOT NULL,
         database_id integer NULL,
         object_id integer NULL,
+        database_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NULL,
+        schema_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NULL,
         object_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NULL,
-        name_pattern nvarchar(600) COLLATE Latin1_General_100_BIN2 NULL,
+        database_schema_pattern nvarchar(1200) COLLATE Latin1_General_100_BIN2 NULL,
+        database_pattern nvarchar(1200) COLLATE Latin1_General_100_BIN2 NULL,
+        schema_pattern nvarchar(1200) COLLATE Latin1_General_100_BIN2 NULL,
+        name_pattern nvarchar(1200) COLLATE Latin1_General_100_BIN2 NULL,
         is_procedure bit NOT NULL,
         is_trigger bit NOT NULL,
+        is_scalar_function bit NOT NULL,
         average_worker_time float NULL,
         average_elapsed_time float NULL,
         average_physical_reads float NULL,
@@ -3513,9 +3636,12 @@ OPTION(RECOMPILE, MAXDOP 1);';
         logical_writes,
         database_id,
         object_id,
+        database_name,
+        schema_name,
         object_name,
         is_procedure,
         is_trigger,
+        is_scalar_function,
         average_worker_time,
         average_elapsed_time,
         average_physical_reads,
@@ -3529,7 +3655,13 @@ OPTION(RECOMPILE, MAXDOP 1);';
         l.logical_writes,
         st.dbid,
         st.objectid,
+        database_name = UPPER(DB_NAME(st.dbid) COLLATE Latin1_General_100_BIN2),
         /* A trigger is named by its table, read further down */
+        schema_name =
+            CASE
+                WHEN ts.executions IS NULL
+                THEN UPPER(OBJECT_SCHEMA_NAME(st.objectid, st.dbid) COLLATE Latin1_General_100_BIN2)
+            END,
         object_name =
             CASE
                 WHEN ts.executions IS NULL
@@ -3544,6 +3676,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
         is_trigger =
             CASE
                 WHEN ts.executions IS NOT NULL
+                THEN 1
+                ELSE 0
+            END,
+        /* The function stats hold no table functions */
+        is_scalar_function =
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #quickie_cache_dm_exec_object_stats AS os
+                         WHERE os.sql_handle = l.sql_handle
+                         AND   os.query_type = 'Function'
+                     )
                 THEN 1
                 ELSE 0
             END,
@@ -3588,12 +3734,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
             #quickie_cache_callers
         (
             sql_handle varbinary(64) NULL,
+            database_id integer NULL,
             worker_time bigint NOT NULL,
             elapsed_time bigint NOT NULL,
             physical_reads bigint NOT NULL,
             logical_writes bigint NOT NULL,
             execution_count bigint NOT NULL,
             statement_text nvarchar(4000) COLLATE Latin1_General_100_BIN2 NULL,
+            has_use bit NOT NULL,
             exec_position integer NOT NULL DEFAULT 0,
             is_data_change bit NOT NULL DEFAULT 0
         );
@@ -3604,25 +3752,39 @@ OPTION(RECOMPILE, MAXDOP 1);';
             (TABLOCK)
         (
             sql_handle,
+            database_id,
             worker_time,
             elapsed_time,
             physical_reads,
             logical_writes,
             execution_count,
-            statement_text
+            statement_text,
+            has_use
         )
         SELECT
             c.sql_handle,
+            c.database_id,
             c.worker_time,
             c.elapsed_time,
             c.physical_reads,
             c.logical_writes,
             c.execution_count,
-            x.statement_text
+            z.statement_text,
+            /* After USE in a batch, the plan still has the database the batch started in */
+            has_use =
+                CASE
+                    WHEN SUBSTRING(c.sql_handle, 1, 1) <> 0x02
+                    THEN 0
+                    WHEN N' ' + SUBSTRING(st.text, 1, c.statement_start_offset / 2) COLLATE Latin1_General_100_CI_AS
+                           LIKE N'%[^A-Z0-9_@#$]USE[^A-Z0-9_@#$]%'
+                    THEN 1
+                    ELSE 0
+                END
         FROM
         (
             SELECT TOP (1000)
                 w.sql_handle,
+                w.database_id,
                 w.statement_start_offset,
                 w.statement_end_offset,
                 w.worker_time,
@@ -3667,6 +3829,28 @@ OPTION(RECOMPILE, MAXDOP 1);';
                         N' ' COLLATE Latin1_General_100_BIN2
                     )
         ) AS x
+        /*
+        One way to write a name: brackets, quotes, tabs, and line ends
+        become spaces, runs of spaces become one, and no space is left
+        around a dot or before a parenthesis.
+        */
+        CROSS APPLY
+        (
+            SELECT
+                statement_text =
+                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        x.statement_text,
+                    N'[', N' '), N']', N' '), N'"', N' '), NCHAR(9), N' '), NCHAR(10), N' '), NCHAR(13), N' ')
+        ) AS y
+        CROSS APPLY
+        (
+            SELECT
+                statement_text =
+                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        y.statement_text,
+                    N' ', N' ' + NCHAR(1)), NCHAR(1) + N' ', N''), NCHAR(1), N''),
+                    N' .', N'.'), N'. ', N'.'), N' (', N'(')
+        ) AS z
         OPTION(RECOMPILE);
 
         /* The words of each caller, found once and from the stored text */
@@ -3725,6 +3909,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         DECLARE
             @trigger_database_name sysname,
             @trigger_object_id integer,
+            @trigger_schema_name sysname,
             @trigger_table_name sysname,
             @trigger_sql nvarchar(max),
             @triggers CURSOR;
@@ -3752,20 +3937,25 @@ OPTION(RECOMPILE, MAXDOP 1);';
         WHILE @@FETCH_STATUS = 0
         BEGIN
             SELECT
+                @trigger_schema_name = NULL,
                 @trigger_table_name = NULL,
                 @trigger_sql = N'
                 SELECT
+                    @trigger_schema_name = s.name,
                     @trigger_table_name = o.name
                 FROM ' + QUOTENAME(@trigger_database_name) + N'.sys.triggers AS t
                 JOIN ' + QUOTENAME(@trigger_database_name) + N'.sys.objects AS o
                   ON o.object_id = t.parent_id
+                JOIN ' + QUOTENAME(@trigger_database_name) + N'.sys.schemas AS s
+                  ON s.schema_id = o.schema_id
                 WHERE t.object_id = @trigger_object_id;';
 
             BEGIN TRY
                 EXECUTE sys.sp_executesql
                     @trigger_sql,
-                    N'@trigger_object_id integer, @trigger_table_name sysname OUTPUT',
+                    N'@trigger_object_id integer, @trigger_schema_name sysname OUTPUT, @trigger_table_name sysname OUTPUT',
                     @trigger_object_id,
+                    @trigger_schema_name OUTPUT,
                     @trigger_table_name OUTPUT;
             END TRY
             BEGIN CATCH
@@ -3778,6 +3968,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             UPDATE
                 ho
             SET
+                ho.schema_name = UPPER(@trigger_schema_name COLLATE Latin1_General_100_BIN2),
                 ho.object_name = UPPER(@trigger_table_name COLLATE Latin1_General_100_BIN2)
             FROM #quickie_cache_held_objects AS ho
             WHERE ho.is_trigger = 1
@@ -3792,13 +3983,71 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 @trigger_object_id;
         END;
 
+        /* The names in the form of the texts */
         UPDATE
             ho
         SET
-            ho.name_pattern =
-                N'%[^A-Z0-9_@#$]' +
-                REPLACE(REPLACE(REPLACE(ho.object_name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]')
+            ho.database_name =
+                LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    ho.database_name,
+                N'[', N' '), N']', N' '), N'"', N' '),
+                N' ', N' ' + NCHAR(1)), NCHAR(1) + N' ', N''), NCHAR(1), N''),
+                N' .', N'.'), N'. ', N'.'))),
+            ho.schema_name =
+                LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    ho.schema_name,
+                N'[', N' '), N']', N' '), N'"', N' '),
+                N' ', N' ' + NCHAR(1)), NCHAR(1) + N' ', N''), NCHAR(1), N''),
+                N' .', N'.'), N'. ', N'.'))),
+            ho.object_name =
+                LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    ho.object_name,
+                N'[', N' '), N']', N' '), N'"', N' '),
+                N' ', N' ' + NCHAR(1)), NCHAR(1) + N' ', N''), NCHAR(1), N''),
+                N' .', N'.'), N'. ', N'.')))
         FROM #quickie_cache_held_objects AS ho
+        OPTION(RECOMPILE);
+
+        /*
+        The four ways to write the name: d.s.o, d..o, s.o, and o. A dot
+        before one of them means that it has another qualifier in front.
+        A dot after it means that it names a schema or a column's table.
+        */
+        UPDATE
+            ho
+        SET
+            ho.database_schema_pattern = p.name_start + n.database_name + N'.' + n.schema_name + N'.' + n.object_name + p.name_end,
+            ho.database_pattern =
+                CASE
+                    WHEN ho.is_scalar_function = 0
+                    THEN p.name_start + n.database_name + N'..' + n.object_name + p.name_end
+                END,
+            ho.schema_pattern = p.name_start + n.schema_name + N'.' + n.object_name + p.name_end,
+            ho.name_pattern =
+                CASE
+                    WHEN ho.is_scalar_function = 0
+                    THEN p.name_start + n.object_name + p.name_end
+                END
+        FROM #quickie_cache_held_objects AS ho
+        CROSS APPLY
+        (
+            SELECT
+                database_name = REPLACE(REPLACE(ho.database_name, N'%', N'[%]'), N'_', N'[_]'),
+                schema_name = REPLACE(REPLACE(ho.schema_name, N'%', N'[%]'), N'_', N'[_]'),
+                object_name = REPLACE(REPLACE(ho.object_name, N'%', N'[%]'), N'_', N'[_]')
+        ) AS n
+        CROSS APPLY
+        (
+            SELECT
+                name_start = N'%[^A-Z0-9_@#$.]',
+                name_end =
+                    CASE
+                        WHEN ho.is_procedure = 1
+                        OR   ho.is_trigger = 1
+                        THEN N'[^A-Z0-9_@#$.]%'
+                        ELSE N'(%'
+                    END
+        ) AS p
         OPTION(RECOMPILE);
 
         /* What each object keeps of its work, one measure at a time */
@@ -3846,33 +4095,55 @@ OPTION(RECOMPILE, MAXDOP 1);';
             FROM #quickie_cache_held_objects AS ho
             JOIN #quickie_cache_callers AS c
               ON c.sql_handle <> ho.sql_handle
+            CROSS APPLY
+            (
+                /* A procedure's name counts only after EXEC */
+                SELECT
+                    search_text =
+                        CASE
+                            WHEN ho.is_procedure = 1
+                            THEN SUBSTRING(c.statement_text, c.exec_position + 5, 4000)
+                            ELSE c.statement_text
+                        END
+            ) AS x
             WHERE
                 /* CHARINDEX first: it is much cheaper than LIKE */
                 CASE
                     WHEN ISNULL(CHARINDEX(ho.object_name, c.statement_text), 0) = 0
                     THEN 0
                     WHEN ho.is_trigger = 1
-                    THEN
-                        CASE
-                            WHEN c.is_data_change = 1
-                            AND  c.statement_text LIKE ho.name_pattern + N'[^A-Z0-9_@#$]%'
-                            THEN 1
-                            ELSE 0
-                        END
+                    AND  c.is_data_change = 0
+                    THEN 0
                     WHEN ho.is_procedure = 1
-                    THEN
-                        CASE
-                            WHEN c.exec_position > 0
-                            AND  SUBSTRING(c.statement_text, c.exec_position + 5, 4000) LIKE ho.name_pattern + N'[^A-Z0-9_@#$]%'
-                            THEN 1
-                            ELSE 0
-                        END
-                    WHEN c.statement_text LIKE ho.name_pattern + N'(%'
-                    OR   c.statement_text LIKE ho.name_pattern + N' (%'
-                    OR   c.statement_text LIKE ho.name_pattern + N'](%'
-                    OR   c.statement_text LIKE ho.name_pattern + N'] (%'
-                    OR   c.statement_text LIKE ho.name_pattern + N'"(%'
-                    OR   c.statement_text LIKE ho.name_pattern + N'" (%'
+                    AND  c.exec_position = 0
+                    THEN 0
+                    /*
+                    A name without its database counts from the same database, after
+                    USE, or when a synonym in the caller's database has that name
+                    */
+                    WHEN CASE
+                             WHEN x.search_text LIKE ho.schema_pattern
+                             OR   x.search_text LIKE ho.name_pattern
+                             THEN
+                                 CASE
+                                     WHEN c.database_id = ho.database_id
+                                     OR   c.has_use = 1
+                                     THEN 1
+                                     WHEN OBJECT_ID
+                                          (
+                                              QUOTENAME(DB_NAME(c.database_id)) +
+                                              N'.' +
+                                              QUOTENAME(OBJECT_SCHEMA_NAME(ho.object_id, ho.database_id)) +
+                                              N'.' +
+                                              QUOTENAME(OBJECT_NAME(ho.object_id, ho.database_id)),
+                                              N'SN'
+                                          ) IS NOT NULL
+                                     THEN 1
+                                 END
+                         END = 1
+                    THEN 1
+                    WHEN x.search_text LIKE ho.database_schema_pattern
+                    OR   x.search_text LIKE ho.database_pattern
                     THEN 1
                     ELSE 0
                 END = 1
@@ -5678,6 +5949,27 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @surrogate_high_at_end,
         @surrogate_low_at_start;
 
+    INSERT
+        #quickie_cache_list_plans
+    WITH
+        (TABLOCK)
+    (
+        list_key,
+        query_plan
+    )
+    SELECT
+        s.id,
+        TRY_CAST(qp.query_plan AS xml)
+    FROM #quickie_cache_scored AS s
+    OUTER APPLY sys.dm_exec_text_query_plan
+    (
+        s.sample_plan_handle,
+        ISNULL(s.sample_statement_start, 0),
+        ISNULL(s.sample_statement_end, -1)
+    ) AS qp
+    WHERE s.surfaced = 1
+    OPTION(RECOMPILE, MAXDOP 1);
+
     SELECT
         s.database_name,
         s.query_type,
@@ -5694,10 +5986,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
             ),
         query_plan =
             CASE
-                WHEN TRY_CAST(qp.query_plan AS xml) IS NOT NULL
-                THEN TRY_CAST(qp.query_plan AS xml)
-                WHEN TRY_CAST(qp.query_plan AS xml) IS NULL
-                THEN
+                WHEN lp.query_plan IS NOT NULL
+                THEN lp.query_plan
+                ELSE
                 (
                     SELECT
                         [processing-instruction(query_plan)] =
@@ -5707,6 +5998,13 @@ OPTION(RECOMPILE, MAXDOP 1);';
                             NCHAR(13) + NCHAR(10) +
                             REPLACE(qp.query_plan, N'<RelOp', NCHAR(13) + NCHAR(10) + N'<RelOp') +
                             NCHAR(13) + NCHAR(10) COLLATE Latin1_General_Bin2
+                    FROM (SELECT x = 1) AS x
+                    OUTER APPLY sys.dm_exec_text_query_plan
+                    (
+                        s.sample_plan_handle,
+                        ISNULL(s.sample_statement_start, 0),
+                        ISNULL(s.sample_statement_end, -1)
+                    ) AS qp
                     FOR
                         XML
                         PATH(N''),
@@ -5734,12 +6032,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
     FROM #quickie_cache_scored AS s
     JOIN #quickie_cache_list_texts AS lt
       ON lt.list_key = s.id
-    OUTER APPLY sys.dm_exec_text_query_plan
-    (
-        s.sample_plan_handle,
-        ISNULL(s.sample_statement_start, 0),
-        ISNULL(s.sample_statement_end, -1)
-    ) AS qp
+    JOIN #quickie_cache_list_plans AS lp
+      ON lp.list_key = s.id
     WHERE s.surfaced = 1
     ORDER BY
         s.impact_score DESC,
