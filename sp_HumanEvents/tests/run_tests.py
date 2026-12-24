@@ -4903,7 +4903,6 @@ def group_logging_fixes(server, password, R, caps):
                 "lost events before they could be logged" in out, out[-600:])
 
         # one transaction blocked on two heaps, one row each
-        reset()
         # not caps["bpr"]: main() may have turned it on for the groups that follow
         thr = get_config(server, password, "blocked process threshold (s)") or 0
         if thr == 0:
@@ -4912,21 +4911,36 @@ def group_logging_fixes(server, password, R, caps):
             set_config(server, password, "blocked process threshold (s)", 5)
             touched_bpr = True
         thr = thr or 5
-        run("EXECUTE dbo.sp_HumanEvents @event_type = N'blocking', @keep_alive = 1, "
-            "@database_name = N'" + db + "';")
-        blockers = []
-        for table, hold in (("heap_a", int(thr * 3.4)), ("heap_b", thr * 7)):
+        # A busy server can send a blocked process report late or not at all. Block again
+        # only when the session itself holds fewer than two: a report that is in the
+        # session and not in the table is a failure.
+        for attempt in range(3):
+            reset()
+            run("EXECUTE dbo.sp_HumanEvents @event_type = N'blocking', @keep_alive = 1, "
+                "@database_name = N'" + db + "';")
+            blockers = []
+            for table, hold in (("heap_a", int(thr * 3.4)), ("heap_b", thr * 7)):
+                blockers.append(_sqlcmd_popen(
+                    server, password,
+                    "BEGIN TRANSACTION; UPDATE dbo." + table + " SET v = v + 1; "
+                    "WAITFOR DELAY '00:%02d:%02d'; COMMIT TRANSACTION;" % (hold // 60, hold % 60), db))
+            time.sleep(2)
             blockers.append(_sqlcmd_popen(
                 server, password,
-                "BEGIN TRANSACTION; UPDATE dbo." + table + " SET v = v + 1; "
-                "WAITFOR DELAY '00:%02d:%02d'; COMMIT TRANSACTION;" % (hold // 60, hold % 60), db))
-        time.sleep(2)
-        blockers.append(_sqlcmd_popen(
-            server, password,
-            "BEGIN TRANSACTION; UPDATE dbo.heap_a SET v = v + 10; "
-            "UPDATE dbo.heap_b SET v = v + 10; COMMIT TRANSACTION;", db))
-        for p in blockers:
-            p.communicate(timeout=thr * 12 + 30)
+                "BEGIN TRANSACTION; UPDATE dbo.heap_a SET v = v + 10; "
+                "UPDATE dbo.heap_b SET v = v + 10; COMMIT TRANSACTION;", db))
+            for p in blockers:
+                p.communicate(timeout=thr * 12 + 30)
+            reported = value(
+                "SET QUOTED_IDENTIFIER ON; SELECT 'RESULT|v|' + CONVERT(varchar(20), COUNT_BIG(DISTINCT "
+                "e.x.value('(data[@name=\"blocked_process\"]/value/blocked-process-report/blocked-process/process/@waitresource)[1]', "
+                "'varchar(200)'))) FROM (SELECT x = TRY_CONVERT(xml, t.target_data) FROM sys.dm_xe_sessions AS s "
+                "JOIN sys.dm_xe_session_targets AS t ON t.event_session_address = s.address "
+                "WHERE s.name = N'" + blk + "' AND t.target_name = N'ring_buffer') AS r "
+                "CROSS APPLY r.x.nodes('/RingBufferTarget/event[@name=\"blocked_process_report\"]') AS e(x);")
+            if reported == "2":
+                break
+            print("LoggingFixes: the server sent reports for %s of 2 waits, attempt %d" % (reported, attempt + 1))
         first = start()
         _f1039_wait(lambda: rows(blk, "t.activity = N'blocked'") >= 2, 60, first[0])
         time.sleep(8)
@@ -5124,7 +5138,11 @@ def group_xml_end_mark(server, password, R, caps):
     cases.append(("blocking", "@blocking_duration_ms = 1000", 20))
     cases.append(("waits", "@wait_duration_ms = 1", 20))
     try:
-        for et, extra, seconds in cases:
+        # A busy server can send a blocked process report late or not at all, and then
+        # the sample is empty: neither form of the text is in it. Only that is run again.
+        cases = [case + (2,) if case[0] == "blocking" else case + (0,) for case in cases]
+        while cases:
+            et, extra, seconds, again = cases.pop(0)
             call = "EXECUTE dbo.sp_HumanEvents @event_type = N'%s', @database_name = N'%s'" % (et, db)
             if "@seconds_sample" not in extra:
                 call += ", @seconds_sample = %d" % seconds
@@ -5141,6 +5159,10 @@ def group_xml_end_mark(server, password, R, caps):
                     # a cached plan does not compile again
                     run("ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE; " + work, db)
             out = b"".join(p.communicate(timeout=120)).decode("utf-8", errors="replace")
+            if again and "hp_end" not in out and not find_sql_errors(out):
+                print("XmlEndMark: no blocked process report in the sample, %d more tries" % again)
+                cases.insert(0, (et, extra, seconds, again - 1))
+                continue
             R.check(G, "%s: the sample has no errors" % et, not find_sql_errors(out),
                     str(find_sql_errors(out))[:300])
             R.check(G, "%s: ?> in the text is shown as ? >" % et,
