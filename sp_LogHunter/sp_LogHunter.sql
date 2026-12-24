@@ -569,20 +569,19 @@ BEGIN
             e WITH(TABLOCKX)
         FROM #enum AS e
         /*
-        The one-minute grace is not slop. sp_enumerrorlogs reports each
-        archive's last write truncated to the MINUTE, and the file's real
-        final entry lands somewhere in the following 59 seconds - so the
-        reported stamp always understates when the file actually ends.
-        Comparing it exactly prunes archives that really do reach into
-        the window. Since enum <= true_end < enum + 60s, one minute is
-        exactly enough.
+        sp_enumerrorlogs can report an archive's last write too early, for
+        two reasons. It cuts the time down to the minute. And it uses the
+        current UTC offset, so after the clocks go back, a log that ended
+        in summer time is reported one hour before its last line. 61
+        minutes cover both. An archive that is kept for nothing costs one
+        read, which filters by date.
 
         The search below starts at midnight @days_back days ago, so compare
         against that date, not against now minus the days: an archive that
         rolled between midnight and the current time of day still holds
         entries inside the search window.
         */
-        WHERE DATEADD(MINUTE, 1, e.log_date) < CONVERT(date, DATEADD(DAY, @days_back, SYSDATETIME()))
+        WHERE DATEADD(MINUTE, 61, e.log_date) < CONVERT(date, DATEADD(DAY, @days_back, SYSDATETIME()))
         AND   e.archive > 0
         OPTION(RECOMPILE);
     END;
@@ -629,13 +628,16 @@ BEGIN
         AND
         (
               /*
-              Ended before we started looking. The +1 minute is the same
-              truncation grace as above: sp_enumerrorlogs rounds each
-              archive's last write DOWN to the minute.
+              Ended before we started looking, with the same 61 minutes
+              as above.
               */
-              DATEADD(MINUTE, 1, e.log_date) < @start_date
-              /*Or did not begin until after we stopped*/
-           OR prior.starts_at > @end_date
+              DATEADD(MINUTE, 61, e.log_date) < @start_date
+              /*
+              Or did not begin until after we stopped. In summer time, a log
+              that ended in winter time is reported one hour too late. The
+              cut to the minute only makes it earlier, so 60 is enough here.
+              */
+           OR DATEADD(MINUTE, -60, prior.starts_at) > @end_date
         )
         OPTION(RECOMPILE);
     END;
@@ -657,7 +659,7 @@ BEGIN
 
     /*
     insert some canary values for things that we should always hit. look a little further back for these,
-    but only in the files that reach into the window. SQL Server writes the version line at the top of
+    but only in the files that can reach into the window. SQL Server writes the version line at the top of
     every new log, so older files add little.
     */
     INSERT
@@ -713,7 +715,8 @@ BEGIN
             ('log shipping'), ('user-specified certificate'), ('has expired'), ('has been suspended'), ('timeout has occurred'), ('out of memory'),
             ('Could not load the DLL'), ('minimal configuration'), ('is unavailable because'), ('deferred transactions'), ('connection has been lost'),
             ('safe boot mode'), ('BEGIN TRANSACTION'), ('Long Sync IO'), ('shutdown has been initiated'), ('SQL Server shutdown due to'),
-            ('Deadlock encountered'), ('deadlock-list'), ('deadlock victim')
+            ('Deadlock encountered'), ('deadlock-list'), ('deadlock victim'), ('sidelist aborted'), ('Execution aborted'),
+            ('DBCC TRACEON'), ('DBCC TRACEOFF'), ('single-user mode'), ('Lock request time out')
     ) AS v (search_string)
     WHERE @custom_message_only = 0
     OPTION(RECOMPILE);
@@ -1087,6 +1090,13 @@ BEGIN
         OR    el.text LIKE N'[[]DISK_SPACE_TO_RESERVE_PROPERTY]%'
         OR    el.text LIKE N'[[]CFabricCommonUtils::GetFabricPropertyInternalWithRef]%'
         OR    el.text LIKE N'CHECKDB for database % finished without errors%'
+        /*Not with "found 10 errors" or "repaired 10 errors". A repair in emergency mode has a text before DBCC, and stays*/
+        OR    el.text LIKE N'DBCC CHECK% found 0 errors and repaired 0 errors.%'
+        /*Every new log file starts with these*/
+        OR    el.text LIKE N'Attempting to cycle error log.%'
+        OR    el.text LIKE N'The error log has been reinitialized.%'
+        OR    el.text LIKE N'The service account is ''%''. This is an informational message; no user action is required.%'
+        OR    el.text LIKE N'Logging SQL Server messages in file ''%'
         OR    el.text LIKE N'Parallel redo is shutdown for database%'
         /*SQL Server puts this sentence on some lines about real trouble too, so keep those*/
         OR
@@ -1132,6 +1142,120 @@ BEGIN
                   N'The Service Broker endpoint is in disabled or stopped state.'
               )
     )
+    OPTION(RECOMPILE);
+
+    /*
+    A snapshot backup writes that I/O is frozen, that it was resumed, and on SQL
+    Server 2022 and later a third line. They go when I/O was resumed within 2
+    seconds. Writes wait during a freeze, and a long one is often a sign of a bad
+    snapshot setup, so one that took longer or has no resume stays, with its
+    other lines. A resume without a freeze stays too: the freeze was before the
+    window, so nothing says how long it took.
+
+    The id is the order of the log. The time is not, when the clock is set back.
+    */
+    WITH
+        snapshot_lines AS
+    (
+        SELECT
+            el.id,
+            el.log_date,
+            l.line_type,
+            database_name =
+                CASE l.line_type
+                    WHEN 'freeze'
+                    THEN SUBSTRING
+                         (
+                             el.text,
+                             LEN(N'I/O is frozen on database ?'),
+                             CHARINDEX(N'. No user action is required. However, if I/O is not resumed', el.text) -
+                             LEN(N'I/O is frozen on database ?')
+                         )
+                    WHEN 'resume'
+                    THEN SUBSTRING
+                         (
+                             el.text,
+                             LEN(N'I/O was resumed on database ?'),
+                             CHARINDEX(N'. No user action is required.', el.text) -
+                             LEN(N'I/O was resumed on database ?')
+                         )
+                    WHEN 'session'
+                    THEN SUBSTRING
+                         (
+                             el.text,
+                             LEN(N'Database ''?'),
+                             CHARINDEX(N''' originally suspended for snapshot backup in session ', el.text) -
+                             LEN(N'Database ''?')
+                         )
+                /*Both lines have the same spelling of the name, so names that differ in case are two databases*/
+                END COLLATE Latin1_General_100_BIN2
+        FROM #error_log AS el
+        CROSS APPLY
+        (
+            SELECT
+                line_type =
+                    CASE
+                        WHEN el.text LIKE N'I/O is frozen on database %. No user action is required. However, if I/O is not resumed%'
+                        THEN 'freeze'
+                        WHEN el.text LIKE N'I/O was resumed on database %. No user action is required.%'
+                        THEN 'resume'
+                        WHEN el.text LIKE N'Database ''%'' originally suspended for snapshot backup in session % successfully resumed in session %'
+                        THEN 'session'
+                    END
+        ) AS l
+        WHERE l.line_type IS NOT NULL
+    ),
+        snapshots AS
+    (
+        SELECT
+            sl.id,
+            sl.log_date,
+            sl.line_type,
+            sl.database_name,
+            /*The last freeze of the database up to this line*/
+            freeze_id =
+                MAX(CASE WHEN sl.line_type = 'freeze' THEN sl.id END) OVER
+                (
+                    PARTITION BY
+                        sl.database_name
+                    ORDER BY
+                        sl.id
+                    ROWS UNBOUNDED PRECEDING
+                )
+        FROM snapshot_lines AS sl
+    ),
+        snapshot_times AS
+    (
+        SELECT
+            s.id,
+            s.freeze_id,
+            freeze_date =
+                MAX(CASE WHEN s.line_type = 'freeze' THEN s.log_date END) OVER
+                (
+                    PARTITION BY
+                        s.database_name,
+                        s.freeze_id
+                ),
+            resume_date =
+                MIN(CASE WHEN s.line_type = 'resume' THEN s.log_date END) OVER
+                (
+                    PARTITION BY
+                        s.database_name,
+                        s.freeze_id
+                )
+        FROM snapshots AS s
+    )
+    UPDATE
+        el
+    SET
+        el.is_canned = 0
+    FROM #error_log AS el
+    JOIN snapshot_times AS st
+      ON st.id = el.id
+    /*Not DATEDIFF, which counts the seconds that start in between*/
+    WHERE st.resume_date <= DATEADD(SECOND, 2, st.freeze_date)
+    /*The clock was set back during the freeze, so its length is not known*/
+    AND   st.resume_date >= st.freeze_date
     OPTION(RECOMPILE);
 
     /*

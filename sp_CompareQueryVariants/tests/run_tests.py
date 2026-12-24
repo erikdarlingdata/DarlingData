@@ -1887,6 +1887,13 @@ CREATE SEQUENCE dbo.calls AS integer START WITH 1;
                   and rows[1]["plan_type"] in ("actual", "estimated")
                   and rows[3]["plan_type"] != "none: OPTION(RECOMPILE)", str(rows))
 
+        print("case: runs: a variant that is only an EXECUTE")
+        out, rows, runs = call([(1, "query", small.format(10)),
+                                (2, "dynamic", "EXECUTE (N'" + small.format(10) + "');")])
+        res.check("all times come from the clock, and the message names EXECUTE",
+                  cache in out and re.search(r"variant 2 is not in the plan cache\.[^\r\n]*only an EXECUTE",
+                                             out) is not None, out[-900:])
+
         # Two values, one parameterized plan: the variants run it in turns.
         lookup = "SELECT k.x FROM dbo.keyed AS k WHERE k.id = {};"
         lookups = [(1, "seven", lookup.format(7)), (2, "eight", lookup.format(8))]

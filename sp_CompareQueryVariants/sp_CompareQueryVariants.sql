@@ -198,6 +198,7 @@ BEGIN
     SELECT 'my own TRUNCATE, temp table insert and DMV reads add a few small waits to every variant alike, so compare variants to each other' UNION ALL
     SELECT 'memory, DOP, threads and plans come from the plan cache, which needs VIEW SERVER STATE; without it they are NULL, a message says why, and the rest still works' UNION ALL
     SELECT 'to get actual plans, on SQL Server 2019 and later, turn on LAST_QUERY_PLAN_STATS in the database yourself; i never change a setting' UNION ALL
+    SELECT 'with it off, SQL Server 2022 and later can still keep an actual plan for some queries, so plan_type can differ between variants' UNION ALL
     SELECT '' UNION ALL
     SELECT 'how i find parameter values, only when #parameters has a find_values_in:' UNION ALL
     SELECT 'find_values_in names a column, such as dbo.Posts.OwnerUserId, or with a database in front; i read its histogram and the table' UNION ALL
@@ -2528,7 +2529,7 @@ AND   REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(pg.scope_batch, pg.query_te
     @query_plan xml = NULL,
     @plan_type varchar(40) = NULL,
     @clock_id integer = NULL,
-    @clock_reason nvarchar(200) = NULL,
+    @clock_reason nvarchar(400) = NULL,
     @clock_set nvarchar(20) = N'',
     @shell_again bit = 0;
 
@@ -6999,7 +7000,7 @@ BEGIN
                 WHEN ct.is_parameterized = 1
                 THEN N'shares its plan with other queries, or that plan was compiled again, and the numbers of one of its runs can''t be told apart'
                 WHEN ct.shell_searched = 1
-                THEN N'is not in the plan cache. That is so for a query without a table, and for a batch where SQL Server replaced values with parameters'
+                THEN N'is not in the plan cache. That is so for a query without a table, for a variant that is only an EXECUTE, and for a batch where SQL Server replaced values with parameters'
                 ELSE N'is not in the plan cache'
             END
     FROM #cqv_timings AS t

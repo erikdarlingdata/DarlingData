@@ -330,7 +330,9 @@ The first result set has one row per variant, in `variant_id` order (the timed r
 | plan_type            | `actual`, `estimated`, or why there is no plan, for example `none: OPTION(RECOMPILE)`, `none: too deep for xml` or `none: not in the plan cache` |
 | error_message        | the error, when `results_match` is `error`                                                                                      |
 
-The actual plan needs SQL Server 2019 or later, with `LAST_QUERY_PLAN_STATS` on in the database. The procedure does not turn it on: `ALTER DATABASE SCOPED CONFIGURATION SET LAST_QUERY_PLAN_STATS = ON;`
+To get the actual plan of every variant, use SQL Server 2019 or later, with `LAST_QUERY_PLAN_STATS` on in the database. The procedure does not turn it on: `ALTER DATABASE SCOPED CONFIGURATION SET LAST_QUERY_PLAN_STATS = ON;`
+
+With the setting off, SQL Server 2022 and later can still keep the actual plan of some queries. Some variants can then have `actual`, and others in the same call `estimated`.
 
 ## What the difference is
 
