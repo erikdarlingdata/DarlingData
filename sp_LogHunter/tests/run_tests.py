@@ -54,6 +54,9 @@ A fourth group, Lines, writes the text of real SQL Server messages: lines that a
 default run must return (they report trouble) and lines that it must remove. It
 also checks the messages about permissions and dates.
 
+A fifth group, Healthy, uses made-up logs for the lines of snapshot backups, new
+log files and clean DBCC checks, which must go only when nothing is wrong.
+
 SIDE EFFECT: this harness writes lines to the SQL Server error log (the
 markers). That cannot be undone without cycling the log, which would be far more
 disruptive than the lines, so the harness does not try. The marker text is
@@ -148,7 +151,8 @@ def find_sql_errors(text):
     """
     if not text:
         return []
-    return re.findall(r"Msg \d+, Level (?:1[2-9]|2\d)[^\n]*", text)
+    # Only at the start of a line: a log line can have this text in it too.
+    return re.findall(r"^Msg \d+, Level (?:1[2-9]|2\d)[^\n]*", text, re.MULTILINE)
 
 
 def _sqlcmd_prefix():
@@ -658,18 +662,21 @@ def validation_tests(server, password, R):
 def run_fake_log(server, password, lines, args="", before="", after=""):
     """Run a temporary copy of the installed procedure on a made-up log.
 
-    Each line is (process_info, text) or (process_info, text, seconds). Lines
+    Each line is (process_info, text) or (process_info, text, seconds), and the
+    seconds can have a fraction. Lines
     with the same seconds have the same log_date. The text FAIL makes the read
     fail, and DOOM makes it fail in a way that dooms an open transaction. A read
     in either direction ends at the text STOP, as on Linux at some lines.
     """
     values = ", ".join(
-        "(DATEADD(SECOND, %d, @t), N'%s', N'%s')"
-        % (l[2] if len(l) > 2 else 0, _esc(l[0]), _esc(l[1])) for l in lines)
+        "(DATEADD(MILLISECOND, %d, DATEADD(SECOND, %d, @t)), N'%s', N'%s')"
+        % (round((l[2] if len(l) > 2 else 0) * 1000) % 1000,
+           round((l[2] if len(l) > 2 else 0) * 1000) // 1000, _esc(l[0]), _esc(l[1])) for l in lines)
     sql = """
 SET NOCOUNT ON; SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON;
 CREATE TABLE #fake (id integer IDENTITY, log_date datetime, process_info nvarchar(100), text nvarchar(4000));
-DECLARE @t datetime = DATEADD(MINUTE, -10, GETDATE());
+/*A whole second, so that a test can say where the seconds start*/
+DECLARE @t datetime = CONVERT(varchar(19), DATEADD(MINUTE, -10, GETDATE()), 126);
 INSERT #fake (log_date, process_info, text) VALUES %s;
 EXECUTE (N'CREATE PROCEDURE #fake_read @log integer, @type integer, @text nvarchar(4000), @text2 nvarchar(4000),
     @from nvarchar(30), @to nvarchar(30), @order nvarchar(10) AS
@@ -999,6 +1006,101 @@ def lines_tests(server, password, R):
         _sqlcmd(server, password, "DROP USER IF EXISTS {0}; DROP LOGIN {0};".format(login))
 
 
+def healthy_lines_tests(server, password, R):
+    """Lines of snapshot backups, new log files and clean DBCC checks, and two
+    errors that a default run must find."""
+    grp = "Healthy"
+
+    def frozen(name, at):
+        return ("spid9", "I/O is frozen on database %s. No user action is required. However, if I/O is not "
+                         "resumed promptly, you could cancel the backup." % name, at)
+
+    def resumed(name, at):
+        return ("spid9", "I/O was resumed on database %s. No user action is required." % name, at)
+
+    def session(name, at):
+        return ("spid9", "Database '%s' originally suspended for snapshot backup in session 80 successfully "
+                         "resumed in session 80." % name, at)
+
+    def snapshot(name, start, end):
+        return [frozen(name, start), resumed(name, end), session(name, end)]
+
+    def dbcc(what, found, repaired, before=""):
+        return ("spid9", "%sDBCC %s executed by sa found %d errors and repaired %d errors. Elapsed time: 0 hours 0 "
+                         "minutes 1 seconds.  Internal database snapshot has split point LSN = 0000002f:000019f8:0001 "
+                         "and first LSN = 0000002f:000019e8:0001." % (before, what, found, repaired))
+
+    # Every case has this line too, so an empty result cannot pass.
+    control = ("spid1", "corrupt control", -86400)
+    odd = ["a'b", "a b", "a[b]c", "a%", "a_", "a]", "a. No user", "[a-z]", "\u00e4\u6f22"]
+    odd_quick = [line for i, name in enumerate(odd) for line in snapshot(name, i, i + 1)]
+    odd_slow = [line for i, name in enumerate(odd) for line in snapshot(name, i, i + 100)]
+    odd_slow.sort(key=lambda line: line[2])
+    found_ten = [dbcc("CHECKDB (a)", 10, 0), dbcc("CHECKDB (a)", 0, 10), dbcc("CHECKDB (a)", 10, 10),
+                 dbcc("CHECKTABLE (a.dbo.t) WITH no_infomsgs", 1, 0),
+                 dbcc("CHECKDB (a, repair_allow_data_loss)", 0, 0, "EMERGENCY MODE ")]
+    version = ("s1", "Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (X64)")
+    maker = ("s1", "System Manufacturer: 'x', System Model: 'y'.")
+    sidelist = ("s1", "[VersionCleaner][DbId:5]: Cleanup of sidelist aborted due to timeout 5 minutes.")
+    aborted = ("s1", "Background task: DbId 5, Msg 3602, Level 25, State 124, Execution aborted.")
+    reused = snapshot("a", 0, 1) + snapshot("a", 100, 200) + snapshot("a", 300, 301) + [frozen("a", 400)] \
+        + snapshot("a", 500, 501)
+
+    cases = [
+        # (name, lines, arguments, expected lines, oldest first)
+        ("quick snapshot goes", snapshot("a", 0, 1), "", []),
+        ("snapshot of exactly 10 seconds goes", snapshot("a", 0, 10), "", []),
+        ("snapshot of 10.01 seconds stays", snapshot("a", 0, 10.01), "", snapshot("a", 0, 10.01)),
+        ("snapshot from 0.9 to 10.1 (9.2 seconds) goes", snapshot("a", 0.9, 10.1), "", []),
+        ("snapshot from 0.9 to 11.1 (10.2 seconds) stays", snapshot("a", 0.9, 11.1), "", snapshot("a", 0.9, 11.1)),
+        ("snapshot from 0.1 to 10.9 (10.8 seconds) stays", snapshot("a", 0.1, 10.9), "", snapshot("a", 0.1, 10.9)),
+        ("freeze without a resume stays", [frozen("a", 0)], "", [frozen("a", 0)]),
+        ("new freeze without a resume stays", [frozen("a", 590)], "", [frozen("a", 590)]),
+        ("resume without a freeze goes", [resumed("a", 0), session("a", 0)], "", []),
+        ("resume of an earlier freeze goes, and the next freeze stays",
+         [resumed("a", 0), session("a", 0), frozen("a", 10)], "", [frozen("a", 10)]),
+        ("each snapshot of a database is judged alone", reused, "", snapshot("a", 100, 200) + [frozen("a", 400)]),
+        ("two databases in one snapshot, one is slow",
+         [frozen("a", 0), frozen("b", 0), resumed("a", 1), session("a", 1), resumed("b", 100), session("b", 100)], "",
+         [frozen("b", 0), resumed("b", 100), session("b", 100)]),
+        ("a name that is the start of another name",
+         [frozen("ab", 0), frozen("a", 0), resumed("ab", 1), session("ab", 1)], "", [frozen("a", 0)]),
+        ("names that a LIKE pattern would mix up",
+         [frozen("a_c", 0), frozen("a%", 0), resumed("abc", 1), resumed("a%", 2)], "", [frozen("a_c", 0)]),
+        ("odd names, quick snapshots go", odd_quick, "", []),
+        ("odd names, slow snapshots stay", odd_slow, "", odd_slow),
+        ("@custom_message keeps a quick snapshot", snapshot("a", 0, 1) + snapshot("b", 2, 3),
+         "@custom_message = N'on database a.'", [frozen("a", 0), resumed("a", 1)]),
+        ("lines of a new log file go, version and manufacturer stay",
+         [("s1", "Attempting to cycle error log. This is an informational message only; no user action is required."),
+          version, maker,
+          ("s1", "Logging SQL Server messages in file 'D:\\Log\\ERROR'."),
+          ("s1", "The service account is 'NT Service\\MSSQLSERVER'. This is an informational message; no user action "
+                 "is required."),
+          ("s1", "The error log has been reinitialized. See the previous log for older entries.")], "",
+         [version, maker]),
+        ("lines that only look like those of a new log file stay",
+         [("s1", "Unable to cycle error log file from 'a' to 'b' due to OS error '5'."),
+          ("s1", "The error is real. This is an informational message; no user action is required.")], "",
+         [("s1", "Unable to cycle error log file from 'a' to 'b' due to OS error '5'."),
+          ("s1", "The error is real. This is an informational message; no user action is required.")]),
+        ("DBCC checks without errors go",
+         [dbcc("CHECKDB (a)", 0, 0), dbcc("CHECKDB (a) WITH no_infomsgs", 0, 0), dbcc("CHECKTABLE (a.dbo.t)", 0, 0),
+          dbcc("CHECKFILEGROUP (a, 1)", 0, 0), dbcc("CHECKALLOC (a, noindex)", 0, 0), dbcc("CHECKCATALOG (a)", 0, 0)],
+         "", []),
+        ("DBCC checks with errors or repairs stay", found_ten, "", found_ten),
+        ("@custom_message keeps a clean DBCC check", [dbcc("CHECKDB (a)", 0, 0)], "@custom_message = N'CHECKDB (a)'",
+         [dbcc("CHECKDB (a)", 0, 0)]),
+        ("cleanup of the version store that gave up is found", [sidelist], "", [sidelist]),
+        ("error of a background task in one line is found", [aborted], "", [aborted]),
+    ]
+    for name, lines, args, expected in cases:
+        out, err = run_fake_log(server, password, [control] + lines, args)
+        rows = clean_run(R, grp, name, out, err)
+        got = [r[3] for r in rows][::-1]
+        R.check(grp, name, got == [control[1]] + [line[1] for line in expected], "got %s" % str(got)[:400])
+
+
 def preflight(server, password):
     out, _ = _sqlcmd(
         server, password,
@@ -1034,6 +1136,7 @@ def main():
     noise_filter_tests(args.server, args.password, R)
     read_tests(args.server, args.password, R)
     lines_tests(args.server, args.password, R)
+    healthy_lines_tests(args.server, args.password, R)
     date_range_tests(args.server, args.password, R)
     generated_command_tests(args.server, args.password, R)
     validation_tests(args.server, args.password, R)
