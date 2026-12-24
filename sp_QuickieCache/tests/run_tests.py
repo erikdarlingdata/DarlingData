@@ -1183,7 +1183,7 @@ def group_lists(server, password, R):
 
     # An open ALTER TABLE: the plan of an UPDATE and the name of a trigger wait for its lock.
     T.sql("DROP TABLE IF EXISTS dbo.lock_t;\nCREATE TABLE dbo.lock_t (i integer NOT NULL PRIMARY KEY, z bigint NULL);\n"
-          "INSERT dbo.lock_t (i, z) SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), ROW_NUMBER() OVER (ORDER BY (SELECT 1)) "
+          "INSERT dbo.lock_t (i, z) SELECT TOP (1000) 1000 + ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 "
           "FROM sys.all_columns AS c;\n"
           "DROP TABLE IF EXISTS dbo.lock_u;\n"
           "SELECT i = NULLIF(t.i, 0) INTO dbo.lock_u FROM dbo.lock_t AS t;\n"
@@ -1192,9 +1192,9 @@ def group_lists(server, password, R):
           "BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM inserted AS i; END;\nGO\n"
           "EXECUTE sys.sp_executesql N'UPDATE t SET t.z = o.n /*qc_lock_update*/ "
           "FROM dbo.lock_t AS t JOIN (SELECT i = u.i % 1000, n = SUM(u.i) FROM dbo.lock_u AS u "
-          "GROUP BY u.i % 1000) AS o ON o.i = t.i WHERE t.z > 5;';\n"
+          "GROUP BY u.i % 1000) AS o ON o.i = t.i WHERE t.z > 0;';\n"
           "EXECUTE sys.sp_executesql N'SELECT n = COUNT_BIG(*) /*qc_lock_select*/ "
-          "FROM dbo.lock_u AS t JOIN sys.all_columns AS c ON c.column_id = t.i;';")
+          "FROM dbo.lock_u AS t JOIN sys.all_columns AS c ON c.column_id = t.i - 1000;';")
     with T.background(
             "alter", "BEGIN TRANSACTION; ALTER TABLE dbo.lock_t ADD y integer NULL; "
             "WAITFOR DELAY '00:00:14'; ROLLBACK;",

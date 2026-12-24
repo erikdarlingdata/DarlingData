@@ -270,15 +270,15 @@ def schema_change_tests(T, R):
     try:
         T.sql("CREATE DATABASE %s;" % DB_A, "master")
         T.sql("CREATE TABLE dbo.t (i integer NOT NULL PRIMARY KEY, z bigint NULL);\n"
-              "INSERT dbo.t (i, z) SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), ROW_NUMBER() OVER (ORDER BY (SELECT 1)) "
+              "INSERT dbo.t (i, z) SELECT TOP (1000) 1000 + ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 "
               "FROM sys.all_columns AS c;\nSELECT i = NULLIF(t.i, 0) INTO dbo.u FROM dbo.t AS t;\n"
               "CREATE STATISTICS z ON dbo.t (z);\nGO\n"
               "CREATE PROCEDURE dbo.p AS SELECT 1;\nGO\n"
               "EXECUTE sys.sp_executesql N'UPDATE t SET t.z = o.n /*hp_change_update*/ "
               "FROM dbo.t AS t JOIN (SELECT i = u.i % 1000, n = SUM(u.i) FROM dbo.u AS u "
-              "GROUP BY u.i % 1000) AS o ON o.i = t.i WHERE t.z > 5;';\n"
+              "GROUP BY u.i % 1000) AS o ON o.i = t.i WHERE t.z > 0;';\n"
               "EXECUTE sys.sp_executesql N'SELECT n = COUNT_BIG(*) /*hp_change_select*/ "
-              "FROM dbo.u AS t JOIN sys.all_columns AS c ON c.column_id = t.i;';", DB_A)
+              "FROM dbo.u AS t JOIN sys.all_columns AS c ON c.column_id = t.i - 1000;';", DB_A)
         ids = T.rows("SELECT d = DB_ID(), o = OBJECT_ID(N'dbo.p')", DB_A)[0]
         rpc = "\nProc [Database Id = %d Object Id = %d]    " % (ids["d"], ids["o"])
         update, select = frame(T, DB_A, "hp_change_update"), frame(T, DB_A, "hp_change_select")
