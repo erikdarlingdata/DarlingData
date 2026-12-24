@@ -22,9 +22,11 @@ sp_LogHunter needs EXECUTE permission on `master.dbo.xp_readerrorlog`, or `rdsad
 
 sp_LogHunter leaves out many lines that say nothing is wrong. `@custom_message` always finds them. Among them are:
 
-* The lines of a snapshot backup (`I/O is frozen on database`, `I/O was resumed on database`, and `originally suspended for snapshot backup`), when I/O on that database was resumed within 10 seconds. If it took longer, or if the log has no resume, the lines stay, because writes wait during a freeze. A resume without a freeze in the time you search is left out.
+* The lines of a snapshot backup (`I/O is frozen on database`, `I/O was resumed on database`, and `originally suspended for snapshot backup`), when I/O on that database was resumed within 2 seconds. If it took longer, or if the log has no resume, the lines stay. Writes wait during a freeze, and a long one is often a sign that the snapshots are not set up well. A resume without a freeze in the time you search stays too.
 * The lines that start a new error log file. The version and the system manufacturer stay.
 * `DBCC CHECKDB` and similar checks that `found 0 errors and repaired 0 errors`.
+* `DBCC TRACEON` and `DBCC TRACEOFF` of trace flag 3604. Other trace flags stay.
+* Error 18056, `The client was unable to reuse a session with SPID n`: a pooled connection that could not be reused. Its severity is 20, and other errors of severity 19 and higher come back unless their text is also known noise, such as a failed SSPI handshake.
 
 ## Deadlocks
 

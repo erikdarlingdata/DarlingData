@@ -200,7 +200,7 @@ BEGIN
                 WHEN N'@exclude_databases' THEN 'comma-separated (or one per line) list of databases to exclude (only when @get_all_databases = 1)'
                 WHEN N'@workdays' THEN 'use this to filter out weekends and after-hours queries'
                 WHEN N'@work_start' THEN 'use this to set a specific start of your work days'
-                WHEN N'@work_end' THEN 'use this to set a specific end of your work days'
+                WHEN N'@work_end' THEN 'use this to set a specific end of your work days; this time itself is not part of the work day, so use 00:00 for midnight'
                 WHEN N'@regression_baseline_start_date' THEN 'the begin date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
                 WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; the baseline period cannot overlap the current period, and without @start_date the current period starts at this date if it is later than the default start'
                 WHEN N'@regression_comparator' THEN 'what difference to use (''relative'' or ''absolute'') when comparing @sort_order''s metric for the normal time period with any regression time period. With ''relative'', a change from 0 shows as NULL and ranks as the biggest regression, and 0 in both periods is 0.'
@@ -395,6 +395,7 @@ BEGIN
            'results returned at the end of the procedure:' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'Runtime Stats: data from query_store_runtime_stats, along with query plan, query text, wait stats (2017+, when enabled), and parent object' UNION ALL
+    SELECT '    top_waits: top 5 Query Store wait categories for this plan with total wait time in ms' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'Compilation Stats (expert mode only): data from query_store_query about compilation metrics' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
@@ -540,7 +541,7 @@ BEGIN
     SELECT 'object_name: the stored procedure, function, or trigger this query belongs to, or "Adhoc" for ad hoc SQL' UNION ALL
     SELECT 'query_sql_text: representative query text (the most-executed query_id in this shape)' UNION ALL
     SELECT 'query_plan: the most recently executed plan (XML) for this shape' UNION ALL
-    SELECT 'top_waits: top 3 Query Store wait categories for this shape (SQL 2017+ with wait stats enabled, omitted otherwise)' UNION ALL
+    SELECT 'top_waits: top 3 Query Store wait categories for this shape with total wait time in ms (SQL 2017+ with wait stats enabled, omitted otherwise)' UNION ALL
     SELECT 'query_hash, query_plan_hash: the grouping keys' UNION ALL
     SELECT 'query_count, plan_count: distinct query_ids and plan_ids that make up this shape' UNION ALL
     SELECT 'shapes_for_query_hash: how many distinct plan shapes this query_hash has in the time window.' UNION ALL
@@ -553,6 +554,8 @@ BEGIN
     SELECT '    multiplied by the log of the total work the shape did in the window for that metric. Volatility alone' UNION ALL
     SELECT '    is scale-blind (a 3ms query that sometimes hits 60ms would outrank a 2 second query that sometimes' UNION ALL
     SELECT '    hits 40 seconds), so a shape has to be both volatile and expensive to rank highly.' UNION ALL
+    SELECT '    A shape with 1,000 or more executions whose swing in that metric comes from one slow execution' UNION ALL
+    SELECT '    sorts after all the others, and shows only when there is room in @top.' UNION ALL
     SELECT '    volatility_score is the raw coefficient of variation: the stdev is properly combined across runtime' UNION ALL
     SELECT '    stat intervals, weighted by executions, so one weird interval does not dominate.' UNION ALL
     SELECT '    0 = perfectly stable, 1 = the stdev equals the average, bigger = wilder.' UNION ALL
@@ -561,6 +564,8 @@ BEGIN
     SELECT '    ratios cap at 9999+, and "rows flat" means the shape never returned a row):' UNION ALL
     SELECT '    parameter sensitive (cpu Nx, rows Nx) - big cpu swings while rows barely move. The plan does wildly' UNION ALL
     SELECT '        different amounts of work for similar-sized results: the strongest sniffing signal.' UNION ALL
+    SELECT '    one slow execution (cpu Nx) - the same swings, but one execution among 1,000 or more explains them.' UNION ALL
+    SELECT '        A statistics update or a cold read does this too, so it does not show parameter sensitivity.' UNION ALL
     SELECT '    row driven (cpu Nx, rows Nx) - cpu swings of 20x or more that track row count swings. Work scales with' UNION ALL
     SELECT '        honest data volume, so this is probably not a parameter sensitivity problem. Needs a max cpu of 10 ms.' UNION ALL
     SELECT '    mixed swings (cpu Nx, rows Nx) - cpu moves more than the row count swings alone explain, but not' UNION ALL
@@ -9813,6 +9818,8 @@ BEGIN
     (
         query_hash binary(8) NOT NULL,
         query_plan_hash binary(8) NOT NULL,
+        one_slow_cpu_execution bit NOT NULL,
+        one_slow_ranked_execution bit NOT NULL,
         PRIMARY KEY CLUSTERED
             (query_hash, query_plan_hash)
     );
@@ -9938,6 +9945,7 @@ BEGIN
         rows_volatility decimal(19, 4) NULL,
         last_execution_time datetimeoffset(7) NULL,
         variance_metrics xml NULL,
+        one_slow_ranked_execution bit NOT NULL,
         sort_value float NULL,
         PRIMARY KEY CLUSTERED
             (query_hash, query_plan_hash)
@@ -10526,17 +10534,104 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
     for variance to mean anything, and must have done a measurable amount
     of work at least once. @duration_ms takes over the work floor when set.
     The hash-based include and ignore lists filter here, before the top-N.
+
+    A shape whose swing comes from one slow execution among thousands sorts
+    last: a statistics update or a cold read gives the same numbers.
+    executions * variance / (max - average)^2 is about 1 when one execution
+    explains all of the variance, and 0 when there is no variance. Every other
+    slow execution adds the square of its share: one at half the excess of the
+    slowest adds 0.25, and one at a tenth adds 0.01. So the limit is close to 1:
+    at 1.25, 24 executions at a tenth of the slowest would count as nothing.
+    Under 1,000 executions, a rare slow value can be real sensitivity.
     */
     INSERT
         #ps_interesting WITH (TABLOCK)
     (
         query_hash,
-        query_plan_hash
+        query_plan_hash,
+        one_slow_cpu_execution,
+        one_slow_ranked_execution
     )
     SELECT TOP (@top)
         ps.query_hash,
-        ps.query_plan_hash
+        ps.query_plan_hash,
+        sf.one_slow_cpu_execution,
+        sf.one_slow_ranked_execution
     FROM #ps_shape_stats AS ps
+    CROSS APPLY
+    (
+        SELECT
+            cpu_slow_executions =
+                ps.total_executions *
+                POWER(CONVERT(float, ps.cpu_volatility) * ps.avg_cpu_ms, 2) /
+                NULLIF(POWER(CONVERT(float, ps.max_cpu_ms) - ps.avg_cpu_ms, 2), 0),
+            ranked_slow_executions =
+                ps.total_executions *
+                POWER(rm.volatility * rm.average, 2) /
+                NULLIF(POWER(rm.maximum - rm.average, 2), 0)
+        FROM
+        (
+            SELECT
+                volatility =
+                    CONVERT
+                    (
+                        float,
+                        CASE @ps_rank_metric
+                            WHEN N'duration' THEN ps.duration_volatility
+                            WHEN N'physical reads' THEN ps.physical_reads_volatility
+                            WHEN N'writes' THEN ps.writes_volatility
+                            WHEN N'memory' THEN ps.memory_volatility
+                            WHEN N'rows' THEN ps.rows_volatility
+                            WHEN N'tempdb' THEN ps.tempdb_volatility
+                            ELSE ps.cpu_volatility
+                        END
+                    ),
+                average =
+                    CONVERT
+                    (
+                        float,
+                        CASE @ps_rank_metric
+                            WHEN N'duration' THEN ps.avg_duration_ms
+                            WHEN N'physical reads' THEN ps.avg_physical_reads_mb
+                            WHEN N'writes' THEN ps.avg_writes_mb
+                            WHEN N'memory' THEN ps.avg_memory_mb
+                            WHEN N'rows' THEN ps.avg_rows
+                            WHEN N'tempdb' THEN ps.avg_tempdb_mb
+                            ELSE ps.avg_cpu_ms
+                        END
+                    ),
+                maximum =
+                    CASE @ps_rank_metric
+                        WHEN N'duration' THEN CONVERT(float, ps.max_duration_ms)
+                        WHEN N'physical reads' THEN CONVERT(float, ps.max_physical_reads_mb)
+                        WHEN N'writes' THEN CONVERT(float, ps.max_writes_mb)
+                        WHEN N'memory' THEN CONVERT(float, ps.max_memory_mb)
+                        WHEN N'rows' THEN CONVERT(float, ps.max_rows)
+                        WHEN N'tempdb' THEN CONVERT(float, ps.max_tempdb_mb)
+                        ELSE CONVERT(float, ps.max_cpu_ms)
+                    END
+        ) AS rm
+    ) AS se
+    CROSS APPLY
+    (
+        SELECT
+            one_slow_cpu_execution =
+                CASE
+                    WHEN ps.total_executions >= 1000
+                    AND  se.cpu_slow_executions >= 0.5
+                    AND  se.cpu_slow_executions < 1.05
+                    THEN 1
+                    ELSE 0
+                END,
+            one_slow_ranked_execution =
+                CASE
+                    WHEN ps.total_executions >= 1000
+                    AND  se.ranked_slow_executions >= 0.5
+                    AND  se.ranked_slow_executions < 1.05
+                    THEN 1
+                    ELSE 0
+                END
+    ) AS sf
     WHERE ps.total_executions >= @ps_min_executions
     AND
     (
@@ -10601,6 +10696,7 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
         WHERE igp.plan_hash = ps.query_plan_hash
     )
     ORDER BY
+        sf.one_slow_ranked_execution,
         CASE @ps_rank_metric
             WHEN N'duration' THEN ps.duration_volatility
             WHEN N'physical reads' THEN ps.physical_reads_volatility
@@ -11266,6 +11362,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         rows_volatility,
         last_execution_time,
         variance_metrics,
+        one_slow_ranked_execution,
         sort_value
     )
     SELECT
@@ -11304,6 +11401,17 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                 (
                     N' | ' +
                     CASE
+                        WHEN sw.cpu_ratio >= 20
+                         AND ps.max_cpu_ms >= 10
+                         AND sw.cpu_ratio >= sw.rows_ratio * 10
+                         AND i.one_slow_cpu_execution = 1
+                        THEN N'one slow execution (cpu ' +
+                             CASE
+                                 WHEN sw.cpu_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.cpu_ratio))
+                             END +
+                             N'x)'
                         WHEN sw.cpu_ratio >= 20
                          AND ps.max_cpu_ms >= 10
                          AND sw.cpu_ratio >= sw.rows_ratio * 10
@@ -11527,6 +11635,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                 PATH(N'metrics'),
                 TYPE
         ),
+        i.one_slow_ranked_execution,
         /*
         The same work-weighted volatility expression that picked the top-N
         in step 3, kept so the final result set presents in rank order.
@@ -11821,6 +11930,7 @@ LEFT JOIN #ps_plans AS qp
   ON  qp.query_hash = o.query_hash
   AND qp.query_plan_hash = o.query_plan_hash
 ORDER BY
+    o.one_slow_ranked_execution,
     o.sort_value DESC,
     o.query_hash,
     o.query_plan_hash
@@ -12020,6 +12130,7 @@ BEGIN
     the local time of the row. Local time can repeat or skip an hour at a change,
     so the hour test is on the local time, not on a UTC window shifted by one offset.
     The work hours can span local midnight, which the second branch covers.
+    The row's time is not rounded, and the end of the work day is not part of it.
     */
     IF @utc_offset_case IS NOT NULL
     BEGIN
@@ -12031,11 +12142,14 @@ BEGIN
         IF @local_work_start < @local_work_end
         BEGIN
             SELECT
-                @where_clause += N'AND   CONVERT(time(0), DATEADD(MINUTE, ' +
+                @where_clause += N'AND   CONVERT(time(7), DATEADD(MINUTE, ' +
                                  REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
-                                 N', qsrs.last_execution_time)) BETWEEN ''' +
+                                 N', qsrs.last_execution_time)) >= ''' +
                                  CONVERT(nvarchar(8), @local_work_start, 108) +
-                                 N''' AND ''' +
+                                 N'''' + @nc10 +
+                                 N'AND   CONVERT(time(7), DATEADD(MINUTE, ' +
+                                 REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
+                                 N', qsrs.last_execution_time)) < ''' +
                                  CONVERT(nvarchar(8), @local_work_end, 108) +
                                  N'''' + @nc10;
         END;
@@ -12044,12 +12158,12 @@ BEGIN
             SELECT
                 @where_clause += N'AND
 (' + @nc10 +
-N'      CONVERT(time(0), DATEADD(MINUTE, ' +
+N'      CONVERT(time(7), DATEADD(MINUTE, ' +
                 REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
-                N', qsrs.last_execution_time)) BETWEEN ''' + CONVERT(nvarchar(8), @local_work_start, 108) + N''' AND ''23:59:59'' ' + @nc10 +
-N'   OR CONVERT(time(0), DATEADD(MINUTE, ' +
+                N', qsrs.last_execution_time)) >= ''' + CONVERT(nvarchar(8), @local_work_start, 108) + N'''' + @nc10 +
+N'   OR CONVERT(time(7), DATEADD(MINUTE, ' +
                 REPLACE(@utc_offset_case, N'{ts}', N'qsrs.last_execution_time') +
-                N', qsrs.last_execution_time)) BETWEEN ''00:00:00'' AND ''' + CONVERT(nvarchar(8), @local_work_end, 108) + N'''' + @nc10 +
+                N', qsrs.last_execution_time)) < ''' + CONVERT(nvarchar(8), @local_work_end, 108) + N'''' + @nc10 +
 N')' + @nc10;
         END;
     END;
@@ -12062,25 +12176,25 @@ N')' + @nc10;
           depending on local TZ, work time might span midnight UTC;
           account for that by splitting the interval into before/after midnight.
           for example:
-              [09:00 - 17:00] PST
-           =  [17:00 - 01:00] UTC
-           =  [17:00 - 00:00) + [00:00 - 01:00] UTC
+              [09:00 - 17:00) PST
+           =  [17:00 - 01:00) UTC
+           =  [17:00 - 00:00) + [00:00 - 01:00) UTC
 
-          NB: because we don't have the benefit of the context of what day midnight
-          is occurring on, we have to rely on the behavior from the documentation of
-          the time DT of higher to lower precision resulting in truncation to split
-          the interval. i.e. 23:59:59.9999999 -> 23:59:59. which should make that
-          value safe to use as the endpoint for our "before midnight" interval.
+          NB: the row's time is compared as it is. Converting it to time(0)
+          rounds, it does not truncate: 08:59:59.997 becomes 09:00:00, the
+          start of the work day. Only the last half second
+          before midnight stays at 23:59:59.
         */
         IF @work_start_utc < @work_end_utc
         SELECT
-            @where_clause += N'AND   CONVERT(time(0), qsrs.last_execution_time) BETWEEN @work_start_utc AND @work_end_utc' + @nc10;
+            @where_clause += N'AND   CONVERT(time(7), qsrs.last_execution_time) >= @work_start_utc
+AND   CONVERT(time(7), qsrs.last_execution_time) < @work_end_utc' + @nc10;
         ELSE
         SELECT
             @where_clause += N'AND
 (' + @nc10 +
-N'      CONVERT(time(0), qsrs.last_execution_time) BETWEEN @work_start_utc AND ''23:59:59'' ' + @nc10 +
-N'   OR CONVERT(time(0), qsrs.last_execution_time) BETWEEN ''00:00:00'' AND @work_end_utc' + @nc10 +
+N'      CONVERT(time(7), qsrs.last_execution_time) >= @work_start_utc' + @nc10 +
+N'   OR CONVERT(time(7), qsrs.last_execution_time) < @work_end_utc' + @nc10 +
 N')' + @nc10;
     END; /*Work hours*/
 END; /*Final end*/
@@ -18955,26 +19069,12 @@ SELECT
                             CONVERT
                             (
                                 varchar(20),
-                                SUM
-                                (
-                                    CONVERT
-                                    (
-                                        bigint,
-                                        qsws.avg_query_wait_time_ms
-                                    )
-                                )
+                                SUM(qsws.total_query_wait_time_ms)
                             ) + '
                                  ELSE N'
                             FORMAT
                             (
-                                SUM
-                                (
-                                    CONVERT
-                                    (
-                                        bigint,
-                                        qsws.avg_query_wait_time_ms
-                                    )
-                                ),
+                                SUM(qsws.total_query_wait_time_ms),
                                 ''N0''
                             ) + '
                             END + N' '' ms)''
@@ -18990,7 +19090,7 @@ SELECT
                        GROUP BY
                            qsws.wait_category_desc
                        ORDER BY
-                           SUM(qsws.avg_query_wait_time_ms) DESC,
+                           SUM(qsws.total_query_wait_time_ms) DESC,
                            qsws.wait_category_desc
                        FOR XML
                            PATH(''''),
