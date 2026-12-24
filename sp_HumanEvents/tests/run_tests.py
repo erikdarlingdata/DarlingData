@@ -4656,6 +4656,7 @@ def group_compiles_and_waits(server, password, R, caps):
     8. On 2012 a wait counts once with @gimme_danger = 1.
     9. @wait_type = NULL is the default list.
     10. @object_name takes brackets, a schema and a database (issue #1211).
+    11. A schema change does not hold up the plans of a waits sample (issue #1239).
     4 and 8 use a copy of the procedure with only the version probe forced."""
     G = "CompilesAndWaits"
     db = "sp_HumanEvents_test_1059"
@@ -4961,6 +4962,35 @@ def group_compiles_and_waits(server, password, R, caps):
         total = [r for r in rows if r[0] == "total waits"]
         R.check(G, "8: wait_info counts each wait once",
                 len(total) == 1 and int(total[0][4]) == 10, str(total) + out[-300:])
+
+        # ----- 11: a plan of a table that another session changes ----------
+        run("CREATE TABLE dbo.w_free (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+            "CREATE TABLE dbo.w_held (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+            "INSERT dbo.w_free (id, v) VALUES (1, 1); INSERT dbo.w_held (id, v) VALUES (1, 1);", db)
+        waits = [(db, "BEGIN TRANSACTION; UPDATE dbo.w_free SET v = 2; UPDATE dbo.w_held SET v = 2; "
+                      "WAITFOR DELAY '00:00:02.500'; ROLLBACK;"),
+                 (db, "WAITFOR DELAY '00:00:05'; BEGIN TRANSACTION; ALTER TABLE dbo.w_held ADD c integer NULL; "
+                      "WAITFOR DELAY '00:00:20'; ROLLBACK;")]
+        waits += [(db, "WAITFOR DELAY '00:00:01'; SELECT /*" + t + "*/ c = COUNT_BIG(*) FROM dbo." + t +
+                       " AS a JOIN dbo." + t + " AS b ON b.id = a.id WHERE a.v > 0;")
+                  for t in ("w_free", "w_held")]
+        out, rows = sample("dbo.sp_HumanEvents",
+                           "@event_type = N'waits', @wait_type = N'LCK_M_S', @seconds_sample = 8, "
+                           "@database_name = N'" + db + "'; "
+                           "SELECT 'RESULT|locks|' + CONVERT(varchar(11), COUNT_BIG(*)) FROM sys.dm_tran_locks AS l "
+                           "WHERE l.request_mode = N'Sch-M' AND l.request_status = N'GRANT' "
+                           "AND l.resource_database_id = DB_ID(N'" + db + "')", waits)
+        held = [r[2] for r in rows if r[:2] == ["RESULT", "locks"]]
+        R.check(G, "11: waits, schema change: the sample does not wait for it",
+                bool(held) and held[0] != "0" and not find_sql_errors(out), "%s %s" % (held, out[-300:]))
+        # SQL Server 2025 can read the plan without a wait, and then it is there
+        plans = [t for t in ("w_free", "w_held") if 'StatementText="SELECT /*' + t + "*/" in out]
+        left = "Some execution plans were left out (1)" in out
+        R.check(G, "11: waits, schema change: the other plan is there, a message counts the one left out",
+                plans == (["w_free"] if left else ["w_free", "w_held"]),
+                "plans=%s left out=%s %s" % (plans, left, out[-300:]))
+        R.check(G, "11: waits, schema change: both queries are there",
+                all("<?statement_text" in out and "/*" + t + "*/" in out for t in ("w_free", "w_held")), out[-300:])
 
         # ----- 1, 2 and 3 in the logging views ----------------------------
         run(drop_ses)

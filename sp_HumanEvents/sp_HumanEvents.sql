@@ -3893,6 +3893,105 @@ BEGIN
     ORDER BY
         sum_duration_ms DESC;
 
+    CREATE TABLE
+        #wait_plans
+    (
+        plan_handle varbinary(64) NOT NULL PRIMARY KEY CLUSTERED,
+        query_plan xml NULL
+    );
+
+    INSERT INTO
+        #wait_plans
+    WITH
+        (TABLOCK)
+    (
+        plan_handle
+    )
+    SELECT DISTINCT
+        wa.plan_handle
+    FROM #waits_agg AS wa
+    WHERE wa.plan_handle IS NOT NULL
+    OPTION(RECOMPILE);
+
+    /*
+    Reading a plan waits behind a schema modification lock on a table in it. So
+    read the plans one at a time, and lose only the locked ones. The time-outs
+    are the ones of the blocking sample below.
+    */
+    DECLARE
+        @wait_plan_sql nvarchar(max) = N'
+DECLARE
+    @plan_handle varbinary(64),
+    @time_outs integer = 0,
+    @plan_cursor CURSOR;
+
+/* a shorter time-out of the caller stays */
+IF @@LOCK_TIMEOUT NOT BETWEEN 0 AND 1000
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+END;
+
+SET
+    @plan_cursor =
+    CURSOR
+    LOCAL
+    STATIC
+    READ_ONLY
+FOR
+SELECT
+    wp.plan_handle
+FROM #wait_plans AS wp;
+
+OPEN @plan_cursor;
+
+FETCH NEXT
+FROM @plan_cursor
+INTO @plan_handle;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    BEGIN TRY
+        UPDATE
+            wp
+        SET
+            wp.query_plan = deqp.query_plan
+        FROM #wait_plans AS wp
+        CROSS APPLY sys.dm_exec_query_plan(@plan_handle) AS deqp
+        WHERE wp.plan_handle = @plan_handle;
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() <> 1222
+        BEGIN
+            THROW;
+        END;
+
+        SET @time_outs += 1;
+
+        IF  @time_outs = 1
+        AND @@LOCK_TIMEOUT > 100
+        BEGIN
+            SET LOCK_TIMEOUT 100;
+        END;
+
+        IF @time_outs = 20
+        BEGIN
+            SET LOCK_TIMEOUT 0;
+        END;
+    END CATCH;
+
+    FETCH NEXT
+    FROM @plan_cursor
+    INTO @plan_handle;
+END;
+
+IF @time_outs > 0
+BEGIN
+    RAISERROR(''Some execution plans were left out (%d), because a schema change has a lock on a table they use. Run again when it has finished.'', 10, 1, @time_outs) WITH NOWAIT;
+END;';
+
+    EXECUTE sys.sp_executesql
+        @wait_plan_sql;
+
     WITH
         plan_waits AS
     (
@@ -3946,9 +4045,10 @@ BEGIN
                     PATH(N''),
                     TYPE
             ),
-           qp.query_plan
+           wp.query_plan
     FROM plan_waits AS pw
-    OUTER APPLY sys.dm_exec_query_plan(pw.plan_handle) AS qp
+    LEFT JOIN #wait_plans AS wp
+      ON wp.plan_handle = pw.plan_handle
     OUTER APPLY sys.dm_exec_sql_text(pw.plan_handle) AS st
     ORDER BY
         pw.sum_duration_ms DESC;
