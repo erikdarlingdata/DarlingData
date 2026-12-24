@@ -35,6 +35,8 @@ With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure retu
 
 A single-use plan with no query stats, such as a batch that only calls a procedure, is listed with no times or hashes. @start_date and @end_date leave those plans out, because their compile time is unknown.
 
+A plan, or the name or text of a trigger, that another session's schema change has locked (an open `ALTER TABLE`, an offline index rebuild) is left empty after a short wait. The row stays, and a message counts the plans that were left out.
+
 ## Shares and Captured Percentages
 
 * The share columns (cpu_share and the rest) measure a row against the work of all cached statements in scope, including those run fewer times than @minimum_execution_count.

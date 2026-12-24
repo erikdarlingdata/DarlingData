@@ -7204,6 +7204,202 @@ AND   ca.utc_timestamp < @end_date';
                 x.event_time DESC;
         END;
 
+        /* The name of each procedure in an input buffer, read once */
+        CREATE TABLE
+            #object_names
+        (
+            id integer IDENTITY PRIMARY KEY,
+            query_text nvarchar(400) COLLATE Latin1_General_BIN2 NOT NULL,
+            full_name nvarchar(257) COLLATE Latin1_General_BIN2 NULL,
+            is_read bit NULL
+        );
+
+        /* The plans of the blocking and deadlock results, read once each */
+        CREATE TABLE
+            #cached_plans
+        (
+            id integer IDENTITY PRIMARY KEY,
+            plan_handle varbinary(64) NOT NULL,
+            statement_start_offset integer NOT NULL,
+            statement_end_offset integer NOT NULL,
+            plan_text nvarchar(max) NULL,
+            query_plan xml NULL,
+            is_read bit NULL
+        );
+
+        /*
+        A read that takes a schema stability lock waits while another session
+        changes that object. So read every row at once with a time-out. When a
+        lock is in the way, read one row at a time: the first 10 locked rows
+        wait 100 milliseconds, the others not at all. is_read is 0 for a row that
+        could not be read. The SET options end with this batch, and XACT_ABORT is
+        off so that a time-out does not doom a caller's transaction.
+        */
+        DECLARE
+            @bounded_read nvarchar(max) = N'
+        SET XACT_ABORT OFF;
+        SET LOCK_TIMEOUT 1000;
+
+        DECLARE
+            @id integer = 0,
+            @timeouts integer = 0;
+
+        BEGIN TRY
+            UPDATE
+                t
+            SET
+                {set},
+                t.is_read = 1
+            FROM {from}
+            WHERE t.is_read IS NULL
+            OPTION(RECOMPILE, MAXDOP 1);
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() <> 1222
+            BEGIN
+                THROW;
+            END;
+
+            SET LOCK_TIMEOUT 100;
+
+            WHILE 1 = 1
+            BEGIN
+                SELECT
+                    @id = MIN(t.id)
+                FROM {table} AS t
+                WHERE t.is_read IS NULL
+                AND   t.id > @id;
+
+                IF @id IS NULL
+                BEGIN
+                    BREAK;
+                END;
+
+                BEGIN TRY
+                    UPDATE
+                        t
+                    SET
+                        {set},
+                        t.is_read = 1
+                    FROM {from}
+                    WHERE t.id = @id
+                    OPTION(MAXDOP 1);
+                END TRY
+                BEGIN CATCH
+                    IF ERROR_NUMBER() <> 1222
+                    BEGIN
+                        THROW;
+                    END;
+
+                    UPDATE
+                        t
+                    SET
+                        t.is_read = 0
+                    FROM {table} AS t
+                    WHERE t.id = @id;
+
+                    SELECT
+                        @timeouts += 1;
+
+                    IF @timeouts = 10
+                    BEGIN
+                        SET LOCK_TIMEOUT 0;
+                    END;
+                END CATCH;
+            END;
+        END CATCH;',
+            @read_names nvarchar(max) = N'',
+            @read_plans nvarchar(max) = N'',
+            @unread_plans bigint = 0;
+
+        SELECT
+            @read_names =
+                REPLACE(REPLACE(REPLACE(@bounded_read,
+                N'{set}', N't.full_name =
+                    OBJECT_SCHEMA_NAME
+                    (
+                        SUBSTRING
+                        (
+                            t.query_text,
+                            CHARINDEX(N''Object Id = '', t.query_text) + 12,
+                            LEN(t.query_text) - (CHARINDEX(N''Object Id = '', t.query_text) + 12)
+                        ),
+                        SUBSTRING
+                        (
+                            t.query_text,
+                            CHARINDEX(N''Database Id = '', t.query_text) + 14,
+                            CHARINDEX(N''Object Id'', t.query_text) - (CHARINDEX(N''Database Id = '', t.query_text) + 14)
+                        )
+                    ) +
+                    N''.'' +
+                    OBJECT_NAME
+                    (
+                        SUBSTRING
+                        (
+                            t.query_text,
+                            CHARINDEX(N''Object Id = '', t.query_text) + 12,
+                            LEN(t.query_text) - (CHARINDEX(N''Object Id = '', t.query_text) + 12)
+                        ),
+                        SUBSTRING
+                        (
+                            t.query_text,
+                            CHARINDEX(N''Database Id = '', t.query_text) + 14,
+                            CHARINDEX(N''Object Id'', t.query_text) - (CHARINDEX(N''Database Id = '', t.query_text) + 14)
+                        )
+                    )'),
+                N'{from}', N'#object_names AS t'),
+                N'{table}', N'#object_names');
+
+        SELECT
+            @read_plans =
+                REPLACE(REPLACE(REPLACE(@bounded_read,
+                N'{set}', N't.plan_text = qp.query_plan'),
+                N'{from}', N'#cached_plans AS t
+            OUTER APPLY sys.dm_exec_text_query_plan
+            (
+                t.plan_handle,
+                t.statement_start_offset,
+                t.statement_end_offset
+            ) AS qp'),
+                N'{table}', N'#cached_plans');
+
+        /* The names of the procedures in the input buffers */
+        INSERT
+            #object_names WITH (TABLOCKX)
+        (
+            query_text
+        )
+        SELECT DISTINCT
+            LEFT(x.query_text, 400)
+        FROM
+        (
+            SELECT
+                b.query_text
+            FROM #blocking AS b
+
+            UNION ALL
+
+            SELECT
+                b.query_text
+            FROM #blocked AS b
+        ) AS x
+        WHERE x.query_text
+              LIKE CONVERT(nvarchar(1), 0x0a00, 0) + N'Proc |[Database Id = %' ESCAPE N'|'
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #object_names AS n
+                  WHERE n.query_text = LEFT(x.query_text, 400)
+              )
+        OPTION(RECOMPILE);
+
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @read_names;
+        END;
+
         /*Put it together*/
         IF @debug = 1
         BEGIN
@@ -7241,38 +7437,11 @@ AND   ca.utc_timestamp < @end_date';
                                 [processing-instruction(query)] =
                                     REPLACE(COALESCE
                                     (
-                                        OBJECT_SCHEMA_NAME
                                         (
-                                                SUBSTRING
-                                                (
-                                                    kheb.query_text,
-                                                    CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
-                                                    LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
-                                                )
-                                                ,
-                                                SUBSTRING
-                                                (
-                                                    kheb.query_text,
-                                                    CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
-                                                    CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
-                                                )
-                                        ) +
-                                        N'.' +
-                                        OBJECT_NAME
-                                        (
-                                             SUBSTRING
-                                             (
-                                                 kheb.query_text,
-                                                 CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
-                                                 LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
-                                             )
-                                             ,
-                                             SUBSTRING
-                                             (
-                                                 kheb.query_text,
-                                                 CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
-                                                 CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
-                                             )
+                                            SELECT
+                                                n.full_name
+                                            FROM #object_names AS n
+                                            WHERE n.query_text = kheb.query_text
                                         ),
                                         kheb.query_text
                                     ) COLLATE Latin1_General_BIN2, N'?>', N'? >')
@@ -7802,6 +7971,32 @@ AND   ca.utc_timestamp < @end_date';
         ALTER TABLE #deadlocks_parsed
         ADD query_text_resolved nvarchar(max) NULL;
 
+        /* The names of the procedures in the input buffers */
+        INSERT
+            #object_names WITH (TABLOCKX)
+        (
+            query_text
+        )
+        SELECT DISTINCT
+            LEFT(x.query_text, 400)
+        FROM #deadlocks_parsed AS x
+        WHERE x.query_text
+              LIKE CONVERT(nvarchar(1), 0x0a00, 0) + N'Proc |[Database Id = %' ESCAPE N'|'
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #object_names AS n
+                  WHERE n.query_text = LEFT(x.query_text, 400)
+              )
+        OPTION(RECOMPILE);
+
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @read_names;
+        END;
+
         UPDATE
             dp
         SET
@@ -7818,38 +8013,11 @@ AND   ca.utc_timestamp < @end_date';
                         */
                         COALESCE
                         (
-                            OBJECT_SCHEMA_NAME
                             (
-                                    SUBSTRING
-                                    (
-                                        dp.query_text,
-                                        CHARINDEX(N'Object Id = ', dp.query_text) + 12,
-                                        LEN(dp.query_text) - (CHARINDEX(N'Object Id = ', dp.query_text) + 12)
-                                    )
-                                    ,
-                                    SUBSTRING
-                                    (
-                                        dp.query_text,
-                                        CHARINDEX(N'Database Id = ', dp.query_text) + 14,
-                                        CHARINDEX(N'Object Id', dp.query_text) - (CHARINDEX(N'Database Id = ', dp.query_text) + 14)
-                                    )
-                            ) +
-                            N'.' +
-                            OBJECT_NAME
-                            (
-                                 SUBSTRING
-                                 (
-                                     dp.query_text,
-                                     CHARINDEX(N'Object Id = ', dp.query_text) + 12,
-                                     LEN(dp.query_text) - (CHARINDEX(N'Object Id = ', dp.query_text) + 12)
-                                 )
-                                 ,
-                                 SUBSTRING
-                                 (
-                                     dp.query_text,
-                                     CHARINDEX(N'Database Id = ', dp.query_text) + 14,
-                                     CHARINDEX(N'Object Id', dp.query_text) - (CHARINDEX(N'Database Id = ', dp.query_text) + 14)
-                                 )
+                                SELECT
+                                    n.full_name
+                                FROM #object_names AS n
+                                WHERE n.query_text = dp.query_text
                             ),
                             dp.query_text
                         )
@@ -8203,6 +8371,61 @@ AND   ca.utc_timestamp < @end_date';
             plan_handle
         );
 
+        /*
+        The plans of the process's database, or every plan when that database
+        has none. An ad hoc plan's database is where the batch was compiled,
+        not always where it ran.
+        */
+        INSERT
+            #cached_plans WITH (TABLOCKX)
+        (
+            plan_handle,
+            statement_start_offset,
+            statement_end_offset
+        )
+        SELECT DISTINCT
+            deqs.plan_handle,
+            deqs.statement_start_offset,
+            deqs.statement_end_offset
+        FROM #available_plans AS ap
+        CROSS APPLY
+        (
+            SELECT TOP (1) WITH TIES
+                deqs.*
+            FROM #dm_exec_query_stats_sh AS deqs
+            WHERE deqs.sql_handle = ap.sql_handle
+            AND   deqs.statement_start_offset = ap.stmtstart
+            AND   deqs.statement_end_offset = ap.stmtend
+            ORDER BY
+                CASE
+                    WHEN deqs.database_id IS NULL
+                    OR   deqs.database_id = ap.currentdb
+                    THEN 0
+                    ELSE 1
+                END
+        ) AS deqs
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @read_plans;
+        END;
+
+        /* A plan nested more than 128 levels deep does not convert */
+        UPDATE
+            cp
+        SET
+            cp.query_plan =
+                ISNULL
+                (
+                    TRY_CAST(cp.plan_text AS xml),
+                    CONVERT(xml, N'<?query_plan the plan cannot be shown as XML, read it with sys.dm_exec_text_query_plan ?>')
+                )
+        FROM #cached_plans AS cp
+        WHERE cp.plan_text IS NOT NULL
+        OPTION(RECOMPILE, MAXDOP 1);
+
         IF @debug = 1
         BEGIN
             RAISERROR('Inserting #all_available_plans (deadlocks)', 0, 0) WITH NOWAIT;
@@ -8275,30 +8498,18 @@ AND   ca.utc_timestamp < @end_date';
                 c.max_used_threads,
                 c.total_rows,
                 c.database_id,
-                c.query_plan
+                c.query_plan,
+                c.is_read
             FROM #available_plans AS ap
             OUTER APPLY
             (
                 SELECT
                     deqs.*,
-                    /* A plan nested more than 128 levels deep does not convert */
-                    query_plan =
-                        CASE
-                            WHEN deps.query_plan IS NOT NULL
-                            THEN
-                                ISNULL
-                                (
-                                    TRY_CAST(deps.query_plan AS xml),
-                                    CONVERT(xml, N'<?query_plan the plan cannot be shown as XML, read it with sys.dm_exec_text_query_plan ?>')
-                                )
-                        END
+                    cp.query_plan,
+                    cp.is_read
                 FROM
                 (
-                    /*
-                    The plans of the process's database, or every plan when
-                    that database has none. An ad hoc plan's database is where
-                    the batch was compiled, not always where it ran.
-                    */
+                    /* The same plans as above */
                     SELECT TOP (1) WITH TIES
                         deqs.*
                     FROM #dm_exec_query_stats_sh AS deqs
@@ -8313,15 +8524,15 @@ AND   ca.utc_timestamp < @end_date';
                             ELSE 1
                         END
                 ) AS deqs
-                OUTER APPLY sys.dm_exec_text_query_plan
-                (
-                    deqs.plan_handle,
-                    deqs.statement_start_offset,
-                    deqs.statement_end_offset
-                ) AS deps
+                JOIN #cached_plans AS cp
+                  ON  cp.plan_handle = deqs.plan_handle
+                  AND cp.statement_start_offset = deqs.statement_start_offset
+                  AND cp.statement_end_offset = deqs.statement_end_offset
             ) AS c
         ) AS ap
+        /* The row of a plan that is locked stays, without its plan */
         WHERE ap.query_plan IS NOT NULL
+        OR    ap.is_read = 0
         ORDER BY
             ap.avg_worker_time_ms DESC
         OPTION(RECOMPILE, MAXDOP 1);
@@ -8334,6 +8545,16 @@ AND   ca.utc_timestamp < @end_date';
         */
         IF @log_to_table = 0
         BEGIN
+            SELECT
+                @unread_plans = COUNT_BIG(*)
+            FROM #cached_plans AS cp
+            WHERE cp.is_read = 0;
+
+            IF @unread_plans > 0
+            BEGIN
+                RAISERROR(N'%I64d query plan(s) could not be read and are left out: another session is changing the schema of a table that they use. Run this again when that is done.', 10, 1, @unread_plans) WITH NOWAIT;
+            END;
+
             IF EXISTS
             (
                 SELECT
