@@ -8248,6 +8248,8 @@ MU_FLAT = 105
 MU_NO_CPU = 106
 MU_ONE_WAIT = 107
 MU_SMALLER = 108
+MU_CHEAP = 109
+MU_EXPENSIVE = 110
 MU_SHAPES = {
     MU_ONE_SLOW: ([[(39999, 0.05), (1, 1000)]], None, None),
     MU_BAD_HOUR: ([[(20000, 0.05)], [(600, 50)], [(20000, 0.05)]], None, None),
@@ -8259,6 +8261,9 @@ MU_SHAPES = {
     MU_NO_CPU: ([[(5000, 0)]], [[(5000, 200)]], None),
     MU_ONE_WAIT: ([[(40000, 0.05)]], [[(39999, 0.05), (1, 2000)]],
                   [[(39999, 1), (1, 10000)]]),
+    # Averages of 0.1 ms and 91 ms, volatility of 22 and 1.4
+    MU_CHEAP: ([[(19990, 0.05), (10, 100)]], None, None),
+    MU_EXPENSIVE: ([[(500, 50), (50, 500)]], None, None),
 }
 
 
@@ -8482,6 +8487,17 @@ def made_up_rows_checks(server, password, R, G):
         order, _, errs = shapes(", @top = 50, @sort_order = '%s'" % metric)
         R.check(G, "@sort_order = '%s' runs cleanly" % metric,
                 not errs and len(order) == len(MU_SHAPES), "errors=%s order=%s" % (errs[:1], order))
+
+    # 1253: the size of one execution counts. @top = 1 checks the pick, @top = 50 the order.
+    pair = ", @include_query_hashes = '%s,%s'" % (mu_hash(MU_CHEAP), mu_hash(MU_EXPENSIVE))
+    order, by_id, errs = shapes(pair + ", @top = 50")
+    scores = [number(by_id.get(q, {}).get("volatility_score")) or 0 for q in (MU_CHEAP, MU_EXPENSIVE)]
+    R.check(G, "an expensive shape comes before a cheap one that is more volatile",
+            not errs and order == [MU_EXPENSIVE, MU_CHEAP] and scores[0] > 10 * scores[1] > 0,
+            "errors=%s order=%s scores=%s" % (errs[:1], order, scores))
+    order, _, errs = shapes(pair + ", @top = 1")
+    R.check(G, "@top = 1 picks the expensive shape", not errs and order == [MU_EXPENSIVE],
+            "errors=%s order=%s" % (errs[:1], order))
 
     # 1251: no NULL reaches an aggregate. One row of a shape becomes an aborted one.
     out, err = _sqlcmd(server, password,

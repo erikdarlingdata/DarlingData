@@ -551,9 +551,10 @@ BEGIN
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'ranked_on, volatility_score: results are ranked by the coefficient of variation (stdev / average) of the' UNION ALL
     SELECT '    @sort_order metric (cpu, duration, physical reads, writes, memory, rows, tempdb; anything else = cpu),' UNION ALL
-    SELECT '    multiplied by the log of the total work the shape did in the window for that metric. Volatility alone' UNION ALL
-    SELECT '    is scale-blind (a 3ms query that sometimes hits 60ms would outrank a 2 second query that sometimes' UNION ALL
-    SELECT '    hits 40 seconds), so a shape has to be both volatile and expensive to rank highly.' UNION ALL
+    SELECT '    multiplied by the log of the total work the shape did in the window for that metric, and by the log of' UNION ALL
+    SELECT '    its average for one execution. Volatility alone is scale-blind (a 3ms query that sometimes hits 60ms' UNION ALL
+    SELECT '    would outrank a 2 second query that sometimes hits 40 seconds), so a shape has to be both volatile and' UNION ALL
+    SELECT '    expensive to rank highly. A tiny query with a few slow executions ranks low, even when it runs very often.' UNION ALL
     SELECT '    A shape with 1,000 or more executions whose swing in that metric comes from one slow execution' UNION ALL
     SELECT '    sorts after all the others, and shows only when there is room in @top.' UNION ALL
     SELECT '    volatility_score is the raw coefficient of variation: the stdev is properly combined across runtime' UNION ALL
@@ -10591,12 +10592,16 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     /*
     Step 3: Pick the top N shapes by the volatility of the ranking metric,
-    weighted by the log of the total work the shape did in the window.
+    weighted by the log of the total work the shape did in the window, and by
+    the log of its average, which is the size of one execution.
     The coefficient of variation alone is scale-blind: a 3ms query that
     sometimes hits 60ms would outrank a 2 second query that sometimes hits
-    40 seconds. On a quiet system where every shape is tiny the weight is
-    nearly uniform and ranking stays effectively pure volatility; on a busy
-    system a shape has to be both volatile and expensive to make the cut.
+    40 seconds. Total work alone does not fix that, because a tiny query that
+    runs very often has a lot of it. So a shape has to be volatile, do a lot
+    of work, and do it in executions of some size to rank high. The size of
+    one execution counts on a quiet system too.
+    The average is a float, so that a very small one does not become 0.
+    The sort_value of step 6 has the same expression: keep the two equal.
     The noise floors keep trivia out: a shape must have enough executions
     for variance to mean anything, and must have done a measurable amount
     of work at least once. @duration_ms takes over the work floor when set.
@@ -10787,6 +10792,27 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
                     WHEN N'tempdb' THEN ps.avg_tempdb_mb * ps.total_executions
                     ELSE ps.total_cpu_ms
                 END,
+                0.
+            )
+        ) *
+        LOG10
+        (
+            1. +
+            ISNULL
+            (
+                CONVERT
+                (
+                    float,
+                    CASE @ps_rank_metric
+                        WHEN N'duration' THEN ps.avg_duration_ms
+                        WHEN N'physical reads' THEN ps.avg_physical_reads_mb
+                        WHEN N'writes' THEN ps.avg_writes_mb
+                        WHEN N'memory' THEN ps.avg_memory_mb
+                        WHEN N'rows' THEN ps.avg_rows
+                        WHEN N'tempdb' THEN ps.avg_tempdb_mb
+                        ELSE ps.avg_cpu_ms
+                    END
+                ),
                 0.
             )
         ) DESC,
@@ -11704,7 +11730,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         ),
         i.one_slow_ranked_execution,
         /*
-        The same work-weighted volatility expression that picked the top-N
+        The same weighted volatility expression that picked the top-N
         in step 3, kept so the final result set presents in rank order.
         volatility_score stays the raw coefficient of variation.
         */
@@ -11732,6 +11758,27 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                         WHEN N'tempdb' THEN ps.avg_tempdb_mb * ps.total_executions
                         ELSE ps.total_cpu_ms
                     END,
+                    0.
+                )
+            ) *
+            LOG10
+            (
+                1. +
+                ISNULL
+                (
+                    CONVERT
+                    (
+                        float,
+                        CASE @ps_rank_metric
+                            WHEN N'duration' THEN ps.avg_duration_ms
+                            WHEN N'physical reads' THEN ps.avg_physical_reads_mb
+                            WHEN N'writes' THEN ps.avg_writes_mb
+                            WHEN N'memory' THEN ps.avg_memory_mb
+                            WHEN N'rows' THEN ps.avg_rows
+                            WHEN N'tempdb' THEN ps.avg_tempdb_mb
+                            ELSE ps.avg_cpu_ms
+                        END
+                    ),
                     0.
                 )
             )
