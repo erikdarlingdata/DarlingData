@@ -210,8 +210,9 @@ EXECUTE dbo.sp_QuickieStore
 -- Find parameter sensitive plan shapes: same plan, wildly different runtimes.
 -- Results are one row per query_hash + query_plan_hash, ranked by how
 -- volatile the @sort_order metric is (coefficient of variation), weighted
--- by the log of the shape's total work so trivial-cost queries with big
--- relative swings don't crowd out expensive ones. The hash-based
+-- by the log of the shape's total work and by the log of its average for
+-- one execution, so trivial-cost queries with big relative swings don't
+-- crowd out expensive ones, even when they run very often. The hash-based
 -- include/ignore lists are honored, so known offenders can be filtered
 -- out. Maintenance queries are left out unless @include_maintenance = 1.
 -- A shape with 1,000 or more executions whose swing comes from one slow
