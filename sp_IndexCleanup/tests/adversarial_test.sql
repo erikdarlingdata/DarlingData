@@ -842,6 +842,12 @@ IF EXISTS (SELECT 1/0 FROM sys.tables AS t WHERE t.object_id = OBJECT_ID(N'dbo.t
 DROP TABLE IF EXISTS dbo.test_ic_temporal;
 DROP TABLE IF EXISTS dbo.test_ic_temporal_hist;
 DROP TABLE IF EXISTS dbo.test_ic_part;
+DROP TABLE IF EXISTS dbo.test_ic_idk_fk_child;
+DROP TABLE IF EXISTS dbo.test_ic_idk_fk;
+DROP TABLE IF EXISTS dbo.test_ic_idk_pair;
+DROP TABLE IF EXISTS dbo.test_ic_idk_rule7;
+DROP TABLE IF EXISTS dbo.test_ic_idk_con_child;
+DROP TABLE IF EXISTS dbo.test_ic_idk_con;
 IF EXISTS (SELECT 1/0 FROM sys.partition_schemes WHERE name = N'ps_ic20') DROP PARTITION SCHEME ps_ic20;
 IF EXISTS (SELECT 1/0 FROM sys.partition_functions WHERE name = N'pf_ic20') DROP PARTITION FUNCTION pf_ic20;
 GO

@@ -1788,6 +1788,163 @@ ALTER TABLE dbo.p_uc_same SWITCH PARTITION 1 TO dbo.stage;""", PAIRS_DB)
     return results
 
 
+# Group 28 runs in its own case sensitive database: how a hint can be written.
+HINTS_DB = "ic_hints_tests_%d" % os.getpid()
+
+# (label, index name, hint, a warning is expected). {i} is the index name in
+# brackets and {w} the wide index of the same table. A text that starts with
+# AS is the whole module body, {t} is the table.
+HINT_CASES = (
+    ("second name in a list", "ix01", "INDEX({w},ix01)", True),
+    ("equals", "ix02", "INDEX = ix02", True),
+    # SQL Server refuses this form when it runs, so it is only in a string
+    ("equals and parentheses", "ix03", "AS SELECT s = N'SELECT h.a FROM {t} AS h WITH (NOLOCK, INDEX = ( ix03 ))';", True),
+    ("two hints with equals", "ix04", "INDEX = {w}, INDEX=ix04", True),
+    ("a space in brackets", "ix 05", "INDEX ([ix 05])", True),
+    ("double quotes", "ix 06", 'INDEX ("ix 06")', True),
+    ("a doubled quote in double quotes", 'ix"07', 'INDEX ("ix""07")', True),
+    ("a closing bracket in the name", "ix]08", "INDEX({i})", True),
+    ("a name that ends in a closing bracket", "ix09]", "INDEX({i}, {w})", True),
+    ("an opening bracket in the name", "[ix10", "INDEX = {i}", True),
+    ("punctuation in the name", "ix),(=.11", "INDEX({w}, {i})", True),
+    ("Unicode in the name", "ix\u0416\u0434\u4e2d12", "INDEX({i})", True),
+    ("Unicode without brackets", "ix\u0416\u043413", "INDEX(ix\u0416\u043413)", True),
+    ("FORCESEEK", "ix14", "FORCESEEK (ix14 (a))", True),
+    ("FORCESEEK in brackets", "ix (15", "FORCESEEK({i}(a))", True),
+    ("tabs and line breaks", "ix16", "INDEX\t\r\n(\r\n\tix16\r\n\t)", True),
+    ("lower case", "Ix17", "index(Ix17)", True),
+    ("a no-break space", "ix18", "INDEX\u00a0(\u00a0ix18\u00a0)", True),
+    ("a comment before the parenthesis", "ix19", "INDEX /* one */ -- two\n (ix19)", True),
+    ("a comment before the name", "ix20", "INDEX (/* one */ ix20)", True),
+    ("a comment after the name", "ix21", "INDEX (ix21 -- one\n)", True),
+    ("very many blanks", "ix22", "INDEX (" + " " * 4100 + "ix22)", True),
+    ("dynamic SQL", "ix 23", "AS EXECUTE (N'SELECT h.a FROM {t} AS h WITH (INDEX({i}));');", True),
+    ("an apostrophe in dynamic SQL", "ix'24",
+     "AS EXECUTE (N'SELECT h.a FROM {t} AS h WITH (INDEX([ix''24]));');", True),
+    ("dynamic SQL that adds the name", "ix25",
+     "AS DECLARE @s nvarchar(max) = N'SELECT h.a FROM {t} AS h WITH (INDEX(' + QUOTENAME(N'ix25') + N'));'; EXECUTE (@s);", True),
+    ("dynamic SQL that adds a variable in brackets", "ix26",
+     "AS DECLARE @i sysname = N'ix26', @s nvarchar(max); SET @s = N'SELECT h.a FROM {t} AS h WITH (INDEX = [' + @i + N']);'; EXECUTE (@s);", True),
+    ("a placeholder in dynamic SQL", "ix27",
+     "AS DECLARE @s nvarchar(max) = REPLACE(N'SELECT h.a FROM {t} AS h WITH (INDEX(@@i));', N'@@i', N'ix27'); EXECUTE (@s);", True),
+    ("the last of several hints", "ix28",
+     "AS SELECT h.a FROM {t} AS h WITH (INDEX({w})); SELECT CHARINDEX(N'a', N'b'); SELECT h.a FROM {t} AS h WITH (INDEX(ix28));", True),
+    ("a name elsewhere in a hinted module", "ix29",
+     "AS SELECT n = N'ix29'; SELECT h.a FROM {t} AS h WITH (INDEX({w})); /* ix29 */", False),
+    ("a name in a module that only has CHARINDEX", "ix30", "AS SELECT n = CHARINDEX(N'ix30', N'a');", False),
+    # The name is 3,802 to 3,999 characters into the module, where one piece of text ends
+    ("a name that is added far into a module", "ix33",
+     "AS " + " " * 3700 + "DECLARE @s nvarchar(max) = N'SELECT h.a FROM {t} AS h WITH (INDEX(' + QUOTENAME(N'ix33') + N'));'; EXECUTE (@s);", True),
+    ("an index id with the name in a comment", "ix34",
+     "AS SELECT h.a FROM {t} AS h WITH (INDEX(2)) WHERE h.a = 1; /* ix34 */", True),
+    ("a plain word that REPLACE swaps for the name", "ix35",
+     "AS DECLARE @s nvarchar(max) = REPLACE(N'SELECT h.a FROM {t} AS h WITH (INDEX(MY_INDEX));', N'MY_INDEX', N'ix35'); EXECUTE (@s);", True),
+    ("a name elsewhere in a hinted module with REPLACE", "ix36",
+     "AS SELECT n = REPLACE(N'ix36', N'a', N'b'); SELECT h.a FROM {t} AS h WITH (INDEX({w}));", False),
+    ("a longer hinted name", "ix31", "INDEX({w})", False),
+    ("a column of FORCESEEK", "b", "FORCESEEK({w}(a, b))", False),
+)
+
+# Indexes that a plan names: a plan guide with USE PLAN, and forced plans
+HINT_PLANS = (
+    ("USE PLAN in a plan guide", "ix&']50", "guide", "h.a"),
+    ("xml escapes in a forced plan", "ix&<51>\"]", "force", "h.a"),
+    ("a forced plan nested too deeply for xml", "ix52", "force", "ABS(" * 150 + "h.a" + ")" * 150),
+    ("an apostrophe in a forced plan", "ix'54", "force", "h.a"),
+)
+
+
+def hints_fixture():
+    sql = []
+
+    def table(number, index):
+        name = "dbo.c%02d" % number
+        wide = "ix%02d_wide" % number
+        quoted = "[" + index.replace("]", "]]") + "]"
+        sql.extend(["CREATE TABLE %s (a integer NOT NULL, b integer NOT NULL);" % name,
+                    "CREATE INDEX %s ON %s (a);" % (quoted, name),
+                    "CREATE INDEX %s ON %s (a, b);" % (wide, name)])
+        return name, wide, quoted
+
+    for number, (_, index, hint, _) in enumerate(HINT_CASES, 1):
+        name, wide, quoted = table(number, index)
+        if not hint.startswith("AS "):
+            hint = "AS SELECT h.a FROM {t} AS h WITH (" + hint + ") WHERE h.a = 1;"
+        for old, new in (("{t}", name), ("{w}", wide), ("{i}", quoted)):
+            hint = hint.replace(old, new)
+        sql.append("CREATE PROCEDURE dbo.usp%02d %s" % (number, hint))
+
+    for number, (_, index, kind, column) in enumerate(HINT_PLANS, 50):
+        name, wide, quoted = table(number, index)
+        query = "SELECT x = %s FROM %s AS h WITH (INDEX(%s)) WHERE h.b = 1;" % (column, name, quoted)
+        sql.append("""DECLARE @query nvarchar(max) = N'%s', @query_id bigint, @plan_id bigint, @plan nvarchar(max), @tries integer = 0;
+WHILE @plan_id IS NULL AND @tries < 30
+BEGIN
+    EXECUTE sys.sp_executesql @query;
+    EXECUTE sys.sp_query_store_flush_db;
+    SELECT TOP (1) @query_id = q.query_id, @plan_id = p.plan_id, @plan = p.query_plan
+    FROM sys.query_store_query_text AS t
+    JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+    JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+    WHERE t.query_sql_text LIKE N'SELECT x = %%FROM %s AS h%%';
+    IF @plan_id IS NULL WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+SELECT CONCAT('PLAN%d|', CASE WHEN TRY_CONVERT(xml, @plan) IS NULL THEN 'deep' ELSE 'xml' END);
+%s""" % (query.replace("'", "''"), name, number,
+         "EXECUTE sys.sp_query_store_force_plan @query_id, @plan_id;" if kind == "force" else
+         """SET @plan = N'OPTION (USE PLAN N''' + REPLACE(@plan, N'''', N'''''') + N''')';
+SET @query = N'SELECT h.a FROM %s AS h WHERE h.b = 1;';
+EXECUTE sys.sp_create_plan_guide @name = N'pg_plan', @stmt = @query, @type = N'SQL',
+    @module_or_batch = NULL, @params = NULL, @hints = @plan;""" % name))
+    return "\nGO\n".join(sql)
+
+
+def run_hint_tests(server, password, procedure=None):
+    results = []
+
+    def assert_test(name, condition, detail=""):
+        results.append({"group": "28-Hints", "name": name,
+                        "passed": bool(condition), "detail": detail})
+
+    drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER "
+            "WITH ROLLBACK IMMEDIATE; DROP DATABASE {0}; END;").format(HINTS_DB)
+    try:
+        out = run_text(server, password, drop + """
+CREATE DATABASE {0} COLLATE Latin1_General_100_CS_AS;
+GO
+ALTER DATABASE {0} SET RECOVERY SIMPLE;
+ALTER DATABASE {0} SET QUERY_STORE = ON;
+ALTER DATABASE {0} SET QUERY_STORE (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);""".format(HINTS_DB),
+                       "master")
+        out += run_text(server, password, "SET QUOTED_IDENTIFIER ON;\nGO\n" + hints_fixture(), HINTS_DB)
+        errors = re.findall(r"Msg \d+, Level 1[5-9][^\n]*", out)
+        assert_test("28a: fixture builds", not errors and "PLAN50|xml" in out and "PLAN52|deep" in out,
+                    "; ".join(errors[:3]) or str(re.findall(r"PLAN\d+\|\w+", out)))
+
+        out = run_text(server, password, ":setvar SQLCMDMAXVARTYPEWIDTH 8000\n"
+                       "EXECUTE %s @database_name = N'%s', @dedupe_only = 1;" % (procedure or PROC, HINTS_DB),
+                       HINTS_DB)
+        errors = find_sql_errors(out)
+        info = {r["table_name"]: r.get("additional_info", "") for r in parse_output(out)
+                if r.get("script_type") == "DISABLE SCRIPT"}
+        assert_test("28b: the procedure runs and disables each narrow index",
+                    len(info) == len(HINT_CASES) + len(HINT_PLANS) and not errors,
+                    "%d rows; %s" % (len(info), "; ".join(errors[:3])))
+        for number, (label, _, _, expected) in enumerate(HINT_CASES, 1):
+            text = info.get("c%02d" % number)
+            assert_test("28c: %s: %s" % (label, "a warning" if expected else "no warning"),
+                        text is not None and expected == ("module [dbo].[usp%02d]" % number in text)
+                        and expected == ("WARNING" in text), text)
+        for number, (label, _, kind, _) in enumerate(HINT_PLANS, 50):
+            text = info.get("c%02d" % number) or ""
+            assert_test("28d: %s: a warning" % label,
+                        ("plan guide [pg_plan]" if kind == "guide" else "forced plan of Query Store") in text, text)
+    finally:
+        run_text(server, password, drop, "master")
+    return results
+
+
 # Group 24 runs a copy of the procedure that sees an old server and database.
 # Tables named new_* keep their real age and mid_* are 10 days old. Indexes on
 # oldstats_* tables have old statistics.
@@ -2042,6 +2199,7 @@ def main():
     results += run_script_tests(server, password)
     results += run_dedupe_tests(server, password)
     results += run_pairs_tests(server, password)
+    results += run_hint_tests(server, password)
     results += run_aged_tests(server, password)
     results.extend(run_group25(server, password))
 
