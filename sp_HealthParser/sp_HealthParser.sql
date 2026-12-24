@@ -265,6 +265,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @temp_table sysname,
         @insert_list sysname,
         @collection_sql nvarchar(max),
+        @one_pass_template nvarchar(max) = N'',
+        @copy_template nvarchar(max) = N'',
+        @object_list nvarchar(max) = N'',
+        @event_tables integer = 0,
+        @busy_event_tables integer = 0,
+        @one_pass bit = 0,
         @ring_buffer_events integer,
         @ring_buffer_shown integer,
         @ring_buffer_oldest datetime2(7), /*UTC*/
@@ -698,6 +704,69 @@ AND   ca.utc_timestamp < @end_date';
             '{cross_apply}',
             @cross_apply
         );
+
+    /*
+    SQL Server 2016 only: when more than one event type is needed, the files
+    are read once for all of them into #xe_events, and @copy_template moves
+    each type into its own table. Same filters and conversion as
+    @sql_template.
+    */
+    SELECT
+        @one_pass_template = N'
+    INSERT INTO
+        #xe_events
+    WITH
+        (TABLOCK)
+    (
+        object_name,
+        event_data
+    )
+    SELECT
+        xml.object_name,
+        event_data =
+            ISNULL
+            (
+                xml.event_data,
+                CONVERT(xml, N''<event>event</event>'')
+            )
+    FROM
+    (
+        SELECT
+            fx.object_name,
+            event_data =
+                TRY_CAST(fx.event_data AS xml)
+        FROM sys.fn_xe_file_target_read_file(@file_pattern, NULL, NULL, NULL) AS fx
+        WHERE fx.object_name IN ({object_list}) ' +
+        @time_filter + N'
+        AND
+        (
+             fx.object_name <> N''error_reported''
+          OR (1 = 1{error_filter})
+        )
+    ) AS xml
+    ' +
+    REPLACE
+    (
+        @cross_apply,
+        '{object_name}',
+        'event_data'
+    ) + N'
+    OPTION(RECOMPILE);
+',
+        @copy_template = N'
+    INSERT INTO
+        {temp_table}
+    WITH
+        (TABLOCK)
+    (
+        {insert_list}
+    )
+    SELECT
+        xe.event_data
+    FROM #xe_events AS xe
+    WHERE xe.object_name = N''{object_name}''
+    OPTION(RECOMPILE);
+';
 
     /*If any parameters that expect non-NULL default values get passed in with NULLs, fix them*/
     SELECT
@@ -1950,6 +2019,13 @@ AND   ca.utc_timestamp < @end_date';
     );
 
     CREATE TABLE
+        #xe_events
+    (
+        object_name sysname NOT NULL,
+        event_data xml NOT NULL
+    );
+
+    CREATE TABLE
         #x
     (
         x xml NOT NULL
@@ -2228,7 +2304,104 @@ AND   ca.utc_timestamp < @end_date';
         not do that for a list of names (IN or OR): it builds every event,
         which takes minutes when system_health is full of events that are
         not used here. So never put more than one name in a read.
+
+        SQL Server 2016 is the exception. A read of one name takes more than
+        half as long as a read of a list there, so all event types are read
+        in one pass when that replaces three or more passes, or both busy
+        ones.
         */
+        SELECT
+            @event_tables = COUNT_BIG(DISTINCT ca.temp_table)
+        FROM @collection_areas AS ca
+        WHERE ca.should_collect = 1;
+
+        SELECT
+            @busy_event_tables = COUNT_BIG(DISTINCT ca.temp_table)
+        FROM @collection_areas AS ca
+        WHERE ca.should_collect = 1
+        AND   ca.temp_table IN
+              (
+                  N'#sp_server_diagnostics_component_result',
+                  N'#scheduler_monitor'
+              );
+
+        IF  @timestamp_utc_mode = 0
+        AND
+        (
+             @event_tables >= 3
+          OR @busy_event_tables = 2
+        )
+        BEGIN
+            SELECT
+                @object_list =
+                    STUFF
+                    (
+                        (
+                            SELECT
+                                N', N''' + ca.object_name + N''''
+                            FROM @collection_areas AS ca
+                            WHERE ca.should_collect = 1
+                            GROUP BY
+                                ca.object_name
+                            ORDER BY
+                                ca.object_name
+                            FOR XML
+                                PATH(N''),
+                                TYPE
+                        ).value(N'./text()[1]', N'nvarchar(max)'),
+                        1,
+                        2,
+                        N''
+                    );
+
+            SET
+                @collection_sql =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            @one_pass_template,
+                            '{object_list}',
+                            @object_list
+                        ),
+                        '{error_filter}',
+                        @error_filter
+                    );
+
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Collecting all event types in one pass for dates between %s and %s', 0, 1, @start_date_debug, @end_date_debug) WITH NOWAIT;
+                PRINT @collection_sql;
+                SET STATISTICS XML ON;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @collection_sql,
+                @params,
+                @start_date,
+                @end_date,
+                @file_pattern;
+
+            SELECT
+                @read_error = @@ERROR;
+
+            IF @debug = 1
+            BEGIN
+                SET STATISTICS XML OFF;
+            END;
+
+            IF @read_error IN (297, 300)
+            BEGIN
+                RAISERROR('This login cannot read the system_health session. It needs the %s permission.', 16, 1, @permission_name) WITH NOWAIT;
+                RETURN;
+            END;
+
+            /* The loop below now copies from #xe_events instead of reading the files */
+            SELECT
+                @sql_template = @copy_template,
+                @one_pass = 1;
+        END;
+
         OPEN @collection_cursor;
 
         FETCH NEXT
@@ -2318,6 +2491,12 @@ AND   ca.utc_timestamp < @end_date';
                 @object_name,
                 @temp_table,
                 @insert_list;
+        END;
+
+        /* Each event type has its own copy now */
+        IF @one_pass = 1
+        BEGIN
+            TRUNCATE TABLE #xe_events;
         END;
 
         IF @debug = 1
@@ -3936,7 +4115,7 @@ AND   ca.utc_timestamp < @end_date';
             i.intervalLongIos,
             i.totalLongIos,
             longestPendingRequests_duration_ms =
-                MAX(i.longestPendingRequests_duration_ms),
+                NULLIF(MAX(ISNULL(i.longestPendingRequests_duration_ms, -1)), -1),
             longestPendingRequests_filePath =
                 ISNULL(i.longestPendingRequests_filePath, 'N/A')
         INTO #i
@@ -3945,7 +4124,7 @@ AND   ca.utc_timestamp < @end_date';
             SELECT
                 io.*,
                 snapshot_longest_ms =
-                    MAX(io.longestPendingRequests_duration_ms) OVER
+                    MAX(ISNULL(io.longestPendingRequests_duration_ms, 0)) OVER
                     (
                         PARTITION BY
                             io.event_time_utc

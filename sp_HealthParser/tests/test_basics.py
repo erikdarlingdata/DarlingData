@@ -69,6 +69,7 @@ def io_rule_tests(T, R):
     R.check(G, "only quiet CLEAN snapshots are left out, and a kept one is whole",
             files(found) == ["2_0", "3_0", "3_1", "4_0", "5_0", "6_0", "N/A"]
             and not find_sql_errors(out), (files(found), find_sql_errors(out)[:2]))
+    R.check(G, "no warning about NULL values", "Null value is eliminated" not in out, out[-600:])
     T.events([io(1, "CLEAN", [99])])
     found, out = T.run("@what_to_check = 'disk', " + DAY)
     R.check(G, "the message states the rule", not found and "no io issues found" in out
@@ -92,8 +93,13 @@ READS["all"] = sorted({name for names in READS.values() for name in names})
 
 
 def file_read_tests(T, R):
-    """The file reader filters one event name itself, but not a list of names (#1217)."""
+    """The file reader filters one event name itself, but not a list of names (#1217).
+
+    SQL Server 2016 gains too little from that, so it reads three or more types in one pass.
+    """
     G = "FileReads"
+    old = "OLD|1" in T.sql("SELECT 'OLD|' + CASE WHEN CONVERT(varchar(20), "
+                           "SERVERPROPERTY('ProductVersion')) LIKE '13.%' THEN '1' ELSE '0' END;")
     utc = "2026-11-10T01:00:00"
     T.events([
         diagnostics_event(utc, "IO_SUBSYSTEM", "WARNING",
@@ -121,8 +127,10 @@ def file_read_tests(T, R):
                     all(everything.get(f) == rows for f, rows in found.items()), found)
         out = T.run(parameters + ", @debug = 1")[1]
         filters = re.findall(r"^\s*WHERE fx\.object_name (.*?)\s*$", out, re.M)
-        R.check(G, area + ": each event name has a read of its own",
-                sorted(filters) == sorted("= N'%s'" % n for n in names), filters)
+        want = ["= N'%s'" % n for n in names]
+        if old and area in ("all", "cpu", "memory", "system"):
+            want = ["IN (%s)" % ", ".join("N'%s'" % n for n in sorted(names))]
+        R.check(G, area + ": the reads of the files", sorted(filters) == sorted(want), filters)
     R.check(G, "the areas together show what the default run shows",
             len(everything) >= 5 and seen == everything, (list(everything), list(seen)))
 
