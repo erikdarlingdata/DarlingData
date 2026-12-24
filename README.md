@@ -391,6 +391,8 @@ Results come in three result sets:
 
 With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure returns only that list and skips the three result sets above. The lists are the largest single-use plans by cached size, or query hashes with more than one cached plan per database. With both set to 1, it returns both lists, single-use plans first.
 
+Duplicate plans of the same query text get their own finding: Forced Parameterization does not help with those. When a procedure, function, or trigger has more elapsed time than all the cached statements together, as one that waits with WAITFOR can, its duration_share is only the time in its own cached statements and in those of the modules that it calls by name, plus CPU time that those don't hold.
+
 Requires SQL Server 2016 SP1+ for full memory grant and spill analysis.
 
 Current valid parameter details:
@@ -401,9 +403,9 @@ Current valid parameter details:
 | @sort_order                 | varchar      | secondary sort after impact_score                                                                    | cpu, duration, reads, writes, memory, spills, executions | cpu        |
 | @database_name              | sysname      | filter to a specific database                                                                        | a valid database name                    | NULL       |
 | @start_date                 | datetime     | only include plans created or cached on or after this date                                           | a valid datetime                         | NULL       |
-| @end_date                   | datetime     | only include plans created or cached before this date                                                | a valid datetime                         | NULL       |
+| @end_date                   | datetime     | only include plans created or cached before this date; must be later than @start_date                | a valid datetime                         | NULL       |
 | @minimum_execution_count    | bigint       | minimum execution count to include a query                                                           | a positive integer                       | 2          |
-| @ignore_system_databases    | bit          | exclude system databases (master, model, msdb, tempdb), unless @database_name names one              | 0 or 1                                   | 1          |
+| @ignore_system_databases    | bit          | exclude system databases (master, model, msdb, tempdb, and rdsadmin on Amazon RDS), unless @database_name names one | 0 or 1                                   | 1          |
 | @impact_threshold           | decimal(3,2) | minimum impact_score (0.00-1.00) to surface in results                                               | 0.00 to 1.00                             | 0.50       |
 | @find_single_use_plans      | bit          | show single-use plans consuming the most memory (with @find_duplicate_plans = 1 as well, both lists return) | 0 or 1                                   | 0          |
 | @find_duplicate_plans       | bit          | show query hashes with multiple cached plans (with @find_single_use_plans = 1 as well, both lists return) | 0 or 1                                   | 0          |
