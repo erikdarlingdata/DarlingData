@@ -1420,11 +1420,20 @@ AND EXISTS
     AND   CONVERT(integer, c.value_in_use) = 0
 )
 BEGIN
+    IF @rds = 1
+    BEGIN
+        RAISERROR(N'You need to set up the blocked process report in order to use this.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.',
+        11, 0) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
         RAISERROR(N'You need to set up the blocked process report in order to use this:
     EXECUTE sys.sp_configure ''show advanced options'', 1;
     EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
     RECONFIGURE;',
-    11, 0) WITH NOWAIT;
+        11, 0) WITH NOWAIT;
+    END;
     RETURN;
 END;
 

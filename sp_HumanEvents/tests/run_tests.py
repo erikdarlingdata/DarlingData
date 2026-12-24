@@ -1903,7 +1903,7 @@ def _bvf_event(n, loop, victim, blocker):
     """One report. victim and blocker are dicts of the process attributes that
     the findings read; {dbid} and {dbname} are filled in by _bv_load_sql."""
     v = dict(spid=60, name="SELECT", lock="S", log=0, tc=1, res="KEY: 5:1 (a)",
-             text="select 1;")
+             status="suspended", text="select 1;")
     v.update(victim)
     b = dict(spid=50, status="suspended", tc=1, o2=128056, iso="read committed (2)", text="update 1;")
     b.update(blocker)
@@ -1916,7 +1916,7 @@ def _bvf_event(n, loop, victim, blocker):
         '<data name="resource_owner_type"><value>1</value><text>%s</text></data>'
         '<data name="blocked_process"><value><blocked-process-report monitorLoop="%d">'
         '<blocked-process><process waitresource="%s" waittime="10000" transactionname="%s" '
-        'lasttranstarted="2026-12-01T10:00:00.000" lockMode="%s" status="suspended" spid="%d" ecid="0" '
+        'lasttranstarted="2026-12-01T10:00:00.000" lockMode="%s" status="%s" spid="%d" ecid="0" '
         'trancount="%d" logused="%d" lastbatchstarted="2026-12-01T10:00:00.000" '
         'isolationlevel="read committed (2)" currentdb="{dbid}" currentdbname="{dbname}" '
         'clientoption1="671088672" clientoption2="128056">'
@@ -1926,8 +1926,8 @@ def _bvf_event(n, loop, victim, blocker):
         'currentdbname="{dbname}" clientoption1="671088672" clientoption2="%d">'
         '<executionStack/><inputbuf>%s</inputbuf></process></blocking-process>'
         '</blocked-process-report></value></data></event>'
-    ) % (7000 + n, v.get("owner", "LOCK"), loop, v["res"], v["name"], v["lock"], v["spid"], v["tc"], v["log"],
-         v["text"], b["status"], b["spid"], b["tc"], b["iso"], b["o2"], b["text"])
+    ) % (7000 + n, v.get("owner", "LOCK"), loop, v["res"], v["name"], v["lock"],
+         v["status"], v["spid"], v["tc"], v["log"], v["text"], b["status"], b["spid"], b["tc"], b["iso"], b["o2"], b["text"])
 
 
 def _bvf_fixtures():
@@ -1953,6 +1953,12 @@ def _bvf_fixtures():
         _bvf_event(10, 10, dict(spid=69, name="user_transaction", res=xact), {}),
         _bvf_event(11, 11, dict(spid=70, name="INSERT"), {}),
     ]
+    # background tasks that wait for a S lock, then two reads, then one read
+    # of a report without a status
+    bg_waits = [_bvf_event(i, i, dict(spid=20 + i, name="user_transaction", status="background"), {})
+                for i in (1, 2, 3)]
+    bg_and_reads = bg_waits + [_bvf_event(i, i, dict(spid=60 + i), {}) for i in (4, 5)] + [
+        _bvf_event(6, 6, dict(spid=66), {}).replace('status="suspended" spid="66"', 'spid="66"')]
     one_time = [
         _bvf_event(1, 1, dict(spid=60 + i, owner="EXCHANGE", name="SELECT", lock="", res=""),
                    dict(spid=60 + i))
@@ -1973,6 +1979,8 @@ def _bvf_fixtures():
         "sqlsource": [_bvf_event(i, i, dict(spid=60 + i, name="sqlsource_transform", lock="Sch-S"), {})
                       for i in (1, 2)],
         "nonlock": one_time,
+        "bg_waits": bg_waits,
+        "bg_and_reads": bg_and_reads,
     }
 
 
@@ -1983,7 +1991,9 @@ def group_blockviewer_findings(server, password, R, caps):
     Blocked writes are not select queries. The blocking process counts for the
     implicit and user transaction findings. A compile is not a statistics
     update. The findings count sessions or lock resources, not victims'
-    transactions, and non-lock reports are counted per report."""
+    transactions, and non-lock reports are counted per report. Background tasks
+    are not select queries. No aggregate reads a NULL. On Amazon RDS the setup
+    messages name the DB parameter group and not sp_configure (#1239)."""
     db = "sp_HumanEvents_test_bvf"
     group = "BlockViewerFindings"
     drop_db = ("IF DB_ID('" + db + "') IS NOT NULL BEGIN "
@@ -2046,6 +2056,60 @@ def group_blockviewer_findings(server, password, R, caps):
         says("sqlsource", "been 2 queries waiting for a lock while compiling",
              "check 7: waits during compile")
         says("nonlock", "has had 3 blocked process report(s)", "check 10: reports of the same time")
+        silent("bg_waits", "select queries", "check 3: background tasks are not select queries")
+        says("bg_waits", "been 3 background queries", "check 6: the three background tasks")
+        says("bg_and_reads", "been 3 select queries",
+             "check 3: only the reads count, also the one without a status")
+        says("bg_and_reads", "been 3 background queries", "check 6: background tasks next to reads")
+        warned = [table for table, o in found.items() if "Null value is eliminated" in o]
+        R.check(group, "no NULL aggregate warning", not warned, "warning for %s" % warned)
+
+        # --- setup messages on RDS and off it, from copies of the procedures. The
+        # copy looks for this scratch database and not for rdsadmin, and its
+        # threshold checks take any setting.
+        here = os.path.dirname(os.path.abspath(__file__))
+        gate = "CONVERT(integer, c.value_in_use) "
+
+        def copy_says(name, rds, edits, call, start):
+            with open(os.path.join(here, "..", name + ".sql"), encoding="utf-8-sig") as f:
+                text = f.read()
+            for a, b in edits + ([("DB_ID(N'rdsadmin')", "DB_ID(N'" + db + "')")] if rds else []):
+                if a not in text:
+                    return "%s is not in %s" % (a, name)
+                text = text.replace(a, b)
+            path = os.path.join(tempfile.gettempdir(), "%s_%d_%s.sql" % (db, os.getpid(), re.sub(r"\W", "_", server)))
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                r = subprocess.run(
+                    _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", path],
+                    capture_output=True, timeout=300)
+            finally:
+                if os.path.exists(path):
+                    os.remove(path)
+            if r.returncode != 0:
+                return "copy not installed: " + r.stdout.decode("utf-8", errors="replace")[:300]
+            o = execute("SET NOCOUNT ON; EXECUTE dbo." + name + " " + call + ";")
+            at = o.find(start)
+            return o[at:at + 400] if at >= 0 else "not found: " + start
+
+        viewer = "sp_HumanEventsBlockViewer"
+        on = [(gate + "= 0", gate + ">= 0")]
+        advice = [(gate + "= 0", gate + "< 0"), (gate + "<> 5", gate + ">= 0")]
+        for what, name, edits, call, start in (
+                ("help", viewer, on, "@help = 1", "Unless you want to use the lousy version"),
+                ("threshold 0", viewer, on, "@session_name = N'bvf_none'",
+                 "Unless you want to use the lousy version"),
+                ("threshold not 5", viewer, advice, "@session_name = N'bvf_none'", "For best results"),
+                ("sp_HumanEvents", "sp_HumanEvents", on, "@event_type = N'blocking'",
+                 "You need to set up the blocked process report")):
+            o = copy_says(name, True, edits, call, start)
+            R.check(group, "setup message on RDS: " + what,
+                    "to 5 in the DB parameter group" in o and "EXECUTE sys.sp_configure" not in o, o)
+            o = copy_says(name, False, edits, call, start)
+            R.check(group, "setup message off RDS: " + what,
+                    "EXECUTE sys.sp_configure 'blocked process threshold', 5;" in o
+                    and "parameter group" not in o, o)
     finally:
         execute("SET NOCOUNT ON; " + drop_db, "master")
 

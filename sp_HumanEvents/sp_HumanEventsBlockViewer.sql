@@ -207,12 +207,21 @@ BEGIN
         blocked_process_report_setup =
             N'check the messages tab for setup commands';
 
-    RAISERROR('
+    IF DB_ID(N'rdsadmin') IS NOT NULL
+    BEGIN
+        RAISERROR('
+Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.', 0, 1) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR('
 Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
 EXECUTE sys.sp_configure ''show advanced options'', 1;
 RECONFIGURE;
 EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
 RECONFIGURE;', 0, 1) WITH NOWAIT;
+    END;
 
     RAISERROR('
 /*Create an extended event to log the blocked process report*/
@@ -301,12 +310,21 @@ and fails that validation before any reading starts.
 */
 AND (@target_table IS NULL OR @target_column IS NULL)
 BEGIN
-    RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
+    IF DB_ID(N'rdsadmin') IS NOT NULL
+    BEGIN
+        RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.',
+        11, 0) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
 EXECUTE sys.sp_configure ''show advanced options'', 1;
 RECONFIGURE;
 EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
 RECONFIGURE;',
-    11, 0) WITH NOWAIT;
+        11, 0) WITH NOWAIT;
+    END;
     RETURN;
 END;
 
@@ -323,12 +341,21 @@ AND @session_name NOT LIKE N'system%health'
 /* Same table-mode exemption as the hard gate above. */
 AND (@target_table IS NULL OR @target_column IS NULL)
 BEGIN
-    RAISERROR(N'For best results, set up the blocked process report like this:
+    IF DB_ID(N'rdsadmin') IS NOT NULL
+    BEGIN
+        RAISERROR(N'For best results, set up the blocked process report.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.',
+        10, 0) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'For best results, set up the blocked process report like this:
 EXECUTE sys.sp_configure ''show advanced options'', 1;
 RECONFIGURE;
 EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
 RECONFIGURE;',
-    10, 0) WITH NOWAIT;
+        10, 0) WITH NOWAIT;
+    END;
 END;
 
 /*Set some variables for better decision-making later*/
@@ -5202,9 +5229,12 @@ BEGIN
     #blocking_xml holds one row per event read, which is what the TOP
     limits.
     */
+    /* the last possible date and not NULL, so that MIN raises no NULL warning */
     SELECT
-        @actual_start_date = MIN(CASE WHEN x.first_n = 1 THEN x.event_time END),
-        @actual_end_date = MIN(CASE WHEN x.last_n = 1 THEN x.event_time END),
+        @actual_start_date =
+            MIN(CASE WHEN x.first_n = 1 THEN x.event_time ELSE CONVERT(datetime2(7), '99991231') END),
+        @actual_end_date =
+            MIN(CASE WHEN x.last_n = 1 THEN x.event_time ELSE CONVERT(datetime2(7), '99991231') END),
         @actual_event_count = COUNT_BIG(*)
     FROM
     (
@@ -5502,6 +5532,8 @@ BEGIN
       OR b.transaction_name = N'SELECT'
       OR b.transaction_count < 2
     )
+    /* RCSI changes nothing for background tasks. Check 6 counts them. */
+    AND   ISNULL(b.status, N'') <> N'background'
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
     GROUP BY
@@ -6225,10 +6257,22 @@ BEGIN
         SELECT
             lf.monitor_loop,
             lf.lead_spid,
-            sql_handle = CONVERT(varbinary(64), MAX(lf.sql_handle), 1),
-            stmtstart = ISNULL(MAX(lf.stmtstart), 0),
-            stmtend = ISNULL(MAX(lf.stmtend), -1),
-            query_text_pre = MAX(b.query_text_pre)
+            /*
+            No NULL goes into MAX, because that raises a warning. The text gets
+            a 1 in front and a missing text is 0, which sorts before all of
+            them: a text can sort before an empty string.
+            */
+            sql_handle = CONVERT(varbinary(64), NULLIF(MAX(ISNULL(lf.sql_handle, '')), ''), 1),
+            stmtstart = MAX(ISNULL(lf.stmtstart, 0)),
+            stmtend = MAX(ISNULL(lf.stmtend, -1)),
+            query_text_pre =
+                STUFF
+                (
+                    NULLIF(MAX(ISNULL(N'1' + b.query_text_pre, N'0')), N'0'),
+                    1,
+                    1,
+                    N''
+                )
         FROM #lead_frames AS lf
         JOIN #blocking AS b
           ON b.event_id = lf.event_id
@@ -6252,7 +6296,15 @@ BEGIN
         w.database_name,
         w.lead_key,
         w.victim_key,
-        lead_object_name = MAX(w.lead_object_name),
+        /* a missing name stays NULL, as in #lead_sql */
+        lead_object_name =
+            STUFF
+            (
+                NULLIF(MAX(ISNULL(N'1' + w.lead_object_name, N'0')), N'0'),
+                1,
+                1,
+                N''
+            ),
         wait_time_ms = SUM(w.wait_time_ms)
     INTO #lead_waits
     FROM
@@ -6403,7 +6455,14 @@ BEGIN
         SELECT
             lw.database_name,
             lw.lead_key,
-            lead_object_name = MAX(lw.lead_object_name),
+            lead_object_name =
+                STUFF
+                (
+                    NULLIF(MAX(ISNULL(N'1' + lw.lead_object_name, N'0')), N'0'),
+                    1,
+                    1,
+                    N''
+                ),
             wait_time_ms = SUM(lw.wait_time_ms),
             victims = COUNT_BIG(DISTINCT lw.victim_key)
         FROM #lead_waits AS lw
