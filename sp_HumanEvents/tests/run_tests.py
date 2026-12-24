@@ -1197,6 +1197,16 @@ def group_blocking_sample(server, password, R, caps):
         return ("BEGIN TRANSACTION; UPDATE dbo." + table + " SET v += 1 WHERE id = 1; "
                 "WAITFOR DELAY '00:00:%02d'; ROLLBACK;" % seconds)
 
+    def once_held(table):
+        # the holder can start after its victim on a slow server, and then
+        # nothing blocks: wait up to 10 seconds for its uncommitted change
+        return ("DECLARE @i integer = 0; WHILE @i < 200 AND NOT EXISTS (SELECT 1/0 FROM dbo." + table +
+                " AS h WITH (NOLOCK) WHERE h.id = 1 AND h.v > 0) "
+                "BEGIN WAITFOR DELAY '00:00:00.050'; SET @i += 1; END; ")
+
+    app_held = ("DECLARE @i integer = 0; WHILE @i < 200 AND APPLOCK_TEST(N'public', N'bs_r', N'Shared', N'Session') = 1 "
+                "BEGIN WAITFOR DELAY '00:00:00.050'; SET @i += 1; END; ")
+
     def applock(mode):
         return ("EXECUTE sys.sp_getapplock @Resource = N'bs_r', @LockMode = '" + mode +
                 "', @LockOwner = 'Session';")
@@ -1220,17 +1230,21 @@ def group_blocking_sample(server, password, R, caps):
             ("hold_a", 0, holds("bs_a", 20)),
             ("hold_b", 0, holds("bs_b", 40)),
             ("hold_app", 0, applock("Exclusive") + " WAITFOR DELAY '00:00:20';"),
-            ("app1", 1, applock("Shared")),
-            ("app2", 1, applock("Shared")),
-            ("two_waits", 1, "SET ANSI_NULLS OFF; SET XACT_ABORT ON; BEGIN TRANSACTION; "
+            ("app1", 1, app_held + applock("Shared")),
+            ("app2", 1, app_held + applock("Shared")),
+            ("two_waits", 1, once_held("bs_a") + "SET ANSI_NULLS OFF; SET XACT_ABORT ON; BEGIN TRANSACTION; "
                              "UPDATE dbo.bs_a SET v += 1 WHERE id = 1; "
                              "UPDATE dbo.bs_b SET v += 1 WHERE id = 1; ROLLBACK;"),
             ("c0", 0, "BEGIN TRANSACTION; UPDATE dbo.bs_c SET v += 1 WHERE id = 0; "
-                      "WAITFOR DELAY '00:00:24'; ROLLBACK;"),
-            ("go", 6, "INSERT dbo.bs_go (id) VALUES (1);"),
+                      "WAITFOR DELAY '00:00:34'; ROLLBACK;"),
+            ("go", 4, "DECLARE @i integer = 0; WHILE @i < 300 AND "
+                      "(SELECT COUNT_BIG(*) FROM dbo.bs_c AS c WITH (NOLOCK) WHERE c.v > 0) < %d "
+                      "BEGIN WAITFOR DELAY '00:00:00.050'; SET @i += 1; END; "
+                      "INSERT dbo.bs_go (id) VALUES (1);" % (chain + 1)),
         ]
         # the chain is built from the reports of one monitor pass, so its waits
-        # all start together, when the go row is there
+        # all start together, when the go row is there. That is when every
+        # session of the chain has its first lock, or after about 19 seconds
         for i in range(1, chain + 1):
             actors.append((
                 "c%d" % i, 1,
@@ -1297,8 +1311,8 @@ def group_blocking_sample(server, password, R, caps):
         out, rows, spids = sample(
             ", @seconds_sample = 28, @object_name = N'[dbo].[bs_a]'",
             [("hold_a", 0, holds("bs_a", 20)), ("hold_b", 0, holds("bs_b", 20)),
-             ("vic_a", 1, "UPDATE dbo.bs_a SET v += 1 WHERE id = 1;"),
-             ("vic_b", 1, "UPDATE dbo.bs_b SET v += 1 WHERE id = 1;")])
+             ("vic_a", 1, once_held("bs_a") + "UPDATE dbo.bs_a SET v += 1 WHERE id = 1;"),
+             ("vic_b", 1, once_held("bs_b") + "UPDATE dbo.bs_b SET v += 1 WHERE id = 1;")])
         got = sorted((r["activity"], r["contentious_object"]) for r in rows)
         R.check(group, "@object_name in brackets: key lock blocking on that table, and no other",
                 got == [("blocked", "bs_a"), ("blocking", "bs_a")], "rows=%s" % got)
@@ -4767,6 +4781,11 @@ def group_compiles_and_waits(server, password, R, caps):
         run("CREATE TABLE dbo.t1211 (id integer NOT NULL); CREATE TABLE dbo.[a.b] (id integer NOT NULL); "
             "EXECUTE (N'CREATE SCHEMA s1211;'); EXECUTE (N'CREATE TABLE s1211.t1211 (id integer NOT NULL);');", db)
         in_db = ", @database_name = N'" + db + "'"
+        for typed, bare in (("a.b", "a.b"), ("dbo.p1", "p1")):
+            out, events, pred = keeper("dbo.sp_HumanEvents", "query", ", @object_name = N'" + typed + "'" + in_db)
+            names = set(re.findall(r"\[object_name\]=N'(.*?)'", pred))
+            R.check(G, "10: query with @database_name, @object_name = %s" % typed,
+                    names == {bare}, "%s %s" % (names, out[-300:]))
         for typed, extra, table in (
                 ("t1211", in_db, "dbo.t1211"),
                 ("[t1211]", in_db, "dbo.t1211"),

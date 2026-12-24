@@ -1099,20 +1099,18 @@ SET @fully_formed_babby =
 
 /*
 Events have the bare object name, so take brackets and a schema or database off.
-PARSENAME gives NULL for text it can't split, which then stays as it is.
-A blocking filter looks the table up, so text that finds one stays too, and a
-schema or database in the name says where to look.
+PARSENAME gives NULL for text it can't split, which then stays as it is. So
+does the name of an object that really has a dot or a bracket in it, which
+takes @database_name to know. For a blocking filter, a schema or database in
+the name says where to look.
 */
 IF  @object_name LIKE N'%[[."]%'
 AND PARSENAME(LTRIM(RTRIM(@object_name)), 1) IS NOT NULL
+AND OBJECT_ID(@fully_formed_babby) IS NULL
 AND
 (
      @event_type NOT LIKE N'%lock%'
-  OR
-  (
-        OBJECT_ID(@fully_formed_babby) IS NULL
-    AND PARSENAME(LTRIM(RTRIM(@object_name)), 4) IS NULL
-  )
+  OR PARSENAME(LTRIM(RTRIM(@object_name)), 4) IS NULL
 )
 BEGIN
     SET @object_name_schema = PARSENAME(LTRIM(RTRIM(@object_name)), 2);
@@ -1503,7 +1501,7 @@ AND @event_type NOT LIKE N'%wait%'
 BEGIN
     IF @object_name_schema IS NOT NULL
     BEGIN
-        RAISERROR(N'The schema in @object_name is not used, because the events are filtered on the name alone. Objects named %s in other schemas are collected too.', 0, 1, @object_name) WITH NOWAIT;
+        RAISERROR(N'The schema in @object_name is not used, because the events are filtered on the name alone. Objects named %s in other schemas are collected too. If the name itself has a dot, put it in brackets.', 0, 1, @object_name) WITH NOWAIT;
     END;
 
     IF  @object_name_database IS NOT NULL
