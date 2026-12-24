@@ -1866,7 +1866,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
     That includes Parameter Sensitive Plan variants, which have 0x02
     handles even when they come from different procedures.
 
-    A hash with more than 5 plans for each distinct sql_handle is copies of
+    A hash with more than 5 plans for each of at most 5 sql_handles is copies of
     one text (or of a few), compiled again for other sessions. Parameters
     cannot merge those, so they get their own finding, and never priority 1.
     */
@@ -1911,9 +1911,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 p.database_id,
                 p.query_hash,
                 p.object_handle,
+                /* Many texts are literals, even when each one has many plans */
                 is_same_text =
                     CASE
                         WHEN COUNT_BIG(*) > COUNT_BIG(DISTINCT p.sql_handle) * 5
+                        AND  COUNT_BIG(DISTINCT p.sql_handle) <= 5
                         THEN 1
                         ELSE 0
                     END
@@ -3976,7 +3978,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
     A module with more elapsed time than all the cached statements together
     surely has such time. Its duration share is then the time in its own
     cached statements and in those of the modules that its text names, and
-    that theirs name.
+    that theirs name. CPU that those statements don't hold was time at work
+    too, in dynamic SQL for example, so it is added.
     */
     CREATE TABLE
         #quickie_cache_outside_time
@@ -4034,6 +4037,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (
             database_id integer NOT NULL,
             object_id integer NOT NULL,
+            database_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
             object_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
             name_pattern nvarchar(600) COLLATE Latin1_General_100_BIN2 NOT NULL
         );
@@ -4045,12 +4049,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (
             database_id,
             object_id,
+            database_name,
             object_name,
             name_pattern
         )
         SELECT TOP (200)
             os.database_id,
             os.object_id,
+            n.database_name,
             n.object_name,
             name_pattern =
                 N'%[^A-Z0-9_@#$]' +
@@ -4070,9 +4076,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
         CROSS APPLY
         (
             SELECT
+                database_name = UPPER(DB_NAME(os.database_id) COLLATE Latin1_General_100_BIN2),
                 object_name = UPPER(OBJECT_NAME(os.object_id, os.database_id) COLLATE Latin1_General_100_BIN2)
         ) AS n
         WHERE n.object_name IS NOT NULL
+        AND   n.database_name IS NOT NULL
         ORDER BY
             os.total_elapsed_time DESC
         OPTION(RECOMPILE);
@@ -4113,9 +4121,16 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     module_text = UPPER(N' ' + st.text + N' ' COLLATE Latin1_General_100_BIN2)
             ) AS x
             JOIN #quickie_cache_called_modules AS cm
-              /* CHARINDEX first: it is much cheaper than LIKE */
+              /*
+              CHARINDEX first: it is much cheaper than LIKE.
+              A module in another database only counts when the text names
+              that database: many databases can have the same procedure.
+              */
               ON CASE
                      WHEN CHARINDEX(cm.object_name, x.module_text) = 0
+                     THEN 0
+                     WHEN cm.database_id <> mc.database_id
+                     AND  CHARINDEX(cm.database_name, x.module_text) = 0
                      THEN 0
                      WHEN x.module_text LIKE cm.name_pattern
                      THEN 1
@@ -4149,7 +4164,12 @@ OPTION(RECOMPILE, MAXDOP 1);';
         SELECT
             mc.id,
             held_duration_ms =
-                SUM(ISNULL(w.elapsed_time, 0)) / 1000.0
+                SUM(ISNULL(w.elapsed_time, 0)) / 1000.0 +
+                CASE
+                    WHEN MAX(qs.total_cpu_ms) > SUM(ISNULL(w.worker_time, 0)) / 1000.0
+                    THEN MAX(qs.total_cpu_ms) - SUM(ISNULL(w.worker_time, 0)) / 1000.0
+                    ELSE 0
+                END
         FROM
         (
             /* A plan counts once for each module over the total */
@@ -4162,6 +4182,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
               ON  os.database_id = mc.database_id
               AND os.object_id = mc.object_id
         ) AS mc
+        JOIN #quickie_cache_query_stats AS qs
+          ON qs.id = mc.id
         LEFT JOIN #quickie_cache_statement_work AS w
           ON  w.plan_handle = mc.plan_handle
           AND w.sql_handle = mc.sql_handle

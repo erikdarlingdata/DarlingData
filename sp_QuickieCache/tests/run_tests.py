@@ -978,8 +978,9 @@ def group_findings(server, password, R):
     # Copies of one text are not unparameterized queries.
     for name, rows, same in (
             ("60 plans of one text", copies(1, 60, sql=900), True),
-            ("60 plans of 11 texts", [dict(r, sql=900 + i % 11) for i, r in enumerate(copies(1, 60))], True),
-            ("60 plans of 12 texts", [dict(r, sql=900 + i % 12) for i, r in enumerate(copies(1, 60))], False)):
+            ("60 plans of 5 texts", [dict(r, sql=900 + i % 5) for i, r in enumerate(copies(1, 60))], True),
+            ("60 plans of 6 texts", [dict(r, sql=900 + i % 6) for i, r in enumerate(copies(1, 60))], False),
+            ("420 plans of 60 texts", [dict(r, sql=900 + i % 60) for i, r in enumerate(copies(1, 420))], False)):
         got = part(run(rows), "plan")
         got = [g for g in got if g["finding_group"].endswith("Duplication")]
         check(name, len(got) == 1 and got[0]["priority"] == (254 if same else 1)
@@ -1182,6 +1183,25 @@ def group_outside(server, password, R):
     _, got = run(flat + module("dbo.made_caller", 101, 0, 11000,
                                "CREATE PROC dbo.made_caller AS EXEC dbo.made_waiter;") + waiter)
     check("a caller of a waiting procedure", share(got, "made_caller") == 1.0, got)
+
+    # The CPU of dynamic SQL is in the procedure's row and in no statement of it.
+    for name, cpu, want in (("serial", 9900, 100), ("parallel", 80000, 100), ("mostly waiting", 495, 50.25)):
+        rows = flat + module("dbo.made_dynamic", 101, 5, 10000, "CREATE PROC dbo.made_dynamic AS EXEC(@s);", cpu=1)
+        rows[-1]["cpu"] = cpu + 1
+        _, got = run(rows)
+        check("dynamic SQL, %s: its CPU counts" % name, share(got, "made_dynamic") == want, got)
+
+    # A procedure of the same name in another database counts only when the text names that database.
+    for text, held in (("CREATE PROC dbo.sp_help_job AS WAITFOR DELAY '00:01';", 10),
+                       ("CREATE PROC dbo.sp_help_job AS EXEC msdb.dbo.sp_help_job;", 1010)):
+        rows = flat[:98] + module("dbo.sp_help_job", 101, 10, 9000, text)
+        rows += [dict(r, db="msdb") for r in module("msdb.dbo.sp_help_job", 102, 1000, 1000, "CREATE PROC dbo.sp_help_job AS SELECT 1;")]
+        out = T.run_proc("@impact_threshold = 0, @top = 500, @ignore_system_databases = 0", T.workload(rows))
+        ran(check, "same name in two databases", out, 3)
+        got = [q for q in out.sets[1] if q["query_type"] != "Statement" and q["database_name"] == DATABASE]
+        want = percent(held, 1990)
+        check("same name in two databases: " + text[34:], len(got) == 1 and abs(got[0]["duration_share"] - want) < 0.011,
+              (want, got))
 
     # Two procedures that call each other, and a name inside a longer name
     _, got = run(flat + module("dbo.made_ping", 101, 10, 9000, "CREATE PROC dbo.made_ping AS EXEC dbo.made_pong;")

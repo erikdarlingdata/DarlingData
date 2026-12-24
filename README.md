@@ -391,7 +391,7 @@ Results come in three result sets:
 
 With @find_single_use_plans = 1 or @find_duplicate_plans = 1, the procedure returns only that list and skips the three result sets above. The lists are the largest single-use plans by cached size, or query hashes with more than one cached plan per database. With both set to 1, it returns both lists, single-use plans first.
 
-Duplicate plans of the same query text get their own finding: Forced Parameterization does not help with those. When a procedure, function, or trigger has more elapsed time than all the cached statements together, as one that waits with WAITFOR can, its duration_share is only the time in its own cached statements and in those of the modules that it calls by name.
+Duplicate plans of the same query text get their own finding: Forced Parameterization does not help with those. When a procedure, function, or trigger has more elapsed time than all the cached statements together, as one that waits with WAITFOR can, its duration_share is only the time in its own cached statements and in those of the modules that it calls by name, plus CPU time that those don't hold.
 
 Requires SQL Server 2016 SP1+ for full memory grant and spill analysis.
 
