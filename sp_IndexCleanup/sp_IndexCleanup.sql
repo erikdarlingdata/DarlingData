@@ -5048,7 +5048,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     d.usage_since_reason +
                     ISNULL
                     (
-                        N'. Oldest use recorded is ' + CONVERT(nvarchar(10), @oldest_recorded_use, 23),
+                        /* ISNULL cuts the second text to the length of the first */
+                        CONVERT
+                        (
+                            nvarchar(100),
+                            N'. Oldest use recorded is ' + CONVERT(nvarchar(10), @oldest_recorded_use, 23)
+                        ),
                         N'. No use of a user table is recorded'
                     ) +
                     N', so the usage numbers may have been emptied (' +
@@ -5288,12 +5293,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     there is to find. An index can take the place of another on the same table
     and filter when its keys start with the other's keys, in the same
     directions. A unique index only gives way to a unique index on the same
-    keys. A unique constraint is never a target for another kind of index.
+    keys. A unique constraint or a nonclustered primary key is a target only for
+    an index on fewer keys, and only when it already has all of its columns.
 
     1. Of the indexes on the same keys and filter, one is the head.
     2. The head stays when nothing wider can take its place.
     3. Every other index points at an index that stays, so there are no chains.
     4. Unique constraints go to the head on their keys, or to one constraint.
+    5. A head that a wider constraint covers goes to that constraint, along with
+       every index that points at the head.
     */
     INSERT INTO
         #dedupe_index
@@ -5594,6 +5602,192 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND NOT (uc.ignore_dup_key = 1 AND keeper.ignore_dup_key = 0)
       )
     )
+    OPTION(RECOMPILE);
+
+    /*
+    Add the nonclustered primary keys, only as targets for the next step. None
+    of the steps above may see them. index_hash stands in for the hashes, so a
+    primary key never counts as a duplicate of anything. The read-only filegroup
+    and @min_reads / @min_writes checks are the ones the other indexes had.
+    */
+    INSERT INTO
+        #dedupe_index
+    WITH
+        (TABLOCK)
+    (
+        scope_hash,
+        index_hash,
+        index_name,
+        key_columns,
+        filter_definition,
+        key_filter_hash,
+        exact_match_hash,
+        key_count,
+        is_unique,
+        is_unique_constraint,
+        is_foreign_key_backing,
+        ignore_dup_key,
+        can_be_unique
+    )
+    SELECT
+        scope_hash =
+            CONVERT
+            (
+                varbinary(32),
+                HASHBYTES
+                (
+                    'SHA2_256',
+                    pk.scope_hash +
+                    CONVERT(varbinary(max), ISNULL(pt.partitioned_on, N''))
+                )
+            ),
+        pk.index_hash,
+        pk.index_name,
+        key_columns =
+            STUFF
+            (
+                (
+                    SELECT
+                        N', ' +
+                        QUOTENAME(idk.column_name) +
+                        CASE
+                            WHEN idk.is_descending_key = 1
+                            THEN N' DESC'
+                            ELSE N''
+                        END
+                    FROM #index_details AS idk
+                    WHERE idk.index_hash = pk.index_hash
+                    AND   idk.key_ordinal > 0
+                    ORDER BY
+                        idk.key_ordinal
+                    FOR
+                        XML
+                        PATH(''),
+                        TYPE
+                ).value('text()[1]', 'nvarchar(max)'),
+                1,
+                2,
+                N''
+            ),
+        filter_definition = N'',
+        key_filter_hash = pk.index_hash,
+        exact_match_hash = pk.index_hash,
+        key_count =
+            (
+                SELECT
+                    COUNT_BIG(*)
+                FROM #index_details AS idk
+                WHERE idk.index_hash = pk.index_hash
+                AND   idk.key_ordinal > 0
+            ),
+        is_unique = 1,
+        is_unique_constraint = 1,
+        is_foreign_key_backing = ISNULL(pk.is_foreign_key_backing, 0),
+        pk.ignore_dup_key,
+        can_be_unique = 0
+    FROM #index_details AS pk
+    OUTER APPLY
+    (
+        SELECT TOP (1)
+            partitioned_on =
+                ps_on.built_on + N'|' + ps_on.partition_columns
+        FROM #partition_stats AS ps_on
+        WHERE ps_on.index_hash = pk.index_hash
+        AND   ps_on.partition_function_name IS NOT NULL
+    ) AS pt
+    WHERE pk.database_id = @current_database_id
+    AND   pk.is_primary_key = 1
+    AND   pk.index_id > 1
+    AND   pk.key_ordinal = 1 /* One row per index */
+    AND   NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #partition_stats AS ps
+        WHERE ps.index_hash = pk.index_hash
+        AND   ps.on_read_only_filegroup = 1
+    )
+    AND
+    (
+        (
+              @min_reads <= 0
+          AND @min_writes <= 0
+        )
+     OR
+        (
+              @min_reads > 0
+          AND (pk.user_seeks + pk.user_scans + pk.user_lookups) >= @min_reads
+        )
+     OR
+        (
+              @min_writes > 0
+          AND pk.user_updates >= @min_writes
+        )
+    )
+    OPTION(RECOMPILE);
+
+    /*
+    A nonunique, unfiltered head that stays, and every index that points at it,
+    go to a wider unique constraint or nonclustered primary key that starts with
+    the same keys. A constraint can't take includes, so it has to have every
+    column of all of them already. The clustered index keys are in every index.
+    Only a constraint that itself stays counts.
+    */
+    UPDATE
+        di
+    SET
+        di.target_hash = wider.index_hash
+    FROM #dedupe_index AS di
+    JOIN #dedupe_index AS head
+      ON  head.scope_hash = di.scope_hash
+      AND head.index_hash = ISNULL(di.target_hash, di.index_hash)
+    CROSS APPLY
+    (
+        SELECT TOP (1)
+            c.index_hash
+        FROM #dedupe_index AS c
+        WHERE c.scope_hash = head.scope_hash
+        AND   c.is_unique_constraint = 1
+        AND   c.target_hash IS NULL
+        AND   LEFT(c.key_columns, LEN(head.key_columns) + 2) COLLATE Latin1_General_BIN2 = head.key_columns + N', '
+        AND   NOT EXISTS
+        (
+            /* A column of the head, or of an index that points at it, that the constraint lacks */
+            SELECT
+                1/0
+            FROM #dedupe_index AS member
+            JOIN #index_details AS mine
+              ON mine.index_hash = member.index_hash
+            WHERE member.scope_hash = head.scope_hash
+            AND
+            (
+                 member.index_hash = head.index_hash
+              OR member.target_hash = head.index_hash
+            )
+            AND   NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #index_details AS theirs
+                WHERE theirs.database_id = mine.database_id
+                AND   theirs.object_id = mine.object_id
+                AND   theirs.column_id = mine.column_id
+                AND
+                (
+                     theirs.index_hash = c.index_hash
+                  OR (theirs.index_id = 1 AND theirs.key_ordinal > 0)
+                )
+            )
+        )
+        ORDER BY
+            c.key_count,
+            c.index_name
+    ) AS wider
+    WHERE head.stays = 1
+    AND   head.is_unique = 0
+    AND   head.is_unique_constraint = 0
+    AND   head.replaces_constraint = 0
+    AND   head.filter_definition = N''
     OPTION(RECOMPILE);
 
     /* Mark every index that goes, with the index that takes its place */
@@ -6057,7 +6251,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     (
                         /* The winner's own includes */
                         idc.index_hash = ia.index_hash
-                        /* Plus those of every index being disabled in its favor */
+                        /* Plus those of every index being disabled in its favor, unless it is a constraint */
                         OR EXISTS
                            (
                                SELECT
@@ -6067,6 +6261,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                AND   ia_loser.action = N'DISABLE'
                                AND   ia_loser.target_index_name = ia.index_name
                                AND   ia_loser.index_hash = idc.index_hash
+                               AND   NOT EXISTS
+                               (
+                                   SELECT
+                                       1/0
+                                   FROM #dedupe_index AS di_uc
+                                   WHERE di_uc.index_hash = ia.index_hash
+                                   AND   di_uc.is_unique_constraint = 1
+                               )
                            )
                     )
                     AND NOT EXISTS
