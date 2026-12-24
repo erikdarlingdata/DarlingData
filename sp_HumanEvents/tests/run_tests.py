@@ -4370,6 +4370,123 @@ def group_query_samples(server, password, R, caps):
     run(drop)
 
 
+def group_query_sample_messages(server, password, R, caps):
+    """Query samples, issues #1201 and #1202: the plan is kept apart from the
+    rest of its event, an unknown sort order falls back to cpu, no NULL
+    aggregate warning, and what the dropped events warnings say."""
+    G = "QuerySampleMessages"
+    db = "sp_HumanEvents_test_1202"
+    host = "he_1202_test"
+    work_host = "he_1202_work"
+    null_warning = "Null value is eliminated"
+    drop = ("SET NOCOUNT ON; IF DB_ID(N'" + db + "') IS NOT NULL BEGIN "
+            "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+            "DROP DATABASE [" + db + "]; END;")
+
+    def session_up():
+        return _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_xe_sessions AS s "
+            "WHERE EXISTS (SELECT 1 FROM sys.dm_exec_sessions AS es WHERE es.host_name = N'" + host + "' "
+            "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id));") not in (None, "0")
+
+    def sample(params, sql):
+        """The rows and the whole output of one sample of sql."""
+        args = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password]
+        proc = subprocess.Popen(
+            args + ["-d", "master", "-W", "-h", "-1", "-y", "0", "-s", "^", "-w", "65535",
+                    "-H", host, "-t", "150", "-Q",
+                    "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'query', "
+                    "@query_duration_ms = 0, @seconds_sample = 8, "
+                    "@client_hostname = N'" + work_host + "', " + params + ";"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if _f1039_wait(session_up, 60, proc):
+            time.sleep(1)  # the session is listed before its events are on
+            subprocess.run(args + ["-d", db, "-H", work_host, "-Q", "SET NOCOUNT ON; " + sql],
+                           capture_output=True, timeout=60)
+        try:
+            out, err = proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+        text = (out + err).decode("utf-8", errors="replace")
+        return _qs_parse(text)[0], text
+
+    def warnings(text):
+        return [line for line in text.splitlines() if line.startswith("Warning: ")]
+
+    def union_all(branches):
+        return ("DECLARE @s nvarchar(max) = N'', @i integer = 1; WHILE @i <= %d "
+                "SELECT @s += CASE WHEN @i > 1 THEN N' UNION ALL ' ELSE N'' END + "
+                "N'SELECT o.object_id FROM sys.objects AS o WHERE o.object_id > ' + RTRIM(@i), @i += 1; "
+                "SET @s = N'SELECT big_plan = COUNT_BIG(*) INTO #x FROM (' + @s + N') AS x OPTION (RECOMPILE);'; "
+                "EXECUTE sys.sp_executesql @s;" % branches)
+
+    # more bytes than any buffer of a 4 MB session, with no plan involved
+    long_text = ("DECLARE @s nvarchar(max) = N'SELECT long_text = COUNT_BIG(*) /*' + "
+                 "REPLICATE(CONVERT(nvarchar(max), N'x'), 3000000) + N'*/ FROM dbo.t AS t;'; EXECUTE (@s);")
+
+    _sqlcmd(server, password, drop)
+    out, err = _sqlcmd(server, password, "CREATE DATABASE [" + db + "];")
+    R.check(G, "setup: scratch database created", not find_sql_errors(out + err), (out + err)[:300])
+    try:
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; CREATE TABLE dbo.t (id integer NOT NULL); INSERT dbo.t (id) "
+            "SELECT TOP (50000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) "
+            "FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;", database=db)
+        R.check(G, "setup: table filled", not find_sql_errors(out + err), (out + err)[:300])
+
+        for target in ("event_file", "ring_buffer"):
+            rows, text = sample("@debug = 1, @target_output = N'" + target + "'", union_all(3))
+            events = [line for line in text.splitlines()
+                      if line.startswith("#human_events_xml^") and 'name="query_post_execution_showplan"' in line]
+            R.check(G, target + ": the plan is not in the xml that is read for each column",
+                    len(events) > 0 and not any('<data name="showplan_xml"' in line for line in events),
+                    "%d plan events" % len(events))
+            found = [r for r in rows if "big_plan" in r["statement"]]
+            R.check(G, target + ": the statement has its plan, with StatementId and StatementText",
+                    len(found) == 1 and found[0]["plan"].startswith("<ShowPlanXML")
+                    and "StatementId=" in found[0]["plan"] and "StatementText=" in found[0]["plan"],
+                    str(found)[:300])
+            R.check(G, target + ": no NULL aggregate warning", len(rows) > 0 and null_warning not in text,
+                    str(re.findall(r".*" + null_warning + r".*", text)[:1]))
+
+        # many cheap statements against one that costs more than each of them
+        rows, text = sample(
+            "@skip_plans = 1, @query_sort_order = N'banana'",
+            "DECLARE @i integer = 0, @x integer; WHILE @i < 200 BEGIN "
+            "SELECT @x = COUNT(*) FROM dbo.t AS t WHERE t.id % 7 = 1; SET @i += 1; END; "
+            "SELECT @x = COUNT(DISTINCT t.id % 1000) FROM dbo.t AS t CROSS JOIN "
+            "(SELECT TOP (50) c.column_id FROM sys.all_columns AS c) AS v (n) OPTION (MAXDOP 1);")
+        total = [float(r["total_cpu"]) for r in rows]
+        average = [float(r["total_cpu"]) / max(int(r["executions"]), 1) for r in rows]
+        R.check(G, "an unknown @query_sort_order sorts by cpu, not by avg cpu",
+                len(rows) > 1 and total == sorted(total, reverse=True)
+                and average != sorted(average, reverse=True), "%s %s" % (total[:5], average[:5]))
+        R.check(G, "an unknown @query_sort_order says that it sorts by cpu",
+                "(banana)" in text and "ignoring it. Sorting by cpu." in text, text[:300])
+        R.check(G, "@skip_plans = 1: no NULL aggregate warning", len(rows) > 0 and null_warning not in text,
+                str(re.findall(r".*" + null_warning + r".*", text)[:1]))
+
+        rows, text = sample("@target_output = N'event_file', @max_memory_kb = 4096", union_all(400))
+        found = [r for r in rows if "big_plan" in r["statement"]]
+        said = warnings(text)
+        R.check(G, "a plan too big for the session: the warning says so and doesn't name event_file",
+                len(said) == 1 and re.search(r"dropped [1-9]\d* events\. The largest was \d{7} bytes, too big", said[0])
+                is not None and "event_file" not in said[0], str(said)[:600])
+        R.check(G, "a plan too big for the session: the execution is counted, the plan is NULL",
+                [(r["executions"], r["plan"]) for r in found] == [("1", "NULL")], str(found)[:300])
+
+        for target in ("event_file", "ring_buffer"):
+            rows, text = sample("@skip_plans = 1, @max_memory_kb = 4096, @target_output = N'" + target + "'", long_text)
+            said = [w for w in warnings(text) if "dropped events, so counts and totals are not complete" in w]
+            R.check(G, target + ": a lost statement is reported, and event_file is suggested only for ring_buffer",
+                    len(said) == 1 and ("event_file" in said[0]) == (target == "ring_buffer"), str(warnings(text))[:600])
+    finally:
+        _sqlcmd(server, password, drop)
+
+
 def group_compiles_and_waits(server, password, R, caps):
     """Cases for issue #1059: samples of compiles, recompiles and waits.
 
@@ -5158,6 +5275,7 @@ GROUPS = (
     (group_logging_views, 3),
     (group_blocking_sample, 2),
     (group_query_samples, 2),
+    (group_query_sample_messages, 1),
     (group_logging_fixes, 1),
     (group_compiles_and_waits, 1),
     (group_xml_end_mark, 1),
