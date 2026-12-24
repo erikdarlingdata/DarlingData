@@ -90,7 +90,8 @@ def _sqlcmd_prefix():
         os.environ.get("SQLCMD_CONN_ARGS", ""))
 
 
-def _sqlcmd(server, password, sql, database="master", timeout=300, width=200):
+def _sqlcmd(server, password, sql, database="master", timeout=300, width=200,
+            sep="\t"):
     """Run a batch and return (stdout, stderr) decoded as UTF-8.
 
     -y 200 truncates variable-length columns in the OUTPUT, which keeps the
@@ -104,7 +105,7 @@ def _sqlcmd(server, password, sql, database="master", timeout=300, width=200):
         "-W",            # trim trailing spaces
         "-w", "65535",   # do not wrap wide rows
         "-y", str(width),  # truncate wide columns (plan XML) so rendering is fast
-        "-s", "\t",      # tab delimiter
+        "-s", sep,       # column separator
         "-Q", sql,
     ]
     r = subprocess.run(cmd, capture_output=True, timeout=timeout)
@@ -128,7 +129,7 @@ def find_sql_errors(text):
 
 
 def run_qs(server, password, extra="", timeout=300, database_name=TEST_DB,
-           width=200, home="master"):
+           width=200, home="master", sep="\t"):
     """Run sp_QuickieStore against the scratch database, always naming it
     explicitly, and return (stdout, combined-for-error-scanning). home is
     the database the procedure runs from; its collation decides how the
@@ -136,7 +137,7 @@ def run_qs(server, password, extra="", timeout=300, database_name=TEST_DB,
     sql = ("SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore "
            "@database_name = '%s'%s;" % (_esc(database_name), extra))
     out, err = _sqlcmd(server, password, sql, database=home, timeout=timeout,
-                       width=width)
+                       width=width, sep=sep)
     return out, out + "\n" + err
 
 
@@ -7164,15 +7165,20 @@ SM_LOWER_SQL = [
 ]
 
 
+# A query text can hold tabs, but the procedure replaces this character in it.
+SM_SEP = "\x1f"
+
+
 def sm_run(server, password, db, extra):
-    return run_qs(server, password, extra, database_name=db, width=400)
+    return run_qs(server, password, extra, database_name=db, width=400,
+                  sep=SM_SEP)
 
 
 def sm_table(stdout, marker):
     """Rows, as dicts, of the result set whose header line has the marker."""
     lines = stdout.splitlines()
     for i, line in enumerate(lines):
-        header = line.split("\t")
+        header = line.split(SM_SEP)
         if marker in header:
             # A query text can hold line breaks, so a row can take many lines
             rows, row = [], None
@@ -7180,7 +7186,7 @@ def sm_table(stdout, marker):
                 if row is None and not data.strip():
                     break
                 row = data if row is None else row + "\n" + data
-                fields = row.split("\t")
+                fields = row.split(SM_SEP)
                 if len(fields) > len(header):
                     break
                 if len(fields) == len(header):
@@ -7355,29 +7361,35 @@ def special_modes_tests(server, password, R):
                     and int(s[0]["surfaced_shapes"]) > 0,
                     str(s))
 
-    # A 1440 minute interval cannot tell the window, except on a weekend.
+    # A 1440 minute interval cannot tell the window, except on a weekend. A new
+    # store's first interval ends at midnight UTC, so from 23:00 UTC it is at
+    # most 60 minutes long, and then the procedure can tell the window.
     if sm_build(server, password, R, SM_DAY_DB, 1440):
         _sqlcmd(server, password, SM_SELECTS_SQL, database=SM_DAY_DB)
         shift = "SWITCHOFFSET(%s, DATENAME(TZOFFSET, SYSDATETIMEOFFSET()))"
         weekend = "DATEDIFF(DAY, 0, CONVERT(datetime, %s)) %% 7 IN (5, 6)"
         kind = sm_query(
             server, password, SM_DAY_DB,
-            "SELECT DISTINCT CASE WHEN %s AND %s THEN 'Weekend (100.0%%)' "
+            "SELECT DISTINCT CASE WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) <= 60 "
+            "THEN 'Known' WHEN %s AND %s THEN 'Weekend (100.0%%)' "
             "ELSE 'Unknown' END FROM sys.query_store_runtime_stats_interval AS qsrsi;"
             % (weekend % (shift % "qsrsi.start_time"),
                weekend % (shift % "DATEADD(MINUTE, -1, qsrsi.end_time)")))
         expected = set(k[0] for k in kind)
+        known = "Known" in expected
         out, combined = sm_run(server, password, SM_DAY_DB, ", @find_high_impact = 1")
         rows = sm_table(out, "impact_score")
         got = set(r["primary_window"] for r in rows)
         R.check(G, "1440 minute interval: primary_window is %s" % sorted(expected),
-                bool(rows) and got <= expected, "got %s" % sorted(got))
+                bool(rows) and (known or got <= expected)
+                and ("Unknown" in expected or "Unknown" not in got),
+                "got %s" % sorted(got))
         out, combined = sm_run(server, password, SM_DAY_DB,
                                ", @find_high_impact = 1, @primary_window = 'business'")
         s = sm_table(out, "workload_profile")
         R.check(G, "1440 minute interval: @primary_window warns when the window is unknown",
                 ("primary_window is Unknown" in combined) == ("Unknown" in expected)
-                and bool(s) and s[0]["surfaced_query_hashes"] == "0",
+                and bool(s) and (known or s[0]["surfaced_query_hashes"] == "0"),
                 "summary=%s" % s)
 
     # Lowercase statements, which matters where tempdb is case sensitive.
