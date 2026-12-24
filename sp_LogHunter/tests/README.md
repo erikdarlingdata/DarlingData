@@ -1,24 +1,16 @@
 # sp_LogHunter Tests
 
-**Run before and after any change to `sp_LogHunter.sql`.** Compiling proves
-almost nothing here. sp_LogHunter is a *generator*: it never queries the error
-log directly, it builds an `EXECUTE master.dbo.xp_readerrorlog ...` command
-string in the PERSISTED computed column `#search.command` -- one per search
-string -- and runs each through `sys.sp_executesql` in a nested loop over every
-log archive. A command that concatenates cleanly and reads correctly can still
-fail the moment it executes.
+**Run before and after any change to `sp_LogHunter.sql`.**
 
-Worse, that failure is **silent by design**. The EXECUTE is wrapped in
-`BEGIN TRY`/`BEGIN CATCH`, and any command that throws is swallowed into
-`#errors` rather than raised. A broken search string therefore produces a
-clean-looking but quietly incomplete result set: the procedure reports a
-healthy server because it never managed to read the log.
+sp_LogHunter reads each error log file once with `xp_readerrorlog`, puts the lines in a temp table, and searches them there. Two kinds of read filter by a text instead: the canary searches for the time before the window, and a run with `@custom_message_only = 1`.
+
+A read that fails is caught and goes into `#errors`. It raises no error. So a broken read can look like a healthy server, and a procedure that compiles proves almost nothing here.
 
 ## Automated
 
 | Script | What it does |
 | --- | --- |
-| `run_tests.py` | Runs the parameter matrix, asserting `#errors` stays empty, plus bidirectional marker and date-range checks. 101 assertions. |
+| `run_tests.py` | Runs the parameter matrix, asserting `#errors` stays empty, plus bidirectional marker and date-range checks, and the groups described below. |
 
 Install `sp_LogHunter.sql` into `master` on the target server first. `run_tests.py` exits with code 1 if `dbo.sp_LogHunter` is not installed in `master`.
 
@@ -28,7 +20,7 @@ python run_tests.py --server SQL2022
 ```
 
 Takes `--server` and `--password` (default `SQL2022` / the standard local sa
-password). Expect `101`. A full run takes a few seconds.
+password). The last line of a clean run is `All tests passed!`.
 
 ## What it actually covers
 
@@ -43,7 +35,7 @@ regression-tests all four at once and anything else of the same shape.
 **A real positive control.** `RAISERROR('<marker>', 10, 1) WITH LOG` writes a
 known string to the error log. Severity 10 is deliberate: it reaches the log
 without emitting a client-side `Msg ..., Level 12+` that the error detector
-would flag. The marker is chosen so none of the ~88 canned search strings match
+would flag. The marker is chosen so none of the canned search strings match
 it and none of the noise filters delete it, which makes the pair meaningful:
 
 - `@custom_message` = the marker -> the row **is** returned
@@ -58,7 +50,9 @@ passes vacuously by returning an empty set.
 
 A NoiseFilter group checks the "dumb message" DELETE from both sides. It writes lines that look like what that DELETE removes (a login failure, a database start-up line, an SPN registration message) and one real error for a database named `ESPN_...`. A default run must not return the noise lines, because the canned searches find them and the filter removes them. A `@custom_message` search for the same text must return them, because the caller asked for it by name. The `ESPN_` error must survive the default run, because the filter used to match `%SPN%` anywhere in a line.
 
-A Healthy group runs a temporary copy of the procedure on made-up logs. The lines of a snapshot backup must go when I/O was resumed within 10 seconds, and stay when it took longer or never happened. The lines of a new log file and of DBCC checks without errors must go, and checks that found or repaired errors must stay. Two one-line errors must be found.
+A Healthy group runs a temporary copy of the procedure on made-up logs. The lines of a snapshot backup must go when I/O was resumed within 2 seconds, and stay when it took longer or never happened. The lines of a new log file and of DBCC checks without errors must go, and checks that found or repaired errors must stay. Two one-line errors must be found. So must trace flags other than 3604, a start in single-user mode, and error 1222.
+
+An Archives group gives that temporary copy made-up archives too, with the dates that `sp_enumerrorlogs` reports after a clock change: one hour early or one hour late. It checks which files are read, and that the lines in the window come back.
 
 A separate Validation group checks the parameter guards. An invalid `@language_id` is rejected. `@custom_message_only = 1` without a search string is rejected. A `@language_id` other than 1033 must print a warning. The harness skips that check when the server has no non-English message set installed.
 
