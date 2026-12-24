@@ -1182,10 +1182,14 @@ def group_lists(server, password, R):
         check("no plan, " + parameters, not one or one == "<?query_plan ?>", one)
 
     # An open ALTER TABLE: the plan of an UPDATE and the name of a trigger wait for its lock.
-    T.sql("DROP TABLE IF EXISTS dbo.lock_t;\nCREATE TABLE dbo.lock_t (i integer NOT NULL PRIMARY KEY, z bigint NULL);\n"
+    # In a database of its own: the large batches of the other groups would fill the lists.
+    locks = DATABASE + "_locks"
+    drop = ("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+            "DROP DATABASE %s; END;" % ((locks,) * 3))
+    T.sql(drop + "\nGO\nCREATE DATABASE %s;" % locks, "master")
+    T.sql("CREATE TABLE dbo.lock_t (i integer NOT NULL PRIMARY KEY, z bigint NULL);\n"
           "INSERT dbo.lock_t (i, z) SELECT TOP (1000) 1000 + ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 "
           "FROM sys.all_columns AS c;\n"
-          "DROP TABLE IF EXISTS dbo.lock_u;\n"
           "SELECT i = NULLIF(t.i, 0) INTO dbo.lock_u FROM dbo.lock_t AS t;\n"
           "CREATE STATISTICS z ON dbo.lock_t (z);\nGO\n"
           "CREATE TRIGGER dbo.lock_tr ON dbo.lock_t AFTER UPDATE AS "
@@ -1197,9 +1201,9 @@ def group_lists(server, password, R):
           "FROM dbo.lock_u AS t JOIN sys.all_columns AS c ON c.column_id = t.i - 1000;';\nGO\n"
           # Two settings: the statement in the trigger gets two plans.
           "SET ARITHABORT ON;\nGO\nUPDATE t SET t.z = 1 FROM dbo.lock_t AS t WHERE t.i = 1001;\nGO\n"
-          "SET ARITHABORT OFF;\nGO\nUPDATE t SET t.z = 1 FROM dbo.lock_t AS t WHERE t.i = 1001;")
+          "SET ARITHABORT OFF;\nGO\nUPDATE t SET t.z = 1 FROM dbo.lock_t AS t WHERE t.i = 1001;", locks)
     with T.background(
-            "alter", "BEGIN TRANSACTION; ALTER TABLE dbo.lock_t ADD y integer NULL; "
+            "alter", "BEGIN TRANSACTION; ALTER TABLE " + locks + ".dbo.lock_t ADD y integer NULL; "
             "WAITFOR DELAY '00:00:14'; ROLLBACK;",
             "SELECT n = 1 FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s "
             "ON s.session_id = r.session_id WHERE s.program_name = N'{app}' AND r.wait_type = N'WAITFOR'"):
@@ -1211,7 +1215,7 @@ def group_lists(server, password, R):
                         "EXECUTE %s @top = 100, @database_name = N'%s', %s;\n"
                         "SELECT lock_timeout = @@LOCK_TIMEOUT, xact_abort = @@OPTIONS & 16384, "
                         "trans = @@TRANCOUNT, state = XACT_STATE();\nROLLBACK;"
-                        % (PROCEDURE, DATABASE, parameters), check=False)
+                        % (PROCEDURE, locks, parameters), check=False)
             took = time.monotonic() - started
             ran(check, "open ALTER TABLE, " + parameters, out, sets)
             check("open ALTER TABLE: the wait is short, " + parameters, took < 6, "%.1f s" % took)
@@ -1236,11 +1240,12 @@ def group_lists(server, password, R):
                 names = [r["object_name"] for r in found if r["query_type"] == "Trigger"]
                 check("open ALTER TABLE: the trigger stays, without its name",
                       any("schema change holds a lock" in n for n in names), names)
-    out = T.run_proc("@database_name = N'%s', @find_single_use_plans = 1, @top = 100" % DATABASE)
+    out = T.run_proc("@database_name = N'%s', @find_single_use_plans = 1, @top = 100" % locks)
     check("no lock: no message, and the UPDATE has its plan",
           not [m for m in out.messages if "could not be read" in m["text"]]
           and [r for r in out.sets[0] if "qc_lock_update" in r["query_text"] and "ShowPlanXML" in r["query_plan"]],
           out.messages[:4])
+    T.sql(drop, "master")
 
     def dup(number, plan_number, cpu, **more):
         # One handle per hash: plans of one object, not of several.
