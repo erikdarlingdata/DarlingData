@@ -74,7 +74,7 @@ MUTATIONS = [
      "every parameter declared int -> wrong type for numeric/nvarchar/etc."),
 
     ("M4_no_stmt_apostrophe_doubling",
-     r"REPLACE\s*\(\s*(clean_query\.query_text_cleaned COLLATE Latin1_General_100_BIN2),"
+     r"REPLACE\s*\(\s*(repro_text\.query_text COLLATE Latin1_General_100_BIN2),"
      r"\s*N'''',\s*N''''''\s*\)",
      r"\1",
      "statement apostrophes not doubled -> broken outer N'...' literal"),

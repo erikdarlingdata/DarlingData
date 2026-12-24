@@ -4358,7 +4358,7 @@ def run_small_cases(server, password, only=None, verbose=False):
                           "@query_text_search = N'qrb[_]small[_]', @top = 500, @debug = 1;", "small_debug")
         # A piece can end anywhere, so the line breaks do not count
         flat = re.sub(r"\s+", "", out)
-        check("MAX(qsrs_with_lasts.partitioned_last_execution_time)DESCOPTION(RECOMPILE,HASHJOIN" in flat,
+        check("MAX(qsrs_with_lasts.partitioned_last_execution_time)DESC,qsrs_with_lasts.plan_idOPTION(RECOMPILE,HASHJOIN" in flat,
               "@debug prints the runtime stats statement to its end")
         if version >= 14:
             check("qsws_with_lasts.wait_category_descOPTION(RECOMPILE" in flat,
@@ -4525,6 +4525,200 @@ def run_window_cases(server, password, only=None, verbose=False):
     return results, None
 
 
+VARS_TEARDOWN = """\
+IF DB_ID(N'qrb_vars_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE qrb_vars_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE qrb_vars_db;
+END;
+"""
+
+VARS_SETUP = VARS_TEARDOWN + """\
+CREATE DATABASE qrb_vars_db;
+ALTER DATABASE qrb_vars_db SET RECOVERY SIMPLE;
+ALTER DATABASE qrb_vars_db SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+GO
+USE qrb_vars_db;
+GO
+CREATE TABLE dbo.r (id integer NULL);
+CREATE TABLE dbo.x (i integer NOT NULL, StatManager integer NOT NULL, [@q] integer NOT NULL);
+INSERT dbo.x (i, StatManager, [@q]) VALUES (1, 1, 1), (2, 2, 2);
+CREATE TABLE dbo.StatisticsDaily (id integer NULL);
+CREATE TABLE dbo.y (i integer NOT NULL CONSTRAINT y_i CHECK (i > 0));
+CREATE TYPE dbo.short_name FROM nvarchar(30);
+GO
+CREATE PROCEDURE dbo.p_inner @a integer = 0, @b decimal(9,2) = 0, @c nvarchar(max) = N'', @d dbo.short_name = N'', @e varchar(20) = '', @f datetime2(3) = NULL AS
+SELECT id = 1;
+GO
+CREATE PROCEDURE dbo.p_outer @a integer, @b decimal(9,2), @c nvarchar(max), @d dbo.short_name, @e varchar(20), @f datetime2(3) AS
+BEGIN
+    DECLARE @i integer = 1, @l integer = 3;
+    DECLARE @t table (id integer);
+    INSERT INTO dbo.r /*m_one*/ EXECUTE dbo.p_inner @a;
+    INSERT INTO dbo.r /*m_types*/ EXECUTE dbo.p_inner @a, @b, @c, @d, @e, @f;
+    INSERT INTO dbo.r /*m_named*/ EXECUTE dbo.p_inner @a = 1, @c = N'@none';
+    INSERT INTO dbo.r /*m_mixed*/ EXECUTE dbo.p_inner @a = @l, @b = @b;
+    WHILE @i < 3
+    BEGIN
+        IF EXISTS (SELECT 1 FROM dbo.x AS x /*m_loop*/ WHERE x.i = @i AND x.i <> @l)
+            SELECT @i += 1;
+        ELSE
+            SELECT @i += 1;
+    END;
+    INSERT INTO @t (id) /*m_table*/ EXECUTE dbo.p_inner;
+    SELECT /*m_not @w */ c = N'@s', q = x.[@q], r = @@ROWCOUNT, "@z" = 1 FROM dbo.x AS x;
+    DECLARE @own integer = (SELECT /*m_own*/ COUNT_BIG(*) FROM dbo.x AS x);
+END;
+GO
+EXECUTE dbo.p_outer 1, 2, N'c', N'd', 'e', NULL;
+GO
+SELECT /*m_manager*/ StatManager FROM dbo.x AS x;
+GO
+/* 2,000 parameters in one text, and 2,000 e-mail addresses in each of three */
+DECLARE @names nvarchar(max) = N'', @types nvarchar(max) = N'', @mails nvarchar(max) = N'', @sql nvarchar(max), @i integer = 1;
+WHILE @i <= 2000
+BEGIN
+    SELECT
+        @names += N', @p' + CONVERT(nvarchar(10), @i),
+        @types += N', @p' + CONVERT(nvarchar(10), @i) + N' integer = 1',
+        @mails += N', N''a' + CONVERT(nvarchar(10), @i) + N'@b' + CONVERT(nvarchar(10), @i) + N'.c''',
+        @i += 1;
+END;
+SET @names = STUFF(@names, 1, 2, N'');
+SET @types = STUFF(@types, 1, 2, N'');
+SET @mails = STUFF(@mails, 1, 2, N'');
+SET @sql = N'SELECT /*m_many*/ c = COUNT_BIG(*) FROM dbo.x AS x WHERE x.i IN (' + @names + N');';
+EXECUTE sys.sp_executesql @sql, @types;
+SET @i = 1;
+WHILE @i <= 3
+BEGIN
+    SET @sql = N'SELECT /*m_mail' + CONVERT(nvarchar(10), @i) + N'*/ c = COUNT_BIG(*) FROM dbo.r AS r WHERE CONVERT(nvarchar(20), r.id) IN (' + @mails + N');';
+    EXECUTE sys.sp_executesql @sql;
+    SET @i += 1;
+END;
+GO
+UPDATE StatisticsDaily SET /*m_daily*/ id = id;
+GO
+DBCC CHECKCONSTRAINTS (N'dbo.y') WITH NO_INFOMSGS;
+GO
+CREATE TABLE #gone (id integer);
+SELECT /*m_gone*/ c = COUNT_BIG(*) FROM #gone AS g WHERE 1 = 0;
+GO
+ALTER TABLE dbo.x ADD plus_one AS (i + 1) PERSISTED;
+GO
+EXECUTE sys.sp_query_store_flush_db;
+GO
+SELECT 'TEXTS|' + CONVERT(varchar(20), COUNT_BIG(*))
+FROM (VALUES ('%/*m[_]one%'), ('%/*m[_]types%'), ('%/*m[_]named%'), ('%/*m[_]mixed%'), ('%/*m[_]loop%'), ('%/*m[_]table%'),
+    ('%/*m[_]not%'), ('%/*m[_]own%'), ('%/*m[_]manager%'), ('(Dummy' + ' int)ALTER%'), ('%dbo.x AS x%'), ('%/*m[_]gone%'),
+    ('%/*m[_]many%'), ('%/*m[_]mail3%'), ('%/*m[_]daily%'), ('(@priv[_]cc[_]%')) AS m (marker)
+WHERE EXISTS (SELECT 1/0 FROM sys.query_store_query_text AS t WHERE t.query_sql_text LIKE m.marker);
+GO
+"""
+
+
+def run_variable_cases(server, password, only=None, verbose=False):
+    """Variables that a repro does not declare, texts that SQL Server runs
+    itself, and warnings about NULLs. Returns (results, setup error or None)."""
+    name = "vars:undeclared"
+    if only and only not in name:
+        return [], None
+    results = []
+
+    def check(ok, label, detail=""):
+        results.append((name, ok, label, detail))
+
+    undeclared = "uses variables that the script does not declare: "
+    module = "uses parameters of its module that the plan does not list: "
+    try:
+        # Query Store can start after the first statements: build it again then
+        for _attempt in range(3):
+            setup = _run_pipe(server, password, VARS_SETUP, "vars_setup")
+            errs = find_sql_errors(setup)
+            if errs or "TEXTS|16" in setup:
+                break
+        if errs or "TEXTS|16" not in setup:
+            return [], "could not build the variables fixture: errors=%s texts=%s" % (errs[:2], re.findall(r"TEXTS\|\d+", setup))
+        path = os.path.join(WORKDIR, "_vars.sql")
+
+        def scripts(args):
+            _write_sql(path, "SET NOCOUNT ON;\nEXECUTE dbo.sp_QueryReproBuilder @database_name = N'qrb_vars_db', "
+                             "@top = 500%s;\n" % args)
+            out = _run_sql_file(server, password, path)
+            return out, [m.strip("\r\n").lstrip() for m in re.findall(r"<\?_(.*?)\?>", out, re.DOTALL)]
+
+        started = time.time()
+        out, repros = scripts(", @include_maintenance = 1")
+        took = time.time() - started
+        check(took < 40, "texts with thousands of @ signs take seconds, not minutes", "%.1f seconds" % took)
+        check(not find_sql_errors(out) and repros, "the run works", str(find_sql_errors(out)[:2]))
+        check("Null value is eliminated" not in out, "no warning about NULLs in an aggregate")
+
+        def repro(marker):
+            found = [r for r in repros if marker in r]
+            return found[0] if found else ""
+
+        def runs(marker):
+            """The verdict of the script, with a value in place of each ?"""
+            text = repro(marker)
+            head, sep, values = text.rpartition("',\n")
+            return execute(server, password, head + sep + values.replace("?", "NULL"))["exec_result"] if text else None
+
+        one = repro("m_one")
+        check("N'@a int'" in one and "\n?;" in one.replace("\r", "") and module + "@a." in one,
+              "a module parameter is declared, with ? as its value", one[-300:])
+        check(runs("m_one") == "PASS", "that script runs with a value", str(runs("m_one")))
+        types = repro("m_types")
+        check("N'@a int, @b decimal(9,2), @c nvarchar(max), @d [dbo].[short_name], @e varchar(20), @f datetime2(3)'" in types,
+              "the types come from the module", types[-400:])
+        check(runs("m_types") == "PASS", "and that script runs", str(runs("m_types")))
+        named = repro("m_named")
+        check(named and undeclared not in named and module not in named and runs("m_named") == "PASS",
+              "EXECUTE p @name = is not a variable", named[-300:])
+        mixed = repro("m_mixed")
+        check(undeclared + "@l." in mixed and module + "@b." in mixed and "N'@b decimal(9,2)'" in mixed,
+              "a local variable is named and only the parameter is declared", mixed[:700])
+        loop = repro("m_loop")
+        # A plan that lists the variables has them declared from there
+        check(undeclared + "@i, @l." in loop or ("@i int" in loop and "@l int" in loop),
+              "the loop variable of an IF is named or declared", loop[:600])
+        table = repro("m_table")
+        check("table variable" in table and undeclared not in table, "a table variable has one warning", table[:500])
+        clean = repro("m_not")
+        check(clean and undeclared not in clean and module not in clean and runs("m_not") == "PASS",
+              "strings, comments, quoted names and @@ROWCOUNT are not variables", clean[:500])
+        own = repro("m_own")
+        check(own and undeclared not in own, "a name that the statement declares is not reported", own[:500])
+
+        dummy = repro("(Dummy int)ALTER")
+        check("internal statement that SQL Server runs itself" in dummy,
+              "(Dummy int) has the internal query warning", dummy[:400])
+        verdict = str(runs("(Dummy int)ALTER"))
+        check("Msg 102" in verdict, "and fails as the warning says", verdict)
+        out, repros = scripts("")
+        check(repros and not repro("(Dummy int)ALTER"), "a default run leaves (Dummy int) out")
+        check(not repro("DBCC CHECKCONSTRAINTS"), "a default run leaves the query of DBCC CHECKCONSTRAINTS out")
+        check(repro("m_daily"), "a default run keeps an UPDATE of a table StatisticsDaily")
+        check(all(repro(m) and undeclared not in repro(m) for m in ("m_many", "m_mail1", "m_mail3")),
+              "2,000 parameters or e-mail addresses give no warning")
+        check(repro("m_manager"), "a default run keeps a query on a column StatManager")
+    finally:
+        _run_inline(server, password, VARS_TEARDOWN, "vars_teardown")
+
+    failed = [r for r in results if not r[1]]
+    if failed:
+        print("FAIL  %s" % name)
+        for _n, _ok, label, detail in failed:
+            print("        - %s :: %s" % (label, detail))
+    else:
+        print("PASS  %s" % name)
+        if verbose:
+            for _n, _ok, label, _d in results:
+                print("        - %s" % label)
+    return results, None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2022")
@@ -4633,6 +4827,13 @@ def main():
         print("ERROR: " + notes_setup_error)
         sys.exit(1)
     results.extend(notes_results)
+
+    vars_results, vars_setup_error = run_variable_cases(
+        args.server, args.password, only=args.only, verbose=args.verbose)
+    if vars_setup_error:
+        print("ERROR: " + vars_setup_error)
+        sys.exit(1)
+    results.extend(vars_results)
 
     psp_results, psp_setup_error = run_psp_cases(
         args.server, args.password, only=args.only, verbose=args.verbose)
