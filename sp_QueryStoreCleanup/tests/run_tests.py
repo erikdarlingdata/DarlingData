@@ -2361,6 +2361,312 @@ WHERE NOT EXISTS
             "%s %s" % (m.group(0) if m else "no Finished line", find_sql_errors(all_text)[:1]))
 
 
+EMPTY_DB = "qsc_empty"            # PSP parents with no variants left, 2022+
+ALL_DBS += [EMPTY_DB]
+
+# {name: (parameter, aggregate)}. The parameter's name is not part of the
+# query_hash, so a and b are copies of each other, d and e are too, and c has
+# no copy.
+EMPTY_FAMILIES = {
+    "a": ("@a", "MAX"),
+    "b": ("@b", "MAX"),
+    "c": ("@c", "MIN"),
+    "d": ("@d", "COUNT_BIG"),
+    "e": ("@e", "COUNT_BIG"),
+}
+
+
+def empty_parent_sql(name, values=(1, 1500000, 1, 1500000)):
+    parameter, aggregate = EMPTY_FAMILIES[name]
+    return "\n".join(
+        "EXECUTE sys.sp_executesql N'SELECT /* qsc_empty_%s */ m = %s(r.pad) "
+        "FROM dbo.qsc_psp_rows AS r WHERE r.val = %s;', N'%s integer', %s = %d;"
+        % (name, aggregate, parameter, parameter, parameter, value)
+        for value in values)
+
+
+def empty_parent_tests(server, password, R, proc_text, major, tools_ok):
+    """A PSP parent with no variants left is listed when another query shares
+    its query_hash, and never puts that other query on the list."""
+    G = "Empty PSP parents (#1207)"
+    if major < 16:
+        R.skip(G, "PSP parents with no variants left",
+               "PSP optimization needs SQL Server 2022 or later")
+        return
+    clear = "ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE;\n"
+    flush = "\nEXECUTE sys.sp_query_store_flush_db;"
+    errors = create_db(server, password, EMPTY_DB, compat=160)
+    if not errors:
+        out, err = _sqlcmd(server, password, PSP_TABLE_SQL, EMPTY_DB, timeout=600)
+        errors = find_sql_errors(out + "\n" + err)
+    if not errors:
+        ok, state, errors = query_store_on(server, password, EMPTY_DB,
+                                           options="QUERY_CAPTURE_MODE = ALL")
+        errors = errors or ([] if ok else ["state " + state])
+
+    def families():
+        """{name: (parent, [variants])} from the catalog."""
+        rows, _ = query(server, password, """
+SELECT
+    family = SUBSTRING(qsqt.query_sql_text, CHARINDEX(N'qsc_empty_', qsqt.query_sql_text) + 10, 1),
+    qsqv.parent_query_id,
+    qsqv.query_variant_query_id
+FROM sys.query_store_query_variant AS qsqv
+JOIN sys.query_store_query AS qsq
+  ON qsq.query_id = qsqv.parent_query_id
+JOIN sys.query_store_query_text AS qsqt
+  ON qsqt.query_text_id = qsq.query_text_id;""", EMPTY_DB)
+        found = {}
+        for name, parent, variant in rows:
+            found.setdefault(name, (int(parent), []))[1].append(int(variant))
+        return found
+
+    found = {}
+    if not errors:
+        workload = clear + "\n".join(empty_parent_sql(n) for n in sorted(EMPTY_FAMILIES))
+        for _ in range(3):
+            errors = run_sql(server, password, EMPTY_DB, workload + flush)
+            found = families()
+            if errors or (len(found) == 5 and all(len(v) == 2 for _, v in found.values())):
+                break
+            time.sleep(2)
+        errors = errors or freeze_and_purge(server, password, EMPTY_DB, "%qsc[_]psp[_]rows%")
+    ok = (not errors and len(found) == 5 and all(len(v) == 2 for _, v in found.values())
+          and len(query_ids(server, password, EMPTY_DB)) == 15)
+    R.check(G, "fixture: five PSP families of a parent and two variants", ok,
+            "%s %s" % (found, errors[:1]))
+    if not ok:
+        return
+    parent = {n: found[n][0] for n in found}
+    family = {n: {found[n][0]} | set(found[n][1]) for n in found}
+    by_hash = ", @cleanup_targets = 'none', @dedupe_by = 'query_hash'"
+
+    def listed_is(expected, name, extra=by_hash):
+        ids, errors = listed(server, password, EMPTY_DB, extra)
+        R.check(G, name, ids == expected and not errors,
+                "listed %s, expected %s %s" % (sorted(ids), sorted(expected), errors[:1]))
+
+    def change(sql):
+        errors = run_sql(server, password, EMPTY_DB, sql)
+        if errors:
+            R.check(G, "fixture: %s" % sql[:60], False, errors[:1])
+
+    def empty(*names):
+        change(" ".join("EXECUTE sys.sp_query_store_remove_query @query_id = %d;" % v
+                        for n in names for v in found[n][1]))
+
+    listed_is(family["a"] | family["b"] | family["d"] | family["e"],
+              "families with their variants are copies of each other")
+    if tools_ok:
+        # A copy that never sees a variant, as when they were not flushed.
+        # The text filter matches the two parents and not their variants.
+        before = query_ids(server, password, EMPTY_DB)
+        out, all_text, counts = run_copy(
+            server, password, R, proc_text, "dbo.sp_QueryStoreCleanup_blind",
+            [(".sys.query_store_query_variant AS qsqv\nOPTION(RECOMPILE);",
+              ".sys.query_store_query_variant AS qsqv\nWHERE 1 = 0\nOPTION(RECOMPILE);"),
+             ("            WHERE qsqv.parent_query_id = @query_id\n",
+              "            WHERE 1 = 0\n")],
+            EMPTY_DB, custom("%r.val = @[de]", "query_hash"))
+        R.check(G, "parents whose variants are not shown yet count as waiting, and stay",
+                counts == ("0", "2", "0", "2", "0")
+                and query_ids(server, password, EMPTY_DB) == before,
+                "counts %s %s" % (counts, find_sql_errors(all_text)[:1]))
+    empty("a")
+    listed_is({parent["a"]} | family["d"] | family["e"],
+              "an empty parent is listed, and the live family with its hash is not")
+    empty("c", "d", "e")
+    expected = {parent["a"], parent["d"], parent["e"]}
+    listed_is(expected, "two empty parents alone are both listed, one with no twin is not")
+    listed_is(expected, "the same with @dedupe_by = 'all'",
+              ", @cleanup_targets = 'none', @dedupe_by = 'all'")
+    listed_is(set(), "plan_hash dedupe does not list them",
+              ", @cleanup_targets = 'none', @dedupe_by = 'plan_hash'")
+    listed_is(set(), "a twin that does not match the text filter is no member",
+              custom("%qsc[_]empty[_]a%", "query_hash"))
+    listed_is({parent["d"], parent["e"]}, "twins that match the text filter are",
+              custom("%qsc[_]empty[_][de]%", "query_hash"))
+    listed_is(set(), "@min_age_days keeps new ones", by_hash + ", @min_age_days = 1")
+
+    hint = "EXECUTE sys.sp_query_store_set_hints @query_id = %d, @query_hints = N'OPTION(MAXDOP 1)';"
+    clear_hint = "EXECUTE sys.sp_query_store_clear_hints @query_id = %d;"
+    change(hint % parent["d"])
+    listed_is({parent["a"]}, "a protected empty parent is not listed, and is no member")
+    change(clear_hint % parent["d"])
+    change(hint % parent["b"])
+    listed_is({parent["d"], parent["e"]}, "a protected family is no member")
+    change(clear_hint % parent["b"])
+
+    before = query_ids(server, password, EMPTY_DB)
+    out, all_text = run_qsc(server, password, EMPTY_DB, by_hash + ", @report_only = 1")
+    s = summary(out)
+    R.check(G, "report: 3 queries to remove, all of them parents",
+            s.get("queries_to_remove") == "3" and s.get("psp_parents_to_remove") == "3"
+            and not find_sql_errors(all_text) and NULL_WARNING not in all_text,
+            "summary %s %s" % (s, find_sql_errors(all_text)[:1]))
+    out, all_text = run_qsc(server, password, EMPTY_DB, by_hash)
+    m = FINISHED.search(out)
+    after = query_ids(server, password, EMPTY_DB)
+    R.check(G, "removal takes the empty parents and leaves the live family whole",
+            m is not None and m.groups() == ("3", "3", "0", "0", "0")
+            and after == before - expected and family["b"] <= after,
+            "%s, left %s %s" % (m.group(0) if m else "no Finished line", sorted(after),
+                                find_sql_errors(all_text)[:1]))
+    R.check(G, "after a removal of only parents, one line says that they need sp_recompile",
+            out.count("sp_recompile") == 1
+            and out.find("sp_recompile") > out.find("Finished:") >= 0, out[-300:])
+
+    # A query with no variants that shares c's query_hash.
+    ok, state, errors = query_store_on(server, password, EMPTY_DB,
+                                       options="QUERY_CAPTURE_MODE = ALL")
+    errors = errors or run_sql(server, password, EMPTY_DB, PSP_SWITCH_SQL % "OFF")
+    twin = empty_parent_sql("c", (1500000, 1500000)).replace("qsc_empty_c", "qsc_empty_twin")
+    if not errors:
+        for _ in range(5):
+            errors = run_sql(server, password, EMPTY_DB, clear + twin + flush)
+            if errors or custom_count(server, password, "qsc[_]empty[_]twin"):
+                break
+            time.sleep(2)
+    errors = errors or freeze_and_purge(server, password, EMPTY_DB, "%qsc[_]psp[_]rows%")
+    left = query_ids(server, password, EMPTY_DB)
+    R.check(G, "fixture: a normal query with an empty parent's hash",
+            not errors and len(left) == len(after) + 1 and after <= left,
+            "%s %s" % (sorted(left), errors[:1]))
+    listed_is({parent["c"]}, "an empty parent is listed for a normal twin, and the twin is not")
+
+
+def custom_count(server, password, pattern):
+    """Queries in the empty-parent database whose text has the pattern."""
+    rows, _ = query(server, password,
+                    "SELECT n = COUNT_BIG(*) FROM sys.query_store_query_text AS t "
+                    "WHERE t.query_sql_text LIKE N'%%%s */%%' "
+                    "AND t.query_sql_text NOT LIKE N'%%query[_]store%%';" % pattern, EMPTY_DB)
+    return int(rows[0][0]) if rows else 0
+
+
+# ---------------------------------------------------------------------------
+# What the built-in targets match (#1200), in a database of its own
+# ---------------------------------------------------------------------------
+
+TEXT_DB = "qsc_text"
+ALL_DBS += [TEXT_DB]
+
+TEXT_SETUP = [
+    "SET NOCOUNT ON; CREATE TABLE dbo.qsc_t (id integer NOT NULL PRIMARY KEY, val integer NOT NULL); "
+    "INSERT dbo.qsc_t (id, val) VALUES (1, 1), (2, 2); "
+    "CREATE TABLE dbo.sysqsc (id integer NOT NULL); "
+    "CREATE TYPE dbo.[qsc)DBCC x] FROM integer;",
+    "CREATE PARTITION FUNCTION qsc_pf (integer) AS RANGE RIGHT FOR VALUES (10); "
+    "CREATE PARTITION SCHEME qsc_ps AS PARTITION qsc_pf ALL TO ([PRIMARY]); "
+    "CREATE TABLE dbo.qsc_p (id integer NOT NULL CONSTRAINT qsc_pk PRIMARY KEY) ON qsc_ps (id); "
+    "INSERT dbo.qsc_p (id) VALUES (1), (11);",
+    "CREATE SCHEMA [system];",
+    "CREATE SCHEMA sysx;",
+    "CREATE SCHEMA [my sys];",
+    "CREATE SCHEMA [x sys];",
+    "CREATE TABLE [system].t (id integer NOT NULL); CREATE TABLE sysx.t (id integer NOT NULL); "
+    "CREATE TABLE [my sys].t (id integer NOT NULL); CREATE TABLE [x sys].t (id integer NOT NULL);",
+]
+
+# (marker, is a system query, what follows the marker)
+SYSTEM_TEXTS = [
+    ("s_plain", True, "FROM sys.objects AS o"),
+    ("s_lower", True, "from sys.objects AS o"),
+    ("s_bracket", True, "FROM [sys].[objects] AS o"),
+    ("s_spaces", True, "FROM   sys.objects AS o"),
+    ("s_tab", True, "FROM\tsys.objects AS o"),
+    ("s_lf", True, "FROM\nsys.objects AS o"),
+    ("s_crlf", True, "FROM\r\n    sys.objects AS o"),
+    ("s_mix_bracket", True, "FROM \t\r\n \t [sys].[objects] AS o"),
+    ("s_second", True, "FROM  dbo.qsc_t AS t WHERE EXISTS (SELECT 1/0 FROM\n\t[sys].objects AS o)"),
+    ("n_dbo", False, "FROM dbo.sysqsc AS o"),
+    ("n_dbo_spaces", False, "FROM   dbo.sysqsc AS o"),
+    ("n_system", False, "FROM [system].t AS o"),
+    ("n_system_spaces", False, "FROM  [system].t AS o"),
+    ("n_sysx", False, "FROM sysx.t AS o"),
+    ("n_sysx_spaces", False, "FROM \n sysx.t AS o"),
+    ("n_my_sys", False, "FROM [my sys].t AS o"),
+    ("n_my_sys_spaces", False, "FROM  [my sys].t AS o"),
+    ("n_x_sys", False, 'FROM "x sys".t AS o'),
+    ("n_x_sys_spaces", False, 'FROM  "x sys".t AS o'),
+    ("n_join", False, "FROM  dbo.qsc_t AS t JOIN sys.objects AS o ON o.object_id = t.id"),
+]
+
+# (marker, parameter list, statement). None is maintenance: the words only come
+# later in the text, or in a string, a comment or a name.
+APPLICATION_TEXTS = [
+    ("q_select", "@p int", "SELECT /* %s */ c = ABS(t.id) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_insert", "@p int",
+     "INSERT dbo.sysqsc (id) SELECT ABS(t.id)/* %s )ALTER TABLE x */ FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_nested", "@p decimal(10,2),@b nvarchar(max)",
+     "SELECT /* %s (x)UPDATE STATISTICS x */ c = COUNT_BIG(*) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_string", "@p int",
+     "SELECT /* %s */ c = N')ALTER TABLE x', t.id FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_list_string", "@p varchar(30) = ')ALTER TABLE x'",
+     "SELECT /* %s */ m = MAX(t.id) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_list_comment", "@p int /*)DBCC x*/",
+     "SELECT /* %s */ m = MIN(t.id) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+    ("q_list_name", "@p dbo.[qsc)DBCC x]",
+     "SELECT /* %s */ m = SUM(t.id) FROM dbo.qsc_t AS t WHERE t.id = @p;"),
+]
+
+# (marker, is maintenance, parameter list, statement). Query Store keeps these
+# without their parameter list. It stores its own (Dummy int) in front of an
+# ALTER TABLE that adds a persisted computed column.
+MAINTENANCE_TEXTS = [
+    ("p_alter", True, "@p int", "ALTER TABLE /* %s */ dbo.qsc_t REBUILD;"),
+    ("p_nested", True, "@p decimal(10,2),@b nvarchar(max)",
+     "UPDATE STATISTICS /* %s */ dbo.qsc_t WITH FULLSCAN;"),
+    ("p_partition", True, "@p int",
+     "ALTER INDEX qsc_pk ON /* %s */ dbo.qsc_p REBUILD PARTITION = @p;"),
+    ("p_persisted", True, "@p int",
+     "ALTER TABLE dbo.qsc_t ADD c1 AS /* %s */ (val + 1) PERSISTED;"),
+    ("p_persisted_spaces", True, "@p decimal(10,2),@b nvarchar(max)",
+     "ALTER  \n TABLE dbo.qsc_t ADD c2 AS /* %s */ (val + 2) PERSISTED;"),
+    ("p_comment_front", True, "@p int",
+     "/* front */ ALTER TABLE /* %s */ dbo.qsc_t REBUILD WITH (MAXDOP = 1);"),
+    ("r_comment_between", False, "@p int", "ALTER /* %s */ TABLE dbo.qsc_t REBUILD;"),
+]
+
+
+def text_match_tests(server, password, R):
+    """The system patterns, and texts sent with parameters. Reports
+    only, so nothing is removed."""
+    statements = ["SET QUOTED_IDENTIFIER ON;"]
+    statements += [as_batch("SELECT /* qsc1085_%s */ c = COUNT_BIG(*) %s;" % (m, tail))
+                   for m, _, tail in SYSTEM_TEXTS]
+    sent = ([(m, False, params, text) for m, params, text in APPLICATION_TEXTS] +
+            MAINTENANCE_TEXTS)
+    for marker, _, params, statement in sent:
+        statements.append("EXECUTE sys.sp_executesql N'%s', N'%s', @p = 1%s;"
+                          % (_esc(statement % ("qsc1085_" + marker)), _esc(params),
+                             ", @b = N'b'" if "@b" in params else ""))
+    if not build_marked(server, password, R, TEXT_DB, TEXT_SETUP, statements,
+                        len(SYSTEM_TEXTS) + len(sent)):
+        return
+    ids = marked(server, password, TEXT_DB)
+
+    G = "Built-in targets (#1200)"
+    rows, _ = query(server, password,
+                    "SELECT n = COUNT_BIG(*) FROM [%s].sys.query_store_query_text AS t "
+                    "WHERE t.query_sql_text LIKE N'(%%@%%';" % TEXT_DB)
+    R.check(G, "only the application texts keep their parameter list",
+            rows == [[str(len(APPLICATION_TEXTS))]], str(rows))
+    rows, _ = query(server, password,
+                    "SELECT n = COUNT_BIG(*) FROM [%s].sys.query_store_query_text AS t "
+                    "WHERE t.query_sql_text LIKE N'(Dummy int)ALTER%%';" % TEXT_DB)
+    R.check(G, "fixture: two texts start with (Dummy int)ALTER", rows == [["2"]], str(rows))
+    for target, texts in (("system", [t[:2] for t in SYSTEM_TEXTS]),
+                          ("maintenance", [t[:2] for t in sent])):
+        found, errors = listed(server, password, TEXT_DB,
+                               ", @cleanup_targets = '%s', @dedupe_by = 'none'" % target)
+        for marker, wanted in texts:
+            R.check(G, "%s %s %s" % (target, "matches" if wanted else "does not match", marker),
+                    (ids[marker] in found) == wanted and not errors, str(errors[:1]))
+        R.check(G, "%s lists nothing else" % target,
+                found <= {ids[m] for m, _ in texts} and not errors, "listed %s" % found)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="SQL2025")
@@ -2414,9 +2720,11 @@ def main():
         psp_tests(server, password, R, major)
         oppo_tests(server, password, R, major)
         wrong_list_tests(server, password, R, major)
+        text_match_tests(server, password, R)
         if tools_ok:
             removal_check_tests(server, password, R, proc_text, major)
             family_tests(server, password, R, proc_text, major)
+        empty_parent_tests(server, password, R, proc_text, major, tools_ok)
     finally:
         out, err = _sqlcmd(server, password,
                            "SET NOCOUNT ON; " + " ".join(drop_db_sql(db) for db in ALL_DBS) +

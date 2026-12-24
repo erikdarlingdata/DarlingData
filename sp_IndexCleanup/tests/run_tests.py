@@ -1509,13 +1509,100 @@ SELECT @x = d.x FROM dbo.d_aligned AS d WITH (INDEX (a_aligned), FORCESEEK) WHER
                 + "\n".join("CREATE INDEX ix%03d_%s ON dbo.d_names (a) INCLUDE (x);"
                             % (i, "n" * 120) for i in range(1, 41)),
                 {"ix001_" + "n" * 120}),
+    # k_*: a wider unique constraint or nonclustered primary key (issue #1199)
+    # Duplicates of the narrow index, and an include that is the clustered index key
+    "k_uc": ("""CREATE TABLE dbo.k_uc (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL, id integer NOT NULL CONSTRAINT pk_k_uc PRIMARY KEY);
+ALTER TABLE dbo.k_uc ADD CONSTRAINT uq_k_uc UNIQUE (a, b);
+CREATE INDEX ix_a_1 ON dbo.k_uc (a);
+CREATE INDEX ix_a_2 ON dbo.k_uc (a);
+CREATE INDEX ix_a_inc ON dbo.k_uc (a) INCLUDE (b, id);""",
+        {"pk_k_uc", "uq_k_uc"}),
+    "k_pk": ("""CREATE TABLE dbo.k_pk (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_pk ADD CONSTRAINT pk_k_pk PRIMARY KEY NONCLUSTERED (a, b);
+CREATE INDEX ix_a ON dbo.k_pk (a) INCLUDE (b);""",
+        {"pk_k_pk"}),
+    "k_desc_same": ("""CREATE TABLE dbo.k_desc_same (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_desc_same ADD CONSTRAINT uq_k_desc_same UNIQUE (a DESC, b);
+CREATE INDEX ix_a ON dbo.k_desc_same (a DESC);""",
+        {"uq_k_desc_same"}),
+    # A narrow index under a wider index under a constraint
+    "k_chain": ("""CREATE TABLE dbo.k_chain (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_chain ADD CONSTRAINT uq_k_chain UNIQUE (a, b, c);
+CREATE INDEX ix_a ON dbo.k_chain (a);
+CREATE INDEX ix_ab ON dbo.k_chain (a, b);""",
+        {"uq_k_chain"}),
+    # The same, but the constraint lacks x: the wider index takes it and stays
+    "k_chain_missing": ("""CREATE TABLE dbo.k_chain_missing (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL, x integer NULL);
+ALTER TABLE dbo.k_chain_missing ADD CONSTRAINT uq_k_chain_missing UNIQUE (a, b, c);
+CREATE INDEX ix_a ON dbo.k_chain_missing (a) INCLUDE (x);
+CREATE INDEX ix_ab ON dbo.k_chain_missing (a, b);""",
+        {"uq_k_chain_missing", "ix_ab"}),
+    # One of the twin constraints is dropped, and the narrow index goes to the other
+    "k_twins": ("""CREATE TABLE dbo.k_twins (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_twins ADD CONSTRAINT uq_k_twins_1 UNIQUE (a, b);
+ALTER TABLE dbo.k_twins ADD CONSTRAINT uq_k_twins_2 UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_twins (a);""",
+        {"uq_k_twins_1"}),
+    # The constraint is dropped in the same run, so the narrow index goes to its replacement
+    "k_replaced": ("""CREATE TABLE dbo.k_replaced (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_replaced ADD CONSTRAINT uq_k_replaced UNIQUE (a, b);
+CREATE INDEX ix_ab ON dbo.k_replaced (a, b) INCLUDE (c);
+CREATE INDEX ix_a ON dbo.k_replaced (a);""",
+        {"ix_ab"}),
+    # The narrow index becomes unique in place of a constraint, so it stays
+    "k_replaces": ("""CREATE TABLE dbo.k_replaces (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_replaces ADD CONSTRAINT uq_k_replaces_a UNIQUE (a);
+ALTER TABLE dbo.k_replaces ADD CONSTRAINT uq_k_replaces_ab UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_replaces (a);""",
+        {"ix_a", "uq_k_replaces_ab"}),
+    # No advice from here on
+    "k_missing": ("""CREATE TABLE dbo.k_missing (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_missing ADD CONSTRAINT uq_k_missing UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_missing (a) INCLUDE (b, c);""",
+        {"uq_k_missing", "ix_a"}),
+    "k_missing_dupe": ("""CREATE TABLE dbo.k_missing_dupe (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_missing_dupe ADD CONSTRAINT uq_k_missing_dupe UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_missing_dupe (a);
+CREATE INDEX ix_a_c ON dbo.k_missing_dupe (a) INCLUDE (c);""",
+        {"uq_k_missing_dupe", "ix_a_c"}),
+    "k_desc": ("""CREATE TABLE dbo.k_desc (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_desc ADD CONSTRAINT uq_k_desc UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_desc (a DESC);""",
+        {"uq_k_desc", "ix_a"}),
+    "k_filtered": ("""CREATE TABLE dbo.k_filtered (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_filtered ADD CONSTRAINT uq_k_filtered UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_filtered (a) WHERE b > 0;""",
+        {"uq_k_filtered", "ix_a"}),
+    "k_unique": ("""CREATE TABLE dbo.k_unique (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_unique ADD CONSTRAINT uq_k_unique UNIQUE (a, b);
+CREATE UNIQUE INDEX ix_a ON dbo.k_unique (a);""",
+        {"uq_k_unique", "ix_a"}),
+    "k_same_keys": ("""CREATE TABLE dbo.k_same_keys (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_keys ADD CONSTRAINT pk_k_same_keys PRIMARY KEY NONCLUSTERED (a, b);
+CREATE INDEX ix_ab ON dbo.k_same_keys (a, b);""",
+        {"pk_k_same_keys", "ix_ab"}),
+    "k_clustered": ("""CREATE TABLE dbo.k_clustered (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_clustered ADD CONSTRAINT pk_k_clustered PRIMARY KEY CLUSTERED (a, b);
+CREATE INDEX ix_a ON dbo.k_clustered (a);""",
+        {"pk_k_clustered", "ix_a"}),
+    "k_disabled": ("""CREATE TABLE dbo.k_disabled (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_disabled ADD CONSTRAINT uq_k_disabled UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_disabled (a);
+ALTER INDEX uq_k_disabled ON dbo.k_disabled DISABLE;""",
+        {"ix_a"}),
+    # Uses the partition scheme of d_aligned
+    "k_partitioned": ("""CREATE TABLE dbo.k_partitioned (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_partitioned ADD CONSTRAINT pk_k_partitioned PRIMARY KEY NONCLUSTERED (a, b) ON ps_d (b);
+CREATE INDEX ix_a ON dbo.k_partitioned (a) ON [PRIMARY];""",
+        {"pk_k_partitioned", "ix_a"}),
 }
 
-# One line per index: table|index|unique|disabled|key column ids|include column ids
+# One line per index: table|index|unique|disabled|clustered|key column ids|include column ids
 INDEX_SNAPSHOT = """SET NOCOUNT ON;
 SELECT
     'IX|' + t.name + '|' + i.name + '|' +
     CONVERT(varchar(1), i.is_unique) + '|' + CONVERT(varchar(1), i.is_disabled) + '|' +
+    CASE WHEN i.type = 1 THEN '1' ELSE '0' END + '|' +
     ISNULL(STUFF((SELECT ',' + CONVERT(varchar(10), ic.column_id) FROM sys.index_columns AS ic
         WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0 AND ic.key_ordinal > 0
         ORDER BY ic.key_ordinal FOR XML PATH('')), 1, 1, ''), '') + '|' +
@@ -1547,15 +1634,15 @@ def run_dedupe_tests(server, password):
         indexes = {}
         for line in out.splitlines():
             if line.startswith("IX|"):
-                _, table, index, unique, disabled, keys, includes = line.strip().split("|")
+                _, table, index, unique, disabled, clustered, keys, includes = line.strip().split("|")
                 indexes.setdefault(table, {})[index] = {
-                    "unique": unique == "1", "disabled": disabled == "1",
+                    "unique": unique == "1", "disabled": disabled == "1", "clustered": clustered == "1",
                     "keys": keys.split(","), "includes": set(filter(None, includes.split(",")))}
         return indexes, "FK|0" in out
 
-    def covers(new, old):
+    def covers(new, old, cluster_keys):
         return (new["keys"][:len(old["keys"])] == old["keys"]
-                and old["includes"] <= set(new["keys"]) | new["includes"])
+                and old["includes"] <= set(new["keys"]) | new["includes"] | cluster_keys)
 
     try:
         out = run_text(server, password,
@@ -1566,6 +1653,16 @@ def run_dedupe_tests(server, password):
         errors = find_sql_errors(out)
         before, _ = snapshot()
         assert_test("23a: fixture builds", not errors and len(before) >= len(DEDUPE_TABLES),
+                    "; ".join(errors[:3]))
+
+        # The narrow index clears @min_reads and the primary key does not
+        out = run_text(server, password,
+                       "SELECT n = COUNT_BIG(*) FROM dbo.k_pk AS k WITH (INDEX (ix_a));\nGO\n"
+                       + procedure.rstrip(";") + ", @table_name = N'k_pk', @min_reads = 1;", DEDUPE_DB)
+        errors = find_sql_errors(out)
+        found = find_rows(parse_output(out), index_name="ix_a")
+        assert_test("23k: a primary key under @min_reads takes no index's place",
+                    not errors and found and not any(r.get("script_type") == "DISABLE SCRIPT" for r in found),
                     "; ".join(errors[:3]))
 
         out = run_text(server, password, wide + procedure, DEDUPE_DB)
@@ -1589,10 +1686,11 @@ def run_dedupe_tests(server, password):
             enabled = {n: i for n, i in after.get(table, {}).items() if not i["disabled"]}
             assert_test("23d: %s: one run leaves %s" % (table, ", ".join(sorted(stay))),
                         set(enabled) == stay, "enabled: %s" % ", ".join(sorted(enabled)))
-            lost = [n for n, o in old.items()
-                    if not any(covers(i, o) for i in enabled.values())
+            cluster_keys = {k for i in old.values() if i["clustered"] for k in i["keys"]}
+            lost = [n for n, o in old.items() if not o["disabled"]
+                    and (not any(covers(i, o, cluster_keys) for i in enabled.values())
                     or (o["unique"] and not any(i["unique"] and i["keys"] == o["keys"]
-                                                for i in enabled.values()))]
+                                                for i in enabled.values())))]
             assert_test("23e: %s: no key, include or uniqueness is lost" % table,
                         old and not lost, "lost: %s" % ", ".join(sorted(lost)))
 
@@ -1608,6 +1706,24 @@ def run_dedupe_tests(server, password):
             text = superseded(table, index)
             assert_test("23i: %s: %s takes the place of s" % (table, index),
                         "Supersedes s" in text, text)
+
+        for table, index, target in (("k_uc", "ix_a_1", "uq_k_uc"), ("k_uc", "ix_a_inc", "uq_k_uc"),
+                                     ("k_pk", "ix_a", "pk_k_pk"), ("k_chain", "ix_a", "uq_k_chain"),
+                                     ("k_chain", "ix_ab", "uq_k_chain"), ("k_twins", "ix_a", "uq_k_twins_1"),
+                                     ("k_replaced", "ix_a", "ix_ab")):
+            found = find_rows(rows, table_name=table, index_name=index, script_type="DISABLE SCRIPT")
+            assert_test("23l: %s: %s is a Key Subset of %s" % (table, index, target),
+                        len(found) == 1 and found[0].get("consolidation_rule") == "Key Subset"
+                        and found[0].get("target_index_name") == target, str(found)[:300])
+        touched = [r["script"] for r in scripts
+                   if r.get("script_type") in ("MERGE SCRIPT", "DISABLE SCRIPT", "DISABLE CONSTRAINT SCRIPT")
+                   and re.search(r"\[(uq|pk)_k_\w+\]", r["script"])
+                   and not re.search(r"DROP CONSTRAINT \[uq_k_(twins_2|replaced|replaces_a)\]", r["script"])]
+        assert_test("23m: no script for a constraint that takes an index's place",
+                    not touched, "; ".join(touched[:3]))
+        text = superseded("k_uc", "uq_k_uc")
+        assert_test("23n: the constraint names the indexes it supersedes",
+                    "Supersedes ix_a_1, ix_a_2, ix_a_inc" in text, text)
 
         out = run_text(server, password, wide + procedure, DEDUPE_DB)
         errors = find_sql_errors(out)
@@ -1788,6 +1904,163 @@ ALTER TABLE dbo.p_uc_same SWITCH PARTITION 1 TO dbo.stage;""", PAIRS_DB)
     return results
 
 
+# Group 28 runs in its own case sensitive database: how a hint can be written.
+HINTS_DB = "ic_hints_tests_%d" % os.getpid()
+
+# (label, index name, hint, a warning is expected). {i} is the index name in
+# brackets and {w} the wide index of the same table. A text that starts with
+# AS is the whole module body, {t} is the table.
+HINT_CASES = (
+    ("second name in a list", "ix01", "INDEX({w},ix01)", True),
+    ("equals", "ix02", "INDEX = ix02", True),
+    # SQL Server refuses this form when it runs, so it is only in a string
+    ("equals and parentheses", "ix03", "AS SELECT s = N'SELECT h.a FROM {t} AS h WITH (NOLOCK, INDEX = ( ix03 ))';", True),
+    ("two hints with equals", "ix04", "INDEX = {w}, INDEX=ix04", True),
+    ("a space in brackets", "ix 05", "INDEX ([ix 05])", True),
+    ("double quotes", "ix 06", 'INDEX ("ix 06")', True),
+    ("a doubled quote in double quotes", 'ix"07', 'INDEX ("ix""07")', True),
+    ("a closing bracket in the name", "ix]08", "INDEX({i})", True),
+    ("a name that ends in a closing bracket", "ix09]", "INDEX({i}, {w})", True),
+    ("an opening bracket in the name", "[ix10", "INDEX = {i}", True),
+    ("punctuation in the name", "ix),(=.11", "INDEX({w}, {i})", True),
+    ("Unicode in the name", "ix\u0416\u0434\u4e2d12", "INDEX({i})", True),
+    ("Unicode without brackets", "ix\u0416\u043413", "INDEX(ix\u0416\u043413)", True),
+    ("FORCESEEK", "ix14", "FORCESEEK (ix14 (a))", True),
+    ("FORCESEEK in brackets", "ix (15", "FORCESEEK({i}(a))", True),
+    ("tabs and line breaks", "ix16", "INDEX\t\r\n(\r\n\tix16\r\n\t)", True),
+    ("lower case", "Ix17", "index(Ix17)", True),
+    ("a no-break space", "ix18", "INDEX\u00a0(\u00a0ix18\u00a0)", True),
+    ("a comment before the parenthesis", "ix19", "INDEX /* one */ -- two\n (ix19)", True),
+    ("a comment before the name", "ix20", "INDEX (/* one */ ix20)", True),
+    ("a comment after the name", "ix21", "INDEX (ix21 -- one\n)", True),
+    ("very many blanks", "ix22", "INDEX (" + " " * 4100 + "ix22)", True),
+    ("dynamic SQL", "ix 23", "AS EXECUTE (N'SELECT h.a FROM {t} AS h WITH (INDEX({i}));');", True),
+    ("an apostrophe in dynamic SQL", "ix'24",
+     "AS EXECUTE (N'SELECT h.a FROM {t} AS h WITH (INDEX([ix''24]));');", True),
+    ("dynamic SQL that adds the name", "ix25",
+     "AS DECLARE @s nvarchar(max) = N'SELECT h.a FROM {t} AS h WITH (INDEX(' + QUOTENAME(N'ix25') + N'));'; EXECUTE (@s);", True),
+    ("dynamic SQL that adds a variable in brackets", "ix26",
+     "AS DECLARE @i sysname = N'ix26', @s nvarchar(max); SET @s = N'SELECT h.a FROM {t} AS h WITH (INDEX = [' + @i + N']);'; EXECUTE (@s);", True),
+    ("a placeholder in dynamic SQL", "ix27",
+     "AS DECLARE @s nvarchar(max) = REPLACE(N'SELECT h.a FROM {t} AS h WITH (INDEX(@@i));', N'@@i', N'ix27'); EXECUTE (@s);", True),
+    ("the last of several hints", "ix28",
+     "AS SELECT h.a FROM {t} AS h WITH (INDEX({w})); SELECT CHARINDEX(N'a', N'b'); SELECT h.a FROM {t} AS h WITH (INDEX(ix28));", True),
+    ("a name elsewhere in a hinted module", "ix29",
+     "AS SELECT n = N'ix29'; SELECT h.a FROM {t} AS h WITH (INDEX({w})); /* ix29 */", False),
+    ("a name in a module that only has CHARINDEX", "ix30", "AS SELECT n = CHARINDEX(N'ix30', N'a');", False),
+    # The name is 3,802 to 3,999 characters into the module, where one piece of text ends
+    ("a name that is added far into a module", "ix33",
+     "AS " + " " * 3700 + "DECLARE @s nvarchar(max) = N'SELECT h.a FROM {t} AS h WITH (INDEX(' + QUOTENAME(N'ix33') + N'));'; EXECUTE (@s);", True),
+    ("an index id with the name in a comment", "ix34",
+     "AS SELECT h.a FROM {t} AS h WITH (INDEX(2)) WHERE h.a = 1; /* ix34 */", True),
+    ("a plain word that REPLACE swaps for the name", "ix35",
+     "AS DECLARE @s nvarchar(max) = REPLACE(N'SELECT h.a FROM {t} AS h WITH (INDEX(MY_INDEX));', N'MY_INDEX', N'ix35'); EXECUTE (@s);", True),
+    ("a name elsewhere in a hinted module with REPLACE", "ix36",
+     "AS SELECT n = REPLACE(N'ix36', N'a', N'b'); SELECT h.a FROM {t} AS h WITH (INDEX({w}));", False),
+    ("a longer hinted name", "ix31", "INDEX({w})", False),
+    ("a column of FORCESEEK", "b", "FORCESEEK({w}(a, b))", False),
+)
+
+# Indexes that a plan names: a plan guide with USE PLAN, and forced plans
+HINT_PLANS = (
+    ("USE PLAN in a plan guide", "ix&']50", "guide", "h.a"),
+    ("xml escapes in a forced plan", "ix&<51>\"]", "force", "h.a"),
+    ("a forced plan nested too deeply for xml", "ix52", "force", "ABS(" * 150 + "h.a" + ")" * 150),
+    ("an apostrophe in a forced plan", "ix'54", "force", "h.a"),
+)
+
+
+def hints_fixture():
+    sql = []
+
+    def table(number, index):
+        name = "dbo.c%02d" % number
+        wide = "ix%02d_wide" % number
+        quoted = "[" + index.replace("]", "]]") + "]"
+        sql.extend(["CREATE TABLE %s (a integer NOT NULL, b integer NOT NULL);" % name,
+                    "CREATE INDEX %s ON %s (a);" % (quoted, name),
+                    "CREATE INDEX %s ON %s (a, b);" % (wide, name)])
+        return name, wide, quoted
+
+    for number, (_, index, hint, _) in enumerate(HINT_CASES, 1):
+        name, wide, quoted = table(number, index)
+        if not hint.startswith("AS "):
+            hint = "AS SELECT h.a FROM {t} AS h WITH (" + hint + ") WHERE h.a = 1;"
+        for old, new in (("{t}", name), ("{w}", wide), ("{i}", quoted)):
+            hint = hint.replace(old, new)
+        sql.append("CREATE PROCEDURE dbo.usp%02d %s" % (number, hint))
+
+    for number, (_, index, kind, column) in enumerate(HINT_PLANS, 50):
+        name, wide, quoted = table(number, index)
+        query = "SELECT x = %s FROM %s AS h WITH (INDEX(%s)) WHERE h.b = 1;" % (column, name, quoted)
+        sql.append("""DECLARE @query nvarchar(max) = N'%s', @query_id bigint, @plan_id bigint, @plan nvarchar(max), @tries integer = 0;
+WHILE @plan_id IS NULL AND @tries < 30
+BEGIN
+    EXECUTE sys.sp_executesql @query;
+    EXECUTE sys.sp_query_store_flush_db;
+    SELECT TOP (1) @query_id = q.query_id, @plan_id = p.plan_id, @plan = p.query_plan
+    FROM sys.query_store_query_text AS t
+    JOIN sys.query_store_query AS q ON q.query_text_id = t.query_text_id
+    JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+    WHERE t.query_sql_text LIKE N'SELECT x = %%FROM %s AS h%%';
+    IF @plan_id IS NULL WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+SELECT CONCAT('PLAN%d|', CASE WHEN TRY_CONVERT(xml, @plan) IS NULL THEN 'deep' ELSE 'xml' END);
+%s""" % (query.replace("'", "''"), name, number,
+         "EXECUTE sys.sp_query_store_force_plan @query_id, @plan_id;" if kind == "force" else
+         """SET @plan = N'OPTION (USE PLAN N''' + REPLACE(@plan, N'''', N'''''') + N''')';
+SET @query = N'SELECT h.a FROM %s AS h WHERE h.b = 1;';
+EXECUTE sys.sp_create_plan_guide @name = N'pg_plan', @stmt = @query, @type = N'SQL',
+    @module_or_batch = NULL, @params = NULL, @hints = @plan;""" % name))
+    return "\nGO\n".join(sql)
+
+
+def run_hint_tests(server, password, procedure=None):
+    results = []
+
+    def assert_test(name, condition, detail=""):
+        results.append({"group": "28-Hints", "name": name,
+                        "passed": bool(condition), "detail": detail})
+
+    drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER "
+            "WITH ROLLBACK IMMEDIATE; DROP DATABASE {0}; END;").format(HINTS_DB)
+    try:
+        out = run_text(server, password, drop + """
+CREATE DATABASE {0} COLLATE Latin1_General_100_CS_AS;
+GO
+ALTER DATABASE {0} SET RECOVERY SIMPLE;
+ALTER DATABASE {0} SET QUERY_STORE = ON;
+ALTER DATABASE {0} SET QUERY_STORE (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);""".format(HINTS_DB),
+                       "master")
+        out += run_text(server, password, "SET QUOTED_IDENTIFIER ON;\nGO\n" + hints_fixture(), HINTS_DB)
+        errors = re.findall(r"Msg \d+, Level 1[5-9][^\n]*", out)
+        assert_test("28a: fixture builds", not errors and "PLAN50|xml" in out and "PLAN52|deep" in out,
+                    "; ".join(errors[:3]) or str(re.findall(r"PLAN\d+\|\w+", out)))
+
+        out = run_text(server, password, ":setvar SQLCMDMAXVARTYPEWIDTH 8000\n"
+                       "EXECUTE %s @database_name = N'%s', @dedupe_only = 1;" % (procedure or PROC, HINTS_DB),
+                       HINTS_DB)
+        errors = find_sql_errors(out)
+        info = {r["table_name"]: r.get("additional_info", "") for r in parse_output(out)
+                if r.get("script_type") == "DISABLE SCRIPT"}
+        assert_test("28b: the procedure runs and disables each narrow index",
+                    len(info) == len(HINT_CASES) + len(HINT_PLANS) and not errors,
+                    "%d rows; %s" % (len(info), "; ".join(errors[:3])))
+        for number, (label, _, _, expected) in enumerate(HINT_CASES, 1):
+            text = info.get("c%02d" % number)
+            assert_test("28c: %s: %s" % (label, "a warning" if expected else "no warning"),
+                        text is not None and expected == ("module [dbo].[usp%02d]" % number in text)
+                        and expected == ("WARNING" in text), text)
+        for number, (label, _, kind, _) in enumerate(HINT_PLANS, 50):
+            text = info.get("c%02d" % number) or ""
+            assert_test("28d: %s: a warning" % label,
+                        ("plan guide [pg_plan]" if kind == "guide" else "forced plan of Query Store") in text, text)
+    finally:
+        run_text(server, password, drop, "master")
+    return results
+
+
 # Group 24 runs a copy of the procedure that sees an old server and database.
 # Tables named new_* keep their real age and mid_* are 10 days old. Indexes on
 # oldstats_* tables have old statistics.
@@ -1931,7 +2204,7 @@ def run_aged_tests(server, password):
         for test, change, after, expected in (
                 ("24m: READ_COMMITTED_SNAPSHOT on",
                  "ALTER DATABASE {0} SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;",
-                 "", "No use of a user table"),
+                 "", ". No use of a user table is recorded, so the usage numbers"),
                 ("24n: READ_ONLY then READ_WRITE",
                  "ALTER DATABASE {0} SET READ_ONLY WITH ROLLBACK IMMEDIATE;\n"
                  "ALTER DATABASE {0} SET READ_WRITE WITH ROLLBACK IMMEDIATE;",
@@ -2042,6 +2315,7 @@ def main():
     results += run_script_tests(server, password)
     results += run_dedupe_tests(server, password)
     results += run_pairs_tests(server, password)
+    results += run_hint_tests(server, password)
     results += run_aged_tests(server, password)
     results.extend(run_group25(server, password))
 

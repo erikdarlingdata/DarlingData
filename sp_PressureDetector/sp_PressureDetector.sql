@@ -411,7 +411,7 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 SELECT
     @reserved_worker_count_out =
-        SUM(deqmg.reserved_worker_count)
+        SUM(ISNULL(deqmg.reserved_worker_count, 0))
 FROM sys.dm_exec_query_memory_grants AS deqmg
 OPTION(MAXDOP 1, RECOMPILE);
             ',
@@ -1480,6 +1480,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
             FROM sys.configurations AS c
             WHERE c.name = N'remote admin connections'
         ) = 0
+        /*Amazon RDS does not let anyone change this setting*/
+        AND DB_ID(N'rdsadmin') IS NULL
         BEGIN
             SELECT
                 message =
@@ -1981,6 +1983,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
                        (w2.waiting_tasks_count_n - w.waiting_tasks_count_n) > 0
                     OR (w2.wait_time_ms - w.wait_time_ms) > 0
                   )
+                /*
+                Background tasks sleep all the time in short waits. Show
+                SLEEP_TASK only when it averages 1,000 ms or more in the
+                sample, the same limit as without a sample.
+                */
+                WHERE
+                (
+                     w.wait_type <> N'SLEEP_TASK'
+                  OR (w2.wait_time_ms - w.wait_time_ms) >=
+                         1000. * (w2.waiting_tasks_count_n - w.waiting_tasks_count_n)
+                )
                 ORDER BY
                     wait_time_seconds DESC
                 OPTION(MAXDOP 1, RECOMPILE);
@@ -3729,11 +3742,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
             memory_source =
                 N''Non-Buffer Pool Memory: Total'',
             memory_consumer =
-                REPLACE
+                RTRIM
                 (
-                    dopc.counter_name,
-                    N'' (KB)'',
-                    N''''
+                    REPLACE
+                    (
+                        dopc.counter_name,
+                        N'' (KB)'',
+                        N''''
+                    )
                 ),
             memory_consumed_gb =
                 CONVERT
@@ -4065,10 +4081,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
                                     @pages_kb
                                     WHEN 1
                                     THEN N'
-                                domcc.pages_in_use_kb'
+                                ISNULL(domcc.pages_in_use_kb, 0)'
                                     ELSE N'
-                                domcc.single_pages_in_use_kb +
-                                domcc.multi_pages_in_use_kb'
+                                ISNULL
+                                (
+                                    domcc.single_pages_in_use_kb +
+                                    domcc.multi_pages_in_use_kb,
+                                    0
+                                )'
                                 END + N'
                             ) / 1024. / 1024.
                         ),
@@ -4164,9 +4184,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
             */
             SELECT
                 @history_level =
-                    MAX(CASE WHEN d.name = DB_NAME() THEN d.compatibility_level END),
+                    MAX(CASE WHEN d.name = DB_NAME() THEN d.compatibility_level ELSE 0 END),
                 @history_tempdb_level =
-                    MAX(CASE WHEN d.name = N'tempdb' THEN d.compatibility_level END)
+                    MAX(CASE WHEN d.name = N'tempdb' THEN d.compatibility_level ELSE 0 END)
             FROM sys.databases AS d
             WHERE d.name IN (DB_NAME(), N'tempdb')
             OPTION(MAXDOP 1, RECOMPILE);
@@ -4729,6 +4749,10 @@ OPTION(MAXDOP 1, RECOMPILE);',
                                     NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),NCHAR(11),N''?''),
                                     NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N''?''),
                                     N''<?'', N''??''), N''?>'', N''? >'')
+                            /* no row for a request with no text, so MAX does not warn about a NULL */
+                            WHERE dest.text IS NOT NULL
+                            AND   der.statement_start_offset IS NOT NULL
+                            AND   der.statement_end_offset IS NOT NULL
                         ) AS z
                     ) AS t
                     FOR XML
@@ -4766,12 +4790,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     THEN CASE WHEN e.elapsed_time_ms / 86400 < 10 THEN ''0'' ELSE '''' END +
                          CONVERT(varchar(10), e.elapsed_time_ms / 86400) +
                          '' '' +
-                         RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms, 0), 120), 9) +
+                         RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms, 0), 120), 8) +
                          ''.000''
                     ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END +
                          CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
                          '' '' +
-                         RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms / 1000, 0), 120), 9) +
+                         RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms / 1000, 0), 120), 8) +
                          ''.'' +
                          RIGHT(''000'' + CONVERT(varchar(3), e.elapsed_time_ms % 1000), 3)
                 END,
@@ -5703,12 +5727,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         THEN CASE WHEN e.elapsed_time_ms / 86400 < 10 THEN ''0'' ELSE '''' END +
                              CONVERT(varchar(10), e.elapsed_time_ms / 86400) +
                              '' '' +
-                             RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms, 0), 120), 9) +
+                             RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms, 0), 120), 8) +
                              ''.000''
                         ELSE CASE WHEN e.elapsed_time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END +
                              CONVERT(varchar(10), e.elapsed_time_ms / 86400000) +
                              '' '' +
-                             RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms / 1000, 0), 120), 9) +
+                             RIGHT(CONVERT(varchar(30), DATEADD(second, e.elapsed_time_ms / 1000, 0), 120), 8) +
                              ''.'' +
                              RIGHT(''000'' + CONVERT(varchar(3), e.elapsed_time_ms % 1000), 3)
                     END,
@@ -6060,7 +6084,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
         END;
 
         /*
-        One snapshot of sysprocesses, so every step sees the same sessions
+        One snapshot of sysprocesses, so every step sees the same sessions.
+        Its text columns are nchar, padded with spaces.
         */
         SELECT
             @snapshot_start = SYSDATETIME();
@@ -6071,21 +6096,21 @@ OPTION(MAXDOP 1, RECOMPILE);',
             sp.request_id,
             sp.blocked,
             sp.waittime,
-            sp.lastwaittype,
-            sp.waitresource,
+            lastwaittype = RTRIM(sp.lastwaittype),
+            waitresource = RTRIM(sp.waitresource),
             sp.dbid,
             sp.cpu,
             sp.physical_io,
             sp.memusage,
             sp.open_tran,
-            sp.status,
-            sp.cmd,
+            status = RTRIM(sp.status),
+            cmd = RTRIM(sp.cmd),
             sp.sql_handle,
             sp.stmt_start,
             sp.stmt_end,
-            sp.loginame,
-            sp.hostname,
-            sp.program_name,
+            loginame = RTRIM(sp.loginame),
+            hostname = RTRIM(sp.hostname),
+            program_name = RTRIM(sp.program_name),
             sp.login_time,
             sp.last_batch
         INTO #blocking_processes
@@ -6949,12 +6974,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     THEN CASE WHEN br.elapsed_time_ms / 86400 < 10 THEN '0' ELSE '' END +
                          CONVERT(varchar(10), br.elapsed_time_ms / 86400) +
                          ' ' +
-                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, br.elapsed_time_ms, 0), 120), 9) +
+                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, br.elapsed_time_ms, 0), 120), 8) +
                          '.000'
                     ELSE CASE WHEN br.elapsed_time_ms / 86400000 < 10 THEN '0' ELSE '' END +
                          CONVERT(varchar(10), br.elapsed_time_ms / 86400000) +
                          ' ' +
-                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, br.elapsed_time_ms / 1000, 0), 120), 9) +
+                         RIGHT(CONVERT(varchar(30), DATEADD(SECOND, br.elapsed_time_ms / 1000, 0), 120), 8) +
                          '.' +
                          RIGHT('000' + CONVERT(varchar(3), br.elapsed_time_ms % 1000), 3)
                 END,

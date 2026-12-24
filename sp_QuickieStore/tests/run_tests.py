@@ -90,7 +90,8 @@ def _sqlcmd_prefix():
         os.environ.get("SQLCMD_CONN_ARGS", ""))
 
 
-def _sqlcmd(server, password, sql, database="master", timeout=300, width=200):
+def _sqlcmd(server, password, sql, database="master", timeout=300, width=200,
+            sep="\t"):
     """Run a batch and return (stdout, stderr) decoded as UTF-8.
 
     -y 200 truncates variable-length columns in the OUTPUT, which keeps the
@@ -104,7 +105,7 @@ def _sqlcmd(server, password, sql, database="master", timeout=300, width=200):
         "-W",            # trim trailing spaces
         "-w", "65535",   # do not wrap wide rows
         "-y", str(width),  # truncate wide columns (plan XML) so rendering is fast
-        "-s", "\t",      # tab delimiter
+        "-s", sep,       # column separator
         "-Q", sql,
     ]
     r = subprocess.run(cmd, capture_output=True, timeout=timeout)
@@ -128,7 +129,7 @@ def find_sql_errors(text):
 
 
 def run_qs(server, password, extra="", timeout=300, database_name=TEST_DB,
-           width=200, home="master"):
+           width=200, home="master", sep="\t"):
     """Run sp_QuickieStore against the scratch database, always naming it
     explicitly, and return (stdout, combined-for-error-scanning). home is
     the database the procedure runs from; its collation decides how the
@@ -136,7 +137,7 @@ def run_qs(server, password, extra="", timeout=300, database_name=TEST_DB,
     sql = ("SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore "
            "@database_name = '%s'%s;" % (_esc(database_name), extra))
     out, err = _sqlcmd(server, password, sql, database=home, timeout=timeout,
-                       width=width)
+                       width=width, sep=sep)
     return out, out + "\n" + err
 
 
@@ -7164,15 +7165,20 @@ SM_LOWER_SQL = [
 ]
 
 
+# A query text can hold tabs, but the procedure replaces this character in it.
+SM_SEP = "\x1f"
+
+
 def sm_run(server, password, db, extra):
-    return run_qs(server, password, extra, database_name=db, width=400)
+    return run_qs(server, password, extra, database_name=db, width=400,
+                  sep=SM_SEP)
 
 
 def sm_table(stdout, marker):
     """Rows, as dicts, of the result set whose header line has the marker."""
     lines = stdout.splitlines()
     for i, line in enumerate(lines):
-        header = line.split("\t")
+        header = line.split(SM_SEP)
         if marker in header:
             # A query text can hold line breaks, so a row can take many lines
             rows, row = [], None
@@ -7180,7 +7186,7 @@ def sm_table(stdout, marker):
                 if row is None and not data.strip():
                     break
                 row = data if row is None else row + "\n" + data
-                fields = row.split("\t")
+                fields = row.split(SM_SEP)
                 if len(fields) > len(header):
                     break
                 if len(fields) == len(header):
@@ -7355,29 +7361,35 @@ def special_modes_tests(server, password, R):
                     and int(s[0]["surfaced_shapes"]) > 0,
                     str(s))
 
-    # A 1440 minute interval cannot tell the window, except on a weekend.
+    # A 1440 minute interval cannot tell the window, except on a weekend. A new
+    # store's first interval ends at midnight UTC, so from 23:00 UTC it is at
+    # most 60 minutes long, and then the procedure can tell the window.
     if sm_build(server, password, R, SM_DAY_DB, 1440):
         _sqlcmd(server, password, SM_SELECTS_SQL, database=SM_DAY_DB)
         shift = "SWITCHOFFSET(%s, DATENAME(TZOFFSET, SYSDATETIMEOFFSET()))"
         weekend = "DATEDIFF(DAY, 0, CONVERT(datetime, %s)) %% 7 IN (5, 6)"
         kind = sm_query(
             server, password, SM_DAY_DB,
-            "SELECT DISTINCT CASE WHEN %s AND %s THEN 'Weekend (100.0%%)' "
+            "SELECT DISTINCT CASE WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) <= 60 "
+            "THEN 'Known' WHEN %s AND %s THEN 'Weekend (100.0%%)' "
             "ELSE 'Unknown' END FROM sys.query_store_runtime_stats_interval AS qsrsi;"
             % (weekend % (shift % "qsrsi.start_time"),
                weekend % (shift % "DATEADD(MINUTE, -1, qsrsi.end_time)")))
         expected = set(k[0] for k in kind)
+        known = "Known" in expected
         out, combined = sm_run(server, password, SM_DAY_DB, ", @find_high_impact = 1")
         rows = sm_table(out, "impact_score")
         got = set(r["primary_window"] for r in rows)
         R.check(G, "1440 minute interval: primary_window is %s" % sorted(expected),
-                bool(rows) and got <= expected, "got %s" % sorted(got))
+                bool(rows) and (known or got <= expected)
+                and ("Unknown" in expected or "Unknown" not in got),
+                "got %s" % sorted(got))
         out, combined = sm_run(server, password, SM_DAY_DB,
                                ", @find_high_impact = 1, @primary_window = 'business'")
         s = sm_table(out, "workload_profile")
         R.check(G, "1440 minute interval: @primary_window warns when the window is unknown",
                 ("primary_window is Unknown" in combined) == ("Unknown" in expected)
-                and bool(s) and s[0]["surfaced_query_hashes"] == "0",
+                and bool(s) and (known or s[0]["surfaced_query_hashes"] == "0"),
                 "summary=%s" % s)
 
     # Lowercase statements, which matters where tempdb is case sensitive.
@@ -7966,6 +7978,216 @@ def window_tests(server, password, R):
         _sqlcmd(server, password, SF_DROP_SQL.format(db=WN_DB))
 
 
+# System tables in plan parsing, the DOP diagnostic, maintenance queries in the
+# two takeover modes, and the message for a procedure outside dbo
+FT_DB = TEST_DB + "_ft"
+
+FT_FIXTURE_SQL = """
+SET NOCOUNT ON;
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;
+CREATE DATABASE {db};
+ALTER DATABASE {db} SET QUERY_STORE = ON
+    (OPERATION_MODE = READ_WRITE, DATA_FLUSH_INTERVAL_SECONDS = 60,
+     INTERVAL_LENGTH_MINUTES = 60, QUERY_CAPTURE_MODE = ALL);
+""".format(db=FT_DB)
+
+FT_OBJECTS_SQL = """
+SET NOCOUNT ON;
+DECLARE @tries integer = 0;
+WHILE @tries < 30
+AND   NOT EXISTS (SELECT 1/0 FROM sys.database_query_store_options AS dqso
+                  WHERE dqso.actual_state_desc = N'READ_WRITE')
+BEGIN
+    WAITFOR DELAY '00:00:01';
+    SET @tries += 1;
+END;
+CREATE TABLE dbo.ft_t (id integer NOT NULL, b integer NOT NULL, v nvarchar(20) NOT NULL);
+INSERT dbo.ft_t WITH (TABLOCK) (id, b, v)
+SELECT TOP (300000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)),
+    ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 100, N'v'
+FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS c;
+CREATE TABLE dbo.ft_n (id integer NOT NULL, v nvarchar(20) NOT NULL INDEX v);
+INSERT dbo.ft_n (id, v) SELECT TOP (5000) t.id, CONVERT(nvarchar(20), t.id) FROM dbo.ft_t AS t;
+EXECUTE(N'CREATE SCHEMA ft_other;');
+EXECUTE(N'CREATE PROCEDURE ft_other.ftaway AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM dbo.ft_n AS n; END;');
+EXECUTE(N'CREATE PROCEDURE dbo.ft_mostly_serial AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = SUM(CONVERT(bigint, t.b)) FROM dbo.ft_t AS t JOIN dbo.ft_t AS u ON u.id = t.id WHERE t.b > 3 OPTION (QUERYTRACEON 8649); END;');
+EXECUTE(N'CREATE PROCEDURE dbo.ft_parallel AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = SUM(CONVERT(bigint, CHECKSUM(t.v, t.id))) FROM dbo.ft_t AS t JOIN dbo.ft_t AS u ON u.id = t.id OPTION (QUERYTRACEON 8649); END;');
+EXECUTE(N'CREATE PROCEDURE dbo.ft_sys_spool AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM sys.all_columns AS a LEFT JOIN sys.columns AS p ON p.max_length = a.column_id OPTION (MAXDOP 1, LOOP JOIN, FORCE ORDER); END;');
+EXECUTE(N'CREATE PROCEDURE dbo.ft_user_spool AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = SUM(x.m) FROM (SELECT m = (SELECT MAX(t.b) FROM dbo.ft_t AS t WHERE t.id = n.id) FROM dbo.ft_n AS n WHERE n.id < 2000) AS x OPTION (MAXDOP 1, LOOP JOIN); END;');
+EXECUTE(N'CREATE PROCEDURE dbo.ft_sys_convert AS BEGIN SET NOCOUNT ON; DECLARE @c bigint, @x sql_variant = N''x''; SELECT @c = COUNT_BIG(*) FROM sys.objects AS o WHERE o.name = @x; END;');
+EXECUTE(N'CREATE PROCEDURE dbo.ft_user_convert AS BEGIN SET NOCOUNT ON; DECLARE @c bigint, @x sql_variant = N''5''; SELECT @c = COUNT_BIG(*) FROM dbo.ft_n AS o WHERE o.v = @x; END;');
+EXECUTE(N'CREATE PROCEDURE dbo.ft_both_convert AS BEGIN SET NOCOUNT ON; DECLARE @c bigint, @x sql_variant = N''5''; SELECT @c = COUNT_BIG(*) FROM dbo.ft_n AS n CROSS JOIN sys.schemas AS s WHERE n.v = @x; END;');
+EXECUTE(N'CREATE PROCEDURE dbo.ft_sys_merge AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM sys.all_objects AS o INNER MERGE JOIN sys.all_columns AS c ON c.max_length = o.schema_id OPTION (MAXDOP 1); END;');
+SET QUOTED_IDENTIFIER ON;
+CREATE TABLE dbo.ft_xml (id integer NOT NULL CONSTRAINT ft_xml_pk PRIMARY KEY, b integer NOT NULL INDEX ft_xml_b, x xml NULL, g geometry NULL);
+CREATE PRIMARY XML INDEX ft_xml_1 ON dbo.ft_xml (x);
+CREATE XML INDEX ft_xml_2 ON dbo.ft_xml (x) USING XML INDEX ft_xml_1 FOR PATH;
+CREATE XML INDEX ft_xml_3 ON dbo.ft_xml (x) USING XML INDEX ft_xml_1 FOR VALUE;
+CREATE SPATIAL INDEX ft_xml_4 ON dbo.ft_xml (g) WITH (BOUNDING_BOX = (0, 0, 10, 10));
+EXECUTE(N'CREATE PROCEDURE dbo.ft_user_wide AS BEGIN SET NOCOUNT ON; INSERT dbo.ft_xml (id, b, x, g) SELECT n.id, 1, CONVERT(xml, N''<a b="1"/>''), geometry::Point(1, 1, 0) FROM dbo.ft_n AS n WHERE n.id < 5; END;');
+EXECUTE(N'CREATE PROCEDURE dbo.ft_user_merge AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM dbo.ft_n AS o INNER MERGE JOIN sys.all_columns AS c ON c.max_length = o.id OPTION (MAXDOP 1); END;');
+"""
+
+# A trivial plan is never parallel, so both procedures join.
+# ft_mostly_serial runs 100 times at DOP 1 and once in parallel, so its average
+# is a little over 1. ft_parallel only runs in parallel. A batch keeps the MAXDOP
+# setting it started with, so each change is a batch of its own.
+FT_SERIAL_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 0;
+WHILE @i < 100
+BEGIN
+    EXECUTE dbo.ft_mostly_serial;
+    SET @i += 1;
+END;
+EXECUTE sys.sp_recompile N'dbo.ft_mostly_serial';
+"""
+
+# The statistics updates run StatMan queries on tables of two sizes, so their
+# cost varies.
+FT_WORKLOAD_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 0;
+EXECUTE dbo.ft_mostly_serial;
+WHILE @i < 10
+BEGIN
+    EXECUTE dbo.ft_parallel;
+    SET @i += 1;
+END;
+CREATE STATISTICS ft_s ON dbo.ft_t (v, b, id) WITH FULLSCAN;
+UPDATE STATISTICS dbo.ft_t ft_s WITH FULLSCAN;
+EXECUTE dbo.ft_user_spool;
+DELETE t FROM dbo.ft_t AS t WHERE t.id > 1000;
+UPDATE STATISTICS dbo.ft_t ft_s WITH FULLSCAN;
+UPDATE STATISTICS dbo.ft_t ft_s WITH FULLSCAN;
+EXECUTE dbo.ft_sys_spool;
+EXECUTE dbo.ft_sys_convert;
+EXECUTE dbo.ft_user_convert;
+EXECUTE dbo.ft_both_convert;
+EXECUTE dbo.ft_sys_merge;
+EXECUTE dbo.ft_user_merge;
+EXECUTE dbo.ft_user_wide;
+EXECUTE sys.sp_query_store_flush_db;
+SELECT 'DOP|' + OBJECT_NAME(q.object_id) + '|' + CONVERT(varchar(20), MAX(r.max_dop))
+FROM sys.query_store_query AS q
+JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+JOIN sys.query_store_runtime_stats AS r ON r.plan_id = p.plan_id
+WHERE q.object_id IN (OBJECT_ID(N'dbo.ft_mostly_serial'), OBJECT_ID(N'dbo.ft_parallel'))
+GROUP BY q.object_id;
+"""
+
+FT_PLAN_SQL = """
+SET NOCOUNT ON;
+SELECT TOP (1) 'PLAN|' + CONVERT(varchar(20), q.query_id) + '|' +
+    CONVERT(varchar(1), CASE WHEN p.query_plan LIKE N'%PhysicalOp="Index Spool" LogicalOp="Eager Spool"%' THEN 1 ELSE 0 END) +
+    CONVERT(varchar(1), CASE WHEN p.query_plan LIKE N'%ConvertIssue="Seek Plan"%' THEN 1 ELSE 0 END) +
+    CONVERT(varchar(1), CASE WHEN p.query_plan LIKE N'%ManyToMany="1"%' THEN 1 ELSE 0 END) +
+    CONVERT(varchar(1), CASE WHEN p.query_plan LIKE N'%xml_index_nodes_%' AND p.query_plan LIKE N'%extended_index_%' THEN 1 ELSE 0 END)
+FROM sys.query_store_query AS q
+JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+WHERE q.object_id = OBJECT_ID(N'dbo.{proc}')
+AND   p.query_plan LIKE N'%<RelOp%'
+ORDER BY LEN(p.query_plan) DESC;
+"""
+
+
+def field_fix_tests(server, password, R):
+    """Issue 1208."""
+    G = "FieldFix"
+
+    def qs(extra):
+        out, combined = run_qs(server, password, extra, timeout=600, database_name=FT_DB)
+        # The two takeover modes have no footer
+        R.check(G, "runs: %s" % extra.strip(", "), (completed(out) or "@find_" in extra) and not find_sql_errors(combined),
+                str(find_sql_errors(combined)[:2]))
+        return combined
+
+    try:
+        for sql, db in ((FT_FIXTURE_SQL, "master"), (FT_OBJECTS_SQL, FT_DB),
+                        ("ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1;", FT_DB),
+                        (FT_SERIAL_SQL, FT_DB),
+                        ("ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 0;", FT_DB),
+                        (FT_WORKLOAD_SQL, FT_DB)):
+            out, err = _sqlcmd(server, password, sql, database=db, timeout=900)
+            errs = find_sql_errors(out + "\n" + err)
+            R.check(G, "fixture built", not errs, str(errs[:2]))
+            if errs:
+                return
+        dops = dict(re.findall(r"DOP\|(\w+)\|(\d+)", out))
+
+        # 1. Plan parsing. The first digit of the shape is an eager index spool,
+        # the second a seek plan conversion, the third a many-to-many merge join,
+        # the fourth writes to an XML and a spatial index of a user table.
+        for proc, rule, position, expected in (
+                ("ft_sys_spool", 1, 0, False),
+                ("ft_user_spool", 1, 0, True),
+                ("ft_sys_convert", 6, 1, False),
+                ("ft_user_convert", 6, 1, True),
+                ("ft_both_convert", 6, 1, True),
+                ("ft_sys_merge", 13, 2, False),
+                ("ft_user_merge", 13, 2, True),
+                ("ft_user_wide", 16, 3, True)):
+            out, _ = _sqlcmd(server, password, FT_PLAN_SQL.format(proc=proc), database=FT_DB)
+            m = re.search(r"PLAN\|(\d+)\|(\d)(\d)(\d)(\d)", out)
+            shape = m is not None and m.group(2 + position) == "1"
+            if not shape and not expected:
+                print("  [note] %s: no such shape in the plan of %s here, rule %d not checked"
+                      % (G, proc, rule))
+                continue
+            R.check(G, "%s has the plan shape" % proc, shape, out.strip()[-200:])
+            if not shape:
+                continue
+            out = qs(", @plan_parsing = 1, @include_query_ids = '%s'" % m.group(1))
+            found = re.search(r"^%s\t%s\t\d+\t%d\t.*" % (FT_DB, m.group(1), rule), out, re.M)
+            R.check(G, "rule %d %s for %s" % (rule, "fires" if expected else "does not fire", proc),
+                    bool(found) == expected, found.group(0)[:300] if found else "no finding")
+
+        # 2. The DOP diagnostic, and 3. maintenance queries in both modes
+        on = qs(", @find_high_impact = 1, @include_maintenance = 1")
+        off = qs(", @find_high_impact = 1")
+        lines = off.splitlines()
+        serial = [x for x in lines if "[ft_mostly_serial]" in x]
+        parallel = [x for x in lines if "[ft_parallel]" in x]
+        if int(dops.get("ft_mostly_serial", 0)) > 1 and int(dops.get("ft_parallel", 0)) > 1:
+            R.check(G, "no parallel efficiency for 1 parallel run in 101",
+                    len(serial) > 0 and "parallel efficiency" not in "".join(serial), str(serial)[:600])
+            R.check(G, "parallel efficiency shows the average DOP",
+                    re.search(r"parallel efficiency \(\d+\.\d%% @ avg DOP %s\.0\)" % dops["ft_parallel"],
+                              "".join(parallel)) is not None,
+                    str(parallel)[:600])
+        else:
+            print("  [note] %s: no parallel plans on this server (%s), DOP not checked" % (G, dops))
+        R.check(G, "high impact keeps StatMan at @include_maintenance = 1", "SELECT StatMan(" in on, "")
+        R.check(G, "high impact leaves out StatMan at 0", "SELECT StatMan(" not in off, "")
+        on = qs(", @find_parameter_sensitive = 1, @top = 100, @include_maintenance = 1")
+        off = qs(", @find_parameter_sensitive = 1, @top = 100")
+        R.check(G, "parameter sensitive keeps StatMan at @include_maintenance = 1", "SELECT StatMan(" in on, "")
+        R.check(G, "parameter sensitive leaves out StatMan at 0", "SELECT StatMan(" not in off, "")
+
+        # 4. The message names the schema
+        note = "only dbo was searched"
+        for extra, schema, noted in ((", @procedure_name = 'ftaway'", "dbo", True),
+                                     (", @procedure_name = 'ft_other.ftnope'", "ft_other", False),
+                                     (", @procedure_name = 'dbo.ftaway'", "dbo", False),
+                                     (", @procedure_name = 'ftnope', @procedure_schema = 'ft_other'",
+                                      "ft_other", False)):
+            _, combined = run_qs(server, password, extra, database_name=FT_DB)
+            R.check(G, "the message names schema %s:%s" % (schema, extra[1:]),
+                    "in schema %s does not appear to have any entries" % schema in combined
+                    and (note in combined) == noted, combined.strip()[-400:])
+    finally:
+        _sqlcmd(server, password, """
+IF DB_ID(N'{db}') IS NOT NULL
+BEGIN
+    ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {db};
+END;""".format(db=FT_DB))
+
+
 # Every group, in run order: (function, CI part, needs build_fixture to pass).
 # CI runs each part (--part k/PART_COUNT) on its own server, so balance the
 # parts by the seconds in the [timing] lines, not by the number of groups.
@@ -7998,6 +8220,7 @@ GROUPS = (
     (misc_fix_tests, 2, False),
     (plan_parsing_tests, 1, False),
     (plan_rules_tests, 2, False),
+    (field_fix_tests, 1, False),
     (plan_shapes_tests, 2, False),
     (setup_tests, 1, False),
     (special_modes_tests, 2, False),

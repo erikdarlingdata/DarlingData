@@ -544,6 +544,7 @@ jobs:
         if: matrix.part == 'other' && needs.changes.outputs.pressuredetector == 'true'
         env:
           SA_PASSWORD: CI_Test#2026!
+          PD_TEST_FAKE_RDS: "1"
         run: |
           python3 sp_PressureDetector/tests/run_tests.py --server localhost --password "$SA_PASSWORD"
 

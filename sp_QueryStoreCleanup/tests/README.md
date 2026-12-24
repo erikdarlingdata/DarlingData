@@ -10,7 +10,7 @@ procedure reports and what it actually removes.
 
 | Script | What it does |
 | --- | --- |
-| `run_tests.py` | Builds several Query Store scratch databases, then asserts on reported and actual removal counts across parameters, report modes, compat levels, and edge cases. 223 assertions on SQL Server 2025. |
+| `run_tests.py` | Builds several Query Store scratch databases, then asserts on reported and actual removal counts across parameters, report modes, compat levels, and edge cases. 279 assertions on SQL Server 2025. |
 
 ```
 cd sp_QueryStoreCleanup/tests
@@ -22,11 +22,11 @@ Takes `--server` and `--password` (default `SQL2025` / the standard local
 
 | Version | Passed | Skipped |
 | --- | --- | --- |
-| SQL Server 2025 | 140 | 0 |
-| SQL Server 2022 | 134 | 1 |
-| SQL Server 2019 | 119 | 2 |
-| SQL Server 2017 | 115 | 2 |
-| SQL Server 2016 | 112 | 2 |
+| SQL Server 2025 | 279 | 0 |
+| SQL Server 2022 | 270 | 2 |
+| SQL Server 2019 | 216 | 6 |
+| SQL Server 2017 | 212 | 6 |
+| SQL Server 2016 | 209 | 6 |
 
 Older versions support fewer compat levels, so they run fewer checks. Versions
 before SQL Server 2022 skip the PSP test, and versions before SQL Server 2025
@@ -53,6 +53,10 @@ python run_tests.py --server SQL2025 --proc-file path/to/sp_QueryStoreCleanup.sq
   With `@cleanup_targets = 'none'` there is no text filter, so it is listed
   with the other copies.
 - Text search ignores case in a case-sensitive database (#882).
+- What `system` and `maintenance` match (#1200): `FROM sys.` and
+  `FROM [sys].` with any white space, and none of the names that look like
+  them. An `ALTER TABLE` that SQL Server stores behind `(Dummy int)` matches.
+  An application query with such words later in its text does not.
 - The procedure is installed at every compat level the server supports,
   from 100 up to 170. At each level, the default call runs without Msg 8622,
   finds the same 20 queries, and uses HASH JOIN in Step 4 (#867).
@@ -78,6 +82,11 @@ python run_tests.py --server SQL2025 --proc-file path/to/sp_QueryStoreCleanup.sq
   `oldest_last_execution` and `newest_last_execution` values match Query
   Store exactly (#883). Removal takes the variants before the parent, with
   no Msg 12465.
+- On SQL Server 2022 and up: PSP parents with no variants left (#1207). One is
+  listed when another empty parent, a family or a normal query shares its
+  `query_hash`, and that other family or query is not. The text filter,
+  `@min_age_days` and protection still apply. A generated copy that never sees
+  a variant shows that a parent with variants is refused and counted as waiting.
 
 ## Fixture
 
@@ -87,7 +96,9 @@ The harness creates and drops these databases, all prefixed `qsc_`:
 | --- | --- |
 | `qsc_dupes` | The duplicate fixture, in a case-sensitive collation. Most report and removal tests run here. |
 | `qsc_psp` | A parameter sensitive plan parent query and its variants (SQL Server 2022 and up only). |
+| `qsc_empty` | Five PSP families, some of which lose their variants (SQL Server 2022 and up only). |
 | `qsc_readonly` | A Query Store forced into `READ_ONLY`. |
+| `qsc_text` | One query for each text that `system` and `maintenance` must match or must not match. |
 | `qsc_noqs` | Query Store off, for the "not enabled" error. |
 | `qsc_tools_100` to `qsc_tools_170` | The procedure installed at one compat level each, for the HASH JOIN test. The harness only creates the levels the server supports. `qsc_tools_140` also holds the generated copies of the procedure (at compat 130 on SQL Server 2016). |
 

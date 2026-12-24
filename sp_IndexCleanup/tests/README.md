@@ -12,7 +12,7 @@ script at all -- the paired `DISABLE` still runs.
 
 | Script | What it does |
 | --- | --- |
-| `run_tests.py` | Runs `adversarial_test.sql`, parses the output, asserts 68 expectations across 21 rule groups. |
+| `run_tests.py` | Runs `adversarial_test.sql`, parses the output and checks it by rule group. It also builds scratch databases for the groups that need their own. Group 28 covers the ways to write a hint and the plans that name an index. |
 | `adversarial_test.sql` | Builds synthetic `test_ic_*` tables covering unique constraints, sort directions, filters, include merges, indexed views, heaps, and rule interactions. Self-cleaning. Driven by `run_tests.py`; run it directly only to eyeball output. |
 | `fixture_cases_test.py` | Drives `fixtures_more_dupe_indexes.sql` and asserts the `Expected:` comments in it -- cases 1 through 8d -- against the real `Users` table. **Also executes every generated MERGE/DISABLE script** inside a rolled-back transaction. ~2 minutes. |
 | `rule_coverage_test.py` | Synthetic fixtures in `Crap`, `CrapA`, `CrapB` and the `ic_win_*` scratch databases (Group A-Window). Covers Rule 1 (or the uptime guard, see below) and the `@min_reads`/`@min_writes` screen. Also covers scripts that succeed but are wrong, the multi-database loop, script generation, compression and the per-database usage window. Fast. Its Group P (`coverage_cases.py`) runs every printed script in a scratch database and checks that each index is still covered. |
@@ -27,7 +27,7 @@ python no_access_test.py --server SQL2022
 ```
 
 All take `--server` and `--password` (default `SQL2022` / the standard local sa
-password). Expect `61`, `30`, `185`, and `10` passed. `rule_coverage_test.py`
+password). Expect `274` or `275`, `30`, `185`, and `10` passed. `rule_coverage_test.py`
 asserts `182` on a server up more than 7 days, where Group A checks Rule 1
 instead of the uptime guard (see below).
 

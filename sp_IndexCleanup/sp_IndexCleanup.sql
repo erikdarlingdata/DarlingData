@@ -533,7 +533,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @current_database_id integer,
         @error_msg nvarchar(2048),
         @conflict_list nvarchar(max) = N'',
-        @rc bigint;
+        @rc bigint,
+        /* Every character that T-SQL takes as a blank, for use inside [] in a pattern */
+        @blanks nvarchar(50) =
+            NCHAR(1) + N'-' + NCHAR(32) +
+            NCHAR(133) + NCHAR(160) + NCHAR(5760) +
+            NCHAR(8192) + N'-' + NCHAR(8203) +
+            NCHAR(8232) + NCHAR(8233) + NCHAR(8239) + NCHAR(8287) + NCHAR(12288),
+        @not_blank nvarchar(100),
+        @name_end nvarchar(100);
+
+    SELECT
+        @not_blank = N'%[^' + @blanks + N']%',
+        /* Blanks, and all ASCII characters except A-Z 0-9 _ @ # $ */
+        @name_end = N'%[' + @blanks + N'!"%-/:-?[-^`{-' + NCHAR(127) + N']%';
 
     /* Set uptime warning flag after @uptime_days is calculated */
     SELECT
@@ -1173,15 +1186,43 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     CREATE TABLE
         #hint_text
     (
+        hint_id integer IDENTITY PRIMARY KEY CLUSTERED,
         source_name nvarchar(600) NOT NULL,
         hint_text nvarchar(max) COLLATE Latin1_General_BIN2 NOT NULL
+    );
+
+    /* What follows each word INDEX or FORCESEEK, without the blanks before it */
+    CREATE TABLE
+        #hint_part
+    (
+        hint_id integer NOT NULL,
+        is_forceseek bit NOT NULL,
+        part nvarchar(4000) COLLATE Latin1_General_BIN2 NOT NULL
+    );
+
+    /* search_all = 1: a hint in this text could not be cut into names */
+    CREATE TABLE
+        #hint_name
+    (
+        hint_id integer NOT NULL,
+        index_name nvarchar(4000) COLLATE Latin1_General_BIN2 NOT NULL,
+        search_all bit NOT NULL
     );
 
     CREATE TABLE
         #forced_plan
     (
+        plan_row_id integer IDENTITY PRIMARY KEY CLUSTERED,
         query_id bigint NOT NULL,
         query_plan nvarchar(max) COLLATE Latin1_General_BIN2 NOT NULL
+    );
+
+    /* The Schema, Table and Index attributes, as they are in the plan */
+    CREATE TABLE
+        #forced_plan_object
+    (
+        query_id bigint NOT NULL,
+        object_text nvarchar(4000) COLLATE Latin1_General_BIN2 NOT NULL
     );
 
     CREATE TABLE
@@ -5007,7 +5048,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     d.usage_since_reason +
                     ISNULL
                     (
-                        N'. Oldest use recorded is ' + CONVERT(nvarchar(10), @oldest_recorded_use, 23),
+                        /* ISNULL cuts the second text to the length of the first */
+                        CONVERT
+                        (
+                            nvarchar(100),
+                            N'. Oldest use recorded is ' + CONVERT(nvarchar(10), @oldest_recorded_use, 23)
+                        ),
                         N'. No use of a user table is recorded'
                     ) +
                     N', so the usage numbers may have been emptied (' +
@@ -5247,12 +5293,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     there is to find. An index can take the place of another on the same table
     and filter when its keys start with the other's keys, in the same
     directions. A unique index only gives way to a unique index on the same
-    keys. A unique constraint is never a target for another kind of index.
+    keys. A unique constraint or a nonclustered primary key is a target only for
+    an index on fewer keys, and only when it already has all of its columns.
 
     1. Of the indexes on the same keys and filter, one is the head.
     2. The head stays when nothing wider can take its place.
     3. Every other index points at an index that stays, so there are no chains.
     4. Unique constraints go to the head on their keys, or to one constraint.
+    5. A head that a wider constraint covers goes to that constraint, along with
+       every index that points at the head.
     */
     INSERT INTO
         #dedupe_index
@@ -5553,6 +5602,192 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND NOT (uc.ignore_dup_key = 1 AND keeper.ignore_dup_key = 0)
       )
     )
+    OPTION(RECOMPILE);
+
+    /*
+    Add the nonclustered primary keys, only as targets for the next step. None
+    of the steps above may see them. index_hash stands in for the hashes, so a
+    primary key never counts as a duplicate of anything. The read-only filegroup
+    and @min_reads / @min_writes checks are the ones the other indexes had.
+    */
+    INSERT INTO
+        #dedupe_index
+    WITH
+        (TABLOCK)
+    (
+        scope_hash,
+        index_hash,
+        index_name,
+        key_columns,
+        filter_definition,
+        key_filter_hash,
+        exact_match_hash,
+        key_count,
+        is_unique,
+        is_unique_constraint,
+        is_foreign_key_backing,
+        ignore_dup_key,
+        can_be_unique
+    )
+    SELECT
+        scope_hash =
+            CONVERT
+            (
+                varbinary(32),
+                HASHBYTES
+                (
+                    'SHA2_256',
+                    pk.scope_hash +
+                    CONVERT(varbinary(max), ISNULL(pt.partitioned_on, N''))
+                )
+            ),
+        pk.index_hash,
+        pk.index_name,
+        key_columns =
+            STUFF
+            (
+                (
+                    SELECT
+                        N', ' +
+                        QUOTENAME(idk.column_name) +
+                        CASE
+                            WHEN idk.is_descending_key = 1
+                            THEN N' DESC'
+                            ELSE N''
+                        END
+                    FROM #index_details AS idk
+                    WHERE idk.index_hash = pk.index_hash
+                    AND   idk.key_ordinal > 0
+                    ORDER BY
+                        idk.key_ordinal
+                    FOR
+                        XML
+                        PATH(''),
+                        TYPE
+                ).value('text()[1]', 'nvarchar(max)'),
+                1,
+                2,
+                N''
+            ),
+        filter_definition = N'',
+        key_filter_hash = pk.index_hash,
+        exact_match_hash = pk.index_hash,
+        key_count =
+            (
+                SELECT
+                    COUNT_BIG(*)
+                FROM #index_details AS idk
+                WHERE idk.index_hash = pk.index_hash
+                AND   idk.key_ordinal > 0
+            ),
+        is_unique = 1,
+        is_unique_constraint = 1,
+        is_foreign_key_backing = ISNULL(pk.is_foreign_key_backing, 0),
+        pk.ignore_dup_key,
+        can_be_unique = 0
+    FROM #index_details AS pk
+    OUTER APPLY
+    (
+        SELECT TOP (1)
+            partitioned_on =
+                ps_on.built_on + N'|' + ps_on.partition_columns
+        FROM #partition_stats AS ps_on
+        WHERE ps_on.index_hash = pk.index_hash
+        AND   ps_on.partition_function_name IS NOT NULL
+    ) AS pt
+    WHERE pk.database_id = @current_database_id
+    AND   pk.is_primary_key = 1
+    AND   pk.index_id > 1
+    AND   pk.key_ordinal = 1 /* One row per index */
+    AND   NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #partition_stats AS ps
+        WHERE ps.index_hash = pk.index_hash
+        AND   ps.on_read_only_filegroup = 1
+    )
+    AND
+    (
+        (
+              @min_reads <= 0
+          AND @min_writes <= 0
+        )
+     OR
+        (
+              @min_reads > 0
+          AND (pk.user_seeks + pk.user_scans + pk.user_lookups) >= @min_reads
+        )
+     OR
+        (
+              @min_writes > 0
+          AND pk.user_updates >= @min_writes
+        )
+    )
+    OPTION(RECOMPILE);
+
+    /*
+    A nonunique, unfiltered head that stays, and every index that points at it,
+    go to a wider unique constraint or nonclustered primary key that starts with
+    the same keys. A constraint can't take includes, so it has to have every
+    column of all of them already. The clustered index keys are in every index.
+    Only a constraint that itself stays counts.
+    */
+    UPDATE
+        di
+    SET
+        di.target_hash = wider.index_hash
+    FROM #dedupe_index AS di
+    JOIN #dedupe_index AS head
+      ON  head.scope_hash = di.scope_hash
+      AND head.index_hash = ISNULL(di.target_hash, di.index_hash)
+    CROSS APPLY
+    (
+        SELECT TOP (1)
+            c.index_hash
+        FROM #dedupe_index AS c
+        WHERE c.scope_hash = head.scope_hash
+        AND   c.is_unique_constraint = 1
+        AND   c.target_hash IS NULL
+        AND   LEFT(c.key_columns, LEN(head.key_columns) + 2) COLLATE Latin1_General_BIN2 = head.key_columns + N', '
+        AND   NOT EXISTS
+        (
+            /* A column of the head, or of an index that points at it, that the constraint lacks */
+            SELECT
+                1/0
+            FROM #dedupe_index AS member
+            JOIN #index_details AS mine
+              ON mine.index_hash = member.index_hash
+            WHERE member.scope_hash = head.scope_hash
+            AND
+            (
+                 member.index_hash = head.index_hash
+              OR member.target_hash = head.index_hash
+            )
+            AND   NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #index_details AS theirs
+                WHERE theirs.database_id = mine.database_id
+                AND   theirs.object_id = mine.object_id
+                AND   theirs.column_id = mine.column_id
+                AND
+                (
+                     theirs.index_hash = c.index_hash
+                  OR (theirs.index_id = 1 AND theirs.key_ordinal > 0)
+                )
+            )
+        )
+        ORDER BY
+            c.key_count,
+            c.index_name
+    ) AS wider
+    WHERE head.stays = 1
+    AND   head.is_unique = 0
+    AND   head.is_unique_constraint = 0
+    AND   head.replaces_constraint = 0
+    AND   head.filter_definition = N''
     OPTION(RECOMPILE);
 
     /* Mark every index that goes, with the index that takes its place */
@@ -6016,7 +6251,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     (
                         /* The winner's own includes */
                         idc.index_hash = ia.index_hash
-                        /* Plus those of every index being disabled in its favor */
+                        /* Plus those of every index being disabled in its favor, unless it is a constraint */
                         OR EXISTS
                            (
                                SELECT
@@ -6026,6 +6261,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                AND   ia_loser.action = N'DISABLE'
                                AND   ia_loser.target_index_name = ia.index_name
                                AND   ia_loser.index_hash = idc.index_hash
+                               AND   NOT EXISTS
+                               (
+                                   SELECT
+                                       1/0
+                                   FROM #dedupe_index AS di_uc
+                                   WHERE di_uc.index_hash = ia.index_hash
+                                   AND   di_uc.is_unique_constraint = 1
+                               )
                            )
                     )
                     AND NOT EXISTS
@@ -7596,13 +7839,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     /*
     Warn on a row that disables an index or drops a constraint when the name is
     in an INDEX hint in a module or plan guide, or in a forced Query Store plan.
-    The text matches are by name only, not parsed, so the warning says "may".
+    Hints are matched by index name only, so the warning says "may".
+    Each text and plan is read once for its names, and the names are joined.
     Each source is read on its own: one that cannot be read is skipped.
     */
     TRUNCATE TABLE
         #hint_text;
     TRUNCATE TABLE
+        #hint_part;
+    TRUNCATE TABLE
+        #hint_name;
+    TRUNCATE TABLE
         #forced_plan;
+    TRUNCATE TABLE
+        #forced_plan_object;
     TRUNCATE TABLE
         #disabled_index;
     TRUNCATE TABLE
@@ -7631,7 +7881,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             RAISERROR('Looking for hints and forced plans', 0, 0) WITH NOWAIT;
         END;
 
-        /* Modules with the word INDEX or FORCESEEK followed by ( or = */
+        /* Modules with the word INDEX or FORCESEEK and then (, =, a blank or a comment */
         BEGIN TRY
             SELECT
                 @sql = N'
@@ -7659,15 +7909,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
               ON s.schema_id = o.schema_id
             LEFT JOIN ' + QUOTENAME(@current_database_name) + N'.sys.triggers AS t
               ON t.object_id = m.object_id
-            CROSS APPLY
-            (
-                SELECT
-                    compact =
-                        REPLACE(REPLACE(REPLACE(REPLACE(m.hint_text,
-                        N'' '', N''''), NCHAR(9), N''''), NCHAR(10), N''''), NCHAR(13), N'''')
-            ) AS c
-            WHERE (m.hint_text LIKE N''%INDEX%'' OR m.hint_text LIKE N''%FORCESEEK%'')
-            AND   (c.compact LIKE N''%INDEX[(=]%'' OR c.compact LIKE N''%FORCESEEK(%'')
+            WHERE m.hint_text LIKE N''%INDEX['' + @blanks + N''(=/-]%''
+            OR    m.hint_text LIKE N''%FORCESEEK['' + @blanks + N''(/-]%''
             OPTION(RECOMPILE);';
 
             INSERT INTO
@@ -7677,7 +7920,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 hint_text
             )
             EXECUTE sys.sp_executesql
-                @sql;
+                @sql,
+              N'@blanks nvarchar(50)',
+                @blanks;
         END TRY
         BEGIN CATCH
             IF @debug = 1
@@ -7752,7 +7997,434 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             END;
         END CATCH;
 
-        /* The whole name: no identifier character on either side of it */
+        /* Every INDEX and FORCESEEK that a (, a = or a comment follows */
+        WITH
+            keywords AS
+        (
+            SELECT
+                ht.hint_id,
+                k.keyword,
+                position =
+                    CONVERT(bigint, CHARINDEX(k.keyword, ht.hint_text))
+            FROM #hint_text AS ht
+            CROSS JOIN
+            (
+                VALUES
+                    (N'INDEX'),
+                    (N'FORCESEEK')
+            ) AS k (keyword)
+
+            UNION ALL
+
+            SELECT
+                k.hint_id,
+                k.keyword,
+                position =
+                    CONVERT(bigint, CHARINDEX(k.keyword, ht.hint_text, k.position + 5))
+            FROM keywords AS k
+            JOIN #hint_text AS ht
+              ON ht.hint_id = k.hint_id
+            WHERE k.position > 0
+        )
+        INSERT INTO
+            #hint_part
+        WITH
+            (TABLOCK)
+        (
+            hint_id,
+            is_forceseek,
+            part
+        )
+        SELECT
+            k.hint_id,
+            is_forceseek =
+                CASE k.keyword WHEN N'FORCESEEK' THEN 1 ELSE 0 END,
+            p.part
+        FROM keywords AS k
+        JOIN #hint_text AS ht
+          ON ht.hint_id = k.hint_id
+        CROSS APPLY
+        (
+            SELECT
+                following =
+                    CONVERT(nvarchar(4000), SUBSTRING(ht.hint_text, k.position + LEN(k.keyword), 4000))
+        ) AS f
+        CROSS APPLY
+        (
+            SELECT
+                part =
+                    SUBSTRING(f.following, PATINDEX(@not_blank, f.following), 4000)
+        ) AS p
+        WHERE k.position > 0
+        /* Not the end of a longer word, such as CHARINDEX */
+        AND   SUBSTRING(ht.hint_text, k.position - 1, 1) NOT LIKE N'[A-Z0-9_@#$]'
+        AND
+        (
+             p.part LIKE N'[(=]%'
+          OR p.part LIKE N'--%'
+          OR p.part LIKE N'/*%'
+        )
+        OPTION(RECOMPILE, MAXRECURSION 0);
+
+        /* Step over comments before the ( or =. A block with no end leaves a ( with no name */
+        WHILE ROWCOUNT_BIG() > 0
+        BEGIN
+            UPDATE
+                hp
+            SET
+                hp.part =
+                    SUBSTRING(c.following, PATINDEX(@not_blank, c.following), 4000)
+            FROM #hint_part AS hp
+            CROSS APPLY
+            (
+                SELECT
+                    comment_end =
+                        CASE
+                            WHEN hp.part LIKE N'--%'
+                            THEN PATINDEX(N'%[' + NCHAR(10) + NCHAR(13) + N']%', hp.part + NCHAR(10))
+                            ELSE NULLIF(CHARINDEX(N'*/', hp.part, 3), 0) + 1
+                        END
+            ) AS e
+            CROSS APPLY
+            (
+                SELECT
+                    following =
+                        CASE
+                            WHEN e.comment_end > 0
+                            THEN SUBSTRING(hp.part, e.comment_end + 1, 4000)
+                            ELSE N'('
+                        END
+            ) AS c
+            WHERE hp.part LIKE N'--%'
+            OR    hp.part LIKE N'/*%'
+            OPTION(RECOMPILE);
+        END;
+
+        /*
+        Take the names out of INDEX (a, b), INDEX = a and FORCESEEK (a (column)).
+        USE PLAN hints hold showplan xml, where it is Index="[a]".
+        The first member only puts a comma first, so that each name follows one.
+        */
+        WITH
+            names AS
+        (
+            SELECT
+                hp.hint_id,
+                hp.is_forceseek,
+                is_list =
+                    CONVERT(bit, CASE WHEN hp.part LIKE N'(%' OR v.body LIKE N'(%' THEN 1 ELSE 0 END),
+                quote = CONVERT(nvarchar(1), N''),
+                token = CONVERT(nvarchar(4000), NULL) COLLATE Latin1_General_BIN2,
+                following =
+                    CONVERT
+                    (
+                        nvarchar(4000),
+                        N',' +
+                        CASE
+                            WHEN hp.part LIKE N'=%' AND v.body LIKE N'(%'
+                            THEN SUBSTRING(v.body, 2, 4000)
+                            ELSE v.body
+                        END
+                    ),
+                search_all = CONVERT(bit, 0)
+            FROM #hint_part AS hp
+            CROSS APPLY
+            (
+                SELECT
+                    body =
+                        SUBSTRING(hp.part, 1 + PATINDEX(@not_blank, SUBSTRING(hp.part, 2, 4000)), 4000)
+            ) AS v
+            WHERE hp.part LIKE N'(%'
+            OR   (hp.part LIKE N'=%' AND hp.is_forceseek = 0)
+
+            UNION ALL
+
+            SELECT
+                n.hint_id,
+                n.is_forceseek,
+                n.is_list,
+                q.quote,
+                k.token,
+                following = CONVERT(nvarchar(4000), f.following),
+                search_all =
+                    CONVERT
+                    (
+                        bit,
+                        CASE
+                            WHEN k.token = N''
+                            /* A quote means that a string ends here, or that it is doubled */
+                            OR   k.token LIKE N'%["'']%'
+                            /* A variable, a placeholder or an index id, which has no name to match */
+                            OR   k.token LIKE N'[0-9@#$%{<]%'
+                            THEN 1
+                            WHEN n.is_forceseek = 1
+                            THEN CASE WHEN f.following LIKE N'(%' THEN 0 ELSE 1 END
+                            WHEN n.is_list = 1
+                            THEN CASE WHEN f.following LIKE N'[,)]%' THEN 0 ELSE 1 END
+                            WHEN f.following = N''
+                            OR   f.following LIKE N'''%'
+                            THEN 1
+                            ELSE 0
+                        END
+                    )
+            FROM names AS n
+            CROSS APPLY
+            (
+                SELECT
+                    body =
+                        SUBSTRING(n.following, 1 + PATINDEX(@not_blank, SUBSTRING(n.following, 2, 4000)), 4000)
+            ) AS b
+            CROSS APPLY
+            (
+                SELECT
+                    quote =
+                        CONVERT
+                        (
+                            nvarchar(1),
+                            CASE LEFT(b.body, 1)
+                                WHEN N'[' THEN N']'
+                                WHEN N'"' THEN N'"'
+                                ELSE N''
+                            END
+                        )
+            ) AS q
+            CROSS APPLY
+            (
+                /* Inside quotes, a doubled closing quote is part of the name */
+                SELECT
+                    token_length =
+                        CASE q.quote
+                            WHEN N''
+                            THEN PATINDEX(@name_end, b.body + N' ')
+                            ELSE CHARINDEX
+                                 (
+                                     q.quote,
+                                     REPLACE(SUBSTRING(b.body, 2, 4000), q.quote + q.quote, NCHAR(1) + NCHAR(1))
+                                 )
+                        END - 1,
+                    is_quoted =
+                        CASE q.quote WHEN N'' THEN 0 ELSE 1 END
+            ) AS l
+            CROSS APPLY
+            (
+                SELECT
+                    token =
+                        CONVERT
+                        (
+                            nvarchar(4000),
+                            CASE
+                                WHEN l.token_length > 0
+                                THEN REPLACE(SUBSTRING(b.body, 1 + l.is_quoted, l.token_length), q.quote + q.quote, q.quote)
+                                ELSE N''
+                            END
+                        ),
+                    rest =
+                        CASE
+                            WHEN l.token_length > 0
+                            THEN SUBSTRING(b.body, 1 + l.token_length + 2 * l.is_quoted, 4000)
+                            ELSE N''
+                        END
+            ) AS k
+            CROSS APPLY
+            (
+                SELECT
+                    following =
+                        SUBSTRING(k.rest, PATINDEX(@not_blank, k.rest), 4000)
+            ) AS f
+            WHERE n.search_all = 0
+            AND   n.following LIKE N',%'
+            AND
+            (
+                 n.token IS NULL
+              OR (n.is_list = 1 AND n.is_forceseek = 0)
+            )
+        )
+        INSERT INTO
+            #hint_name
+        WITH
+            (TABLOCK)
+        (
+            hint_id,
+            index_name,
+            search_all
+        )
+        SELECT DISTINCT
+            n.hint_id,
+            x.index_name,
+            n.search_all
+        FROM names AS n
+        CROSS APPLY
+        (
+            /* Quotes are doubled in dynamic SQL */
+            SELECT
+                index_name =
+                    CASE
+                        WHEN n.token LIKE N'%''''%'
+                        THEN REPLACE(n.token, N'''''', N'''')
+                        ELSE n.token
+                    END
+
+            UNION ALL
+
+            /* Showplan: xml escapes, and brackets inside the quotes */
+            SELECT
+                index_name =
+                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        SUBSTRING(n.token, 2, LEN(n.token) - 2),
+                        N']]', N']'), N'&LT;', N'<'), N'&GT;', N'>'), N'&QUOT;', N'"'), N'&APOS;', N''''), N'&AMP;', N'&')
+            WHERE n.quote = N'"'
+            AND   n.token LIKE N'[[]_%]'
+        ) AS x
+        WHERE n.token IS NOT NULL
+        OPTION(RECOMPILE, MAXRECURSION 0);
+
+        /*
+        A hint that did not come out clean, such as one built from parts: the name
+        can be anywhere in that text, so take every word of it. REPLACE can swap a
+        plain word in the hint for the name, so a text with REPLACE counts too when
+        its hint names something that is not an index. The text is cut into
+        pieces first. A piece starts 3,800 characters after the one before it. The
+        rest of its 4,000 is the character before a word and the end of the last word.
+        */
+        UPDATE
+            hn
+        SET
+            hn.search_all = 1
+        FROM #hint_name AS hn
+        JOIN #hint_text AS ht
+          ON ht.hint_id = hn.hint_id
+        WHERE hn.search_all = 0
+        AND   hn.index_name NOT LIKE N'[[]%' /* Showplan names come with and without brackets */
+        AND   ht.hint_text LIKE N'%REPLACE[ (]%'
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #index_details AS id
+            WHERE id.database_id = @current_database_id
+            AND   UPPER(id.index_name COLLATE Latin1_General_100_CI_AS) COLLATE Latin1_General_BIN2 = hn.index_name
+        )
+        OPTION(RECOMPILE);
+
+        WITH
+            pieces AS
+        (
+            SELECT
+                ht.hint_id,
+                piece_start = CONVERT(bigint, 0),
+                piece = CONVERT(nvarchar(4000), N' ' + SUBSTRING(ht.hint_text, 1, 3999))
+            FROM #hint_text AS ht
+            WHERE EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #hint_name AS hn
+                WHERE hn.hint_id = ht.hint_id
+                AND   hn.search_all = 1
+            )
+
+            UNION ALL
+
+            SELECT
+                p.hint_id,
+                piece_start = CONVERT(bigint, p.piece_start + 3800),
+                piece = CONVERT(nvarchar(4000), SUBSTRING(ht.hint_text, p.piece_start + 3800, 4000))
+            FROM pieces AS p
+            JOIN #hint_text AS ht
+              ON ht.hint_id = p.hint_id
+            /* More than the 3,801 characters in which a word is looked for */
+            WHERE DATALENGTH(p.piece) > 7602
+        ),
+            digits AS
+        (
+            SELECT
+                v.d
+            FROM
+            (
+                VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)
+            ) AS v (d)
+        ),
+            positions AS
+        (
+            /* The second to the 3,801st character of a piece */
+            SELECT
+                position =
+                    d1.d + d2.d * 10 + d3.d * 100 + d4.d * 1000 + 2
+            FROM digits AS d1
+            CROSS JOIN digits AS d2
+            CROSS JOIN digits AS d3
+            CROSS JOIN digits AS d4
+            WHERE d4.d * 10 + d3.d < 38
+        )
+        INSERT INTO
+            #hint_name
+        WITH
+            (TABLOCK)
+        (
+            hint_id,
+            index_name,
+            search_all
+        )
+        SELECT DISTINCT
+            p.hint_id,
+            w.word,
+            search_all = 0
+        FROM pieces AS p
+        CROSS JOIN positions AS n
+        CROSS APPLY
+        (
+            SELECT
+                word =
+                    CONVERT
+                    (
+                        nvarchar(200),
+                        SUBSTRING
+                        (
+                            p.piece,
+                            n.position,
+                            PATINDEX(N'%[^A-Z0-9_@#$]%', SUBSTRING(p.piece, n.position, 199) + N' ') - 1
+                        )
+                    )
+        ) AS w
+        WHERE SUBSTRING(p.piece, n.position - 1, 2) LIKE N'[^A-Z0-9_@#$][A-Z0-9_@#$]'
+        OPTION(RECOMPILE, MAXRECURSION 0);
+
+        INSERT INTO
+            #index_hint
+        WITH
+            (TABLOCK)
+        (
+            schema_name,
+            table_name,
+            index_name,
+            source_name
+        )
+        SELECT
+            d.schema_name,
+            d.table_name,
+            d.index_name,
+            ht.source_name
+        FROM #disabled_index AS d
+        CROSS APPLY
+        (
+            SELECT
+                name =
+                    CONVERT
+                    (
+                        nvarchar(4000),
+                        UPPER(d.index_name COLLATE Latin1_General_100_CI_AS)
+                    ) COLLATE Latin1_General_BIN2
+        ) AS n
+        JOIN #hint_name AS hn
+          ON hn.index_name = n.name
+        JOIN #hint_text AS ht
+          ON ht.hint_id = hn.hint_id
+        OPTION(RECOMPILE);
+
+        /*
+        A name with a space or another special character is not one word.
+        Look for it in the same texts, with no word character beside it.
+        */
         INSERT INTO
             #index_hint
         (
@@ -7776,15 +8448,86 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ) AS n
         JOIN #hint_text AS h
           ON CHARINDEX(n.name, h.hint_text) > 0
-        WHERE N' ' + h.hint_text + N' ' LIKE
+        WHERE n.name LIKE N'%[^A-Z0-9_@#$]%'
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hint_name AS hn
+            WHERE hn.hint_id = h.hint_id
+            AND   hn.search_all = 1
+        )
+        AND   N' ' + h.hint_text + N' ' LIKE
                   N'%[^A-Z0-9_@#$]' +
                   REPLACE(REPLACE(REPLACE(n.name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') +
                   N'[^A-Z0-9_@#$]%'
         OPTION(RECOMPILE);
 
-        /* Showplan names the object as Schema, Table and Index attributes */
+        /*
+        Showplan names the object as Schema, Table and Index attributes, in that order.
+        This is string work because a deeply nested plan does not convert to xml.
+        Escaped and in quotes, a schema or table name takes up to 770 characters.
+        */
+        WITH
+            objects AS
+        (
+            SELECT
+                fp.plan_row_id,
+                position =
+                    CONVERT(bigint, CHARINDEX(N'" Index="', fp.query_plan))
+            FROM #forced_plan AS fp
+
+            UNION ALL
+
+            SELECT
+                o.plan_row_id,
+                position =
+                    CONVERT(bigint, CHARINDEX(N'" Index="', fp.query_plan, o.position + 9))
+            FROM objects AS o
+            JOIN #forced_plan AS fp
+              ON fp.plan_row_id = o.plan_row_id
+            WHERE o.position > 0
+        )
+        INSERT INTO
+            #forced_plan_object
+        WITH
+            (TABLOCK)
+        (
+            query_id,
+            object_text
+        )
+        SELECT DISTINCT
+            fp.query_id,
+            object_text =
+                RIGHT(p.before_index, CHARINDEX(REVERSE(N'Schema="'), REVERSE(p.before_index)) + 7) +
+                N'" Index="' +
+                LEFT(p.from_index, CHARINDEX(N'"', p.from_index))
+        FROM objects AS o
+        JOIN #forced_plan AS fp
+          ON fp.plan_row_id = o.plan_row_id
+        CROSS APPLY
+        (
+            SELECT
+                before_index =
+                    CONVERT
+                    (
+                        nvarchar(2000),
+                        SUBSTRING(fp.query_plan, o.position - 2000, 2000)
+                    ),
+                from_index =
+                    CONVERT
+                    (
+                        nvarchar(1000),
+                        SUBSTRING(fp.query_plan, o.position + 9, 1000)
+                    )
+        ) AS p
+        WHERE o.position > 0
+        OPTION(RECOMPILE, MAXRECURSION 0);
+
         INSERT INTO
             #index_hint
+        WITH
+            (TABLOCK)
         (
             schema_name,
             table_name,
@@ -7797,24 +8540,26 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             d.index_name,
             source_name =
                 N'forced plan of Query Store query id ' +
-                CONVERT(nvarchar(20), fp.query_id)
+                CONVERT(nvarchar(20), fpo.query_id)
         FROM #disabled_index AS d
         CROSS APPLY
         (
             SELECT
                 object_text =
+                    CONVERT
                     (
+                        nvarchar(4000),
                         N'Schema="' +
-                        REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.schema_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') +
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.schema_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;'), N'''', N'&apos;') +
                         N'" Table="' +
-                        REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.table_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') +
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.table_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;'), N'''', N'&apos;') +
                         N'" Index="' +
-                        REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.index_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') +
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(d.index_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;'), N'''', N'&apos;') +
                         N'"'
                     ) COLLATE Latin1_General_BIN2
         ) AS o
-        JOIN #forced_plan AS fp
-          ON CHARINDEX(o.object_text, fp.query_plan) > 0
+        JOIN #forced_plan_object AS fpo
+          ON fpo.object_text = o.object_text
         OPTION(RECOMPILE);
 
         /* Name up to three places */

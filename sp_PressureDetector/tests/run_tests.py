@@ -18,6 +18,8 @@ Usage:
     python run_tests.py [--server SQL2022] [--password ...]
 
 PD_TEST_DATABASE names the scratch database, PWSH_BIN the pwsh to use.
+PD_TEST_FAKE_RDS=1 (set by the workflow, for a throwaway server only) lets the
+dac group make a database named rdsadmin, and drop it.
 Exits 1 if any assertion fails.
 """
 
@@ -304,11 +306,28 @@ def ran(check, name, out, sets):
           % (out.errors[:3], len(got), sets, [s.columns[:2] for s in got]))
 
 
+def null_warnings(out):
+    """The messages that say an aggregate dropped a NULL."""
+    return [m for m in out.messages if m["number"] == 8153]
+
+
+def padded(rows):
+    """The text values that end in a space, by column."""
+    return {k: v for r in rows for k, v in r.items() if isinstance(v, str) and v != v.rstrip(" ")}
+
+
 def group_basic(server, password, R):
     T, check = begin(server, password, R, "basic")
-    ran(check, "default run", T.run_proc(), 12)
-    ran(check, "@what_to_check = 'cpu'", T.run_proc("@what_to_check = 'cpu'"), 6)
-    ran(check, "@what_to_check = 'memory'", T.run_proc("@what_to_check = 'memory'"), 6)
+    for name, parameters, sets in (("default run", "", 12),
+                                   ("@what_to_check = 'cpu'", "@what_to_check = 'cpu'", 6),
+                                   ("@what_to_check = 'memory'", "@what_to_check = 'memory'", 6)):
+        out = T.run_proc(parameters)
+        ran(check, name, out, sets)
+        check(name + ": no NULL warning", not null_warnings(out), null_warnings(out))
+    consumers = [r for s in out.with_columns("memory_consumer") for r in s]
+    check("the memory consumers have no trailing spaces",
+          any(r["memory_consumer"] == "Stolen Server Memory" for r in consumers)
+          and not padded(consumers), consumers)
     wrong = []
     for parameter, sets in (("@skip_queries", 10), ("@skip_plan_xml", 12),
                             ("@skip_waits", 11), ("@skip_perfmon", 11)):
@@ -317,6 +336,37 @@ def group_basic(server, password, R):
     check("each @skip_ parameter", not wrong, wrong)
     ran(check, "@debug = 1", T.run_proc("@debug = 1"), 19)
     ran(check, "@help = 1", T.run_proc("@help = 1"), 3)
+
+
+def group_dac(server, password, R):
+    """The advice to enable the DAC, which Amazon RDS does not allow."""
+    T, check = begin(server, password, R, "dac")
+    # A setting that is 0 on every server in the place of the DAC's.
+    off = {"N'remote admin connections'": "N'user connections'"}
+    parameters = "@skip_queries = 1, @skip_waits = 1, @skip_perfmon = 1"
+
+    def advice(procedure):
+        out = T.run_proc(parameters, procedure)
+        return out.errors[:3], sum(len(s) for s in out.with_columns("how_to_use_the_dac"))
+
+    copy = T.install("sp_pd_dac", off)
+    rds = T.rows("SELECT id = DB_ID(N'rdsadmin');")[0]["id"]
+    if rds is None:
+        got = advice(copy)
+        check("the DAC is off: one row of advice", got == ([], 1), got)
+        if os.environ.get("PD_TEST_FAKE_RDS") == "1":
+            try:
+                T.sql("CREATE DATABASE rdsadmin;", "master")
+                got = advice(copy)
+                check("a database named rdsadmin: no advice", got == ([], 0), got)
+            finally:
+                T.sql("IF DB_ID(N'rdsadmin') IS NOT NULL BEGIN ALTER DATABASE rdsadmin SET SINGLE_USER "
+                      "WITH ROLLBACK IMMEDIATE; DROP DATABASE rdsadmin; END;", "master")
+        else:
+            print("[dac] the rdsadmin database check was skipped: PD_TEST_FAKE_RDS is not set")
+    # The same check on a shared server: the copy looks for the scratch database.
+    got = advice(T.install("sp_pd_dac_rds", dict(off, rdsadmin=DATABASE)))
+    check("the RDS database is there: no advice", got == ([], 0), got)
 
 
 def group_grants(server, password, R):
@@ -574,6 +624,14 @@ CREATE OR ALTER PROCEDURE dbo.wdp_between_samples AS RETURN;
     check("no clear gives no message",
           not out.errors and not cleared(out) and list(found) == ["LCK_M_X"],
           (out.errors[:3], cleared(out), list(found)))
+    # Short background sleeps are not hash spills
+    for label, count, wait_ms, expected in (("short sleeps are left out of a sample", 200, 10000, []),
+                                            ("long sleeps are shown in a sample", 2, 5000, ["SLEEP_TASK"])):
+        between("UPDATE dbo.wdp_waits SET waiting_tasks_count = waiting_tasks_count + %d, "
+                "wait_time_ms = wait_time_ms + %d WHERE wait_type = N'SLEEP_TASK';" % (count, wait_ms))
+        out = T.run_proc(skip + ", @sample_seconds = 1", waits)
+        found = wait_rows(out)
+        check(label, not out.errors and list(found) == expected, (out.errors[:3], list(found)))
     between("UPDATE dbo.wdp_waits SET waiting_tasks_count = 3, wait_time_ms = 4500, "
             "max_wait_time_ms = 4000, signal_wait_time_ms = 9 WHERE wait_type = N'LCK_M_S';")
     out = T.run_proc(skip + ", @sample_seconds = 1", waits)
@@ -759,6 +817,13 @@ def group_blocking(server, password, R):
           == (1, ids[0], ids[0], 0), blocked)
     check("?> in the text of a blocking row becomes ? >",
           "/*? > ? >>*/" in (blocked.get("query_text") or ""), blocked.get("query_text"))
+    check("the text columns have no trailing spaces",
+          rows and not padded(rows) and blocked.get("wait_type") == "LCK_M_U"
+          and lead.get("wait_resource") == "", (padded(rows), blocked.get("wait_type")))
+    elapsed = [r["dd hh:mm:ss.mss"] for r in rows]
+    check("one space in the elapsed time",
+          elapsed and all(re.match(r"\d\d \d\d:\d\d:\d\d\.\d{3}$", e) for e in elapsed), elapsed)
+    check("no NULL warning", not null_warnings(out), null_warnings(out))
     out, rows = blocking()
     check("no blocking gives no rows", not out.errors and not rows, (out.errors[:3], rows))
 
@@ -868,7 +933,7 @@ def group_blocking_chains(server, password, R):
     out, found = report()
     elapsed = [str(found.get(i, {}).get("dd hh:mm:ss.mss")) for i in (20000, 20001)]
     check("elapsed time is never negative",
-          elapsed[0] == "00  00:00:00.000" and re.match(r"30  00:0\d:\d\d\.000$", elapsed[1]),
+          elapsed[0] == "00 00:00:00.000" and re.match(r"30 00:0\d:\d\d\.000$", elapsed[1]),
           (out.errors[:3], elapsed))
 
     fill([(20000, -2), (20001, -3), (20002, -4), (20003, -5)])
@@ -1068,8 +1133,9 @@ CREATE TABLE dbo.mem_groups (name sysname, request_max_memory_grant_percent int,
     pool_id int, total_cpu_usage_ms bigint, active_request_count int, queued_request_count int,
     blocked_task_count int, active_parallel_thread_count bigint);
 INSERT dbo.mem_groups (name, request_max_memory_grant_percent,
-    request_max_memory_grant_percent_numeric, pool_id)
-VALUES (N'whole', 25, 25, 1), (N'half', 0, 0.5, 2);
+    request_max_memory_grant_percent_numeric, total_reduced_memgrant_count,
+    total_cpu_usage_ms, pool_id)
+VALUES (N'whole', 25, 25, 0, 0, 1), (N'half', 0, 0.5, 0, 0, 2);
 CREATE TABLE dbo.mem_files (database_id int, size int);
 GO
 DECLARE @sql nvarchar(max) = N'CREATE DATABASE {1} ON ';
@@ -1093,6 +1159,7 @@ INSERT dbo.mem_files VALUES (DB_ID(N'{0}'), 131072), (DB_ID(N'{1}'), 131072);
     def run(parameters="@what_to_check = 'memory'", procedure="dbo.sp_pd_memory"):
         out = T.run_proc(parameters, procedure)
         check("%s runs without an error" % parameters[:40], not out.errors, out.errors[:3])
+        check("%s gives no NULL warning" % parameters[:40], not null_warnings(out), null_warnings(out))
         return out
 
     def column(out, wanted):
@@ -1361,10 +1428,10 @@ END;
                   (repr(text.get(30003)), repr(text.get(30004))))
             elapsed = {i: r["dd hh:mm:ss.mss"] for i, r in rows.items()}
             check(name + ": a request that started after the statement shows 0",
-                  re.match(r"00 +00:00:00\.000$", elapsed.get(30002, "")), elapsed.get(30002))
+                  re.match(r"00 00:00:00\.000$", elapsed.get(30002, "")), elapsed.get(30002))
             check(name + ": elapsed time, short and older than 576 hours",
-                  re.match(r"00 +00:00:\d\d\.\d{3}$", elapsed.get(30001, ""))
-                  and re.match(r"29 +04:0\d:\d\d\.000$", elapsed.get(30003, "")),
+                  re.match(r"00 00:00:\d\d\.\d{3}$", elapsed.get(30001, ""))
+                  and re.match(r"29 04:0\d:\d\d\.000$", elapsed.get(30003, "")),
                   (elapsed.get(30001), elapsed.get(30003)))
 
         level = {i: r["transaction_isolation_level"] for i, r in cpu.items()}
@@ -1399,6 +1466,16 @@ END;
               not out.errors and row.get("used_threads") == used
               and row.get("available_threads") == max(row.get("total_threads", 0) - used, 0),
               (out.errors[:3], row))
+
+    # Requests that have no text: the CPU list leaves them out, the memory list shows them.
+    T.sql("UPDATE dbo.pd_requests SET sql_handle = NULL, plan_handle = NULL;\n"
+          "UPDATE dbo.pd_grants SET sql_handle = NULL, plan_handle = NULL;")
+    for what, want in (("cpu", []), ("memory", [""] * 5)):
+        out = T.run_proc("@what_to_check = '%s'" % what, procedure=copy)
+        texts = [r["query_text"] for s in out.sets if "query_text" in s.columns for r in s]
+        check(what + ": requests with no text give no NULL warning",
+              not out.errors and texts == want and not null_warnings(out),
+              (out.errors[:3], texts, null_warnings(out)))
 
     # A statement at the end of a batch of 5 million characters.
     T.sql("DELETE dbo.pd_requests; DELETE dbo.pd_grants;")
@@ -1468,6 +1545,7 @@ END;
 
 GROUPS = [
     group_basic,
+    group_dac,
     group_grants,
     group_sample,
     group_waits_disk_perfmon,
