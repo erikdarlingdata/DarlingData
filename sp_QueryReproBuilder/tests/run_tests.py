@@ -1375,7 +1375,7 @@ PROCNAME_CASES = [
         "expect_repro": False,
         # Matches sp_QuickieStore: a three-part name only supplies the database
         # when the caller passed none, so this looks in qrb_pn_other and misses.
-        "expect_text": ["The stored procedure qrb_pn_proc " + PN_MISS + " qrb_pn_other"],
+        "expect_text": ["The stored procedure qrb_pn_proc in schema dbo " + PN_MISS + " qrb_pn_other"],
         "note": "explicitly passed @database_name beats the pasted one",
     },
     {
@@ -1385,8 +1385,26 @@ PROCNAME_CASES = [
         "expect_repro": False,
         # Proves the split and the adoption without depending on any captured
         # Query Store data: the message names the bare procedure and qrb_pn_db.
-        "expect_text": ["The stored procedure qrb_pn_nope " + PN_MISS + " qrb_pn_db"],
+        "expect_text": ["The stored procedure qrb_pn_nope in schema dbo " + PN_MISS + " qrb_pn_db"],
         "note": "a three-part miss reports the parsed name and parsed database",
+    },
+    {
+        "name": "procname:miss_without_schema_says_dbo",
+        "db": PN_DB,
+        "args": "@database_name = 'qrb_pn_db',\n        @procedure_name = 'qrb_pn_nope'",
+        "expect_repro": False,
+        "expect_text": ["The stored procedure qrb_pn_nope in schema dbo " + PN_MISS + " qrb_pn_db",
+                        "only dbo was searched"],
+        "note": "no schema was given, so the miss says that it looked in dbo only",
+    },
+    {
+        "name": "procname:miss_with_schema_names_it",
+        "db": PN_DB,
+        "args": "@database_name = 'qrb_pn_db',\n        @procedure_name = 'sys.qrb_pn_nope'",
+        "expect_repro": False,
+        "expect_text": ["The stored procedure qrb_pn_nope in schema sys " + PN_MISS + " qrb_pn_db"],
+        "expect_no_text": ["only dbo was searched"],
+        "note": "with a schema the miss names it",
     },
     {
         "name": "procname:two_part_unchanged",
@@ -1424,7 +1442,7 @@ PROCNAME_CASES = [
         "db": PN_DB,
         "args": "@database_name = '%s',\n        @procedure_name = 'dbo.qrb_pn_nope'" % PN_LONG,
         "expect_repro": False,
-        "expect_text": ["The stored procedure qrb_pn_nope " + PN_MISS + " " + PN_LONG],
+        "expect_text": ["The stored procedure qrb_pn_nope in schema dbo " + PN_MISS + " " + PN_LONG],
         "expect_no_text": ["PROC_ERROR", "current dynamic sql"],
         "note": "a 127 character database name is bracketed in full: it lost its closing bracket "
                 "(Msg 103) in a sysname variable",

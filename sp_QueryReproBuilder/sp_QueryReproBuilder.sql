@@ -1211,6 +1211,7 @@ BEGIN
         @name_as_given_found bit = 0,
         @view_definition bit = 1,
         @view_definition_note nvarchar(200) = N'',
+        @schema_note nvarchar(200) = N'',
         @database_executesql nvarchar(300) =
             QUOTENAME(@database_name) + N'.sys.sp_executesql';
 
@@ -1499,9 +1500,23 @@ OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
                     @view_definition_note = N'';
             END;
 
-            RAISERROR('The stored procedure %s does not appear to have any entries in Query Store for database %s
-Check that you spelled everything correctly and you''re in the right database%s',
-                       10, 1, @procedure_name, @database_name, @view_definition_note) WITH NOWAIT;
+            /*A name found as given can have a dot in it, which is not a schema*/
+            IF  @schema_was_given = 0
+            AND
+                (
+                    @name_schema IS NULL
+                 OR @name_as_given_found = 1
+                )
+            BEGIN
+                SELECT
+                    @schema_note =
+                        NCHAR(10) +
+                        N'No schema was given, so only dbo was searched. Use @procedure_schema or schema.name for another one';
+            END;
+
+            RAISERROR('The stored procedure %s in schema %s does not appear to have any entries in Query Store for database %s
+Check that you spelled everything correctly and you''re in the right database%s%s',
+                       10, 1, @procedure_name, @procedure_schema, @database_name, @view_definition_note, @schema_note) WITH NOWAIT;
             RETURN;
         END;
     END;
