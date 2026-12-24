@@ -1219,7 +1219,9 @@ def waits_tests(server, password, R):
     from a scratch copy of the proc that reads made-up waits, counters and uptime
     from tables in a scratch database."""
     grp = "Waits"
-    db = "perfcheck_test_waits_db"
+    # A new name for each run: SQL Server 2016 can keep a plan for the CREATE TABLE batch that
+    # has the id of the dropped database, and then fails with error 615.
+    db = "perfcheck_test_waits_db_" + uuid.uuid4().hex[:8]
     name = "perfcheck_test_waits_proc"
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
     with open(src, encoding="utf-8") as f:
@@ -1243,6 +1245,9 @@ def waits_tests(server, password, R):
     body, found = re.subn(r"(/\*\s+Check for possible TempDB allocation contention)",
                           r"SELECT @tempdb_data_file_count = 1, @processors = 8; \1", body)
     R.check(grp, "setup: check 2010 found in source", found == 1, str(found))
+    # The advice for THREADPOOL depends on MAXDOP, which must not change on the test server.
+    body, found = re.subn(r"CONVERT\(integer, c\.value_in_use\)", "CONVERT(integer, SESSION_CONTEXT(N'maxdop'))", body)
+    R.check(grp, "setup: MAXDOP of the wait checks found in source", found == 1, str(found))
     drop = ("SET NOCOUNT ON; DROP PROCEDURE IF EXISTS dbo.%s; IF DB_ID('%s') IS NOT NULL BEGIN "
             "ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%s]; END;"
             % (name, db, db, db))
@@ -1256,7 +1261,7 @@ def waits_tests(server, password, R):
     def background(seconds, names=clock):
         return [(w, 1000, seconds * 1000, 0) for w in names]
 
-    def run(waits, wall_s, tick_s=None, memory=(1, 32, 32), deadlocks=0):
+    def run(waits, wall_s, tick_s=None, memory=(1, 32, 32), deadlocks=0, maxdop=8):
         """Returns the server info text, and the details and priority by check id."""
         gb = 1024 * 1024
         counters = [("Memory Manager", "%s Server Memory (KB)" % c, "", v * gb)
@@ -1265,10 +1270,11 @@ def waits_tests(server, password, R):
         out, err = _sqlcmd(server, password, (
             "SET NOCOUNT ON; TRUNCATE TABLE {0}.dbo.waits; TRUNCATE TABLE {0}.dbo.counters; "
             "TRUNCATE TABLE {0}.dbo.uptime; INSERT {0}.dbo.uptime VALUES ({1}, {2}); "
-            "INSERT {0}.dbo.waits VALUES {3}; INSERT {0}.dbo.counters VALUES {4}; EXECUTE dbo.{5};").format(
+            "INSERT {0}.dbo.waits VALUES {3}; INSERT {0}.dbo.counters VALUES {4}; "
+            "EXECUTE sys.sp_set_session_context N'maxdop', {6}; EXECUTE dbo.{5};").format(
                 db, wall_s, wall_s if tick_s is None else tick_s,
                 ", ".join("(N'%s', %d, %d, 0, %d)" % w for w in waits),
-                ", ".join("(N'SQLServer:%s', N'%s', N'%s', %d)" % c for c in counters), name))
+                ", ".join("(N'SQLServer:%s', N'%s', N'%s', %d)" % c for c in counters), name, maxdop))
         errors = find_sql_errors(out + chr(10) + err)
         R.check(grp, "run: no severe SQL error, and it runs to the end",
                 not errors and SERVER_INFO_MARKER in out, str(errors) + err[:200])
@@ -1347,6 +1353,44 @@ def waits_tests(server, password, R):
         # Average waits keep their decimals.
         out, rows = run([("WRITELOG", 10000000, 9000000, 0)], 24 * hour)
         R.check(grp, "6001: an average wait of 0.9 ms", "averaging 0.90 ms" in str(rows.get("6001")), str(rows.get("6001")))
+
+        # Average waits of 250 ms and more, up 100 hours: 1% is 3,600,000 ms.
+        out, rows = run([("LCK_M_U", 13000, 3700000, 0), ("LCK_M_S", 14000, 3500000, 0),
+                         ("LCK_M_IX", 15000, 3700000, 0), ("WRITELOG", 14800, 3700000, 0),
+                         ("ASYNC_NETWORK_IO", 7400, 3700000, 0), ("CXPACKET", 7400, 3700000, 0),
+                         ("LCK_M_SCH_M", 40, 80000, 0)], 100 * hour)
+        got = {d.split()[2]: p for p, d in rows.get("6001", [])}
+        R.check(grp, "6001: 250 ms on average is Medium from 1% of uptime, for resource waits only, and High is the same",
+                got == {"LCK_M_U": "30", "WRITELOG": "30", "LCK_M_SCH_M": "20"}, str(got))
+        out, rows = run(background(5 * hour) + [("LCK_M_U", 400, 200000, 0)], 100 * hour)
+        R.check(grp, "6001: the 1% is of the time since the wait statistics were cleared",
+                [p for p, _d in rows.get("6001", [])] == ["30"], str(rows.get("6001")))
+        out, rows = run([("LCK_M_U", 100, 50000, 0)], hour)
+        R.check(grp, "6001: 250 ms on average still needs 60 seconds in total", "6001" not in rows, str(rows.get("6001")))
+        out, rows = run([("LCK_M_%s" % x, 1000000, 40000000 + i, 0) for i, x in enumerate(
+                        ("S", "X", "IS", "IX", "IU", "SIX", "BU", "SCH_S", "SCH_M", "RS_S"))]
+                        + [("LCK_M_U", 13000, 3700000, 0)], 100 * hour)
+        R.check(grp, "6001: still the ten largest waits",
+                len(rows.get("6001", [])) == 10 and "LCK_M_U " not in str(rows.get("6001")), str(rows.get("6001")))
+
+        # SOS_SCHEDULER_YIELD: one row, from 6102 at 25% and more, and from 6001 below that.
+        for share, want in ((25, ["6102"]), (60, ["6102"]), (24, ["6001"])):
+            out, rows = run([("SOS_SCHEDULER_YIELD", 1000000000, share * 3600000, share * 3600000)], 100 * hour)
+            got = [c for c in ("6001", "6102") if "SOS_SCHEDULER_YIELD" in str(rows.get(c))]
+            R.check(grp, "SOS_SCHEDULER_YIELD at %d%% is one row, and 6101 stays" % share,
+                    got == want and "6101" in rows, str(rows))
+
+        # Advice by wait type.
+        load = [("RESOURCE_SEMAPHORE_QUERY_COMPILE", 1000000, 72000000, 0), ("THREADPOOL", 1000000, 72000000, 0),
+                ("RESOURCE_SEMAPHORE", 1000000, 72000000, 0)]
+        for dop in (8, 0, 1):
+            out, rows = run(load, 100 * hour, maxdop=dop)
+            text = {d.split()[2]: d for _p, d in rows.get("6001", [])}
+            compiles, workers = text.get("RESOURCE_SEMAPHORE_QUERY_COMPILE", ""), text.get("THREADPOOL", "")
+            R.check(grp, "6001: advice for compile memory and worker threads, MAXDOP %d" % dop,
+                    "plan reuse" in compiles and "oversized grants" not in compiles
+                    and "oversized grants" in text.get("RESOURCE_SEMAPHORE", "")
+                    and "blocking chains" in workers and ("parallel" in workers) == (dop != 1), str(text))
 
         # Page latches in the first hours: 1.4% of 20 minutes is 17 seconds; 0.8% of 40 minutes is 19.2.
         out, rows = run([("PAGELATCH_UP", 1000, 17000, 0)], 1200)
@@ -1480,7 +1524,7 @@ def storage_tests(server, password, R):
         got = [x for x in rows if x[0] == "3003"]
         R.check(grp, "3003 averages all files of the location, and is Medium when that is fast",
                 len(got) == 1 and got[0][1] == "30" and got[0][6] == "E:"
-                and "2 of 4 database files have slow I/O. Average latency of all of them: 2.98 ms." in got[0][7], str(got))
+                and "2 of 4 database files have slow I/O. Average latency of all 4 files in this location, slow or not: 2.98 ms." in got[0][7], str(got))
         _, rows = run_io(slow)
         got = [x for x in rows if x[0] == "3003"]
         R.check(grp, "3003 is High when the average of the location is over the threshold",
@@ -1803,6 +1847,8 @@ def trace_tests(server, password, R):
         R.check(grp, "setup: the trace has the commands", count >= 2, str(count))
 
         out, err = run_perfcheck(server, password)
+        R.check(grp, "the reach of the real trace is in the server information",
+                re.search(r"^Default Trace Covers\t(Last \d|Less than 1 minute)", out, re.M) is not None, "no such row")
         rows = dbcc_rows(out, "SHRINKFILE")
         R.check(grp, "the default trace is readable", not [x for x in parse_result_rows(out) if x[0] == "5004"],
                 str([x for x in parse_result_rows(out) if x[0] == "5004"]))
@@ -1833,6 +1879,7 @@ def trace_tests(server, password, R):
         R.check(grp, "no ALTER TRACE, in a transaction: results, no error, transaction still open",
                 not errors and SERVER_INFO_MARKER in out and "open transactions: 1" in out, str(errors))
         R.check(grp, "no ALTER TRACE: one 5000 row", len(rows) == 1, str(rows))
+        R.check(grp, "no ALTER TRACE: no reach of the trace", "Default Trace Covers" not in out, "row found")
         grant = rows[0][8] if rows else "SELECT 1/0;"
         _, errors = query(grant)
         R.check(grp, "the GRANT of 5000 runs as it is", not errors, grant + str(errors))
@@ -1864,13 +1911,18 @@ def trace_tests(server, password, R):
             "(SYSDATETIME(), %d, 0, DB_ID(N'%s'), CONVERT(nvarchar(256), %s), N'%s', CONVERT(nvarchar(max), %s))"
             % row for row in made_up)
         reader = "FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t"
-        R.check(grp, "setup: one trace read in the source", body.count(reader) == 1, str(body.count(reader)))
+        R.check(grp, "setup: two trace reads in the source", body.count(reader) == 2, str(body.count(reader)))
+        real_body = body
+        # An event that the checks do not keep, as old as the session asks for. It is not the first one.
+        extra = (
+            ", (DATEADD(MINUTE, -CONVERT(integer, SESSION_CONTEXT(N'age')), SYSDATETIME()), 46, 0, 1, N'master', N'x', NULL)")
         body = body.replace(
             reader,
             "FROM (SELECT v.*, ObjectName = CONVERT(sysname, NULL), ObjectType = 0, "
             "Duration = CONVERT(bigint, 60000000), Severity = 0, Success = 1, Error = 0, "
             "IntegerData = 128, IsSystem = 0, SPID = 50 FROM (VALUES %s) AS v "
-            "(StartTime, EventClass, EventSubClass, DatabaseID, DatabaseName, FileName, TextData)) AS t" % values)
+            "(StartTime, EventClass, EventSubClass, DatabaseID, DatabaseName, FileName, TextData) "
+            "WHERE SESSION_CONTEXT(N'empty') IS NULL) AS t" % (values + extra))
         tmp = os.path.join(tempfile.mkdtemp(prefix="pc_trace_"), "scratch.sql")
         with open(tmp, "w", encoding="utf-8") as f:
             f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n")
@@ -1891,6 +1943,26 @@ def trace_tests(server, password, R):
                     len(rows) == 1 and rows[0][5] == (name if has_database else "N/A") and want in rows[0][7],
                     str(rows))
 
+        # How far back the trace goes, from an event that no check keeps.
+        def covers(text, setup=""):
+            out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + setup + " EXECUTE dbo.%s %s;" % (scratch, text))
+            info = dict(re.findall(r"^(Default Trace Covers|Slow Data File Autogrows \([^)]*\))\t(.*?)\s*$", out, re.M))
+            errors = any_sql_errors(out + chr(10) + err)
+            if errors or SERVER_INFO_MARKER not in out:
+                R.check(grp, "reach of the trace: no SQL error", False, str(errors))
+            value = info.pop("Default Trace Covers", None)
+            return value, [k[len("Slow Data File Autogrows ("):-1] for k in info], parse_result_rows(out)
+
+        for age, value, label in ((0, "Less than 1 minute", "less than 1 minute"), (90, "Last 90 minutes", "90 minutes"),
+                                  (993, "Last 16.5 hours", "16.5 hours"), (2880, "Last 48.0 hours", "48.0 hours"),
+                                  (7199, "Last 4.9 days", "4.9 days"), (14400, "Last 10.0 days", "7 days")):
+            got = covers("", "EXECUTE sys.sp_set_session_context N'age', %d;" % age)[:2]
+            R.check(grp, "an oldest event of %d minutes ago" % age, got == (value, [label]), str(got))
+        got = covers("@database_name = N'%s'" % db_b, "EXECUTE sys.sp_set_session_context N'age', 993;")[:2]
+        R.check(grp, "@database_name does not change the reach", got == ("Last 16.5 hours", []), str(got))
+        got = covers("", "EXECUTE sys.sp_set_session_context N'empty', 1;")[:2]
+        R.check(grp, "a trace without events", got == ("Nothing (the trace has no events)", []), str(got))
+
         out, err = _sqlcmd(server, password, "EXECUTE dbo.%s @database_name = N'%s';" % (scratch, db_a))
         growths = {x[6]: x[5] for x in parse_result_rows(out) if x[0] == "5001"}
         R.check(grp, "@database_name leaves out a growth recorded for another name",
@@ -1898,6 +1970,23 @@ def trace_tests(server, password, R):
         rows = dbcc_rows(out, "SHRINKFILE")
         R.check(grp, "@database_name counts its own commands, or all where the database is not recorded",
                 len(rows) == 1 and "Found %d instances" % (2 if has_database else 3) in rows[0][7], str(rows))
+
+        # Copies with a file that is not there, a second read that fails, and a trace that is off.
+        missing = "FROM sys.fn_trace_gettable(N'/perfcheck_test_no_such_file.trc', DEFAULT) AS t"
+        first, second = real_body.split(reader)[0], real_body.split(reader, 2)[-1]
+        middle = real_body[len(first) + len(reader):len(real_body) - len(second) - len(reader)]
+        for label, copy, value, ids in (
+                ("cannot be read", real_body.replace(reader, missing), None, ["5004"]),
+                ("fails on the second read", first + reader + middle + missing + second,
+                 "Unknown (the oldest event could not be read)", []),
+                ("is off", real_body.replace("WHERE t.is_default = 1;", "WHERE t.is_default = 2;"), None, ["5004"])):
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + copy + "\nGO\n")
+            r = subprocess.run(cmd, capture_output=True, timeout=300)
+            got = covers("")
+            R.check(grp, "a trace that %s" % label,
+                    r.returncode == 0 and got[0] == value and [x[0] for x in got[2] if x[0] == "5004"] == ids,
+                    "%s %s" % (got[:2], [x for x in got[2] if x[0] == "5004"]))
     finally:
         _, errors = query(
             "DROP PROCEDURE IF EXISTS dbo.%s; DROP USER IF EXISTS %s; "
@@ -1911,6 +2000,74 @@ def trace_tests(server, password, R):
                 os.rmdir(os.path.dirname(tmp))
             except OSError:
                 pass
+
+
+def rdsadmin_tests(server, password, R):
+    """rdsadmin is left out like a system database. A database with that name makes
+    other procedures believe that this is Amazon RDS, so a scratch copy of the proc
+    looks for the name of a scratch database instead."""
+    grp = "rdsadmin"
+    tag = uuid.uuid4().hex[:8]
+    managed = "perfcheck_test_rds_managed_" + tag
+    other = "perfcheck_test_rds_other_" + tag
+    name = "perfcheck_test_rds_proc_" + tag
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("ALTER PROCEDURE"):].rstrip()
+    if body.endswith("GO"):
+        body = body[:-2]
+    body = re.sub(r"ALTER PROCEDURE\s+dbo\.sp_PerfCheck(?![A-Za-z_])",
+                  "CREATE OR ALTER PROCEDURE dbo.%s" % name, body, count=1)
+    body = body.replace("rdsadmin", managed)
+    tmp = os.path.join(tempfile.mkdtemp(prefix="pc_rds_"), "scratch.sql")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n")
+
+    def checks(proc, args=""):
+        out, err = _sqlcmd(server, password, "EXECUTE dbo.%s %s;" % (proc, args))
+        errors = find_sql_errors(out + chr(10) + err)
+        R.check(grp, "run: no severe SQL error, and it runs to the end",
+                not errors and SERVER_INFO_MARKER in out, str(errors))
+        return {db: sorted(x[0] for x in parse_result_rows(out) if x[5] == db and x[0][0] in "79")
+                for db in (managed, other)}
+
+    try:
+        out, err = _sqlcmd(server, password, "".join(
+            "CREATE DATABASE [%s]; ALTER DATABASE [%s] SET AUTO_SHRINK ON; "
+            "ALTER DATABASE [%s] SET ALLOW_SNAPSHOT_ISOLATION ON; " % (db, db, db) for db in (managed, other)))
+        errors = find_sql_errors(out + err)
+        cmd = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-b", "-i", tmp]
+        r = subprocess.run(cmd, capture_output=True, timeout=300)
+        R.check(grp, "setup: scratch databases and proc created", r.returncode == 0 and not errors,
+                str(errors) + (r.stdout or b"").decode("utf-8", errors="replace")[:200])
+
+        got = checks("sp_PerfCheck")
+        R.check(grp, "without rdsadmin, every user database is checked",
+                got[managed] == got[other] and "7001" in got[other], str(got))
+        got = checks(name)
+        R.check(grp, "rdsadmin gets no row, and other databases do", not got[managed] and "7001" in got[other], str(got))
+        got = checks(name, "@database_name = N'%s'" % managed)
+        R.check(grp, "rdsadmin that is named is checked, without 7009, like a system database",
+                "7001" in got[managed] and "7009" not in got[managed], str(got))
+        _sqlcmd(server, password, "".join(
+            "ALTER DATABASE [%s] SET OFFLINE WITH ROLLBACK IMMEDIATE; " % db for db in (managed, other)))
+        got = checks(name)
+        R.check(grp, "rdsadmin that is not ONLINE gets no 9994", got == {managed: [], other: ["9994"]}, str(got))
+    finally:
+        # Online first: DROP DATABASE leaves the files of an offline database on disk.
+        out, err = _sqlcmd(server, password, "DROP PROCEDURE IF EXISTS dbo.%s; " % name + "".join(
+            "IF DB_ID('%s') IS NOT NULL BEGIN ALTER DATABASE [%s] SET ONLINE; "
+            "ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%s]; END; "
+            % (db, db, db, db) for db in (managed, other)))
+        R.check(grp, "cleanup: scratch databases and proc dropped",
+                not find_sql_errors(out + err) and not DB_marker(server, password, managed)
+                and not DB_marker(server, password, other), out + err)
+        try:
+            os.remove(tmp)
+            os.rmdir(os.path.dirname(tmp))
+        except OSError:
+            pass
 
 
 def preflight(server, password):
@@ -1959,6 +2116,7 @@ def main():
     storage_tests(args.server, args.password, R)
     server_tests(args.server, args.password, R)
     trace_tests(args.server, args.password, R)
+    rdsadmin_tests(args.server, args.password, R)
 
     for r in R.items:
         status = "PASS" if r["passed"] else "FAIL"

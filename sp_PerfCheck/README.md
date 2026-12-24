@@ -168,6 +168,11 @@ row says "Not reported by this platform" and check 4106 cannot fire.
 | 5103 | High Number of Deadlocks | High (20) / Medium (30) | More than 50/day = High, more than 9/day = Medium. Needs more than 9 deadlocks in total since startup |
 
 Checks 5001 through 5003 read the default trace and look back at most 7 days.
+SQL Server keeps only a few trace files, so on a busy server they can cover much
+less. The `Default Trace Covers` row in the server information says how far back
+they go, for example `Last 16.5 hours`. When that is less than 7 days, the
+`Slow Data File Autogrows` and `Slow Log File Autogrows` rows name that time instead
+of 7 days. No row from these checks only means that nothing happened in that time.
 Check 5004 tells a server that has nothing to report from a server where these
 checks did not run. It appears when the default trace cannot be read, or when the
 default trace is turned off. On Linux, the read can
@@ -194,6 +199,8 @@ something for performance. A wait type that is not on the list, such as `LATCH_E
 is never reported, however large it is. The list is in `sp_PerfCheck.sql`:
 search for "Insert important waits", and look at the `WHERE` clause of that query.
 
+When check 6102 reports `SOS_SCHEDULER_YIELD`, check 6001 leaves that wait out.
+
 Check 6001 does not emit a generic "high wait" finding. It names each finding by
 what the wait means for the server: `Storage-Related Waits`, `Memory-Related Waits`,
 `Lock / Blocking Waits`, `Page Latch Waits`, `Transaction Log Waits`,
@@ -212,11 +219,17 @@ waits (locking, memory, storage, page latch, transaction log, CPU) reach High at
 `@wait_high_pct` of uptime. They also reach High at an average wait of 1 second
 with at least 60 seconds of total wait time. They reach Medium at
 `@wait_medium_pct`, or at an average wait of 250 ms with at least 60 seconds of
-total wait time.
+total wait time. A wait below `@significant_wait_threshold_pct` gets that Medium row
+only when it is also at least 1% of uptime (or of the time since the wait statistics
+were cleared), because 60 seconds of short waits mean nothing on a server that has
+been up for months.
 Parallelism waits are usually a cost threshold or MAXDOP symptom, so they need
 100% of uptime just to reach Medium. Everything else stays Low.
 
 ### Database Configuration
+
+On Amazon RDS, a run on all databases leaves out `rdsadmin`, as it does the system
+databases: only Amazon can change its settings.
 
 | Check | Finding | Priority | Description |
 |-------|---------|----------|-------------|

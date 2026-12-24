@@ -122,6 +122,10 @@ seconds of total wait time) surfaces as High. It also asserts that `LCK_M_IS`
 (6.9 seconds of total wait time) does not surface. Both rows have an average
 wait over 1 second, so only the 6001 total-wait floor decides the result.
 
+**`rdsadmin`.** Several procedures take a database named `rdsadmin` as the sign of
+Amazon RDS, so do not create one on a shared instance. The `rdsadmin_tests` group
+runs a scratch copy of the procedure that looks for a scratch database instead.
+
 ### Why the forced-condition assertions are trusted
 
 Every forced-condition assertion was watched fail-to-fire at the non-triggering
@@ -154,11 +158,15 @@ would flake run-to-run):**
   dialed to a threshold on demand
 - Everything in the **Wait Statistics** (`6001`), **CPU Scheduling**
   (`6101`, `6102`), and **Memory Usage** (`6002`, `6003`) categories --
-  cumulative since restart, uncontrollable. The one exception is the `6001`
-  total-wait floor, which group 5 covers with fixed wait rows
+  cumulative since restart, uncontrollable. The exceptions use scratch copies
+  that read made-up waits: the `6001` total-wait floor (group 5), and the
+  `waits_tests` group, which also covers the 250 ms rule, the advice for each
+  wait type, and `SOS_SCHEDULER_YIELD` in `6001` or `6102` but not in both
 - The default-trace findings (`5001` slow auto-grow, `5002` auto-shrink events,
   `5003` disruptive DBCC) -- these read events that already happened, and
-  `5000` / `5004` fire only when the trace cannot be read at all
+  `5000` / `5004` fire only when the trace cannot be read at all. The
+  `trace_tests` group covers them, and the `Default Trace Covers` row, with
+  scratch copies that read made-up trace rows
 
 **Environment / OS state (would require an OS privilege change and a service
 restart, which CI cannot do):**
