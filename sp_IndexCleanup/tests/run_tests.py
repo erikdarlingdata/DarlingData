@@ -1222,6 +1222,18 @@ SELECT captured = COUNT(*) FROM cdc.change_tables;""")
               rows and not bad and not find_sql_errors(out),
               ", ".join(r["index_name"] for r in bad))
 
+    # A database that was never restored, and an index that was read but not written
+    new_case_db(server, password)
+    run_case_sql(server, password, """
+CREATE TABLE dbo.n (id integer NOT NULL PRIMARY KEY, a integer NOT NULL, INDEX n1 (a), INDEX n2 (a));
+INSERT dbo.n VALUES (1, 1), (2, 2);
+SELECT n.a FROM dbo.n AS n WITH (INDEX = n1) WHERE n.a = 1;""")
+    out = cleanup()
+    check("26l: a run sends no warning about NULLs in an aggregate",
+          find_rows(parse_output(out), table_name="n") and not find_sql_errors(out)
+          and "Null value is eliminated" not in out,
+          f"{out.count('Null value is eliminated')} warnings")
+
     drop_case_db(server, password)
     return results
 

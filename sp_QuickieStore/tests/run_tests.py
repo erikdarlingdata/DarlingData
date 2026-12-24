@@ -8483,6 +8483,27 @@ def made_up_rows_checks(server, password, R, G):
         R.check(G, "@sort_order = '%s' runs cleanly" % metric,
                 not errs and len(order) == len(MU_SHAPES), "errors=%s order=%s" % (errs[:1], order))
 
+    # 1251: no NULL reaches an aggregate. One row of a shape becomes an aborted one.
+    out, err = _sqlcmd(server, password,
+                       "UPDATE TOP (1) dbo.query_store_runtime_stats SET execution_type = 3, execution_type_desc = N'Aborted' "
+                       "WHERE plan_id = %d AND count_executions = 20000;" % MU_BAD_HOUR, database=MU_DB)
+    errs = find_sql_errors(out + "\n" + err)
+    warned = []
+    for extra in ("@find_high_impact = 1", "@find_parameter_sensitive = 1",
+                  "@include_query_ids = '1,2', @ignore_plan_ids = '3'"):
+        out, err = _sqlcmd(server, password, "EXECUTE dbo.mu_unknown @database_name = '%s', %s;" % (MU_DB, extra),
+                           database=MU_DB)
+        errs += find_sql_errors(out + "\n" + err)
+        if "Null value is eliminated" in out + err:
+            warned.append(extra)
+    R.check(G, "no warning about NULLs in an aggregate", not errs and not warned,
+            "errors=%s warned=%s" % (errs[:1], warned))
+    _, by_id, errs = shapes(", @top = 50")
+    row = by_id.get(MU_BAD_HOUR, {})
+    R.check(G, "aborted executions are counted, and not in the metrics",
+            not errs and number(row.get("aborted_executions")) == 20000 and number(row.get("total_executions")) == 20600,
+            "errors=%s row=%s" % (errs[:1], row))
+
 
 # Every group, in run order: (function, CI part, needs build_fixture to pass).
 # CI runs each part (--part k/PART_COUNT) on its own server, so balance the

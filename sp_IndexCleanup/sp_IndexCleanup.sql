@@ -2157,6 +2157,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 FROM #databases AS db
                 WHERE db.database_name COLLATE DATABASE_DEFAULT = rh.destination_database_name COLLATE DATABASE_DEFAULT
             )
+            AND   rh.restore_date IS NOT NULL
             GROUP BY
                 rh.destination_database_name
             OPTION(RECOMPILE);';
@@ -2349,6 +2350,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 (c.create_date),
                 (c.server_start)
         ) AS v (usage_since)
+        WHERE v.usage_since IS NOT NULL
     ) AS w
     OPTION(RECOMPILE);
 
@@ -5003,6 +5005,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ) AS v (last_use)
         WHERE us.database_id = @database_id
         AND   t.is_ms_shipped = 0
+        AND   v.last_use IS NOT NULL
         OPTION(RECOMPILE);',
             @target_executesql =
                 QUOTENAME(@current_database_name) + N'.sys.sp_executesql',

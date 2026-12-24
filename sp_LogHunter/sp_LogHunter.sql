@@ -1212,9 +1212,9 @@ BEGIN
             sl.log_date,
             sl.line_type,
             sl.database_name,
-            /*The last freeze of the database up to this line*/
+            /*The last freeze of the database up to this line, 0 when there is none*/
             freeze_id =
-                MAX(CASE WHEN sl.line_type = 'freeze' THEN sl.id END) OVER
+                MAX(CASE WHEN sl.line_type = 'freeze' THEN sl.id ELSE 0 END) OVER
                 (
                     PARTITION BY
                         sl.database_name
@@ -1229,19 +1229,28 @@ BEGIN
         SELECT
             s.id,
             s.freeze_id,
+            /*The two dates that no line can have keep NULLs out of the aggregates*/
             freeze_date =
-                MAX(CASE WHEN s.line_type = 'freeze' THEN s.log_date END) OVER
+                NULLIF
                 (
-                    PARTITION BY
-                        s.database_name,
-                        s.freeze_id
+                    MAX(CASE WHEN s.line_type = 'freeze' THEN s.log_date ELSE CONVERT(datetime, '17530101') END) OVER
+                    (
+                        PARTITION BY
+                            s.database_name,
+                            s.freeze_id
+                    ),
+                    CONVERT(datetime, '17530101')
                 ),
             resume_date =
-                MIN(CASE WHEN s.line_type = 'resume' THEN s.log_date END) OVER
+                NULLIF
                 (
-                    PARTITION BY
-                        s.database_name,
-                        s.freeze_id
+                    MIN(CASE WHEN s.line_type = 'resume' THEN s.log_date ELSE CONVERT(datetime, '99991231') END) OVER
+                    (
+                        PARTITION BY
+                            s.database_name,
+                            s.freeze_id
+                    ),
+                    CONVERT(datetime, '99991231')
                 )
         FROM snapshots AS s
     )

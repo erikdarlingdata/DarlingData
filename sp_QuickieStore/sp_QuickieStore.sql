@@ -5487,26 +5487,75 @@ so a blank list becomes NULL here too.
 */
 SELECT
     @include_plan_ids =
-        MAX(CASE WHEN fp.parameter_name = N'include_plan_ids' THEN fp.parameter_value END),
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'include_plan_ids'
+        ),
     @include_query_ids =
-        MAX(CASE WHEN fp.parameter_name = N'include_query_ids' THEN fp.parameter_value END),
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'include_query_ids'
+        ),
     @include_query_hashes =
-        MAX(CASE WHEN fp.parameter_name = N'include_query_hashes' THEN fp.parameter_value END),
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'include_query_hashes'
+        ),
     @include_plan_hashes =
-        MAX(CASE WHEN fp.parameter_name = N'include_plan_hashes' THEN fp.parameter_value END),
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'include_plan_hashes'
+        ),
     @include_sql_handles =
-        MAX(CASE WHEN fp.parameter_name = N'include_sql_handles' THEN fp.parameter_value END),
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'include_sql_handles'
+        ),
     @ignore_plan_ids =
-        MAX(CASE WHEN fp.parameter_name = N'ignore_plan_ids' THEN fp.parameter_value END),
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'ignore_plan_ids'
+        ),
     @ignore_query_ids =
-        MAX(CASE WHEN fp.parameter_name = N'ignore_query_ids' THEN fp.parameter_value END),
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'ignore_query_ids'
+        ),
     @ignore_query_hashes =
-        MAX(CASE WHEN fp.parameter_name = N'ignore_query_hashes' THEN fp.parameter_value END),
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'ignore_query_hashes'
+        ),
     @ignore_plan_hashes =
-        MAX(CASE WHEN fp.parameter_name = N'ignore_plan_hashes' THEN fp.parameter_value END),
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'ignore_plan_hashes'
+        ),
     @ignore_sql_handles =
-        MAX(CASE WHEN fp.parameter_name = N'ignore_sql_handles' THEN fp.parameter_value END)
-FROM @FilterParameters AS fp;
+        (
+            SELECT
+                MAX(fp.parameter_value)
+            FROM @FilterParameters AS fp
+            WHERE fp.parameter_name = N'ignore_sql_handles'
+        );
 
 /*
 Let's make sure things will work
@@ -8352,19 +8401,19 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
         pcts.query_hash,
         primary_window =
             CASE
-                WHEN MAX(CASE WHEN pcts.time_bucket = N'Business'  THEN pcts.pct END) > 50
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Business'  THEN pcts.pct ELSE 0 END) > 50
                     THEN N'Business ('  +
-                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Business' THEN pcts.pct END)) +
+                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Business' THEN pcts.pct ELSE 0 END)) +
                          N'%)'
-                WHEN MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct END) > 50
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct ELSE 0 END) > 50
                     THEN N'Off-hours (' +
-                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct END)) +
+                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct ELSE 0 END)) +
                          N'%)'
-                WHEN MAX(CASE WHEN pcts.time_bucket = N'Weekend'   THEN pcts.pct END) > 50
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Weekend'   THEN pcts.pct ELSE 0 END) > 50
                     THEN N'Weekend ('   +
-                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Weekend' THEN pcts.pct END)) +
+                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Weekend' THEN pcts.pct ELSE 0 END)) +
                          N'%)'
-                WHEN MAX(CASE WHEN pcts.time_bucket = N'Unknown' THEN 1 END) = 1
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Unknown' THEN 1 ELSE 0 END) = 1
                     THEN N'Unknown'
                 ELSE N'Spread'
             END
@@ -9224,6 +9273,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                 (s.total_writes_mb / NULLIF(s.total_executions, 0)),
                 (s.avg_tempdb_mb)
         ) AS m (mb)
+        WHERE m.mb IS NOT NULL
     ) AS sp
     WHERE
     (
@@ -9327,8 +9377,9 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
             ISNULL(100.0 * SUM(o.total_memory_mb) / NULLIF(MAX(t.total_memory_mb), 0), 0),
         @hi_executions_pct =
             ISNULL(100.0 * SUM(CONVERT(float, o.total_executions)) / NULLIF(MAX(t.total_executions), 0), 0),
+        /* NULL in every row before SQL Server 2017, and the percent is 0 then */
         @hi_tempdb_pct =
-            ISNULL(100.0 * SUM(o.total_tempdb_mb) / NULLIF(MAX(t.total_tempdb_mb), 0), 0),
+            ISNULL(100.0 * SUM(ISNULL(o.total_tempdb_mb, 0)) / NULLIF(MAX(t.total_tempdb_mb), 0), 0),
         @hi_rows_pct =
             ISNULL(100.0 * SUM(CONVERT(float, o.total_rows)) / NULLIF(MAX(t.total_rows), 0), 0)
     FROM #hi_output AS o
@@ -9397,7 +9448,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
             total_executions =
                 SUM(CONVERT(float, o.total_executions)),
             total_tempdb_mb =
-                SUM(CONVERT(float, o.total_tempdb_mb)),
+                SUM(CONVERT(float, ISNULL(o.total_tempdb_mb, 0))),
             total_rows =
                 SUM(CONVERT(float, o.total_rows))
         FROM #hi_output AS o
@@ -10139,6 +10190,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     formula: combined variance = SUM(n * (stdev^2 + avg^2)) / SUM(n)
     minus the square of the combined average, computed in float
     because the native microsecond values squared overflow decimals.
+    One group per execution type, and only the regular one is kept: a CASE for
+    the type in each aggregate hands it NULLs, and that sends a warning.
     */
     SELECT
         @current_table = 'inserting #ps_shape_stats',
@@ -10315,77 +10368,88 @@ FROM
     SELECT
         qsq.query_hash,
         qsp.query_plan_hash,
+        qsrs.execution_type,
         query_count =
-            COUNT_BIG(DISTINCT CASE WHEN qsrs.execution_type = 0 THEN qsp.query_id END),
+            COUNT_BIG(DISTINCT qsp.query_id),
         plan_count =
-            COUNT_BIG(DISTINCT CASE WHEN qsrs.execution_type = 0 THEN qsp.plan_id END),
+            COUNT_BIG(DISTINCT qsp.plan_id),
         last_execution_time =
-            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.last_execution_time END),
+            MAX(qsrs.last_execution_time),
         n =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions ELSE 0 END),
+            SUM(qsrs.count_executions),
         aborted_executions =
-            SUM(CASE WHEN qsrs.execution_type = 3 THEN qsrs.count_executions ELSE 0 END),
+            SUM(SUM(CASE WHEN qsrs.execution_type = 3 THEN qsrs.count_executions ELSE 0 END)) OVER
+            (
+                PARTITION BY
+                    qsq.query_hash,
+                    qsp.query_plan_hash
+            ),
         exception_executions =
-            SUM(CASE WHEN qsrs.execution_type = 4 THEN qsrs.count_executions ELSE 0 END),
+            SUM(SUM(CASE WHEN qsrs.execution_type = 4 THEN qsrs.count_executions ELSE 0 END)) OVER
+            (
+                PARTITION BY
+                    qsq.query_hash,
+                    qsp.query_plan_hash
+            ),
         cpu_sum =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_cpu_time * qsrs.count_executions END),
+            SUM(qsrs.avg_cpu_time * qsrs.count_executions),
         cpu_ex2 =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_cpu_time * qsrs.stdev_cpu_time + qsrs.avg_cpu_time * qsrs.avg_cpu_time) END),
+            SUM(qsrs.count_executions * (qsrs.stdev_cpu_time * qsrs.stdev_cpu_time + qsrs.avg_cpu_time * qsrs.avg_cpu_time)),
         cpu_min =
-            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_cpu_time END),
+            MIN(qsrs.min_cpu_time),
         cpu_max =
-            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_cpu_time END),
+            MAX(qsrs.max_cpu_time),
         duration_sum =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_duration * qsrs.count_executions END),
+            SUM(qsrs.avg_duration * qsrs.count_executions),
         duration_ex2 =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_duration * qsrs.stdev_duration + qsrs.avg_duration * qsrs.avg_duration) END),
+            SUM(qsrs.count_executions * (qsrs.stdev_duration * qsrs.stdev_duration + qsrs.avg_duration * qsrs.avg_duration)),
         duration_min =
-            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_duration END),
+            MIN(qsrs.min_duration),
         duration_max =
-            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_duration END),
+            MAX(qsrs.max_duration),
         rows_sum =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_rowcount * qsrs.count_executions END),
+            SUM(qsrs.avg_rowcount * qsrs.count_executions),
         rows_ex2 =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_rowcount * qsrs.stdev_rowcount + qsrs.avg_rowcount * qsrs.avg_rowcount) END),
+            SUM(qsrs.count_executions * (qsrs.stdev_rowcount * qsrs.stdev_rowcount + qsrs.avg_rowcount * qsrs.avg_rowcount)),
         rows_min =
-            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_rowcount END),
+            MIN(qsrs.min_rowcount),
         rows_max =
-            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_rowcount END),
+            MAX(qsrs.max_rowcount),
         memory_sum =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_query_max_used_memory * qsrs.count_executions END),
+            SUM(qsrs.avg_query_max_used_memory * qsrs.count_executions),
         memory_ex2 =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_query_max_used_memory * qsrs.stdev_query_max_used_memory + qsrs.avg_query_max_used_memory * qsrs.avg_query_max_used_memory) END),
+            SUM(qsrs.count_executions * (qsrs.stdev_query_max_used_memory * qsrs.stdev_query_max_used_memory + qsrs.avg_query_max_used_memory * qsrs.avg_query_max_used_memory)),
         memory_min =
-            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_query_max_used_memory END),
+            MIN(qsrs.min_query_max_used_memory),
         memory_max =
-            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_query_max_used_memory END),
+            MAX(qsrs.max_query_max_used_memory),
         physical_reads_sum =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_physical_io_reads * qsrs.count_executions END),
+            SUM(qsrs.avg_physical_io_reads * qsrs.count_executions),
         physical_reads_ex2 =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_physical_io_reads * qsrs.stdev_physical_io_reads + qsrs.avg_physical_io_reads * qsrs.avg_physical_io_reads) END),
+            SUM(qsrs.count_executions * (qsrs.stdev_physical_io_reads * qsrs.stdev_physical_io_reads + qsrs.avg_physical_io_reads * qsrs.avg_physical_io_reads)),
         physical_reads_min =
-            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_physical_io_reads END),
+            MIN(qsrs.min_physical_io_reads),
         physical_reads_max =
-            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_physical_io_reads END),
+            MAX(qsrs.max_physical_io_reads),
         writes_sum =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_logical_io_writes * qsrs.count_executions END),
+            SUM(qsrs.avg_logical_io_writes * qsrs.count_executions),
         writes_ex2 =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_logical_io_writes * qsrs.stdev_logical_io_writes + qsrs.avg_logical_io_writes * qsrs.avg_logical_io_writes) END),
+            SUM(qsrs.count_executions * (qsrs.stdev_logical_io_writes * qsrs.stdev_logical_io_writes + qsrs.avg_logical_io_writes * qsrs.avg_logical_io_writes)),
         writes_min =
-            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_logical_io_writes END),
+            MIN(qsrs.min_logical_io_writes),
         writes_max =
-            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_logical_io_writes END),' +
+            MAX(qsrs.max_logical_io_writes),' +
     CASE
         WHEN @new = 1
         THEN N'
         tempdb_sum =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_tempdb_space_used * qsrs.count_executions END),
+            SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions),
         tempdb_ex2 =
-            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_tempdb_space_used * qsrs.stdev_tempdb_space_used + qsrs.avg_tempdb_space_used * qsrs.avg_tempdb_space_used) END),
+            SUM(qsrs.count_executions * (qsrs.stdev_tempdb_space_used * qsrs.stdev_tempdb_space_used + qsrs.avg_tempdb_space_used * qsrs.avg_tempdb_space_used)),
         tempdb_min =
-            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_tempdb_space_used END),
+            MIN(qsrs.min_tempdb_space_used),
         tempdb_max =
-            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_tempdb_space_used END),'
+            MAX(qsrs.max_tempdb_space_used),'
         ELSE N'
         /*NULL, not 0: a zero would render in variance_metrics as a real
           measurement of no tempdb use, when the truth is the columns
@@ -10400,7 +10464,7 @@ FROM
             CONVERT(float, NULL),'
     END + N'
         max_dop =
-            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_dop END)
+            MAX(qsrs.max_dop)
     FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
     JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
         ON qsp.plan_id = qsrs.plan_id
@@ -10422,15 +10486,17 @@ FROM
     )
     GROUP BY
         qsq.query_hash,
-        qsp.query_plan_hash
-    HAVING
-        SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions ELSE 0 END) > 0
+        qsp.query_plan_hash,
+        qsrs.execution_type
 ) AS x
 CROSS APPLY
 (
     VALUES
-        (CONVERT(float, x.n))
+        /* NULLIF: a group that WHERE removes can have 0 executions */
+        (CONVERT(float, NULLIF(x.n, 0)))
 ) AS v (n_float)
+WHERE x.execution_type = 0
+AND   x.n > 0
 OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
@@ -15170,7 +15236,7 @@ BEGIN
                      Waits: each plan's total over the period, added up for
                      the query hash. NULL when no plan has a row for the wait.
                      */
-                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'SUM(waits.total_query_wait_time_ms)' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
+                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'CASE WHEN MAX(CASE WHEN waits.total_query_wait_time_ms IS NULL THEN 0 ELSE 1 END) = 1 THEN SUM(ISNULL(waits.total_query_wait_time_ms, 0)) END' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
                 END
                 + N'
             )
@@ -15320,7 +15386,7 @@ BEGIN
                      WHEN 'total log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions)'
                      WHEN 'total tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions)'
                      WHEN 'total rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions)'
-                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'SUM(waits.total_query_wait_time_ms)' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
+                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'CASE WHEN MAX(CASE WHEN waits.total_query_wait_time_ms IS NULL THEN 0 ELSE 1 END) = 1 THEN SUM(ISNULL(waits.total_query_wait_time_ms, 0)) END' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
                 END
                 + N'
             )
@@ -17343,23 +17409,23 @@ BEGIN
             deqs.statement_sql_handle,
             deqs.query_hash,
             SUM(deqs.total_grant_kb) / 1024.,
-            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_grant_kb END) / 1024.,
+            NULLIF(MAX(CASE WHEN deqs.n = 1 THEN deqs.last_grant_kb ELSE -1 END), -1) / 1024.,
             MIN(deqs.min_grant_kb) / 1024.,
             MAX(deqs.max_grant_kb) / 1024.,
             SUM(deqs.total_used_grant_kb) / 1024.,
-            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_used_grant_kb END) / 1024.,
+            NULLIF(MAX(CASE WHEN deqs.n = 1 THEN deqs.last_used_grant_kb ELSE -1 END), -1) / 1024.,
             MIN(deqs.min_used_grant_kb) / 1024.,
             MAX(deqs.max_used_grant_kb) / 1024.,
             SUM(deqs.total_ideal_grant_kb) / 1024.,
-            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_ideal_grant_kb END) / 1024.,
+            NULLIF(MAX(CASE WHEN deqs.n = 1 THEN deqs.last_ideal_grant_kb ELSE -1 END), -1) / 1024.,
             MIN(deqs.min_ideal_grant_kb) / 1024.,
             MAX(deqs.max_ideal_grant_kb) / 1024.,
             SUM(deqs.total_reserved_threads),
-            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_reserved_threads END),
+            NULLIF(MAX(CASE WHEN deqs.n = 1 THEN deqs.last_reserved_threads ELSE -1 END), -1),
             MIN(deqs.min_reserved_threads),
             MAX(deqs.max_reserved_threads),
             SUM(deqs.total_used_threads),
-            MAX(CASE WHEN deqs.n = 1 THEN deqs.last_used_threads END),
+            NULLIF(MAX(CASE WHEN deqs.n = 1 THEN deqs.last_used_threads ELSE -1 END), -1),
             MIN(deqs.min_used_threads),
             MAX(deqs.max_used_threads)
         FROM
@@ -19171,10 +19237,13 @@ LEFT JOIN
         s.database_id,
         s.plan_id,
         sort_value =
-            MAX(' +
+            ' +
     CASE
+        /* The lowest float stands in for NULL, so that MAX sees no NULL */
         WHEN @regression_mode = 1
-        THEN N's.change_since_regression_time_period'
+        THEN N'NULLIF(MAX(ISNULL(s.change_since_regression_time_period, -1.79E+308)), -1.79E+308)'
+        ELSE N'MAX(' +
+    CASE
         WHEN @sort_order = 'plan count by hashes'
         THEN N's.plan_hash_count_for_query_hash'
         WHEN @sort_order_is_a_wait = 1
@@ -19204,12 +19273,13 @@ LEFT JOIN
                  WHEN 'total rows' THEN N'total_rowcount'
                  ELSE N'avg_cpu_time_ms'
             END
-    END + N')' +
+    END + N')'
+    END +
     CASE
         WHEN @regression_mode = 1
         THEN N',
         from_zero_value =
-            MAX(CASE WHEN s.change_since_regression_time_period IS NULL THEN s.current_metric_average END)'
+            NULLIF(MAX(CASE WHEN s.change_since_regression_time_period IS NULL THEN ISNULL(s.current_metric_average, -1.79E+308) ELSE -1.79E+308 END), -1.79E+308)'
         ELSE N''
     END + N'
     FROM ' +
