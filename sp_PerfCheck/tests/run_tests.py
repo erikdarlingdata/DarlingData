@@ -626,7 +626,8 @@ def wait_floor_tests(server, password, R):
     scratch copy of the proc from the source file with sys.dm_os_wait_stats
     (the #wait_stats feed) swapped for two fixed rows, both with an average
     wait over 1 second: LCK_M_IS at 4 waits / 6,900 ms total (under the floor,
-    must not surface) and LCK_M_X at 40 waits / 80,000 ms (over it, High).
+    must not surface) and LCK_M_X at 40 waits / 80,000 ms (over it, but under
+    1% of uptime, so Low).
     The uptime the proc divides by is pinned to 30 days in the scratch copy, so
     only the long-average path decides. Unpinned, a container with minutes of
     uptime lets the 6,900 ms row qualify through the share-of-uptime path (6.9 s
@@ -667,8 +668,8 @@ def wait_floor_tests(server, password, R):
         names = " ".join(x[6] for x in waits if len(x) > 6)
         errors = find_sql_errors(out + chr(10) + err)
         R.check(grp, "run: no severe SQL error", not errors, str(errors))
-        R.check(grp, "LCK_M_X (avg 2 s, 80 s total) surfaces as High",
-                any("LCK_M_X" in x[6] and x[1] == "20" for x in waits), names)
+        R.check(grp, "LCK_M_X (avg 2 s, 80 s total) surfaces as Low",
+                any("LCK_M_X" in x[6] and x[1] == "40" for x in waits), names)
         R.check(grp, "LCK_M_IS (avg 1.7 s, 6.9 s total) does not surface",
                 "LCK_M_IS" not in names, names)
     finally:
@@ -1350,6 +1351,8 @@ def waits_tests(server, password, R):
         R.check(grp, "6101: signal waits over 1% of uptime are still High",
                 rows.get("6101", [("", "")])[0][0] == "20" and "CPU pressure detected" in out, str(rows.get("6101")))
 
+        R.check(grp, "a run has no warning about NULLs in an aggregate", "Null value is eliminated" not in out, out[-300:])
+
         # Average waits keep their decimals.
         out, rows = run([("WRITELOG", 10000000, 9000000, 0)], 24 * hour)
         R.check(grp, "6001: an average wait of 0.9 ms", "averaging 0.90 ms" in str(rows.get("6001")), str(rows.get("6001")))
@@ -1358,10 +1361,12 @@ def waits_tests(server, password, R):
         out, rows = run([("LCK_M_U", 13000, 3700000, 0), ("LCK_M_S", 14000, 3500000, 0),
                          ("LCK_M_IX", 15000, 3700000, 0), ("WRITELOG", 14800, 3700000, 0),
                          ("ASYNC_NETWORK_IO", 7400, 3700000, 0), ("CXPACKET", 7400, 3700000, 0),
-                         ("LCK_M_SCH_M", 40, 80000, 0)], 100 * hour)
+                         ("LCK_M_SCH_M", 40, 80000, 0), ("LCK_M_IS", 1000, 3700000, 0),
+                         ("LCK_M_BU", 1000, 3500000, 0)], 100 * hour)
         got = {d.split()[2]: p for p, d in rows.get("6001", [])}
-        R.check(grp, "6001: 250 ms on average is Medium from 1% of uptime, for resource waits only, and High is the same",
-                got == {"LCK_M_U": "30", "WRITELOG": "30", "LCK_M_SCH_M": "20"}, str(got))
+        R.check(grp, "6001: from 1% of uptime, 250 ms on average is Medium and 1 second is High, for resource waits only",
+                got == {"LCK_M_U": "30", "WRITELOG": "30", "LCK_M_IS": "20", "LCK_M_BU": "40", "LCK_M_SCH_M": "40"},
+                str(got))
         out, rows = run(background(5 * hour) + [("LCK_M_U", 400, 200000, 0)], 100 * hour)
         R.check(grp, "6001: the 1% is of the time since the wait statistics were cleared",
                 [p for p, _d in rows.get("6001", [])] == ["30"], str(rows.get("6001")))
@@ -1374,9 +1379,9 @@ def waits_tests(server, password, R):
                 len(rows.get("6001", [])) == 10 and "LCK_M_U " not in str(rows.get("6001")), str(rows.get("6001")))
 
         # SOS_SCHEDULER_YIELD: one row, from 6102 at 25% and more, and from 6001 below that.
-        for share, want in ((25, ["6102"]), (60, ["6102"]), (24, ["6001"])):
+        for share, want in ((25, [("6102", "30")]), (60, [("6102", "20")]), (24, [("6001", "30")])):
             out, rows = run([("SOS_SCHEDULER_YIELD", 1000000000, share * 3600000, share * 3600000)], 100 * hour)
-            got = [c for c in ("6001", "6102") if "SOS_SCHEDULER_YIELD" in str(rows.get(c))]
+            got = [(c, p) for c in ("6001", "6102") for p, d in rows.get(c, []) if "SOS_SCHEDULER_YIELD" in d]
             R.check(grp, "SOS_SCHEDULER_YIELD at %d%% is one row, and 6101 stays" % share,
                     got == want and "6101" in rows, str(rows))
 

@@ -192,7 +192,7 @@ appears with `@database_name` too, whichever database the commands ran in.
 | 6002 | High Stolen Memory Percentage | High (20) / Medium (30) / Low (40) | Stolen memory as a share of the memory that SQL Server can use (the larger of target and total server memory). Over 30% = High, over 15% = Medium |
 | 6003 | Top Memory Consumer | Informational (50) | When 6002 fires: top 5 non-buffer-pool memory clerks using 1 GB or more |
 | 6101 | High Signal Wait Ratio | High (20) / Medium (30) / Low (40) | CPU scheduler contention; 50% = High, 30% = Medium, fires at 25%. Needs signal waits of at least 1% of uptime (or of the time since the wait statistics were cleared) |
-| 6102 | High SOS_SCHEDULER_YIELD Waits | High (20) / Medium (30) / Low (40) | CPU pressure from frequent yields; same 50/30/25 thresholds |
+| 6102 | High SOS_SCHEDULER_YIELD Waits | High (20) / Medium (30) | CPU pressure from frequent yields; 50% = High, fires at 25% |
 
 Check 6001 looks only at a fixed list of wait types, picked because they mean
 something for performance. A wait type that is not on the list, such as `LATCH_EX`,
@@ -216,13 +216,18 @@ with `2:` for tempdb.
 
 Severity is calibrated by category rather than applied flat. Resource-pressure
 waits (locking, memory, storage, page latch, transaction log, CPU) reach High at
-`@wait_high_pct` of uptime. They also reach High at an average wait of 1 second
-with at least 60 seconds of total wait time. They reach Medium at
-`@wait_medium_pct`, or at an average wait of 250 ms with at least 60 seconds of
-total wait time. A wait below `@significant_wait_threshold_pct` gets that Medium row
-only when it is also at least 1% of uptime (or of the time since the wait statistics
-were cleared), because 60 seconds of short waits mean nothing on a server that has
-been up for months.
+`@wait_high_pct` of uptime, and Medium at `@wait_medium_pct`. Long waits need less:
+
+| Average wait | Total wait time | Priority |
+|--------------|-----------------|----------|
+| 1 second or more | At least 60 seconds and 1% of uptime | High |
+| 250 ms or more | At least 60 seconds and 1% of uptime | Medium |
+| Over 1 second | At least 60 seconds, under 1% of uptime | Low |
+
+After the wait statistics are cleared, the 1% is of the time since then. 1% is about
+14 minutes of waiting a day. Without it, one long wait makes a server that has been
+up for months look like it has a blocking problem.
+
 Parallelism waits are usually a cost threshold or MAXDOP symptom, so they need
 100% of uptime just to reach Medium. Everything else stays Low.
 

@@ -118,7 +118,7 @@ instance. The harness builds a scratch copy of the proc
 (`dbo.sp_PerfCheck_zz_waitfloor` in `master`, dropped afterwards) from
 `sp_PerfCheck.sql`. In the copy, two fixed rows replace `sys.dm_os_wait_stats`,
 and the uptime is pinned to 30 days. The harness asserts that `LCK_M_X` (80
-seconds of total wait time) surfaces as High. It also asserts that `LCK_M_IS`
+seconds of total wait time, under 1% of the uptime) surfaces as Low. It also asserts that `LCK_M_IS`
 (6.9 seconds of total wait time) does not surface. Both rows have an average
 wait over 1 second, so only the 6001 total-wait floor decides the result.
 

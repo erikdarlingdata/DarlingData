@@ -1978,20 +1978,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     (
                         /* Auto-grow and auto-shrink events */
                         t.EventClass IN (92, 93, 94, 95)
-                        /* DBCC Events */
+                        /*
+                        DBCC Events. The CASE keeps the LIKEs away from the text of
+                        the other events, which can be hundreds of thousands.
+                        */
                         OR
-                        (
-                              t.EventClass = 116
-                          AND
-                          (
-                                 t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
-                          )
-                        )
+                            CASE
+                                WHEN t.EventClass <> 116
+                                THEN 0
+                                WHEN t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
+                                THEN 1
+                                ELSE 0
+                            END = 1
                         /* Server memory change events */
                         OR t.EventClass = 137
                         /* Deadlock events - typically not in default trace but including for completeness */
@@ -2737,7 +2740,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WAIT_AT_LOW_PRIORITY lock waits from an online index rebuild) is enough.
         An average of 250 ms also needs 1% of that time: on a server that has
         been up for months, 60 seconds of short blocking is noise. The query
-        below keeps these for the resource categories only.
+        below keeps these for the resource categories only. Over 1 second there
+        is a row without that 1%, but it is Low.
         */
         AND
         (
@@ -2797,10 +2801,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     THEN
                         CASE
                             WHEN ws.wait_time_percent_of_uptime >= @wait_high_pct
-                            OR   (ws.avg_wait_ms >= 1000.0 AND ws.wait_time_ms >= 60000)
+                            OR   (ws.avg_wait_ms >= 1000.0 AND ws.wait_time_ms >= 60000 AND ws.wait_time_percent_of_uptime >= 1.0)
                             THEN 20 /* High: dominates uptime, or each wait is very long and the total is not trivial */
                             WHEN ws.wait_time_percent_of_uptime >= @wait_medium_pct
-                            OR   (ws.avg_wait_ms >= 250.0 AND ws.wait_time_ms >= 60000)
+                            OR   (ws.avg_wait_ms >= 250.0 AND ws.wait_time_ms >= 60000 AND ws.wait_time_percent_of_uptime >= 1.0)
                             THEN 30 /* Medium */
                             ELSE 40 /* Low */
                         END
@@ -2880,10 +2884,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM #wait_stats AS ws
         /*
         The ways into #wait_stats: a large share of uptime, or a long
-        average wait (the priority CASE above rates those High for
-        resource waits). Filtering on the share alone dropped the second.
+        average wait (the priority CASE above rates those High for resource
+        waits from 1% of uptime, and Low below that). Filtering on the share
+        alone dropped the second.
         The long-average path needs at least 60 seconds of total wait time,
-        so a few long waits do not qualify or rate High on their own.
+        so a few long waits do not qualify on their own.
         An average of 250 ms is a Medium row for resource waits, and only
         when it is also at least 1% of uptime.
         */
@@ -3087,9 +3092,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     CASE
                         WHEN @sos_scheduler_yield_pct_of_uptime >= 50.0
                         THEN 20 /* High: >=50% of uptime in scheduler yields */
-                        WHEN @sos_scheduler_yield_pct_of_uptime >= 30.0
-                        THEN 30 /* Medium: >=30% of uptime */
-                        ELSE 40 /* Low: >=25% of uptime */
+                        /* Not Low: check 6001 rates 20 to 25% as Medium, and leaves the rest to this check */
+                        ELSE 30 /* Medium: >=25% of uptime */
                     END,
                     N'CPU Scheduling',
                     N'High SOS_SCHEDULER_YIELD Waits',
@@ -4327,24 +4331,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ELSE 0
                     END
                 ),
-            @min_data_file_size =
-                MIN
-                (
-                    CASE
-                        WHEN tf.type_desc = N'ROWS'
-                        THEN tf.size_mb
-                        ELSE NULL
-                    END
-                ),
-            @max_data_file_size =
-                MAX
-                (
-                    CASE
-                        WHEN tf.type_desc = N'ROWS'
-                        THEN tf.size_mb
-                        ELSE NULL
-                    END
-                ),
             @has_percent_growth =
                 MAX
                 (
@@ -4368,6 +4354,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     END
                 )
         FROM #tempdb_files AS tf;
+
+        SELECT
+            @min_data_file_size = MIN(tf.size_mb),
+            @max_data_file_size = MAX(tf.size_mb)
+        FROM #tempdb_files AS tf
+        WHERE tf.type_desc = N'ROWS';
 
         /* Count the different growth settings of the data files */
         SELECT
