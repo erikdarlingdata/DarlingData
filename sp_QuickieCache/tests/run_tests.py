@@ -824,6 +824,26 @@ def group_totals(server, password, R):
             ("UPDATE %s.dbo.made_tt SET c = 1;" % q, "master", True)):
         total("trigger from %s: %s" % (db or "its database", text), 800 if held else 1400,
               [filler, caller(text, 700, db=db)] + trigger, every + ", @ignore_system_databases = 0")
+    # After USE, a plan keeps the database that the batch started in.
+    both = every + ", @ignore_system_databases = 0"
+    for start, held in (("USE %s; " % q, True), ("use [%s]\r\n" % q, True), ("SELECT used = 1; ", False),
+                        ("SELECT c FROM dbo.reuse; ", False)):
+        total("a batch that starts with: " + start.strip(), 1000 if held else 1900,
+              [filler, caller(start + "SELECT dbo.made_fa(1);", 900, db="master", start=2 * len(start))] + fn, both)
+    total("USE after the call", 1900,
+          [filler, caller("SELECT dbo.made_fa(1); USE %s;" % q, 900, db="master")] + fn, both)
+    # A synonym with the module's name, in the caller's database.
+    T.sql("USE tempdb; DROP SYNONYM IF EXISTS dbo.made_fa, dbo.made_ie; "
+          "CREATE SYNONYM dbo.made_fa FOR {0}.dbo.made_fa; CREATE SYNONYM dbo.made_ie FOR {0}.dbo.made_ie;".format(q))
+    try:
+        total("a function through a synonym", 1000,
+              [filler, caller("SELECT dbo.made_fa(1);", 900, db="tempdb")] + fn, both)
+        total("a function of another schema than the synonym", 1900,
+              [filler, caller("SELECT s2.made_fa(1);", 900, db="tempdb")] + fn, both)
+        total("a procedure through a synonym", 900,
+              [filler, caller("INSERT #t EXECUTE made_ie;", 800, db="tempdb")] + proc, both)
+    finally:
+        T.sql("USE tempdb; DROP SYNONYM IF EXISTS dbo.made_fa, dbo.made_ie;")
     # A module of another schema, and one with a bracket, a dot and a space in its name.
     odd = module("function", "s2.[made ]].fb]", 101, 900)
     for text, held in (("SELECT s2.[made ]].fb](1);", True), ("SELECT dbo.[made ]].fb](1);", False)):

@@ -3741,6 +3741,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             logical_writes bigint NOT NULL,
             execution_count bigint NOT NULL,
             statement_text nvarchar(4000) COLLATE Latin1_General_100_BIN2 NULL,
+            has_use bit NOT NULL,
             exec_position integer NOT NULL DEFAULT 0,
             is_data_change bit NOT NULL DEFAULT 0
         );
@@ -3757,7 +3758,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
             physical_reads,
             logical_writes,
             execution_count,
-            statement_text
+            statement_text,
+            has_use
         )
         SELECT
             c.sql_handle,
@@ -3767,7 +3769,17 @@ OPTION(RECOMPILE, MAXDOP 1);';
             c.physical_reads,
             c.logical_writes,
             c.execution_count,
-            z.statement_text
+            z.statement_text,
+            /* After USE in a batch, the plan still has the database the batch started in */
+            has_use =
+                CASE
+                    WHEN SUBSTRING(c.sql_handle, 1, 1) <> 0x02
+                    THEN 0
+                    WHEN N' ' + SUBSTRING(st.text, 1, c.statement_start_offset / 2) COLLATE Latin1_General_100_CI_AS
+                           LIKE N'%[^A-Z0-9_@#$]USE[^A-Z0-9_@#$]%'
+                    THEN 1
+                    ELSE 0
+                END
         FROM
         (
             SELECT TOP (1000)
@@ -4105,12 +4117,30 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     WHEN ho.is_procedure = 1
                     AND  c.exec_position = 0
                     THEN 0
-                    WHEN c.database_id = ho.database_id
-                    AND
-                    (
-                         x.search_text LIKE ho.schema_pattern
-                      OR x.search_text LIKE ho.name_pattern
-                    )
+                    /*
+                    A name without its database counts from the same database, after
+                    USE, or when a synonym in the caller's database has that name
+                    */
+                    WHEN CASE
+                             WHEN x.search_text LIKE ho.schema_pattern
+                             OR   x.search_text LIKE ho.name_pattern
+                             THEN
+                                 CASE
+                                     WHEN c.database_id = ho.database_id
+                                     OR   c.has_use = 1
+                                     THEN 1
+                                     WHEN OBJECT_ID
+                                          (
+                                              QUOTENAME(DB_NAME(c.database_id)) +
+                                              N'.' +
+                                              QUOTENAME(OBJECT_SCHEMA_NAME(ho.object_id, ho.database_id)) +
+                                              N'.' +
+                                              QUOTENAME(OBJECT_NAME(ho.object_id, ho.database_id)),
+                                              N'SN'
+                                          ) IS NOT NULL
+                                     THEN 1
+                                 END
+                         END = 1
                     THEN 1
                     WHEN x.search_text LIKE ho.database_schema_pattern
                     OR   x.search_text LIKE ho.database_pattern
