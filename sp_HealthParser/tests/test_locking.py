@@ -1,5 +1,7 @@
 """Blocked process reports, deadlocks and the plans of their queries."""
 
+import threading
+import time
 from xml.sax.saxutils import escape, quoteattr
 
 from run_tests import DATABASE, diagnostics_event, find_sql_errors, plain_event
@@ -260,6 +262,75 @@ def plan_tests(T, R):
     finally:
         for db in (DB_A, DB_B):
             T.sql("DROP DATABASE IF EXISTS %s;" % db, "master")
+
+
+def schema_change_tests(T, R):
+    """An open schema change: the plan of an UPDATE and the name of a procedure wait for its lock."""
+    G = "Schema change"
+    try:
+        T.sql("CREATE DATABASE %s;" % DB_A, "master")
+        T.sql("CREATE TABLE dbo.t (i integer NOT NULL PRIMARY KEY, z bigint NULL);\n"
+              "INSERT dbo.t (i, z) SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), ROW_NUMBER() OVER (ORDER BY (SELECT 1)) "
+              "FROM sys.all_columns AS c;\nSELECT i = NULLIF(t.i, 0) INTO dbo.u FROM dbo.t AS t;\n"
+              "CREATE STATISTICS z ON dbo.t (z);\nGO\n"
+              "CREATE PROCEDURE dbo.p AS SELECT 1;\nGO\n"
+              "EXECUTE sys.sp_executesql N'UPDATE t SET t.z = o.n /*hp_change_update*/ "
+              "FROM dbo.t AS t JOIN (SELECT i = u.i % 1000, n = SUM(u.i) FROM dbo.u AS u "
+              "GROUP BY u.i % 1000) AS o ON o.i = t.i WHERE t.z > 5;';\n"
+              "EXECUTE sys.sp_executesql N'SELECT n = COUNT_BIG(*) /*hp_change_select*/ "
+              "FROM dbo.u AS t JOIN sys.all_columns AS c ON c.column_id = t.i;';", DB_A)
+        ids = T.rows("SELECT d = DB_ID(), o = OBJECT_ID(N'dbo.p')", DB_A)[0]
+        rpc = "\nProc [Database Id = %d Object Id = %d]    " % (ids["d"], ids["o"])
+        update, select = frame(T, DB_A, "hp_change_update"), frame(T, DB_A, "hp_change_select")
+
+        def mine(spid, a_frame, text):
+            return process(spid, db=DB_A, dbid=ids["d"], frames=[a_frame], text=text, resource="KEY: 201:1")
+
+        T.events([
+            blocking_event(report(mine(61, update, "the update"), process(62)),
+                           report(mine(63, select, "the select"), process(64)),
+                           report(mine(65, select, rpc), process(66))),
+            deadlock_event(mine(51, update, "the update"), mine(52, select, rpc))])
+        holder = threading.Thread(target=T.sql, args=(
+            "BEGIN TRANSACTION;\nGO\nALTER TABLE dbo.t ADD y integer NULL;\nGO\n"
+            "ALTER PROCEDURE dbo.p AS SELECT 2;\nGO\nWAITFOR DELAY '00:00:14'; /*hp_change_hold*/ ROLLBACK;", DB_A))
+        holder.start()
+        for _ in range(50):
+            if T.rows("SELECT r.session_id FROM sys.dm_exec_requests AS r WHERE r.wait_type = N'WAITFOR' "
+                      "AND r.database_id = DB_ID(N'%s')" % DB_A, "master"):
+                break
+            time.sleep(0.2)
+        started = time.monotonic()
+        # @@LOCK_TIMEOUT and the transaction are read after the run, in the same batch
+        found, out = T.run(DAY + "; SELECT s = CONCAT('AFTER|', @@LOCK_TIMEOUT, '|', @@OPTIONS & 16384, "
+                           "'|', @@TRANCOUNT, '|', XACT_STATE()); COMMIT",
+                           "SET XACT_ABORT ON; SET LOCK_TIMEOUT 20000; BEGIN TRANSACTION;")
+        took = time.monotonic() - started
+        R.check(G, "the wait is short", took < 9, "%.1f s" % took)
+        holder.join()
+        R.check(G, "the run has no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
+        R.check(G, "the caller's settings and transaction stay", "AFTER|20000|16384|1|1" in out, out[-600:])
+        R.check(G, "one message", out.count("could not be read") == 1, out[-600:])
+        for kind in ("blocking", "deadlocks"):
+            rows = found.get("available plans for " + kind, [])
+            locked = [r for r in rows if "the update" in r["query_text"]]
+            others = [r for r in rows if "the update" not in r["query_text"]]
+            R.check(G, "the row of the locked plan stays, without its plan (%s)" % kind,
+                    len(locked) == 1 and locked[0]["query_plan"] is None
+                    and locked[0]["execution_count"] == 1, locked)
+            R.check(G, "the other plans are there (%s)" % kind,
+                    others and all("ShowPlanXML" in (r["query_plan"] or "") for r in others), others)
+            R.check(G, "a locked procedure keeps its ids (%s)" % kind,
+                    any("Object Id = %d" % ids["o"] in r["query_text"] for r in others), others)
+
+        found, out = T.run(DAY)
+        rows = found.get("available plans for deadlocks", [])
+        R.check(G, "no lock: every plan, the name, and no message",
+                len(rows) == 2 and all("ShowPlanXML" in (r["query_plan"] or "") for r in rows)
+                and any("dbo.p" in r["query_text"] for r in rows) and "could not be read" not in out,
+                (rows, out[-300:]))
+    finally:
+        T.sql("DROP DATABASE IF EXISTS %s;" % DB_A, "master")
 
 
 def end_mark_ok(rows):

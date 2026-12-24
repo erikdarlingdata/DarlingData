@@ -428,15 +428,204 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     /*
     The plans that a list shows. TRY_CAST is written once, into this table:
     a CASE that tests and then returns it converts a large plan each time.
+    plan_text is read first, so a lock never makes a plan convert twice.
     A plan that is not here as XML is NULL, and the list shows its text.
     */
     CREATE TABLE
         #quickie_cache_list_plans
     (
+        id integer IDENTITY PRIMARY KEY,
         list_key integer NULL,
         plan_handle varbinary(64) NULL,
-        query_plan xml NULL
+        statement_start_offset integer NOT NULL,
+        statement_end_offset integer NOT NULL,
+        plan_text nvarchar(max) NULL,
+        query_plan xml NULL,
+        is_read bit NULL
     );
+
+    /* The name of each module, read once */
+    CREATE TABLE
+        #quickie_cache_object_names
+    (
+        id integer IDENTITY PRIMARY KEY,
+        database_id integer NOT NULL,
+        object_id integer NOT NULL,
+        schema_name nvarchar(128) COLLATE DATABASE_DEFAULT NULL,
+        object_name nvarchar(128) COLLATE DATABASE_DEFAULT NULL,
+        is_read bit NULL,
+        full_name AS
+            CASE
+                WHEN is_read = 0
+                THEN N'object_id ' +
+                     CONVERT(nvarchar(11), object_id) +
+                     N' (a schema change holds a lock on it, so its name was not read)'
+                ELSE ISNULL
+                     (
+                         QUOTENAME(schema_name) +
+                         N'.' +
+                         QUOTENAME(object_name),
+                         N'object_id ' +
+                         CONVERT(nvarchar(11), object_id) +
+                         N' (no permission to see its name, or it was dropped)'
+                     )
+            END,
+        UNIQUE (database_id, object_id)
+    );
+
+    /*
+    The modules whose name could not be read. An open ALTER TABLE locks the
+    table's triggers, and the text of a trigger waits for that lock too.
+    */
+    CREATE TABLE
+        #quickie_cache_locked_modules
+    (
+        sql_handle varbinary(64) NOT NULL PRIMARY KEY
+    );
+
+    /*
+    A read that takes a schema stability lock waits while another session
+    changes that object. So read every row at once with a time-out. When a
+    lock is in the way, read one row at a time: the first 10 locked rows
+    wait 100 milliseconds, the others not at all. is_read is 0 for a row that
+    could not be read. The SET options end with this batch, and XACT_ABORT is
+    off so that a time-out does not doom a caller's transaction.
+    */
+    DECLARE
+        @bounded_read nvarchar(max) = N'
+    SET XACT_ABORT OFF;
+    SET LOCK_TIMEOUT 1000;
+
+    DECLARE
+        @id integer = 0,
+        @timeouts integer = 0;
+
+    BEGIN TRY
+        UPDATE
+            t
+        SET
+            {set},
+            t.is_read = 1
+        FROM {from}
+        WHERE t.is_read IS NULL
+        OPTION(RECOMPILE, MAXDOP 1);
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() <> 1222
+        BEGIN
+            THROW;
+        END;
+
+        SET LOCK_TIMEOUT 100;
+
+        WHILE 1 = 1
+        BEGIN
+            SELECT
+                @id = MIN(t.id)
+            FROM {table} AS t
+            WHERE t.is_read IS NULL
+            AND   t.id > @id;
+
+            IF @id IS NULL
+            BEGIN
+                BREAK;
+            END;
+
+            BEGIN TRY
+                UPDATE
+                    t
+                SET
+                    {set},
+                    t.is_read = 1
+                FROM {from}
+                WHERE t.id = @id
+                OPTION(MAXDOP 1);
+            END TRY
+            BEGIN CATCH
+                IF ERROR_NUMBER() <> 1222
+                BEGIN
+                    THROW;
+                END;
+
+                UPDATE
+                    t
+                SET
+                    t.is_read = 0
+                FROM {table} AS t
+                WHERE t.id = @id;
+
+                SELECT
+                    @timeouts += 1;
+
+                IF @timeouts = 10
+                BEGIN
+                    SET LOCK_TIMEOUT 0;
+                END;
+            END CATCH;
+        END;
+    END CATCH;',
+        @read_plans nvarchar(max) = N'',
+        @read_names nvarchar(max) = N'',
+        @read_synonyms nvarchar(max) = N'',
+        @unread_plans bigint = 0,
+        @unread_message nvarchar(400) =
+            N'%I64d query plan(s) could not be read and are left out: another session is changing the schema of a table that they use. Run this again when that is done.';
+
+    SELECT
+        @read_plans =
+            REPLACE(REPLACE(REPLACE(@bounded_read,
+            N'{set}', N't.plan_text = qp.query_plan'),
+            N'{from}', N'#quickie_cache_list_plans AS t
+        OUTER APPLY sys.dm_exec_text_query_plan
+        (
+            t.plan_handle,
+            t.statement_start_offset,
+            t.statement_end_offset
+        ) AS qp'),
+            N'{table}', N'#quickie_cache_list_plans') + N'
+
+    UPDATE
+        t
+    SET
+        t.query_plan = TRY_CAST(t.plan_text AS xml)
+    FROM #quickie_cache_list_plans AS t
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    SELECT
+        @unread_plans = COUNT_BIG(*)
+    FROM #quickie_cache_list_plans AS t
+    WHERE t.is_read = 0;';
+
+    SELECT
+        @read_names =
+            REPLACE(REPLACE(REPLACE(@bounded_read,
+            N'{set}', N't.schema_name = OBJECT_SCHEMA_NAME(t.object_id, t.database_id),
+            t.object_name = OBJECT_NAME(t.object_id, t.database_id)'),
+            N'{from}', N'#quickie_cache_object_names AS t'),
+            N'{table}', N'#quickie_cache_object_names');
+
+    SELECT
+        @read_synonyms =
+            REPLACE(REPLACE(REPLACE(@bounded_read,
+            N'{set}', N't.is_synonym =
+                CASE
+                    WHEN OBJECT_ID
+                         (
+                             QUOTENAME(DB_NAME(t.caller_database_id)) +
+                             N''.'' +
+                             QUOTENAME(n.schema_name) +
+                             N''.'' +
+                             QUOTENAME(n.object_name),
+                             N''SN''
+                         ) IS NOT NULL
+                    THEN 1
+                    ELSE 0
+                END'),
+            N'{from}', N'#quickie_cache_called_synonyms AS t
+        JOIN #quickie_cache_object_names AS n
+          ON  n.database_id = t.database_id
+          AND n.object_id = t.object_id'),
+            N'{table}', N'#quickie_cache_called_synonyms');
 
     DECLARE
         @clean_texts nvarchar(max) = N'
@@ -751,19 +940,25 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             (TABLOCK)
         (
             plan_handle,
-            query_plan
+            statement_start_offset,
+            statement_end_offset
         )
         SELECT
             lt.plan_handle,
-            TRY_CAST(qp.query_plan AS xml)
-        FROM #quickie_cache_list_texts AS lt
-        OUTER APPLY sys.dm_exec_text_query_plan
-        (
-            lt.plan_handle,
             0,
             -1
-        ) AS qp
+        FROM #quickie_cache_list_texts AS lt
         OPTION(RECOMPILE, MAXDOP 1);
+
+        EXECUTE sys.sp_executesql
+            @read_plans,
+            N'@unread_plans bigint OUTPUT',
+            @unread_plans OUTPUT;
+
+        IF @unread_plans > 0
+        BEGIN
+            RAISERROR(@unread_message, 10, 1, @unread_plans) WITH NOWAIT;
+        END;
 
         SELECT TOP (@top)
             database_name =
@@ -818,15 +1013,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                 N'-- This is a huge query plan.' + NCHAR(13) + NCHAR(10) +
                                 N'-- Remove the headers and footers, save it as a .sqlplan file, and re-open it.' + NCHAR(13) + NCHAR(10) +
                                 NCHAR(13) + NCHAR(10) +
-                                REPLACE(qp.query_plan, N'<RelOp', NCHAR(13) + NCHAR(10) + N'<RelOp') +
+                                REPLACE(lp.plan_text, N'<RelOp', NCHAR(13) + NCHAR(10) + N'<RelOp') +
                                 NCHAR(13) + NCHAR(10) COLLATE Latin1_General_Bin2
-                        FROM (SELECT x = 1) AS x
-                        OUTER APPLY sys.dm_exec_text_query_plan
-                        (
-                            sup.plan_handle,
-                            0,
-                            -1
-                        ) AS qp
                         FOR
                             XML
                             PATH(N''),
@@ -902,6 +1090,42 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     */
     IF @find_duplicate_plans = 1
     BEGIN
+        /* Find the triggers whose text can't be read now */
+        INSERT
+            #quickie_cache_object_names
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            object_id
+        )
+        SELECT DISTINCT
+            os.database_id,
+            os.object_id
+        FROM sys.dm_exec_trigger_stats AS os
+        WHERE os.database_id < 32761
+        AND   os.database_id = ISNULL(@database_id, os.database_id)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        EXECUTE sys.sp_executesql
+            @read_names;
+
+        INSERT
+            #quickie_cache_locked_modules
+        WITH
+            (TABLOCK)
+        (
+            sql_handle
+        )
+        SELECT DISTINCT
+            os.sql_handle
+        FROM sys.dm_exec_trigger_stats AS os
+        JOIN #quickie_cache_object_names AS n
+          ON  n.database_id = os.database_id
+          AND n.object_id = os.object_id
+        WHERE n.is_read = 0
+        OPTION(RECOMPILE, MAXDOP 1);
+
         /*
         One read of the DMV, without the texts: at 10 KB for each statement
         they are most of what a sort or a spool would write to tempdb.
@@ -999,12 +1223,35 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND   ISNULL(pa.value, 0) < 32761
         AND   (@database_id IS NULL OR pa.value = @database_id)
         /* A statement whose text is gone has nothing to show */
-        AND   EXISTS
+        AND
+        (
+              EXISTS
               (
                   SELECT
                       1/0
-                  FROM sys.dm_exec_sql_text(qs.sql_handle) AS st
+                  FROM sys.dm_exec_sql_text
+                  (
+                      (
+                          SELECT
+                              qs.sql_handle
+                          WHERE NOT EXISTS
+                          (
+                              SELECT
+                                  1/0
+                              FROM #quickie_cache_locked_modules AS lm
+                              WHERE lm.sql_handle = qs.sql_handle
+                          )
+                      )
+                  ) AS st
               )
+           OR EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #quickie_cache_locked_modules AS lm
+                  WHERE lm.sql_handle = qs.sql_handle
+              )
+        )
         OPTION(RECOMPILE, MAXDOP 1);
 
         SELECT
@@ -1158,7 +1405,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         N''
                     )
             FROM #quickie_cache_duplicate_statements AS ds
-            CROSS APPLY sys.dm_exec_sql_text(ds.sql_handle) AS st
+            CROSS APPLY sys.dm_exec_sql_text
+            (
+                (
+                    SELECT
+                        ds.sql_handle
+                    WHERE NOT EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM #quickie_cache_locked_modules AS lm
+                        WHERE lm.sql_handle = ds.sql_handle
+                    )
+                )
+            ) AS st
             WHERE ds.query_hash = d.query_hash
             AND   ISNULL(ds.database_id, -1) = ISNULL(d.database_id, -1)
             AND   ISNULL(ds.module_handle, 0x) = ISNULL(d.module_handle, 0x)
@@ -2917,6 +3177,39 @@ OPTION(RECOMPILE, MAXDOP 1);';
         @ignore_system_databases,
         @rdsadmin_database_id;
 
+    INSERT
+        #quickie_cache_object_names
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        object_id
+    )
+    SELECT DISTINCT
+        os.database_id,
+        os.object_id
+    FROM #quickie_cache_dm_exec_object_stats AS os
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    EXECUTE sys.sp_executesql
+        @read_names;
+
+    INSERT
+        #quickie_cache_locked_modules
+    WITH
+        (TABLOCK)
+    (
+        sql_handle
+    )
+    SELECT DISTINCT
+        os.sql_handle
+    FROM #quickie_cache_dm_exec_object_stats AS os
+    JOIN #quickie_cache_object_names AS n
+      ON  n.database_id = os.database_id
+      AND n.object_id = os.object_id
+    WHERE n.is_read = 0
+    OPTION(RECOMPILE, MAXDOP 1);
+
     /*
     Name the statement rows of procedures, functions, and triggers. The
     row's sql_handle is that of the plan it shows.
@@ -2924,19 +3217,13 @@ OPTION(RECOMPILE, MAXDOP 1);';
     UPDATE
         qs
     SET
-        qs.object_name =
-            ISNULL
-            (
-                QUOTENAME(OBJECT_SCHEMA_NAME(o.object_id, o.database_id)) +
-                N'.' +
-                QUOTENAME(OBJECT_NAME(o.object_id, o.database_id)),
-                N'object_id ' +
-                CONVERT(nvarchar(11), o.object_id) +
-                N' (no permission to see its name, or it was dropped)'
-            )
+        qs.object_name = n.full_name
     FROM #quickie_cache_query_stats AS qs
     JOIN #quickie_cache_dm_exec_object_stats AS o
       ON o.sql_handle = qs.sample_sql_handle
+    JOIN #quickie_cache_object_names AS n
+      ON  n.database_id = o.database_id
+      AND n.object_id = o.object_id
     WHERE qs.query_type = 'Statement'
     OPTION(RECOMPILE, MAXDOP 1);
 
@@ -3015,16 +3302,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_id = totals.database_id,
         database_name = DB_NAME(totals.database_id),
         object_id = totals.object_id,
-        object_name =
-            ISNULL
-            (
-                QUOTENAME(OBJECT_SCHEMA_NAME(totals.object_id, totals.database_id)) +
-                N'.' +
-                QUOTENAME(OBJECT_NAME(totals.object_id, totals.database_id)),
-                N'object_id ' +
-                CONVERT(nvarchar(11), totals.object_id) +
-                N' (no permission to see its name, or it was dropped)'
-            ),
+        object_name = n.full_name,
         plan_count = totals.plan_count,
         total_executions = totals.total_executions,
         total_cpu_ms = totals.total_cpu_ms,
@@ -3104,6 +3382,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
       AND winner.database_id = totals.database_id
       AND winner.object_id = totals.object_id
       AND winner.n = 1
+    JOIN #quickie_cache_object_names AS n
+      ON  n.database_id = totals.database_id
+      AND n.object_id = totals.object_id
     OPTION(RECOMPILE, MAXDOP 1);
 
     IF @debug = 1
@@ -3270,7 +3551,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
         ORDER BY
             s.total_worker_time * 1.0E0 * op.execution_count DESC
     ) AS c
-    CROSS APPLY sys.dm_exec_sql_text(c.sql_handle) AS st
+    CROSS APPLY sys.dm_exec_sql_text
+    (
+        (
+            SELECT
+                c.sql_handle
+            WHERE NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #quickie_cache_locked_modules AS lm
+                WHERE lm.sql_handle = c.sql_handle
+            )
+        )
+    ) AS st
     CROSS APPLY
     (
         /* The statement's last offset, and its last 4,000 characters, where a hint is */
@@ -3637,8 +3931,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
         database_id,
         object_id,
         database_name,
-        schema_name,
-        object_name,
         is_procedure,
         is_trigger,
         is_scalar_function,
@@ -3656,17 +3948,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
         st.dbid,
         st.objectid,
         database_name = UPPER(DB_NAME(st.dbid) COLLATE Latin1_General_100_BIN2),
-        /* A trigger is named by its table, read further down */
-        schema_name =
-            CASE
-                WHEN ts.executions IS NULL
-                THEN UPPER(OBJECT_SCHEMA_NAME(st.objectid, st.dbid) COLLATE Latin1_General_100_BIN2)
-            END,
-        object_name =
-            CASE
-                WHEN ts.executions IS NULL
-                THEN UPPER(OBJECT_NAME(st.objectid, st.dbid) COLLATE Latin1_General_100_BIN2)
-            END,
         is_procedure =
             CASE
                 WHEN ps.executions IS NOT NULL
@@ -3698,7 +3979,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
         average_physical_reads = ISNULL(ps.physical_reads, ts.physical_reads),
         average_logical_writes = ISNULL(ps.logical_writes, ts.logical_writes)
     FROM large_objects AS l
-    CROSS APPLY sys.dm_exec_sql_text(l.sql_handle) AS st
+    CROSS APPLY sys.dm_exec_sql_text
+    (
+        (
+            SELECT
+                l.sql_handle
+            WHERE NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #quickie_cache_locked_modules AS lm
+                WHERE lm.sql_handle = l.sql_handle
+            )
+        )
+    ) AS st
     OUTER APPLY
     (
         SELECT
@@ -3721,6 +4015,47 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM sys.dm_exec_trigger_stats AS x
         WHERE x.sql_handle = l.sql_handle
     ) AS ts
+    OPTION(RECOMPILE);
+
+    /* A table function is not in the stats of the objects */
+    INSERT
+        #quickie_cache_object_names
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        object_id
+    )
+    SELECT DISTINCT
+        ho.database_id,
+        ho.object_id
+    FROM #quickie_cache_held_objects AS ho
+    WHERE ho.database_id IS NOT NULL
+    AND   ho.object_id IS NOT NULL
+    AND   NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #quickie_cache_object_names AS n
+              WHERE n.database_id = ho.database_id
+              AND   n.object_id = ho.object_id
+          )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    EXECUTE sys.sp_executesql
+        @read_names;
+
+    /* A trigger is named by its table, read further down */
+    UPDATE
+        ho
+    SET
+        ho.schema_name = UPPER(n.schema_name COLLATE Latin1_General_100_BIN2),
+        ho.object_name = UPPER(n.object_name COLLATE Latin1_General_100_BIN2)
+    FROM #quickie_cache_held_objects AS ho
+    JOIN #quickie_cache_object_names AS n
+      ON  n.database_id = ho.database_id
+      AND n.object_id = ho.object_id
+    WHERE ho.is_trigger = 0
     OPTION(RECOMPILE);
 
     IF EXISTS
@@ -3796,7 +4131,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
             ORDER BY
                 w.worker_time DESC
         ) AS c
-        CROSS APPLY sys.dm_exec_sql_text(c.sql_handle) AS st
+        CROSS APPLY sys.dm_exec_sql_text
+        (
+            (
+                SELECT
+                    c.sql_handle
+                WHERE NOT EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #quickie_cache_locked_modules AS lm
+                    WHERE lm.sql_handle = c.sql_handle
+                )
+            )
+        ) AS st
         CROSS APPLY
         (
             SELECT
@@ -4050,6 +4398,41 @@ OPTION(RECOMPILE, MAXDOP 1);';
         ) AS p
         OPTION(RECOMPILE);
 
+        /* Names that can be a synonym in the caller's database */
+        CREATE TABLE
+            #quickie_cache_called_synonyms
+        (
+            id integer IDENTITY PRIMARY KEY,
+            caller_database_id integer NOT NULL,
+            database_id integer NOT NULL,
+            object_id integer NOT NULL,
+            is_synonym bit NULL,
+            is_read bit NULL
+        );
+
+        INSERT
+            #quickie_cache_called_synonyms
+        WITH
+            (TABLOCK)
+        (
+            caller_database_id,
+            database_id,
+            object_id
+        )
+        SELECT DISTINCT
+            c.database_id,
+            ho.database_id,
+            ho.object_id
+        FROM #quickie_cache_held_objects AS ho
+        JOIN #quickie_cache_callers AS c
+          ON c.database_id <> ho.database_id
+        WHERE c.has_use = 0
+        AND   CHARINDEX(ho.object_name, c.statement_text) > 0
+        OPTION(RECOMPILE);
+
+        EXECUTE sys.sp_executesql
+            @read_synonyms;
+
         /* What each object keeps of its work, one measure at a time */
         WITH
             held AS
@@ -4129,15 +4512,16 @@ OPTION(RECOMPILE, MAXDOP 1);';
                                      WHEN c.database_id = ho.database_id
                                      OR   c.has_use = 1
                                      THEN 1
-                                     WHEN OBJECT_ID
+                                     WHEN EXISTS
                                           (
-                                              QUOTENAME(DB_NAME(c.database_id)) +
-                                              N'.' +
-                                              QUOTENAME(OBJECT_SCHEMA_NAME(ho.object_id, ho.database_id)) +
-                                              N'.' +
-                                              QUOTENAME(OBJECT_NAME(ho.object_id, ho.database_id)),
-                                              N'SN'
-                                          ) IS NOT NULL
+                                              SELECT
+                                                  1/0
+                                              FROM #quickie_cache_called_synonyms AS cs
+                                              WHERE cs.caller_database_id = c.database_id
+                                              AND   cs.database_id = ho.database_id
+                                              AND   cs.object_id = ho.object_id
+                                              AND   cs.is_synonym = 1
+                                          )
                                      THEN 1
                                  END
                          END = 1
@@ -4344,11 +4728,14 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 os.database_id,
                 os.object_id
         ) AS os
+        JOIN #quickie_cache_object_names AS names
+          ON  names.database_id = os.database_id
+          AND names.object_id = os.object_id
         CROSS APPLY
         (
             SELECT
                 database_name = UPPER(DB_NAME(os.database_id) COLLATE Latin1_General_100_BIN2),
-                object_name = UPPER(OBJECT_NAME(os.object_id, os.database_id) COLLATE Latin1_General_100_BIN2)
+                object_name = UPPER(names.object_name COLLATE Latin1_General_100_BIN2)
         ) AS n
         WHERE n.object_name IS NOT NULL
         AND   n.database_name IS NOT NULL
@@ -4385,7 +4772,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 ORDER BY
                     os.cached_time DESC
             ) AS h
-            CROSS APPLY sys.dm_exec_sql_text(h.sql_handle) AS st
+            CROSS APPLY sys.dm_exec_sql_text
+            (
+                (
+                    SELECT
+                        h.sql_handle
+                    WHERE NOT EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM #quickie_cache_locked_modules AS lm
+                        WHERE lm.sql_handle = h.sql_handle
+                    )
+                )
+            ) AS st
             CROSS APPLY
             (
                 SELECT
@@ -5245,7 +5645,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
                 ) AS integer
             )
     FROM #quickie_cache_shown_statements AS ss
-    CROSS APPLY sys.dm_exec_sql_text(ss.sql_handle) AS st
+    CROSS APPLY sys.dm_exec_sql_text
+    (
+        (
+            SELECT
+                ss.sql_handle
+            WHERE NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #quickie_cache_locked_modules AS lm
+                WHERE lm.sql_handle = ss.sql_handle
+            )
+        )
+    ) AS st
     CROSS APPLY
     (
         SELECT
@@ -5293,26 +5706,47 @@ OPTION(RECOMPILE, MAXDOP 1);';
     AND   h.hint LIKE N'(PLANPERVALUE(ObjectID=%,QueryVariantID=%)'
     OPTION(RECOMPILE, MAXDOP 1);
 
+    INSERT
+        #quickie_cache_object_names
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        object_id
+    )
+    SELECT DISTINCT
+        ss.database_id,
+        ss.object_id
+    FROM #quickie_cache_shown_statements AS ss
+    WHERE ss.object_id > 0
+    AND   ss.database_id IS NOT NULL
+    AND   NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #quickie_cache_object_names AS n
+              WHERE n.database_id = ss.database_id
+              AND   n.object_id = ss.object_id
+          )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    EXECUTE sys.sp_executesql
+        @read_names;
+
     /* Name the rows that show a variant */
     UPDATE
         s
     SET
-        s.object_name =
-            ISNULL
-            (
-                QUOTENAME(OBJECT_SCHEMA_NAME(ss.object_id, s.database_id)) +
-                N'.' +
-                QUOTENAME(OBJECT_NAME(ss.object_id, s.database_id)),
-                N'object_id ' +
-                CONVERT(nvarchar(11), ss.object_id) +
-                N' (no permission to see its name, or it was dropped)'
-            )
+        s.object_name = n.full_name
     FROM #quickie_cache_scored AS s
     JOIN #quickie_cache_shown_statements AS ss
       ON  ss.sql_handle = s.sample_sql_handle
       AND ss.statement_start_offset = s.sample_statement_start
       AND ss.statement_end_offset = s.sample_statement_end
       AND ss.database_id = s.database_id
+    JOIN #quickie_cache_object_names AS n
+      ON  n.database_id = ss.database_id
+      AND n.object_id = ss.object_id
     WHERE s.query_type = 'Statement'
     AND   s.object_name IS NULL
     AND   ss.object_id > 0
@@ -5935,7 +6369,20 @@ OPTION(RECOMPILE, MAXDOP 1);';
             ELSE st.text
         END
     FROM #quickie_cache_scored AS s
-    OUTER APPLY sys.dm_exec_sql_text(s.sample_sql_handle) AS st
+    OUTER APPLY sys.dm_exec_sql_text
+    (
+        (
+            SELECT
+                s.sample_sql_handle
+            WHERE NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #quickie_cache_locked_modules AS lm
+                WHERE lm.sql_handle = s.sample_sql_handle
+            )
+        )
+    ) AS st
     WHERE s.surfaced = 1
     OPTION(RECOMPILE, MAXDOP 1);
 
@@ -5955,20 +6402,28 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (TABLOCK)
     (
         list_key,
-        query_plan
+        plan_handle,
+        statement_start_offset,
+        statement_end_offset
     )
     SELECT
         s.id,
-        TRY_CAST(qp.query_plan AS xml)
-    FROM #quickie_cache_scored AS s
-    OUTER APPLY sys.dm_exec_text_query_plan
-    (
         s.sample_plan_handle,
         ISNULL(s.sample_statement_start, 0),
         ISNULL(s.sample_statement_end, -1)
-    ) AS qp
+    FROM #quickie_cache_scored AS s
     WHERE s.surfaced = 1
     OPTION(RECOMPILE, MAXDOP 1);
+
+    EXECUTE sys.sp_executesql
+        @read_plans,
+        N'@unread_plans bigint OUTPUT',
+        @unread_plans OUTPUT;
+
+    IF @unread_plans > 0
+    BEGIN
+        RAISERROR(@unread_message, 10, 1, @unread_plans) WITH NOWAIT;
+    END;
 
     SELECT
         s.database_name,
@@ -5996,15 +6451,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
                             N'-- This is a huge query plan.' + NCHAR(13) + NCHAR(10) +
                             N'-- Remove the headers and footers, save it as a .sqlplan file, and re-open it.' + NCHAR(13) + NCHAR(10) +
                             NCHAR(13) + NCHAR(10) +
-                            REPLACE(qp.query_plan, N'<RelOp', NCHAR(13) + NCHAR(10) + N'<RelOp') +
+                            REPLACE(lp.plan_text, N'<RelOp', NCHAR(13) + NCHAR(10) + N'<RelOp') +
                             NCHAR(13) + NCHAR(10) COLLATE Latin1_General_Bin2
-                    FROM (SELECT x = 1) AS x
-                    OUTER APPLY sys.dm_exec_text_query_plan
-                    (
-                        s.sample_plan_handle,
-                        ISNULL(s.sample_statement_start, 0),
-                        ISNULL(s.sample_statement_end, -1)
-                    ) AS qp
                     FOR
                         XML
                         PATH(N''),

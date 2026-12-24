@@ -1181,6 +1181,58 @@ def group_lists(server, password, R):
               and "This is a huge query plan." in three and three.count("\n<RelOp>") == 200, (three or "")[:300])
         check("no plan, " + parameters, not one or one == "<?query_plan ?>", one)
 
+    # An open ALTER TABLE: the plan of an UPDATE and the name of a trigger wait for its lock.
+    T.sql("DROP TABLE IF EXISTS dbo.lock_t;\nCREATE TABLE dbo.lock_t (i integer NOT NULL PRIMARY KEY, z bigint NULL);\n"
+          "INSERT dbo.lock_t (i, z) SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), ROW_NUMBER() OVER (ORDER BY (SELECT 1)) "
+          "FROM sys.all_columns AS c;\n"
+          "DROP TABLE IF EXISTS dbo.lock_u;\n"
+          "SELECT i = NULLIF(t.i, 0) INTO dbo.lock_u FROM dbo.lock_t AS t;\n"
+          "CREATE STATISTICS z ON dbo.lock_t (z);\nGO\n"
+          "CREATE TRIGGER dbo.lock_tr ON dbo.lock_t AFTER UPDATE AS "
+          "BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM inserted AS i; END;\nGO\n"
+          "EXECUTE sys.sp_executesql N'UPDATE t SET t.z = o.n /*qc_lock_update*/ "
+          "FROM dbo.lock_t AS t JOIN (SELECT i = u.i % 1000, n = SUM(u.i) FROM dbo.lock_u AS u "
+          "GROUP BY u.i % 1000) AS o ON o.i = t.i WHERE t.z > 5;';\n"
+          "EXECUTE sys.sp_executesql N'SELECT n = COUNT_BIG(*) /*qc_lock_select*/ "
+          "FROM dbo.lock_u AS t JOIN sys.all_columns AS c ON c.column_id = t.i;';")
+    with T.background(
+            "alter", "BEGIN TRANSACTION; ALTER TABLE dbo.lock_t ADD y integer NULL; "
+            "WAITFOR DELAY '00:00:14'; ROLLBACK;",
+            "SELECT n = 1 FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s "
+            "ON s.session_id = r.session_id WHERE s.program_name = N'{app}' AND r.wait_type = N'WAITFOR'"):
+        for parameters, sets, index in (("@find_single_use_plans = 1", 2, 0),
+                                        ("@find_duplicate_plans = 1", 2, None),
+                                        ("@impact_threshold = 0, @minimum_execution_count = 1", 4, 1)):
+            started = time.monotonic()
+            out = T.sql("SET XACT_ABORT ON; SET LOCK_TIMEOUT 20000; BEGIN TRANSACTION;\n"
+                        "EXECUTE %s @top = 100, @database_name = N'%s', %s;\n"
+                        "SELECT lock_timeout = @@LOCK_TIMEOUT, xact_abort = @@OPTIONS & 16384, "
+                        "trans = @@TRANCOUNT, state = XACT_STATE();\nROLLBACK;"
+                        % (PROCEDURE, DATABASE, parameters), check=False)
+            took = time.monotonic() - started
+            ran(check, "open ALTER TABLE, " + parameters, out, sets)
+            check("open ALTER TABLE: the wait is short, " + parameters, took < 6, "%.1f s" % took)
+            if len(out.sets) != sets or index is None:
+                continue
+            found = out.sets[index]
+            for marker, locked in (("qc_lock_update", True), ("qc_lock_select", False)):
+                got = [r["query_plan"] or "" for r in found if marker in (r["query_text"] or "")]
+                check("open ALTER TABLE: the row of %s, %s" % (marker, parameters),
+                      len(got) == 1 and ("ShowPlanXML" in got[0]) != locked, [g[:80] for g in got])
+            check("open ALTER TABLE: one message, " + parameters,
+                  len([m for m in out.messages if "could not be read" in m["text"]]) == 1, out.messages[:4])
+            check("open ALTER TABLE: the caller's settings and transaction, " + parameters,
+                  [str(v) for v in out.sets[-1][0].values()] == ["20000", "16384", "1", "1"], out.sets[-1][0])
+            if index:
+                names = [r["object_name"] for r in found if r["query_type"] == "Trigger"]
+                check("open ALTER TABLE: the trigger stays, without its name",
+                      any("schema change holds a lock" in n for n in names), names)
+    out = T.run_proc("@database_name = N'%s', @find_single_use_plans = 1, @top = 100" % DATABASE)
+    check("no lock: no message, and the UPDATE has its plan",
+          not [m for m in out.messages if "could not be read" in m["text"]]
+          and [r for r in out.sets[0] if "qc_lock_update" in r["query_text"] and "ShowPlanXML" in r["query_plan"]],
+          out.messages[:4])
+
     def dup(number, plan_number, cpu, **more):
         # One handle per hash: plans of one object, not of several.
         more.setdefault("sql", number)
