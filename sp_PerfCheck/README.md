@@ -192,7 +192,7 @@ appears with `@database_name` too, whichever database the commands ran in.
 | 6002 | High Stolen Memory Percentage | High (20) / Medium (30) / Low (40) | Stolen memory as a share of the memory that SQL Server can use (the larger of target and total server memory). Over 30% = High, over 15% = Medium |
 | 6003 | Top Memory Consumer | Informational (50) | When 6002 fires: top 5 non-buffer-pool memory clerks using 1 GB or more |
 | 6101 | High Signal Wait Ratio | High (20) / Medium (30) / Low (40) | CPU scheduler contention; 50% = High, 30% = Medium, fires at 25%. Needs signal waits of at least 1% of uptime (or of the time since the wait statistics were cleared) |
-| 6102 | High SOS_SCHEDULER_YIELD Waits | High (20) / Medium (30) | CPU pressure from frequent yields; 50% = High, fires at 25% |
+| 6102 | High SOS_SCHEDULER_YIELD Waits | High (20) / Medium (30) | CPU pressure from frequent yields; 50% (or `@wait_high_pct`, when that is lower) = High, fires at 25% |
 
 Check 6001 looks only at a fixed list of wait types, picked because they mean
 something for performance. A wait type that is not on the list, such as `LATCH_EX`,

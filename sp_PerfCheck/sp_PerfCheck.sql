@@ -3091,7 +3091,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     6102,
                     CASE
                         WHEN @sos_scheduler_yield_pct_of_uptime >= 50.0
-                        THEN 20 /* High: >=50% of uptime in scheduler yields */
+                        OR   @sos_scheduler_yield_pct_of_uptime >= @wait_high_pct
+                        THEN 20 /* High: >=50% of uptime in scheduler yields, or @wait_high_pct when that is lower */
                         /* Not Low: check 6001 rates 20 to 25% as Medium, and leaves the rest to this check */
                         ELSE 30 /* Medium: >=25% of uptime */
                     END,

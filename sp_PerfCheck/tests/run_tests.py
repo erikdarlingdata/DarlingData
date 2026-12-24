@@ -1262,7 +1262,7 @@ def waits_tests(server, password, R):
     def background(seconds, names=clock):
         return [(w, 1000, seconds * 1000, 0) for w in names]
 
-    def run(waits, wall_s, tick_s=None, memory=(1, 32, 32), deadlocks=0, maxdop=8):
+    def run(waits, wall_s, tick_s=None, memory=(1, 32, 32), deadlocks=0, maxdop=8, parameters=""):
         """Returns the server info text, and the details and priority by check id."""
         gb = 1024 * 1024
         counters = [("Memory Manager", "%s Server Memory (KB)" % c, "", v * gb)
@@ -1272,10 +1272,10 @@ def waits_tests(server, password, R):
             "SET NOCOUNT ON; TRUNCATE TABLE {0}.dbo.waits; TRUNCATE TABLE {0}.dbo.counters; "
             "TRUNCATE TABLE {0}.dbo.uptime; INSERT {0}.dbo.uptime VALUES ({1}, {2}); "
             "INSERT {0}.dbo.waits VALUES {3}; INSERT {0}.dbo.counters VALUES {4}; "
-            "EXECUTE sys.sp_set_session_context N'maxdop', {6}; EXECUTE dbo.{5};").format(
+            "EXECUTE sys.sp_set_session_context N'maxdop', {6}; EXECUTE dbo.{5} {7};").format(
                 db, wall_s, wall_s if tick_s is None else tick_s,
                 ", ".join("(N'%s', %d, %d, 0, %d)" % w for w in waits),
-                ", ".join("(N'SQLServer:%s', N'%s', N'%s', %d)" % c for c in counters), name, maxdop))
+                ", ".join("(N'SQLServer:%s', N'%s', N'%s', %d)" % c for c in counters), name, maxdop, parameters))
         errors = find_sql_errors(out + chr(10) + err)
         R.check(grp, "run: no severe SQL error, and it runs to the end",
                 not errors and SERVER_INFO_MARKER in out, str(errors) + err[:200])
@@ -1384,6 +1384,9 @@ def waits_tests(server, password, R):
             got = [(c, p) for c in ("6001", "6102") for p, d in rows.get(c, []) if "SOS_SCHEDULER_YIELD" in d]
             R.check(grp, "SOS_SCHEDULER_YIELD at %d%% is one row, and 6101 stays" % share,
                     got == want and "6101" in rows, str(rows))
+
+        out, rows = run([("SOS_SCHEDULER_YIELD", 1000000000, 40 * 3600000, 0)], 100 * hour, parameters="@wait_high_pct = 30")
+        R.check(grp, "6102: a lower @wait_high_pct applies", [p for p, _d in rows.get("6102", [])] == ["20"], str(rows))
 
         # Advice by wait type.
         load = [("RESOURCE_SEMAPHORE_QUERY_COMPILE", 1000000, 72000000, 0), ("THREADPOOL", 1000000, 72000000, 0),
