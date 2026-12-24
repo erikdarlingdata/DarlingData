@@ -13724,6 +13724,7 @@ LEFT JOIN
     OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
     /* The internal query of DBCC CHECKCONSTRAINTS */
     OR    u.query_sql_text_start LIKE N''(@PRIV[_]CC[_]%''
+    OR    u.query_sql_text_start LIKE N''(DUMMY INT)%''
     OR    u.query_sql_text_start LIKE N''WAITFOR%''
     OR
     (
