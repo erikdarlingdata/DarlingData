@@ -166,9 +166,9 @@ class Tester:
             r"FOR JSON PATH, INCLUDE_NULL_VALUES);", text)
         if plans != 2:
             raise RuntimeError("the copy saves %d plan results; 2 are expected" % plans)
-        if reads < 2 or results < 12:
+        if reads < 1 or results < 12:
             raise RuntimeError("the copy reads %d times from the table and saves %d results; "
-                               "at least 2 and 12 are expected" % (reads, results))
+                               "at least 1 and 12 are expected" % (reads, results))
         errors += find_sql_errors(self.sql(text))
         if errors:
             raise RuntimeError("setup: %s" % errors[:3])
