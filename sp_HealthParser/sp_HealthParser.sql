@@ -7371,7 +7371,18 @@ AND   ca.utc_timestamp < @end_date';
         )
         SELECT DISTINCT
             LEFT(x.query_text, 400)
-        FROM #blocking AS x
+        FROM
+        (
+            SELECT
+                b.query_text
+            FROM #blocking AS b
+
+            UNION ALL
+
+            SELECT
+                b.query_text
+            FROM #blocked AS b
+        ) AS x
         WHERE x.query_text
               LIKE CONVERT(nvarchar(1), 0x0a00, 0) + N'Proc |[Database Id = %' ESCAPE N'|'
         AND   NOT EXISTS

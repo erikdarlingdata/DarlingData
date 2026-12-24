@@ -324,6 +324,9 @@ def schema_change_tests(T, R):
                     any("Object Id = %d" % ids["o"] in r["query_text"] for r in others), others)
 
         found, out = T.run(DAY)
+        texts = [r["query_text"] for kind in (BLOCKS, "available plans for blocking") for r in found.get(kind, [])]
+        R.check(G, "no lock: a procedure that is only blocked shows its name",
+                sum("dbo.p" in t for t in texts) == 2 and not any("Proc [" in t for t in texts), texts)
         rows = found.get("available plans for deadlocks", [])
         R.check(G, "no lock: every plan, the name, and no message",
                 len(rows) == 2 and all("ShowPlanXML" in (r["query_plan"] or "") for r in rows)

@@ -1382,7 +1382,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
         SELECT
             d.list_key,
-            t.sample_query_text
+            query_text =
+                CASE
+                    WHEN t.sample_query_text IS NULL
+                    AND  EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #quickie_cache_duplicate_statements AS ds
+                             JOIN #quickie_cache_locked_modules AS lm
+                               ON lm.sql_handle = ds.sql_handle
+                             WHERE ds.query_hash = d.query_hash
+                             AND   ISNULL(ds.database_id, -1) = ISNULL(d.database_id, -1)
+                             AND   ISNULL(ds.module_handle, 0x) = ISNULL(d.module_handle, 0x)
+                         )
+                    THEN N'The text was not read: a schema change holds a lock on its module.'
+                    ELSE t.sample_query_text
+                END
         FROM #quickie_cache_duplicate_rows AS d
         CROSS APPLY
         (

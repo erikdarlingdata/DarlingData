@@ -1194,7 +1194,10 @@ def group_lists(server, password, R):
           "FROM dbo.lock_t AS t JOIN (SELECT i = u.i % 1000, n = SUM(u.i) FROM dbo.lock_u AS u "
           "GROUP BY u.i % 1000) AS o ON o.i = t.i WHERE t.z > 0;';\n"
           "EXECUTE sys.sp_executesql N'SELECT n = COUNT_BIG(*) /*qc_lock_select*/ "
-          "FROM dbo.lock_u AS t JOIN sys.all_columns AS c ON c.column_id = t.i - 1000;';")
+          "FROM dbo.lock_u AS t JOIN sys.all_columns AS c ON c.column_id = t.i - 1000;';\nGO\n"
+          # Two settings: the statement in the trigger gets two plans.
+          "SET ARITHABORT ON;\nGO\nUPDATE t SET t.z = 1 FROM dbo.lock_t AS t WHERE t.i = 1001;\nGO\n"
+          "SET ARITHABORT OFF;\nGO\nUPDATE t SET t.z = 1 FROM dbo.lock_t AS t WHERE t.i = 1001;")
     with T.background(
             "alter", "BEGIN TRANSACTION; ALTER TABLE dbo.lock_t ADD y integer NULL; "
             "WAITFOR DELAY '00:00:14'; ROLLBACK;",
@@ -1212,7 +1215,13 @@ def group_lists(server, password, R):
             took = time.monotonic() - started
             ran(check, "open ALTER TABLE, " + parameters, out, sets)
             check("open ALTER TABLE: the wait is short, " + parameters, took < 6, "%.1f s" % took)
-            if len(out.sets) != sets or index is None:
+            if len(out.sets) != sets:
+                continue
+            if index is None:
+                texts = [r["sample_query_text"] or "" for r in out.sets[0]]
+                check("open ALTER TABLE: the duplicate list says why a text is missing",
+                      len([t for t in texts if "schema change holds a lock" in t]) == 1
+                      and not [t for t in texts if t in ("", "<?query ?>")], [t[:80] for t in texts])
                 continue
             found = out.sets[index]
             for marker, locked in (("qc_lock_update", True), ("qc_lock_select", False)):
