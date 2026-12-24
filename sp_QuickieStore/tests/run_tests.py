@@ -7361,29 +7361,35 @@ def special_modes_tests(server, password, R):
                     and int(s[0]["surfaced_shapes"]) > 0,
                     str(s))
 
-    # A 1440 minute interval cannot tell the window, except on a weekend.
+    # A 1440 minute interval cannot tell the window, except on a weekend. A new
+    # store's first interval ends at midnight UTC, so from 23:00 UTC it is at
+    # most 60 minutes long, and then the procedure can tell the window.
     if sm_build(server, password, R, SM_DAY_DB, 1440):
         _sqlcmd(server, password, SM_SELECTS_SQL, database=SM_DAY_DB)
         shift = "SWITCHOFFSET(%s, DATENAME(TZOFFSET, SYSDATETIMEOFFSET()))"
         weekend = "DATEDIFF(DAY, 0, CONVERT(datetime, %s)) %% 7 IN (5, 6)"
         kind = sm_query(
             server, password, SM_DAY_DB,
-            "SELECT DISTINCT CASE WHEN %s AND %s THEN 'Weekend (100.0%%)' "
+            "SELECT DISTINCT CASE WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) <= 60 "
+            "THEN 'Known' WHEN %s AND %s THEN 'Weekend (100.0%%)' "
             "ELSE 'Unknown' END FROM sys.query_store_runtime_stats_interval AS qsrsi;"
             % (weekend % (shift % "qsrsi.start_time"),
                weekend % (shift % "DATEADD(MINUTE, -1, qsrsi.end_time)")))
         expected = set(k[0] for k in kind)
+        known = "Known" in expected
         out, combined = sm_run(server, password, SM_DAY_DB, ", @find_high_impact = 1")
         rows = sm_table(out, "impact_score")
         got = set(r["primary_window"] for r in rows)
         R.check(G, "1440 minute interval: primary_window is %s" % sorted(expected),
-                bool(rows) and got <= expected, "got %s" % sorted(got))
+                bool(rows) and (known or got <= expected)
+                and ("Unknown" in expected or "Unknown" not in got),
+                "got %s" % sorted(got))
         out, combined = sm_run(server, password, SM_DAY_DB,
                                ", @find_high_impact = 1, @primary_window = 'business'")
         s = sm_table(out, "workload_profile")
         R.check(G, "1440 minute interval: @primary_window warns when the window is unknown",
                 ("primary_window is Unknown" in combined) == ("Unknown" in expected)
-                and bool(s) and s[0]["surfaced_query_hashes"] == "0",
+                and bool(s) and (known or s[0]["surfaced_query_hashes"] == "0"),
                 "summary=%s" % s)
 
     # Lowercase statements, which matters where tempdb is case sensitive.
