@@ -168,6 +168,11 @@ row says "Not reported by this platform" and check 4106 cannot fire.
 | 5103 | High Number of Deadlocks | High (20) / Medium (30) | More than 50/day = High, more than 9/day = Medium. Needs more than 9 deadlocks in total since startup |
 
 Checks 5001 through 5003 read the default trace and look back at most 7 days.
+SQL Server keeps only a few trace files, so on a busy server they can cover much
+less. The `Default Trace Covers` row in the server information says how far back
+they go, for example `Last 16.5 hours`. When that is less than 7 days, the
+`Slow Data File Autogrows` and `Slow Log File Autogrows` rows name that time instead
+of 7 days. No row from these checks only means that nothing happened in that time.
 Check 5004 tells a server that has nothing to report from a server where these
 checks did not run. It appears when the default trace cannot be read, or when the
 default trace is turned off. On Linux, the read can
@@ -187,12 +192,14 @@ appears with `@database_name` too, whichever database the commands ran in.
 | 6002 | High Stolen Memory Percentage | High (20) / Medium (30) / Low (40) | Stolen memory as a share of the memory that SQL Server can use (the larger of target and total server memory). Over 30% = High, over 15% = Medium |
 | 6003 | Top Memory Consumer | Informational (50) | When 6002 fires: top 5 non-buffer-pool memory clerks using 1 GB or more |
 | 6101 | High Signal Wait Ratio | High (20) / Medium (30) / Low (40) | CPU scheduler contention; 50% = High, 30% = Medium, fires at 25%. Needs signal waits of at least 1% of uptime (or of the time since the wait statistics were cleared) |
-| 6102 | High SOS_SCHEDULER_YIELD Waits | High (20) / Medium (30) / Low (40) | CPU pressure from frequent yields; same 50/30/25 thresholds |
+| 6102 | High SOS_SCHEDULER_YIELD Waits | High (20) / Medium (30) | CPU pressure from frequent yields; 50% (or `@wait_high_pct`, when that is lower) = High, fires at 25% |
 
 Check 6001 looks only at a fixed list of wait types, picked because they mean
 something for performance. A wait type that is not on the list, such as `LATCH_EX`,
 is never reported, however large it is. The list is in `sp_PerfCheck.sql`:
 search for "Insert important waits", and look at the `WHERE` clause of that query.
+
+When check 6102 reports `SOS_SCHEDULER_YIELD`, check 6001 leaves that wait out.
 
 Check 6001 does not emit a generic "high wait" finding. It names each finding by
 what the wait means for the server: `Storage-Related Waits`, `Memory-Related Waits`,
@@ -209,14 +216,25 @@ with `2:` for tempdb.
 
 Severity is calibrated by category rather than applied flat. Resource-pressure
 waits (locking, memory, storage, page latch, transaction log, CPU) reach High at
-`@wait_high_pct` of uptime. They also reach High at an average wait of 1 second
-with at least 60 seconds of total wait time. They reach Medium at
-`@wait_medium_pct`, or at an average wait of 250 ms with at least 60 seconds of
-total wait time.
+`@wait_high_pct` of uptime, and Medium at `@wait_medium_pct`. Long waits need less:
+
+| Average wait | Total wait time | Priority |
+|--------------|-----------------|----------|
+| 1 second or more | At least 60 seconds and 1% of uptime | High |
+| 250 ms or more | At least 60 seconds and 1% of uptime | Medium |
+| Over 1 second | At least 60 seconds, under 1% of uptime | Low |
+
+After the wait statistics are cleared, the 1% is of the time since then. 1% is about
+14 minutes of waiting a day. Without it, one long wait makes a server that has been
+up for months look like it has a blocking problem.
+
 Parallelism waits are usually a cost threshold or MAXDOP symptom, so they need
 100% of uptime just to reach Medium. Everything else stays Low.
 
 ### Database Configuration
+
+On Amazon RDS, a run on all databases leaves out `rdsadmin`, as it does the system
+databases: only Amazon can change its settings.
 
 | Check | Finding | Priority | Description |
 |-------|---------|----------|-------------|

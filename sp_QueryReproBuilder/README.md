@@ -151,13 +151,15 @@ Warnings are displayed in the executable_query script header and indicate potent
 * **no usable plan**: No statement in a plan passed in `@query_plan_xml` has a query plan that the script can use, so it holds the first statement. Pass the plan of the statement you want
 * **dispatcher statement**: A statement of a plan passed in `@query_plan_xml` is a parameter sensitive plan dispatcher with no query plan, so the script is not of it. Pass the plan of one of its variants
 * **local variables**: A plan passed in `@query_plan_xml` has no parameter list, and its statement text uses variables. Declare them by hand
+* **parameters not in plan**: A statement of a module uses parameters that its plan does not list. The repro declares them with their types from the module. Their value is ? and must be filled in by hand
+* **undeclared variables**: The statement uses variables that the script does not declare. The warning names them. Declare them by hand
 * **PSP variant**: The query is a parameter sensitive plan variant. The PLAN PER VALUE hint in the query text was removed from the repro
 * **control characters**: The query text has control characters or other characters that XML cannot show (U+FFFE, U+FFFF, half of a surrogate pair). They were replaced with ? in the repro
 * **end mark**: The query text or a parameter value has `?>`, which would end the clickable XML. It was written as `? >` in the repro
 * **default schema**: Names without a schema were read in a default schema other than `dbo`
 * **rowcount**: The query ran under `SET ROWCOUNT`. Query Store does not keep the number
 * **hints and plan guides**: The original had a Query Store hint, a plan guide, or a forced plan, which the repro gets only when SQL Server sees it as the same query with the same settings. Compare the plans, and add the hints by hand if they are missing
-* **internal query**: The query is an internal statistics update (StatMan) or a full-text index population query. The repro fails, because only SQL Server can run it
+* **internal query**: The query is an internal statistics update (StatMan), a full-text index population query, or a statement that SQL Server runs itself while it changes a table (its text starts with `(Dummy int)`). The repro fails, because only SQL Server can run it
 * **declarations from plan**: The query text has no parameter declarations, so the repro declares the parameters from the plan. Local variables must be declared by hand
 
 ### Additional Result Sets (only with @debug = 1)
