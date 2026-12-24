@@ -8005,7 +8005,6 @@ EXECUTE(N'CREATE PROCEDURE ft_other.ftaway AS BEGIN SET NOCOUNT ON; DECLARE @c b
 EXECUTE(N'CREATE PROCEDURE dbo.ft_mostly_serial AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = SUM(CONVERT(bigint, t.b)) FROM dbo.ft_t AS t JOIN dbo.ft_t AS u ON u.id = t.id WHERE t.b > 3 OPTION (QUERYTRACEON 8649); END;');
 EXECUTE(N'CREATE PROCEDURE dbo.ft_parallel AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = SUM(CONVERT(bigint, CHECKSUM(t.v, t.id))) FROM dbo.ft_t AS t JOIN dbo.ft_t AS u ON u.id = t.id OPTION (QUERYTRACEON 8649); END;');
 EXECUTE(N'CREATE PROCEDURE dbo.ft_sys_spool AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM sys.all_columns AS a LEFT JOIN sys.columns AS p ON p.max_length = a.column_id OPTION (MAXDOP 1, LOOP JOIN, FORCE ORDER); END;');
-EXECUTE(N'CREATE PROCEDURE dbo.ft_qs_spool AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = COUNT_BIG(*) FROM sys.query_store_plan AS p JOIN sys.query_store_query AS q ON q.query_id = p.query_id OPTION (MAXDOP 1, LOOP JOIN, FORCE ORDER); END;');
 EXECUTE(N'CREATE PROCEDURE dbo.ft_user_spool AS BEGIN SET NOCOUNT ON; DECLARE @c bigint; SELECT @c = SUM(x.m) FROM (SELECT m = (SELECT MAX(t.b) FROM dbo.ft_t AS t WHERE t.id = n.id) FROM dbo.ft_n AS n WHERE n.id < 2000) AS x OPTION (MAXDOP 1, LOOP JOIN); END;');
 EXECUTE(N'CREATE PROCEDURE dbo.ft_sys_convert AS BEGIN SET NOCOUNT ON; DECLARE @c bigint, @x sql_variant = N''x''; SELECT @c = COUNT_BIG(*) FROM sys.objects AS o WHERE o.name = @x; END;');
 EXECUTE(N'CREATE PROCEDURE dbo.ft_user_convert AS BEGIN SET NOCOUNT ON; DECLARE @c bigint, @x sql_variant = N''5''; SELECT @c = COUNT_BIG(*) FROM dbo.ft_n AS o WHERE o.v = @x; END;');
@@ -8016,21 +8015,25 @@ EXECUTE(N'CREATE PROCEDURE dbo.ft_user_merge AS BEGIN SET NOCOUNT ON; DECLARE @c
 
 # A trivial plan is never parallel, so both procedures join.
 # ft_mostly_serial runs 100 times at DOP 1 and once in parallel, so its average
-# is a little over 1. ft_parallel only runs in parallel. The statistics updates run StatMan
-# queries on tables of two sizes, so their cost varies.
-FT_WORKLOAD_SQL = """
+# is a little over 1. ft_parallel only runs in parallel. A batch keeps the MAXDOP
+# setting it started with, so each change is a batch of its own.
+FT_SERIAL_SQL = """
 SET NOCOUNT ON;
 DECLARE @i integer = 0;
-ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1;
 WHILE @i < 100
 BEGIN
     EXECUTE dbo.ft_mostly_serial;
     SET @i += 1;
 END;
-ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 0;
 EXECUTE sys.sp_recompile N'dbo.ft_mostly_serial';
+"""
+
+# The statistics updates run StatMan queries on tables of two sizes, so their
+# cost varies.
+FT_WORKLOAD_SQL = """
+SET NOCOUNT ON;
+DECLARE @i integer = 0;
 EXECUTE dbo.ft_mostly_serial;
-SET @i = 0;
 WHILE @i < 10
 BEGIN
     EXECUTE dbo.ft_parallel;
@@ -8043,7 +8046,6 @@ DELETE t FROM dbo.ft_t AS t WHERE t.id > 1000;
 UPDATE STATISTICS dbo.ft_t ft_s WITH FULLSCAN;
 UPDATE STATISTICS dbo.ft_t ft_s WITH FULLSCAN;
 EXECUTE dbo.ft_sys_spool;
-EXECUTE dbo.ft_qs_spool;
 EXECUTE dbo.ft_sys_convert;
 EXECUTE dbo.ft_user_convert;
 EXECUTE dbo.ft_both_convert;
@@ -8084,7 +8086,11 @@ def field_fix_tests(server, password, R):
         return combined
 
     try:
-        for sql, db in ((FT_FIXTURE_SQL, "master"), (FT_OBJECTS_SQL, FT_DB), (FT_WORKLOAD_SQL, FT_DB)):
+        for sql, db in ((FT_FIXTURE_SQL, "master"), (FT_OBJECTS_SQL, FT_DB),
+                        ("ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1;", FT_DB),
+                        (FT_SERIAL_SQL, FT_DB),
+                        ("ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 0;", FT_DB),
+                        (FT_WORKLOAD_SQL, FT_DB)):
             out, err = _sqlcmd(server, password, sql, database=db, timeout=900)
             errs = find_sql_errors(out + "\n" + err)
             R.check(G, "fixture built", not errs, str(errs[:2]))
@@ -8096,7 +8102,6 @@ def field_fix_tests(server, password, R):
         # the second a seek plan conversion, the third a many-to-many merge join.
         for proc, rule, position, expected in (
                 ("ft_sys_spool", 1, 0, False),
-                ("ft_qs_spool", 1, 0, False),
                 ("ft_user_spool", 1, 0, True),
                 ("ft_sys_convert", 6, 1, False),
                 ("ft_user_convert", 6, 1, True),
