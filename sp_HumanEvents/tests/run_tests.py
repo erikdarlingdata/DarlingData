@@ -1973,6 +1973,15 @@ def _bvf_fixtures():
                 for i in (1, 2, 3)]
     bg_and_reads = bg_waits + [_bvf_event(i, i, dict(spid=60 + i), {}) for i in (4, 5)] + [
         _bvf_event(6, 6, dict(spid=66), {}).replace('status="suspended" spid="66"', 'spid="66"')]
+    # a Service Broker activated procedure reads, next to tasks of the server
+    bg_activated = [_bvf_event(i, i, dict(spid=20 + i, name=name, status="background"), {})
+                    for i, name in ((1, "SELECT"), (2, "SELECT"), (3, "GhostCleanupTask"),
+                                    (4, "GhostCleanupTask"))]
+    # threads of one parallel query: the event has no database, the report has
+    no_db = [_bvf_event(1, 1, dict(spid=61, owner="EXCHANGE", name="SELECT", lock="", res=""), dict(spid=61))
+             .replace("<value>{dbid}</value>", '<value>0</value></data><data name="database_name"><value/>')
+             .replace('currentdbname="{dbname}"', 'currentdbname="msdb"')]
+    db_lock = [_bvf_event(1, 1, dict(spid=61, name="", res="DATABASE: {dbid}:0 "), {})]
     one_time = [
         _bvf_event(1, 1, dict(spid=60 + i, owner="EXCHANGE", name="SELECT", lock="", res=""),
                    dict(spid=60 + i))
@@ -1995,6 +2004,9 @@ def _bvf_fixtures():
         "nonlock": one_time,
         "bg_waits": bg_waits,
         "bg_and_reads": bg_and_reads,
+        "bg_activated": bg_activated,
+        "no_db": no_db,
+        "db_lock": db_lock,
     }
 
 
@@ -2075,6 +2087,20 @@ def group_blockviewer_findings(server, password, R, caps):
         says("bg_and_reads", "been 3 select queries",
              "check 3: only the reads count, also the one without a status")
         says("bg_and_reads", "been 3 background queries", "check 6: background tasks next to reads")
+        says("bg_activated", "been 2 select queries",
+             "check 3: reads of an activated procedure count, background tasks do not")
+        says("no_db", "The database msdb has had", "check 10: no database in the event, the report has it")
+        says("no_db", "Unresolved: database: msdb", "no database in the event: the rows have the report's")
+        silent("no_db", "unknown", "no database in the event: nothing says unknown")
+        says("db_lock", "The database " + db + " has been involved in 1 blocking sessions",
+             "check 2: a database lock names the database")
+        silent("db_lock", "Unresolved", "a database lock is not unresolved")
+        o = execute("SET NOCOUNT ON; EXECUTE dbo.sp_HumanEventsBlockViewer "
+                    "@target_type = N'table', @target_database = N'" + db + "', "
+                    "@target_schema = N'dbo', @target_table = N'db_lock', @target_column = N'x', "
+                    "@skip_execution_plans = 1, @object_name = N'Database: " + db + "';")
+        R.check(group, "@object_name can be the database of a database lock",
+                "1 blocking sessions" in o and "needs a schema" not in o, o[-400:])
         warned = [table for table, o in found.items() if "Null value is eliminated" in o]
         R.check(group, "no NULL aggregate warning", not warned, "warning for %s" % warned)
 
@@ -2124,6 +2150,11 @@ def group_blockviewer_findings(server, password, R, caps):
             R.check(group, "setup message off RDS: " + what,
                     "EXECUTE sys.sp_configure 'blocked process threshold', 5;" in o
                     and "parameter group" not in o, o)
+        o = copy_says(viewer, True, on, "@help = 1", "RDS does not accept the file name")
+        R.check(group, "help on RDS: what to use for the session script",
+                "@event_type = N'blocking', @keep_alive = 1;" in o and "D:\\rdsdbdata\\Log\\" in o, o)
+        o = copy_says(viewer, False, on, "@help = 1", "RDS does not accept the file name")
+        R.check(group, "help off RDS: no line about it", o.startswith("not found"), o)
     finally:
         execute("SET NOCOUNT ON; " + drop_db, "master")
 
@@ -2605,6 +2636,45 @@ def group_blockviewer_objects(server, password, R, caps):
                 len(deeps) == 1 and "NULL" in deeps[0], "rows=%d" % len(deeps))
         R.check(group, "plans: the warning says how to get the deep plan",
                 "too deeply nested" in o, str(find_sql_errors(o)))
+        R.check(group, "plans: no message about a schema change without one",
+                "Some execution plans were left out" not in o, o[-400:])
+
+        # --- a plan of a table that another session changes
+        execute("CREATE TABLE dbo.t3 (id integer NOT NULL PRIMARY KEY); INSERT dbo.t3 (id) VALUES (1);")
+        execute("SELECT /*bvo_free*/ COUNT_BIG(*) FROM dbo.t1 AS c;")
+        execute("SELECT /*bvo_held*/ COUNT_BIG(*) FROM dbo.t3 AS c JOIN dbo.t3 AS d ON d.id = c.id WHERE c.id > 0;")
+        load("held", [event(95, "{t1}", "select /*text_free*/ 1;", frames=frame("FREE")),
+                      event(96, "{t1}", "select /*text_held*/ 1;", frames=frame("HELD"))],
+             {"FREE": handle("bvo_free"), "HELD": handle("bvo_held")})
+        o = run_viewer("held", "")
+        R.check(group, "plans, no schema change: both are listed",
+                "/*bvo_free*/" in o and "/*bvo_held*/" in o, o[-400:])
+        hold = _sqlcmd_popen(server, password,
+                             "BEGIN TRANSACTION; ALTER TABLE dbo.t3 ADD c integer NULL; "
+                             "WAITFOR DELAY '00:00:20'; ROLLBACK TRANSACTION;", database=db)
+        time.sleep(2)
+        # SQL Server 2025 can read the plan without a wait, and then it is listed
+        o = execute("SET NOCOUNT ON; SET LOCK_TIMEOUT 500; DECLARE @n bigint; SELECT @n = COUNT_BIG(p.query_plan) "
+                    "FROM sys.dm_exec_query_stats AS s CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t "
+                    "CROSS APPLY sys.dm_exec_text_query_plan(s.plan_handle, s.statement_start_offset, "
+                    "s.statement_end_offset) AS p WHERE t.text LIKE N'SELECT /*' + N'bvo_held*/%';")
+        waits = "Msg 1222" in o
+        started = time.time()
+        o = execute("SET NOCOUNT ON; SET LOCK_TIMEOUT 7000; EXECUTE dbo.sp_HumanEventsBlockViewer "
+                    "@target_type = N'table', @target_database = N'" + db + "', @target_schema = N'dbo', "
+                    "@target_table = N'held', @target_column = N'x'; "
+                    "SELECT line = 'RESULT|timeout|' + CONVERT(varchar(11), @@LOCK_TIMEOUT);")
+        took = time.time() - started
+        held = hold.poll() is None
+        R.check(group, "plans, schema change: the run does not wait for it",
+                held and took < 12, "held=%s took=%.1f" % (held, took))
+        R.check(group, "plans, schema change: the plan of the other table is listed",
+                "/*bvo_free*/" in o and ("/*bvo_held*/" not in o) == waits and not find_sql_errors(o),
+                "waits=%s %s" % (waits, o[-400:]))
+        R.check(group, "plans, schema change: a message says one is left out, when one is",
+                ("Some execution plans were left out (1)" in o) == waits, "waits=%s %s" % (waits, o[-400:]))
+        R.check(group, "plans, schema change: the caller's lock time-out is back",
+                "RESULT|timeout|7000" in o, o[-400:])
     finally:
         if hold is not None:
             hold.kill()
