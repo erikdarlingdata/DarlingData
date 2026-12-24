@@ -228,6 +228,8 @@ RECONFIGURE;
 GO
 ```
 
+On Amazon RDS, `sp_configure` is not allowed. Set `blocked process threshold (s)` in the DB parameter group instead.
+
 Set up the Extended Event:
 ```sql
 CREATE EVENT SESSION 
@@ -287,6 +289,8 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @version_date         | datetime  | OUTPUT; for support                                | none; OUTPUT                                                                                     | none; OUTPUT                       |
 
 When logging with @log_retention_days above 0, a run never reads blocking older than the retention period, so rows that the cleanup deleted are not logged again.
+
+With `@log_to_table = 1`, a run only logs reports newer than the newest one in the table. To log more than one time window, log the oldest one first.
 
 ## Usage Examples
 

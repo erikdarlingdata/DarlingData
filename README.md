@@ -211,6 +211,9 @@ EXEC sys.sp_configure
 RECONFIGURE;
 GO
 ```
+
+On Amazon RDS, `sp_configure` is not allowed. Set `blocked process threshold (s)` in the DB parameter group instead.
+
 Set up the Extended Event:
 ```
 CREATE EVENT SESSION 
@@ -276,6 +279,8 @@ Current valid parameter details:
 | @debug                | bit       | dumps raw temp table contents                   | 0 or 1                                                                 | 0                                  |
 | @version              | varchar   | OUTPUT; for support                             | none; OUTPUT                                                           | none; OUTPUT                       |
 | @version_date         | datetime  | OUTPUT; for support                             | none; OUTPUT                                                           | none; OUTPUT                       |
+
+With `@log_to_table = 1`, a run only logs reports newer than the newest one in the table. To log more than one time window, log the oldest one first.
 
 [*Back to top*](#navigatory)
 

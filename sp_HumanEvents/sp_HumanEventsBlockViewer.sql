@@ -207,12 +207,22 @@ BEGIN
         blocked_process_report_setup =
             N'check the messages tab for setup commands';
 
-    RAISERROR('
+    IF DB_ID(N'rdsadmin') IS NOT NULL
+    BEGIN
+        RAISERROR('
+Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.
+RDS does not accept the file name in the script below. Use EXECUTE dbo.sp_HumanEvents @event_type = N''blocking'', @keep_alive = 1; or a file in D:\rdsdbdata\Log\ instead.', 0, 1) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR('
 Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
 EXECUTE sys.sp_configure ''show advanced options'', 1;
 RECONFIGURE;
 EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
 RECONFIGURE;', 0, 1) WITH NOWAIT;
+    END;
 
     RAISERROR('
 /*Create an extended event to log the blocked process report*/
@@ -301,12 +311,21 @@ and fails that validation before any reading starts.
 */
 AND (@target_table IS NULL OR @target_column IS NULL)
 BEGIN
-    RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
+    IF DB_ID(N'rdsadmin') IS NOT NULL
+    BEGIN
+        RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.',
+        11, 0) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
 EXECUTE sys.sp_configure ''show advanced options'', 1;
 RECONFIGURE;
 EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
 RECONFIGURE;',
-    11, 0) WITH NOWAIT;
+        11, 0) WITH NOWAIT;
+    END;
     RETURN;
 END;
 
@@ -323,12 +342,21 @@ AND @session_name NOT LIKE N'system%health'
 /* Same table-mode exemption as the hard gate above. */
 AND (@target_table IS NULL OR @target_column IS NULL)
 BEGIN
-    RAISERROR(N'For best results, set up the blocked process report like this:
+    IF DB_ID(N'rdsadmin') IS NOT NULL
+    BEGIN
+        RAISERROR(N'For best results, set up the blocked process report.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.',
+        10, 0) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'For best results, set up the blocked process report like this:
 EXECUTE sys.sp_configure ''show advanced options'', 1;
 RECONFIGURE;
 EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
 RECONFIGURE;',
-    10, 0) WITH NOWAIT;
+        10, 0) WITH NOWAIT;
+    END;
 END;
 
 /*Set some variables for better decision-making later*/
@@ -378,6 +406,7 @@ DECLARE
     @reports_left_out integer,
     @missing_permission nvarchar(60),
     @lock_timeout_changed bit = 0,
+    @plan_sql nvarchar(max) = N'',
     @inputbuf_bom nvarchar(1) =
         CONVERT(nvarchar(1), 0x0a00, 0),
     @start_date_original datetime2 = @start_date,
@@ -735,6 +764,7 @@ END;
 
 IF  @object_name NOT LIKE N'%.%'
 AND @object_name NOT LIKE N'Unresolved%'
+AND @object_name NOT LIKE N'Database: %'
 AND @session_name NOT LIKE N'system%health'
 BEGIN
     RAISERROR(N'Warning: @object_name needs a schema, like dbo.%s, so nothing will match it.', 10, 1, @object_name) WITH NOWAIT;
@@ -1272,10 +1302,124 @@ CREATE TABLE
 );
 
 CREATE TABLE
+    #query_plans
+(
+    plan_handle varbinary(64) NOT NULL,
+    statement_start_offset integer NOT NULL,
+    statement_end_offset integer NOT NULL,
+    dbid integer NULL,
+    query_plan xml NULL,
+    has_plan_text integer NOT NULL DEFAULT 0,
+    PRIMARY KEY CLUSTERED (plan_handle, statement_start_offset, statement_end_offset)
+);
+
+CREATE TABLE
     #sp_server_diagnostics_component_result
 (
     sp_server_diagnostics_component_result xml
 );
+
+/*
+Reading a plan waits behind a schema modification lock on a table in it. So
+read the plans one at a time, each one once, and lose only the locked ones.
+The first time-out takes one second, the next ones 0.1 seconds, and after 20
+a locked plan is skipped at once: about three seconds in total. The lock
+time-out ends with the dynamic batch, so the caller's comes back.
+*/
+SET @plan_sql = N'
+DECLARE
+    @plan_handle varbinary(64),
+    @start_offset integer,
+    @end_offset integer,
+    @time_outs integer = 0,
+    @plan_cursor CURSOR;
+
+/* a shorter time-out of the caller stays */
+IF @@LOCK_TIMEOUT NOT BETWEEN 0 AND 1000
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+END;
+
+SET
+    @plan_cursor =
+    CURSOR
+    LOCAL
+    STATIC
+    READ_ONLY
+FOR
+SELECT
+    qp.plan_handle,
+    qp.statement_start_offset,
+    qp.statement_end_offset
+FROM #query_plans AS qp;
+
+OPEN @plan_cursor;
+
+FETCH NEXT
+FROM @plan_cursor
+INTO @plan_handle, @start_offset, @end_offset;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    BEGIN TRY
+        UPDATE
+            qp
+        SET
+            qp.dbid = deps.dbid,
+            qp.query_plan = TRY_CAST(deps.query_plan AS xml),
+            qp.has_plan_text = CASE WHEN deps.query_plan IS NOT NULL THEN 1 ELSE 0 END
+        FROM #query_plans AS qp
+        CROSS APPLY sys.dm_exec_text_query_plan
+        (
+            @plan_handle,
+            @start_offset,
+            @end_offset
+        ) AS deps
+        WHERE qp.plan_handle = @plan_handle
+        AND   qp.statement_start_offset = @start_offset
+        AND   qp.statement_end_offset = @end_offset;
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() <> 1222
+        BEGIN
+            THROW;
+        END;
+
+        SET @time_outs += 1;
+
+        /* the database decides which plans of a statement are shown */
+        UPDATE
+            qp
+        SET
+            qp.dbid = CONVERT(integer, pa.value)
+        FROM #query_plans AS qp
+        CROSS APPLY sys.dm_exec_plan_attributes(@plan_handle) AS pa
+        WHERE qp.plan_handle = @plan_handle
+        AND   qp.statement_start_offset = @start_offset
+        AND   qp.statement_end_offset = @end_offset
+        AND   pa.attribute = N''dbid'';
+
+        IF  @time_outs = 1
+        AND @@LOCK_TIMEOUT > 100
+        BEGIN
+            SET LOCK_TIMEOUT 100;
+        END;
+
+        IF @time_outs = 20
+        BEGIN
+            SET LOCK_TIMEOUT 0;
+        END;
+    END CATCH;
+
+    FETCH NEXT
+    FROM @plan_cursor
+    INTO @plan_handle, @start_offset, @end_offset;
+END;
+
+IF @time_outs > 0
+BEGIN
+    RAISERROR(''Some execution plans were left out (%d), because a schema change has a lock on a table they use. Run again when it has finished.'', 10, 1, @time_outs) WITH NOWAIT;
+END;';
 
 IF LOWER(@target_type) = N'table'
 BEGIN
@@ -2547,6 +2691,34 @@ BEGIN
         plan_handle
     );
 
+    INSERT INTO
+        #query_plans
+    WITH
+        (TABLOCK)
+    (
+        plan_handle,
+        statement_start_offset,
+        statement_end_offset
+    )
+    SELECT DISTINCT
+        deqs.plan_handle,
+        deqs.statement_start_offset,
+        deqs.statement_end_offset
+    FROM #dm_exec_query_stats_sh AS deqs
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #available_plans_sh AS ap
+        WHERE ap.sql_handle = deqs.sql_handle
+        AND   ap.stmtstart = deqs.statement_start_offset
+        AND   ap.stmtend = deqs.statement_end_offset
+    )
+    OPTION(RECOMPILE);
+
+    EXECUTE sys.sp_executesql
+        @plan_sql;
+
     SELECT
         ap.available_plans,
         ap.currentdbname,
@@ -2624,17 +2796,13 @@ BEGIN
         (
             SELECT
                 deqs.*,
-                query_plan =
-                    TRY_CAST(deps.query_plan AS xml),
-                has_plan_text =
-                    CASE WHEN deps.query_plan IS NOT NULL THEN 1 ELSE 0 END
+                deps.query_plan,
+                deps.has_plan_text
             FROM #dm_exec_query_stats_sh AS deqs
-            OUTER APPLY sys.dm_exec_text_query_plan
-            (
-                deqs.plan_handle,
-                deqs.statement_start_offset,
-                deqs.statement_end_offset
-            ) AS deps
+            JOIN #query_plans AS deps
+              ON  deps.plan_handle = deqs.plan_handle
+              AND deps.statement_start_offset = deqs.statement_start_offset
+              AND deps.statement_end_offset = deqs.statement_end_offset
             WHERE deqs.sql_handle = ap.sql_handle
             AND   deqs.statement_start_offset = ap.stmtstart
             AND   deqs.statement_end_offset = ap.stmtend
@@ -2853,13 +3021,18 @@ SELECT
     its id reused by another database (DB_NAME returned the wrong
     name). DB_NAME(0) returns the current database, so reports with
     database_id 0 (parallel workers waiting on each other) were
-    attributed to the calling database; NULLIF leaves those NULL.
+    attributed to the calling database. Those have no lock, so both rows
+    of the report take the current database of the blocked process.
     */
     database_name =
         COALESCE
         (
             NULLIF(pd.database_name, N''),
-            DB_NAME(NULLIF(pd.database_id, 0))
+            DB_NAME(NULLIF(pd.database_id, 0)),
+            CASE
+                WHEN ISNULL(pd.database_id, 0) = 0
+                THEN NULLIF(pa.currentdbname, N'')
+            END
         ),
     database_id = pd.database_id,
     object_id = pd.object_id,
@@ -3294,13 +3467,18 @@ SELECT
     its id reused by another database (DB_NAME returned the wrong
     name). DB_NAME(0) returns the current database, so reports with
     database_id 0 (parallel workers waiting on each other) were
-    attributed to the calling database; NULLIF leaves those NULL.
+    attributed to the calling database. Those have no lock, so both rows
+    of the report take the current database of the blocked process.
     */
     database_name =
         COALESCE
         (
             NULLIF(pd.database_name, N''),
-            DB_NAME(NULLIF(pd.database_id, 0))
+            DB_NAME(NULLIF(pd.database_id, 0)),
+            CASE
+                WHEN ISNULL(pd.database_id, 0) = 0
+                THEN NULLIF(bd.value('(process/@currentdbname)[1]', 'sysname'), N'')
+            END
         ),
     database_id = pd.database_id,
     object_id = pd.object_id,
@@ -4101,7 +4279,8 @@ so decode the lock resource string instead:
     OBJECT: db:objid[:part]   -> object_id directly
     PAGE:   db:file:page      -> sys.dm_db_page_info -> object_id (2019+, VIEW DATABASE STATE)
     RID:    db:file:page:slot -> as PAGE
-Anything else (DATABASE, XACT, METADATA, APPLICATION, ...) has no user object and
+DATABASE has no object, so its row says 'Database: ' and the name.
+Anything else (XACT, METADATA, APPLICATION, ...) has no user object and
 keeps the 'Unresolved' sentinel the findings/output logic depends on. Compound resources
 ('XACT: ... KEY: ...') resolve off the embedded KEY/PAGE token. The resolved value stays
 plain schema.object so the @object_name filter still matches.
@@ -4363,7 +4542,8 @@ END;
 
 /* Format (plain schema.object so the @object_name filter still matches) + label. Order:
    wait_resource-decoded object, then the event object_id (the previous behavior) as a fallback,
-   then the 'Unresolved' sentinel the findings/output logic keys on. */
+   then the database for a DATABASE lock, then the 'Unresolved' sentinel the findings/output
+   logic keys on. */
 /*
 The name lookups below wait behind a schema modification lock the same way
 the query_text ones do, so the same one second cap applies. The fallback
@@ -4415,6 +4595,10 @@ BEGIN TRY
                              N'.',
                              OBJECT_NAME(b.object_id, b.database_id)
                          )
+                END,
+                CASE
+                    WHEN b.lock_type = 'DATABASE'
+                    THEN N'Database: ' + b.database_name
                 END,
                 N'Unresolved: ' +
                 CASE
@@ -4531,6 +4715,9 @@ BEGIN CATCH
                 AND  e.object_name IS NOT NULL
                 AND  (ISNULL(b.lock_type, '') NOT IN ('KEY', 'HOBT') OR e.object_name NOT LIKE N'sys.%')
                 THEN e.object_name
+                WHEN b.lock_type = 'DATABASE'
+                AND  b.database_name IS NOT NULL
+                THEN N'Database: ' + b.database_name
                 ELSE
                     N'Unresolved: ' +
                     CASE
@@ -4999,6 +5186,34 @@ BEGIN
         plan_handle
     );
 
+    INSERT INTO
+        #query_plans
+    WITH
+        (TABLOCK)
+    (
+        plan_handle,
+        statement_start_offset,
+        statement_end_offset
+    )
+    SELECT DISTINCT
+        deqs.plan_handle,
+        deqs.statement_start_offset,
+        deqs.statement_end_offset
+    FROM #dm_exec_query_stats AS deqs
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #available_plans AS ap
+        WHERE ap.sql_handle = deqs.sql_handle
+        AND   ap.stmtstart = deqs.statement_start_offset
+        AND   ap.stmtend = deqs.statement_end_offset
+    )
+    OPTION(RECOMPILE);
+
+    EXECUTE sys.sp_executesql
+        @plan_sql;
+
     SELECT
         ap.available_plans,
         ap.database_name,
@@ -5091,10 +5306,8 @@ BEGIN
             (
                 SELECT
                     deqs.*,
-                    query_plan =
-                        TRY_CAST(deps.query_plan AS xml),
-                    has_plan_text =
-                        CASE WHEN deps.query_plan IS NOT NULL THEN 1 ELSE 0 END,
+                    deps.query_plan,
+                    deps.has_plan_text,
                     database_match =
                         CASE WHEN deps.dbid IN (ap.database_id, ap.currentdbid) THEN 1 ELSE 0 END,
                     any_database_match =
@@ -5102,12 +5315,10 @@ BEGIN
                     one_database =
                         CASE WHEN MIN(deps.dbid) OVER () = MAX(deps.dbid) OVER () THEN 1 ELSE 0 END
                 FROM #dm_exec_query_stats AS deqs
-                OUTER APPLY sys.dm_exec_text_query_plan
-                (
-                    deqs.plan_handle,
-                    deqs.statement_start_offset,
-                    deqs.statement_end_offset
-                ) AS deps
+                JOIN #query_plans AS deps
+                  ON  deps.plan_handle = deqs.plan_handle
+                  AND deps.statement_start_offset = deqs.statement_start_offset
+                  AND deps.statement_end_offset = deqs.statement_end_offset
                 WHERE deqs.sql_handle = ap.sql_handle
                 AND   deqs.statement_start_offset = ap.stmtstart
                 AND   deqs.statement_end_offset = ap.stmtend
@@ -5202,9 +5413,12 @@ BEGIN
     #blocking_xml holds one row per event read, which is what the TOP
     limits.
     */
+    /* the last possible date and not NULL, so that MIN raises no NULL warning */
     SELECT
-        @actual_start_date = MIN(CASE WHEN x.first_n = 1 THEN x.event_time END),
-        @actual_end_date = MIN(CASE WHEN x.last_n = 1 THEN x.event_time END),
+        @actual_start_date =
+            MIN(CASE WHEN x.first_n = 1 THEN x.event_time ELSE CONVERT(datetime2(7), '99991231') END),
+        @actual_end_date =
+            MIN(CASE WHEN x.last_n = 1 THEN x.event_time ELSE CONVERT(datetime2(7), '99991231') END),
         @actual_event_count = COUNT_BIG(*)
     FROM
     (
@@ -5412,12 +5626,16 @@ BEGIN
         finding_group =
             N'Object Locks',
         finding =
-            N'The object ' +
-            b.contentious_object +
             CASE
+                WHEN b.contentious_object LIKE N'Database: %'
+                THEN N'The database ' +
+                     b.database_name
                 WHEN b.contentious_object LIKE N'Unresolved%'
-                THEN N''
-                ELSE N' in database ' +
+                THEN N'The object ' +
+                     b.contentious_object
+                ELSE N'The object ' +
+                     b.contentious_object +
+                     N' in database ' +
                      b.database_name
             END +
             N' has been involved in ' +
@@ -5501,6 +5719,16 @@ BEGIN
          ISNULL(b.wait_resource, N'') NOT LIKE N'XACT%'
       OR b.transaction_name = N'SELECT'
       OR b.transaction_count < 2
+    )
+    /*
+    RCSI changes nothing for the tasks of the server itself, which have the
+    status background. A Service Broker activated procedure has it too, and
+    its reads have the transaction name SELECT. Check 6 counts both.
+    */
+    AND
+    (
+         ISNULL(b.status, N'') <> N'background'
+      OR b.transaction_name = N'SELECT'
     )
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
@@ -6225,10 +6453,22 @@ BEGIN
         SELECT
             lf.monitor_loop,
             lf.lead_spid,
-            sql_handle = CONVERT(varbinary(64), MAX(lf.sql_handle), 1),
-            stmtstart = ISNULL(MAX(lf.stmtstart), 0),
-            stmtend = ISNULL(MAX(lf.stmtend), -1),
-            query_text_pre = MAX(b.query_text_pre)
+            /*
+            No NULL goes into MAX, because that raises a warning. The text gets
+            a 1 in front and a missing text is 0, which sorts before all of
+            them: a text can sort before an empty string.
+            */
+            sql_handle = CONVERT(varbinary(64), NULLIF(MAX(ISNULL(lf.sql_handle, '')), ''), 1),
+            stmtstart = MAX(ISNULL(lf.stmtstart, 0)),
+            stmtend = MAX(ISNULL(lf.stmtend, -1)),
+            query_text_pre =
+                STUFF
+                (
+                    NULLIF(MAX(ISNULL(N'1' + b.query_text_pre, N'0')), N'0'),
+                    1,
+                    1,
+                    N''
+                )
         FROM #lead_frames AS lf
         JOIN #blocking AS b
           ON b.event_id = lf.event_id
@@ -6252,7 +6492,15 @@ BEGIN
         w.database_name,
         w.lead_key,
         w.victim_key,
-        lead_object_name = MAX(w.lead_object_name),
+        /* a missing name stays NULL, as in #lead_sql */
+        lead_object_name =
+            STUFF
+            (
+                NULLIF(MAX(ISNULL(N'1' + w.lead_object_name, N'0')), N'0'),
+                1,
+                1,
+                N''
+            ),
         wait_time_ms = SUM(w.wait_time_ms)
     INTO #lead_waits
     FROM
@@ -6403,7 +6651,14 @@ BEGIN
         SELECT
             lw.database_name,
             lw.lead_key,
-            lead_object_name = MAX(lw.lead_object_name),
+            lead_object_name =
+                STUFF
+                (
+                    NULLIF(MAX(ISNULL(N'1' + lw.lead_object_name, N'0')), N'0'),
+                    1,
+                    1,
+                    N''
+                ),
             wait_time_ms = SUM(lw.wait_time_ms),
             victims = COUNT_BIG(DISTINCT lw.victim_key)
         FROM #lead_waits AS lw

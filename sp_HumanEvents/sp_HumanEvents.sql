@@ -1464,11 +1464,20 @@ AND EXISTS
     AND   CONVERT(integer, c.value_in_use) = 0
 )
 BEGIN
+    IF @rds = 1
+    BEGIN
+        RAISERROR(N'You need to set up the blocked process report in order to use this.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.',
+        11, 0) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
         RAISERROR(N'You need to set up the blocked process report in order to use this:
     EXECUTE sys.sp_configure ''show advanced options'', 1;
     EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
     RECONFIGURE;',
-    11, 0) WITH NOWAIT;
+        11, 0) WITH NOWAIT;
+    END;
     RETURN;
 END;
 
@@ -3884,6 +3893,105 @@ BEGIN
     ORDER BY
         sum_duration_ms DESC;
 
+    CREATE TABLE
+        #wait_plans
+    (
+        plan_handle varbinary(64) NOT NULL PRIMARY KEY CLUSTERED,
+        query_plan xml NULL
+    );
+
+    INSERT INTO
+        #wait_plans
+    WITH
+        (TABLOCK)
+    (
+        plan_handle
+    )
+    SELECT DISTINCT
+        wa.plan_handle
+    FROM #waits_agg AS wa
+    WHERE wa.plan_handle IS NOT NULL
+    OPTION(RECOMPILE);
+
+    /*
+    Reading a plan waits behind a schema modification lock on a table in it. So
+    read the plans one at a time, and lose only the locked ones. The time-outs
+    are the ones of the blocking sample below.
+    */
+    DECLARE
+        @wait_plan_sql nvarchar(max) = N'
+DECLARE
+    @plan_handle varbinary(64),
+    @time_outs integer = 0,
+    @plan_cursor CURSOR;
+
+/* a shorter time-out of the caller stays */
+IF @@LOCK_TIMEOUT NOT BETWEEN 0 AND 1000
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+END;
+
+SET
+    @plan_cursor =
+    CURSOR
+    LOCAL
+    STATIC
+    READ_ONLY
+FOR
+SELECT
+    wp.plan_handle
+FROM #wait_plans AS wp;
+
+OPEN @plan_cursor;
+
+FETCH NEXT
+FROM @plan_cursor
+INTO @plan_handle;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    BEGIN TRY
+        UPDATE
+            wp
+        SET
+            wp.query_plan = deqp.query_plan
+        FROM #wait_plans AS wp
+        CROSS APPLY sys.dm_exec_query_plan(@plan_handle) AS deqp
+        WHERE wp.plan_handle = @plan_handle;
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() <> 1222
+        BEGIN
+            THROW;
+        END;
+
+        SET @time_outs += 1;
+
+        IF  @time_outs = 1
+        AND @@LOCK_TIMEOUT > 100
+        BEGIN
+            SET LOCK_TIMEOUT 100;
+        END;
+
+        IF @time_outs = 20
+        BEGIN
+            SET LOCK_TIMEOUT 0;
+        END;
+    END CATCH;
+
+    FETCH NEXT
+    FROM @plan_cursor
+    INTO @plan_handle;
+END;
+
+IF @time_outs > 0
+BEGIN
+    RAISERROR(''Some execution plans were left out (%d), because a schema change has a lock on a table they use. Run again when it has finished.'', 10, 1, @time_outs) WITH NOWAIT;
+END;';
+
+    EXECUTE sys.sp_executesql
+        @wait_plan_sql;
+
     WITH
         plan_waits AS
     (
@@ -3937,9 +4045,10 @@ BEGIN
                     PATH(N''),
                     TYPE
             ),
-           qp.query_plan
+           wp.query_plan
     FROM plan_waits AS pw
-    OUTER APPLY sys.dm_exec_query_plan(pw.plan_handle) AS qp
+    LEFT JOIN #wait_plans AS wp
+      ON wp.plan_handle = pw.plan_handle
     OUTER APPLY sys.dm_exec_sql_text(pw.plan_handle) AS st
     ORDER BY
         pw.sum_duration_ms DESC;
@@ -4994,6 +5103,137 @@ BEGIN
         plan_handle
     );
 
+    CREATE TABLE
+        #query_plans
+    (
+        plan_handle varbinary(64) NOT NULL,
+        statement_start_offset integer NOT NULL,
+        statement_end_offset integer NOT NULL,
+        dbid integer NULL,
+        query_plan xml NULL,
+        has_plan_text integer NOT NULL DEFAULT 0,
+        PRIMARY KEY CLUSTERED (plan_handle, statement_start_offset, statement_end_offset)
+    );
+
+    INSERT INTO
+        #query_plans
+    WITH
+        (TABLOCK)
+    (
+        plan_handle,
+        statement_start_offset,
+        statement_end_offset
+    )
+    SELECT DISTINCT
+        deqs.plan_handle,
+        deqs.statement_start_offset,
+        deqs.statement_end_offset
+    FROM #dm_exec_query_stats AS deqs
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #available_plans AS ap
+        WHERE ap.sql_handle = deqs.sql_handle
+        AND   ap.stmtstart = deqs.statement_start_offset
+        AND   ap.stmtend = deqs.statement_end_offset
+    )
+    OPTION(RECOMPILE);
+
+    /*
+    Reading a plan waits behind a schema modification lock on a table in it. So
+    read the plans one at a time, each one once, and lose only the locked ones.
+    The first time-out takes one second, the next ones 0.1 seconds, and after 20
+    a locked plan is skipped at once: about three seconds in total. The lock
+    time-out ends with the dynamic batch, so the caller's comes back.
+    */
+    DECLARE
+        @plan_sql nvarchar(max) = N'
+DECLARE
+    @plan_handle varbinary(64),
+    @start_offset integer,
+    @end_offset integer,
+    @time_outs integer = 0,
+    @plan_cursor CURSOR;
+
+/* a shorter time-out of the caller stays */
+IF @@LOCK_TIMEOUT NOT BETWEEN 0 AND 1000
+BEGIN
+    SET LOCK_TIMEOUT 1000;
+END;
+
+SET
+    @plan_cursor =
+    CURSOR
+    LOCAL
+    STATIC
+    READ_ONLY
+FOR
+SELECT
+    qp.plan_handle,
+    qp.statement_start_offset,
+    qp.statement_end_offset
+FROM #query_plans AS qp;
+
+OPEN @plan_cursor;
+
+FETCH NEXT
+FROM @plan_cursor
+INTO @plan_handle, @start_offset, @end_offset;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    BEGIN TRY
+        UPDATE
+            qp
+        SET
+            qp.dbid = deps.dbid,
+            qp.query_plan = TRY_CAST(deps.query_plan AS xml),
+            qp.has_plan_text = CASE WHEN deps.query_plan IS NOT NULL THEN 1 ELSE 0 END
+        FROM #query_plans AS qp
+        CROSS APPLY sys.dm_exec_text_query_plan
+        (
+            @plan_handle,
+            @start_offset,
+            @end_offset
+        ) AS deps
+        WHERE qp.plan_handle = @plan_handle
+        AND   qp.statement_start_offset = @start_offset
+        AND   qp.statement_end_offset = @end_offset;
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() <> 1222
+        BEGIN
+            THROW;
+        END;
+
+        SET @time_outs += 1;
+
+        IF  @time_outs = 1
+        AND @@LOCK_TIMEOUT > 100
+        BEGIN
+            SET LOCK_TIMEOUT 100;
+        END;
+
+        IF @time_outs = 20
+        BEGIN
+            SET LOCK_TIMEOUT 0;
+        END;
+    END CATCH;
+
+    FETCH NEXT
+    FROM @plan_cursor
+    INTO @plan_handle, @start_offset, @end_offset;
+END;
+
+IF @time_outs > 0
+BEGIN
+    RAISERROR(''Some execution plans were left out (%d), because a schema change has a lock on a table they use. Run again when it has finished.'', 10, 1, @time_outs) WITH NOWAIT;
+END;';
+
+    EXECUTE sys.sp_executesql
+        @plan_sql;
+
     SELECT
         ap.available_plans,
         ap.database_name,
@@ -5058,15 +5298,12 @@ BEGIN
         (
             SELECT
                 deqs.*,
-                query_plan =
-                    TRY_CAST(deps.query_plan AS xml)
+                deps.query_plan
             FROM #dm_exec_query_stats AS deqs
-            OUTER APPLY sys.dm_exec_text_query_plan
-            (
-                deqs.plan_handle,
-                deqs.statement_start_offset,
-                deqs.statement_end_offset
-            ) AS deps
+            JOIN #query_plans AS deps
+              ON  deps.plan_handle = deqs.plan_handle
+              AND deps.statement_start_offset = deqs.statement_start_offset
+              AND deps.statement_end_offset = deqs.statement_end_offset
             WHERE deqs.sql_handle = ap.sql_handle
             AND   deqs.statement_start_offset = ap.stmtstart
             AND   deqs.statement_end_offset = ap.stmtend
