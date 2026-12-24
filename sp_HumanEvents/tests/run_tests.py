@@ -2835,11 +2835,16 @@ def _bv_sh_event(minutes_ago, reports):
 def group_blockviewer_sources(server, password, R, caps):
     """sp_HumanEventsBlockViewer sources and parameters (#1118). The installed
     copy reads its ring buffer XML from dbo.bv_ring and does not ask for a
-    blocked process threshold, so the server's settings stay as they are."""
+    blocked process threshold. The event file part needs real reports, so it
+    sets the threshold for a moment on a server that has none."""
     db = "sp_HumanEvents_test_bvs"
     group = "BlockViewerSources"
     ring_only = db + "_ring"
     counter_only = db + "_counter"
+    file_session = db + "_file"
+    threshold = "blocked process threshold (s)"
+    old_advanced = None
+    holder = None
     login = db + "_login"
     login_password = "Bv1!" + uuid.uuid4().hex
     cleanup = (
@@ -2847,6 +2852,8 @@ def group_blockviewer_sources(server, password, R, caps):
         "DROP EVENT SESSION [" + ring_only + "] ON SERVER; "
         "IF EXISTS (SELECT 1/0 FROM sys.server_event_sessions WHERE name = N'" + counter_only + "') "
         "DROP EVENT SESSION [" + counter_only + "] ON SERVER; "
+        "IF EXISTS (SELECT 1/0 FROM sys.server_event_sessions WHERE name = N'" + file_session + "') "
+        "DROP EVENT SESSION [" + file_session + "] ON SERVER; "
         "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
         "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
         "DROP DATABASE [" + db + "]; END; "
@@ -3019,7 +3026,89 @@ def group_blockviewer_sources(server, password, R, caps):
             o = viewer(sh_args + ", @database_name = N'" + name + "'")
             R.check(group, "system_health: @database_name = " + name + " keeps both sides of the pair",
                     rows(o) == [("blocked", 61), ("blocking", 55)], "rows=%s" % rows(o))
+
+        # --- event files: other events in the same files, and both edges of the window
+        if not get_config(server, password, threshold):
+            old_advanced = get_config(server, password, "show advanced options")
+            set_config(server, password, "show advanced options", 1)
+            set_config(server, password, threshold, 5)
+        o = execute(
+            "SET NOCOUNT ON; INSERT dbo.t1 (id) VALUES (1); "
+            "CREATE EVENT SESSION [" + file_session + "] ON SERVER "
+            "ADD EVENT sqlserver.blocked_process_report, ADD EVENT sqlserver.user_event "
+            "ADD TARGET package0.event_file (SET filename = N'" + file_session + ".xel') "
+            "WITH (MAX_DISPATCH_LATENCY = 1 SECONDS); "
+            "ALTER EVENT SESSION [" + file_session + "] ON SERVER STATE = START; "
+            "DECLARE @i integer = 0; WHILE @i < 50 BEGIN "
+            "EXECUTE sys.sp_trace_generateevent 82, N'bv_noise', 0x01; SET @i += 1; END;")
+        R.check(group, "event file: session started", not find_sql_errors(o), o[:300])
+        # The files of an earlier run can still be there: only this run is read.
+        # The time comes from the XML, so that it does not depend on timestamp_utc.
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 3600))
+        file_events = (
+            "(SELECT f.object_name, t = CONVERT(datetime2(3), SUBSTRING(f.event_data, "
+            "CHARINDEX(N'timestamp=\"', f.event_data) + 11, 23)) "
+            "FROM sys.fn_xe_file_target_read_file(N'" + file_session + "_0_*.xel', NULL, NULL, NULL) AS f) AS e "
+            "WHERE e.t >= '" + since + "' AND e.object_name = N'")
+        found = None
+        for _ in range(3):
+            holder = _sqlcmd_popen(
+                server, password, "SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo.t1 SET id = id; "
+                "WAITFOR DELAY '00:00:18'; ROLLBACK;", db)
+            time.sleep(2)
+            execute("SET NOCOUNT ON; UPDATE dbo.t1 SET id = id;")
+            holder.communicate(timeout=60)
+            time.sleep(3)
+            o = execute(
+                "SET NOCOUNT ON; DECLARE @m integer = DATEDIFF(MINUTE, GETUTCDATE(), SYSDATETIME()); "
+                "SELECT line = 'RESULT|edge|' + CONVERT(varchar(23), DATEADD(MINUTE, @m, MIN(e.t)), 126) + '|' + "
+                "CONVERT(varchar(23), DATEADD(MINUTE, @m, MAX(e.t)), 126) FROM " + file_events +
+                "blocked_process_report' HAVING MIN(e.t) < MAX(e.t);")
+            found = re.search(r"RESULT\|edge\|([^|\s]+)\|(\S+)", o)
+            if found:
+                break
+        R.check(group, "event file: two reports are in the files", found is not None, o[-300:])
+        if found:
+            first, last = found.groups()
+
+            def in_file(where):
+                m = re.search(r"RESULT\|n\|(\d+)", execute(
+                    "SET NOCOUNT ON; DECLARE @m integer = DATEDIFF(MINUTE, GETUTCDATE(), SYSDATETIME()); "
+                    "SELECT line = 'RESULT|n|' + CONVERT(varchar(11), COUNT_BIG(*)) FROM " + file_events + where))
+                return int(m.group(1)) if m else None
+
+            def in_viewer(start, end):
+                o = viewer("@session_name = N'" + file_session + "', @target_type = N'event_file', "
+                           "@skip_execution_plans = 1, @start_date = '" + start + "', @end_date = " + end)
+                m = re.search(r"\((\d+) total events", o)
+                return (int(m.group(1)) if m else 0) if not find_sql_errors(o) else o[-300:]
+
+            def after(moment):
+                """One millisecond later, as a @end_date that leaves the moment in."""
+                m = re.search(r"RESULT\|t\|(\S+)", execute(
+                    "SELECT line = 'RESULT|t|' + CONVERT(varchar(23), DATEADD(MILLISECOND, 1, "
+                    "CONVERT(datetime2(3), '" + moment + "')), 126);"))
+                return "'" + m.group(1) + "'"
+
+            shifted = "blocked_process_report' AND DATEADD(MINUTE, @m, e.t) "
+            noise = in_file("user_event'")
+            R.check(group, "event file: other events are in the same files", (noise or 0) >= 50, "events=%s" % noise)
+            for name, start, end, where in (
+                    ("all reports are read, other events are not", first, after(last),
+                     "<= '" + last + "'"),
+                    ("a report at @start_date is in", last, after(last), "= '" + last + "'"),
+                    ("a report at @end_date is out", first, "'" + last + "'", "< '" + last + "'")):
+                want, got = in_file(shifted + where + ";"), in_viewer(start, end)
+                R.check(group, "event file: " + name, bool(want) and got == want,
+                        "in the file=%s read=%s" % (want, got))
+            got = in_viewer("2020-01-01", "'2020-01-02'")
+            R.check(group, "event file: a window without reports is empty", got == 0, "read=%s" % got)
     finally:
+        if holder is not None and holder.poll() is None:
+            holder.kill()
+        if old_advanced is not None:
+            set_config(server, password, threshold, 0)
+            set_config(server, password, "show advanced options", old_advanced)
         os.remove(patched)
         out = execute("SET NOCOUNT ON; " + cleanup, "master")
         R.check(group, "cleanup: database, sessions and login dropped", not find_sql_errors(out), out[:300])
