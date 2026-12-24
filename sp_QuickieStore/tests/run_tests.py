@@ -1945,6 +1945,7 @@ EXECUTE dbo.sf_maintenance;
 CREATE STATISTICS st_t ON dbo.t (id);
 UPDATE STATISTICS dbo.t WITH FULLSCAN;
 DBCC CHECKCONSTRAINTS (N'dbo.child') WITH ALL_CONSTRAINTS, NO_INFOMSGS;
+ALTER TABLE dbo.t ADD plus_one AS (id + 1) PERSISTED;
 """
     need = list(procs)
     if maintenance:
@@ -2067,14 +2068,14 @@ def search_filter_checks(server, password, R):
             "UPDATE StatisticsDaily and StatManager are not maintenance",
             completed(out) and baseline == everything,
             "got=%s errors=%s" % (sorted(baseline), find_sql_errors(combined)))
-    hidden = [w for w in ("priv_cc_selstr", "statman(")
+    hidden = [w for w in ("priv_cc_selstr", "statman(", "(dummy int)")
               if any(w in l.lower() for l in rows)]
     _, _, _, rows = sf_run(server, password, ", @include_maintenance = 1")
-    shown = [w for w in ("priv_cc_selstr", "statman(")
+    shown = [w for w in ("priv_cc_selstr", "statman(", "(dummy int)")
              if any(w in l.lower() for l in rows)]
     R.check("SearchFilter",
-            "StatMan and the DBCC CHECKCONSTRAINTS query are maintenance",
-            not hidden and shown == ["priv_cc_selstr", "statman("],
+            "StatMan, the DBCC CHECKCONSTRAINTS query and (Dummy int) are maintenance",
+            not hidden and shown == ["priv_cc_selstr", "statman(", "(dummy int)"],
             "hidden but seen=%s seen with @include_maintenance=%s" % (hidden, shown))
 
     # Procedure names
@@ -5695,6 +5696,7 @@ def text_sort_expert_tests(server, password, R):
     try:
         out, err = _sqlcmd(server, password, TS_CREATE_SQL)
         errs = find_sql_errors(out + "\n" + err)
+        errs += qs_warm_up(server, password, TS_DB)
         for db, sql in ((TS_OTHER_DB, TS_OTHER_SQL), (TS_DB, TS_WORK_SQL)):
             path = None
             try:

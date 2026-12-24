@@ -1794,7 +1794,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
     DECLARE
         @can_read_trace bit = 0,
-        @trace_has_dbcc_database bit = 0;
+        @trace_has_dbcc_database bit = 0,
+        @trace_was_read bit = 0,
+        @trace_event_count bigint,
+        @trace_oldest_event datetime,
+        @trace_reach_minutes bigint,
+        @trace_reach_text nvarchar(30),
+        /* Goes into the names of the autogrow rows */
+        @trace_window_text nvarchar(30) = N'up to 7 days';
 
     /* Check for important events in default trace */
     IF  @azure_sql_db = 0
@@ -1971,20 +1978,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     (
                         /* Auto-grow and auto-shrink events */
                         t.EventClass IN (92, 93, 94, 95)
-                        /* DBCC Events */
+                        /*
+                        DBCC Events. The CASE keeps the LIKEs away from the text of
+                        the other events, which can be hundreds of thousands.
+                        */
                         OR
-                        (
-                              t.EventClass = 116
-                          AND
-                          (
-                                 t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
-                              OR t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
-                          )
-                        )
+                            CASE
+                                WHEN t.EventClass <> 116
+                                THEN 0
+                                WHEN t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREEPROCCACHE%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%FREESYSTEMCACHE%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%DROPCLEANBUFFERS%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKDATABASE%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%SHRINKFILE%'
+                                OR   t.TextData COLLATE Latin1_General_CI_AS LIKE N'%WRITEPAGE%'
+                                THEN 1
+                                ELSE 0
+                            END = 1
                         /* Server memory change events */
                         OR t.EventClass = 137
                         /* Deadlock events - typically not in default trace but including for completeness */
@@ -2008,6 +2018,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                           AND @trace_has_dbcc_database = 0
                         )
                     );
+
+                    SET @trace_was_read = 1;
 
                     BREAK;
                 END TRY
@@ -2050,6 +2062,79 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
                     BREAK;
                 END CATCH;
+            END;
+
+            /*
+            How far back the trace goes, from events of every class. The files
+            are read oldest first, so the oldest event is among the first ones,
+            and TOP stops the read there. The very first event can be some
+            milliseconds younger than the ones after it.
+            This comes after the read above: if a file is removed in between,
+            the reach is too short, never too long.
+            */
+            IF @trace_was_read = 1
+            BEGIN
+                BEGIN TRY
+                    SELECT
+                        @trace_event_count = COUNT_BIG(*),
+                        @trace_oldest_event = MIN(oldest.StartTime)
+                    FROM
+                    (
+                        SELECT TOP (1000)
+                            t.StartTime
+                        FROM sys.fn_trace_gettable(@trace_path, DEFAULT) AS t
+                        WHERE t.StartTime IS NOT NULL
+                    ) AS oldest;
+                END TRY
+                BEGIN CATCH
+                    SELECT
+                        @trace_event_count = NULL,
+                        @trace_oldest_event = NULL;
+                END CATCH;
+
+                SET @trace_reach_minutes =
+                        DATEDIFF(MINUTE, @trace_oldest_event, SYSDATETIME());
+
+                /* Rounded down, so that it does not claim more than there is */
+                SET @trace_reach_text =
+                        CASE
+                            WHEN @trace_reach_minutes < 1
+                            THEN N'less than 1 minute'
+                            WHEN @trace_reach_minutes < 120
+                            THEN CONVERT(nvarchar(20), @trace_reach_minutes) + N' minutes'
+                            WHEN @trace_reach_minutes <= 2880
+                            THEN CONVERT(nvarchar(20), CONVERT(decimal(18, 1), ROUND(@trace_reach_minutes / 60.0, 1, 1))) + N' hours'
+                            WHEN @trace_reach_minutes > 2880
+                            THEN CONVERT(nvarchar(20), CONVERT(decimal(18, 1), ROUND(@trace_reach_minutes / 1440.0, 1, 1))) + N' days'
+                            ELSE NULL
+                        END;
+
+                SET @trace_window_text =
+                        CASE
+                            WHEN @trace_reach_minutes >= 10080
+                            THEN N'7 days'
+                            ELSE ISNULL(@trace_reach_text, @trace_window_text)
+                        END;
+
+                INSERT INTO
+                    #server_info
+                (
+                    info_type,
+                    value
+                )
+                VALUES
+                (
+                    N'Default Trace Covers',
+                    CASE
+                        WHEN @trace_event_count = 0
+                        THEN N'Nothing (the trace has no events)'
+                        WHEN @trace_reach_text IS NULL
+                        THEN N'Unknown (the oldest event could not be read)'
+                        WHEN @trace_reach_minutes < 1
+                        THEN N'Less than 1 minute'
+                        ELSE N'Last ' + @trace_reach_text
+                    END
+                );
             END;
 
             /* Update event names from map */
@@ -2250,7 +2335,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 value
             )
             SELECT
-                info_type = N'Slow Data File Autogrows (7 days)',
+                info_type = N'Slow Data File Autogrows (' + @trace_window_text + N')',
                 value =
                     CONVERT
                     (
@@ -2278,7 +2363,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 value
             )
             SELECT
-                info_type = N'Slow Log File Autogrows (7 days)',
+                info_type = N'Slow Log File Autogrows (' + @trace_window_text + N')',
                 value =
                     CONVERT
                     (
@@ -2653,6 +2738,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         or average wait time (>1 second) backed by at least 60 seconds of total
         wait time. Without that floor, a handful of long waits (a few
         WAIT_AT_LOW_PRIORITY lock waits from an online index rebuild) is enough.
+        An average of 250 ms also needs 1% of that time: on a server that has
+        been up for months, 60 seconds of short blocking is noise. The query
+        below keeps these for the resource categories only. Over 1 second there
+        is a row without that 1%, but it is Low.
         */
         AND
         (
@@ -2661,7 +2750,19 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                   (dows.wait_time_ms * 1.0 / NULLIF(dows.waiting_tasks_count, 0)) > 1000.0 /* Average wait time > 1 second */
               AND dows.wait_time_ms >= 60000 /* ...and at least 60 seconds in total */
              )
+          OR (
+                  (dows.wait_time_ms * 1.0 / NULLIF(dows.waiting_tasks_count, 0)) >= 250.0
+              AND dows.wait_time_ms >= 60000
+              AND (dows.wait_time_ms * 100.0 / NULLIF(@wait_base_ms, 0)) >= 1.0
+             )
         );
+
+        /* The advice for THREADPOOL depends on MAXDOP */
+        SELECT
+            @max_dop =
+                CONVERT(integer, c.value_in_use)
+        FROM sys.configurations AS c
+        WHERE c.name = N'max degree of parallelism';
 
         /* Calculate wait time as percentage of uptime */
         UPDATE
@@ -2700,10 +2801,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     THEN
                         CASE
                             WHEN ws.wait_time_percent_of_uptime >= @wait_high_pct
-                            OR   (ws.avg_wait_ms >= 1000.0 AND ws.wait_time_ms >= 60000)
+                            OR   (ws.avg_wait_ms >= 1000.0 AND ws.wait_time_ms >= 60000 AND ws.wait_time_percent_of_uptime >= 1.0)
                             THEN 20 /* High: dominates uptime, or each wait is very long and the total is not trivial */
                             WHEN ws.wait_time_percent_of_uptime >= @wait_medium_pct
-                            OR   (ws.avg_wait_ms >= 250.0 AND ws.wait_time_ms >= 60000)
+                            OR   (ws.avg_wait_ms >= 250.0 AND ws.wait_time_ms >= 60000 AND ws.wait_time_percent_of_uptime >= 1.0)
                             THEN 30 /* Medium */
                             ELSE 40 /* Low */
                         END
@@ -2751,33 +2852,45 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 N' hours), averaging ' +
                 CONVERT(nvarchar(40), CONVERT(decimal(38, 2), ws.avg_wait_ms)) +
                 N' ms per wait. ' +
-                CASE ws.category
-                    WHEN N'Locking'
+                CASE
+                    WHEN ws.wait_type = N'RESOURCE_SEMAPHORE_QUERY_COMPILE'
+                    THEN N'Queries are waiting for memory to compile, not to run: many large compiles happen at the same time. Look at plan reuse (parameterization, recompiles) and at very large queries.'
+                    WHEN ws.wait_type = N'THREADPOOL'
+                    THEN N'Worker threads ran out. Look for blocking chains and many sessions that run at the same time first; blocked sessions keep their worker threads.' +
+                         CASE
+                             WHEN @max_dop = 1
+                             THEN N''
+                             ELSE N' Then look at parallel queries, which use several worker threads each.'
+                         END
+                    WHEN ws.category = N'Locking'
                     THEN N'Time lost to blocking. Investigate long-running transactions and blocking chains; sp_PressureDetector shows live blockers.'
-                    WHEN N'Memory'
+                    WHEN ws.category = N'Memory'
                     THEN N'Queries are waiting on memory. Review max server memory and query memory grants; oversized grants force RESOURCE_SEMAPHORE waits.'
-                    WHEN N'I/O'
+                    WHEN ws.category = N'I/O'
                     THEN N'Reads are waiting on storage. Check the per-file latency findings and whether the working set fits in the buffer pool.'
-                    WHEN N'Page Latch Contention'
+                    WHEN ws.category = N'Page Latch Contention'
                     THEN N'Sessions are waiting on pages in memory. Server-wide wait stats do not say which database. Causes include allocation pages in tempdb and hot pages in a user database, such as inserts at the end of an index. The resource of a current wait shows which one: it starts with 2: for tempdb.'
-                    WHEN N'Transaction Log'
+                    WHEN ws.category = N'Transaction Log'
                     THEN N'Commits are waiting on the log. Check log storage latency, transaction sizes, and log backup frequency.'
-                    WHEN N'CPU'
-                    THEN N'Scheduling pressure. Review parallelism settings and plan quality; THREADPOOL specifically means worker-thread exhaustion.'
-                    WHEN N'Parallelism'
+                    WHEN ws.category = N'CPU'
+                    THEN N'Scheduling pressure. Review parallelism settings and plan quality.'
+                    WHEN ws.category = N'Parallelism'
                     THEN N'Usually a cost threshold for parallelism / MAXDOP tuning issue rather than a problem in itself.'
-                    WHEN N'Network'
+                    WHEN ws.category = N'Network'
                     THEN N'Usually client-side: the application consuming results slowly or a slow network, not the server.'
                     ELSE N'Description: ' + ws.description + N'.'
                 END,
             url = N'https://erikdarling.com/sp_perfcheck/#WaitStats'
         FROM #wait_stats AS ws
         /*
-        Both ways into #wait_stats: a large share of uptime, or a long
-        average wait (the priority CASE above rates those High for
-        resource waits). Filtering on the share alone dropped the second.
+        The ways into #wait_stats: a large share of uptime, or a long
+        average wait (the priority CASE above rates those High for resource
+        waits from 1% of uptime, and Low below that). Filtering on the share
+        alone dropped the second.
         The long-average path needs at least 60 seconds of total wait time,
-        so a few long waits do not qualify or rate High on their own.
+        so a few long waits do not qualify on their own.
+        An average of 250 ms is a Medium row for resource waits, and only
+        when it is also at least 1% of uptime.
         */
         WHERE
         (
@@ -2786,8 +2899,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                   (ws.wait_time_ms * 1.0 / NULLIF(ws.waiting_tasks_count, 0)) > 1000.0
               AND ws.wait_time_ms >= 60000
              )
+          OR (
+                  ws.category IN (N'Locking', N'Memory', N'I/O', N'Page Latch Contention', N'Transaction Log', N'CPU')
+              AND ws.avg_wait_ms >= 250.0
+              AND ws.wait_time_ms >= 60000
+              AND ws.wait_time_percent_of_uptime >= 1.0
+             )
         )
         AND   ws.wait_type <> N'SLEEP_TASK'
+        /* Check 6102 reports this wait from 25% */
+        AND   NOT
+        (
+              ws.wait_type = N'SOS_SCHEDULER_YIELD'
+          AND ISNULL(ws.wait_time_percent_of_uptime, 0) >= 25.0
+        )
         ORDER BY
             ws.wait_time_percent_of_uptime DESC;
     END;
@@ -2966,10 +3091,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     6102,
                     CASE
                         WHEN @sos_scheduler_yield_pct_of_uptime >= 50.0
-                        THEN 20 /* High: >=50% of uptime in scheduler yields */
-                        WHEN @sos_scheduler_yield_pct_of_uptime >= 30.0
-                        THEN 30 /* Medium: >=30% of uptime */
-                        ELSE 40 /* Low: >=25% of uptime */
+                        OR   @sos_scheduler_yield_pct_of_uptime >= @wait_high_pct
+                        THEN 20 /* High: >=50% of uptime in scheduler yields, or @wait_high_pct when that is lower */
+                        /* Not Low: check 6001 rates 20 to 25% as Medium, and leaves the rest to this check */
+                        ELSE 30 /* Medium: >=25% of uptime */
                     END,
                     N'CPU Scheduling',
                     N'High SOS_SCHEDULER_YIELD Waits',
@@ -3865,7 +3990,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             N' of ' +
             CONVERT(nvarchar(10), COUNT_BIG(*)) +
             N' database files have slow I/O. ' +
-            N'Average latency of all of them: ' +
+            N'Average latency of all ' +
+            CONVERT(nvarchar(10), COUNT_BIG(*)) +
+            N' files in this location, slow or not: ' +
             /* Total stall over total I/O for the location, not an average of per-file averages */
             CONVERT(nvarchar(40), CONVERT(decimal(38, 2), SUM(i.io_stall_ms) * 1.0 / NULLIF(SUM(i.total_io), 0))) +
             N' ms. ' +
@@ -4205,24 +4332,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         ELSE 0
                     END
                 ),
-            @min_data_file_size =
-                MIN
-                (
-                    CASE
-                        WHEN tf.type_desc = N'ROWS'
-                        THEN tf.size_mb
-                        ELSE NULL
-                    END
-                ),
-            @max_data_file_size =
-                MAX
-                (
-                    CASE
-                        WHEN tf.type_desc = N'ROWS'
-                        THEN tf.size_mb
-                        ELSE NULL
-                    END
-                ),
             @has_percent_growth =
                 MAX
                 (
@@ -4246,6 +4355,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     END
                 )
         FROM #tempdb_files AS tf;
+
+        SELECT
+            @min_data_file_size = MIN(tf.size_mb),
+            @max_data_file_size = MAX(tf.size_mb)
+        FROM #tempdb_files AS tf
+        WHERE tf.type_desc = N'ROWS';
 
         /* Count the different growth settings of the data files */
         SELECT
@@ -4965,7 +5080,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         BEGIN
             SET @sql += N'
     FROM sys.databases AS d
-    WHERE d.database_id > 4;'; /* Skip system databases */
+    WHERE d.database_id > 4
+    AND   d.name <> N''rdsadmin'';'; /* Skip system databases, and the one that Amazon RDS manages */
         END
         ELSE
         BEGIN
@@ -5095,6 +5211,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 can_access = 1 /* Default to accessible, will check individually later */
             FROM sys.databases AS d
             WHERE d.database_id > 4 /* Skip system databases */
+            AND   d.name <> N'rdsadmin' /* Amazon RDS manages this one */
             AND   d.source_database_id IS NULL /* Skip database snapshots */
             AND   d.state = 0; /* Only online databases */
         END;
@@ -5172,6 +5289,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     N'', not ONLINE, so none of its checks ran.''
             FROM sys.databases AS d
             WHERE d.database_id > 4 /* Skip system databases */
+            AND   d.name <> N''rdsadmin'' /* Amazon RDS manages this one */
             AND   d.state <> 0 /* Not online */' +
                 CASE
                     WHEN @azure_sql_db = 0
@@ -6347,6 +6465,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             FROM #databases AS d
             WHERE d.database_id = @current_database_id
             AND   d.database_id > 4 /* Snapshot isolation is on in master and msdb by default */
+            AND   d.name <> N'rdsadmin' /* Amazon RDS manages this one */
             AND   d.is_read_only = 0 /* A read-only database always shows snapshot isolation as ON */
             AND   d.is_accelerated_database_recovery_on = 0
             AND
