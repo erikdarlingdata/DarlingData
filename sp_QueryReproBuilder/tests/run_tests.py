@@ -4544,6 +4544,8 @@ GO
 CREATE TABLE dbo.r (id integer NULL);
 CREATE TABLE dbo.x (i integer NOT NULL, StatManager integer NOT NULL, [@q] integer NOT NULL);
 INSERT dbo.x (i, StatManager, [@q]) VALUES (1, 1, 1), (2, 2, 2);
+CREATE TABLE dbo.StatisticsDaily (id integer NULL);
+CREATE TABLE dbo.y (i integer NOT NULL CONSTRAINT y_i CHECK (i > 0));
 CREATE TYPE dbo.short_name FROM nvarchar(30);
 GO
 CREATE PROCEDURE dbo.p_inner @a integer = 0, @b decimal(9,2) = 0, @c nvarchar(max) = N'', @d dbo.short_name = N'', @e varchar(20) = '', @f datetime2(3) = NULL AS
@@ -4573,6 +4575,33 @@ EXECUTE dbo.p_outer 1, 2, N'c', N'd', 'e', NULL;
 GO
 SELECT /*m_manager*/ StatManager FROM dbo.x AS x;
 GO
+/* 2,000 parameters in one text, and 2,000 e-mail addresses in each of three */
+DECLARE @names nvarchar(max) = N'', @types nvarchar(max) = N'', @mails nvarchar(max) = N'', @sql nvarchar(max), @i integer = 1;
+WHILE @i <= 2000
+BEGIN
+    SELECT
+        @names += N', @p' + CONVERT(nvarchar(10), @i),
+        @types += N', @p' + CONVERT(nvarchar(10), @i) + N' integer = 1',
+        @mails += N', N''a' + CONVERT(nvarchar(10), @i) + N'@b' + CONVERT(nvarchar(10), @i) + N'.c''',
+        @i += 1;
+END;
+SET @names = STUFF(@names, 1, 2, N'');
+SET @types = STUFF(@types, 1, 2, N'');
+SET @mails = STUFF(@mails, 1, 2, N'');
+SET @sql = N'SELECT /*m_many*/ c = COUNT_BIG(*) FROM dbo.x AS x WHERE x.i IN (' + @names + N');';
+EXECUTE sys.sp_executesql @sql, @types;
+SET @i = 1;
+WHILE @i <= 3
+BEGIN
+    SET @sql = N'SELECT /*m_mail' + CONVERT(nvarchar(10), @i) + N'*/ c = COUNT_BIG(*) FROM dbo.r AS r WHERE CONVERT(nvarchar(20), r.id) IN (' + @mails + N');';
+    EXECUTE sys.sp_executesql @sql;
+    SET @i += 1;
+END;
+GO
+UPDATE StatisticsDaily SET /*m_daily*/ id = id;
+GO
+DBCC CHECKCONSTRAINTS (N'dbo.y') WITH NO_INFOMSGS;
+GO
 CREATE TABLE #gone (id integer);
 SELECT /*m_gone*/ c = COUNT_BIG(*) FROM #gone AS g WHERE 1 = 0;
 GO
@@ -4582,7 +4611,8 @@ EXECUTE sys.sp_query_store_flush_db;
 GO
 SELECT 'TEXTS|' + CONVERT(varchar(20), COUNT_BIG(*))
 FROM (VALUES ('%/*m[_]one%'), ('%/*m[_]types%'), ('%/*m[_]named%'), ('%/*m[_]mixed%'), ('%/*m[_]loop%'), ('%/*m[_]table%'),
-    ('%/*m[_]not%'), ('%/*m[_]own%'), ('%/*m[_]manager%'), ('(Dummy' + ' int)ALTER%'), ('%dbo.x AS x%'), ('%/*m[_]gone%')) AS m (marker)
+    ('%/*m[_]not%'), ('%/*m[_]own%'), ('%/*m[_]manager%'), ('(Dummy' + ' int)ALTER%'), ('%dbo.x AS x%'), ('%/*m[_]gone%'),
+    ('%/*m[_]many%'), ('%/*m[_]mail3%'), ('%/*m[_]daily%'), ('(@priv[_]cc[_]%')) AS m (marker)
 WHERE EXISTS (SELECT 1/0 FROM sys.query_store_query_text AS t WHERE t.query_sql_text LIKE m.marker);
 GO
 """
@@ -4606,9 +4636,9 @@ def run_variable_cases(server, password, only=None, verbose=False):
         for _attempt in range(3):
             setup = _run_pipe(server, password, VARS_SETUP, "vars_setup")
             errs = find_sql_errors(setup)
-            if errs or "TEXTS|12" in setup:
+            if errs or "TEXTS|16" in setup:
                 break
-        if errs or "TEXTS|12" not in setup:
+        if errs or "TEXTS|16" not in setup:
             return [], "could not build the variables fixture: errors=%s texts=%s" % (errs[:2], re.findall(r"TEXTS\|\d+", setup))
         path = os.path.join(WORKDIR, "_vars.sql")
 
@@ -4618,7 +4648,10 @@ def run_variable_cases(server, password, only=None, verbose=False):
             out = _run_sql_file(server, password, path)
             return out, [m.strip("\r\n").lstrip() for m in re.findall(r"<\?_(.*?)\?>", out, re.DOTALL)]
 
+        started = time.time()
         out, repros = scripts(", @include_maintenance = 1")
+        took = time.time() - started
+        check(took < 40, "texts with thousands of @ signs take seconds, not minutes", "%.1f seconds" % took)
         check(not find_sql_errors(out) and repros, "the run works", str(find_sql_errors(out)[:2]))
         check("Null value is eliminated" not in out, "no warning about NULLs in an aggregate")
 
@@ -4665,6 +4698,10 @@ def run_variable_cases(server, password, only=None, verbose=False):
         check("Msg 102" in verdict, "and fails as the warning says", verdict)
         out, repros = scripts("")
         check(repros and not repro("(Dummy int)ALTER"), "a default run leaves (Dummy int) out")
+        check(not repro("DBCC CHECKCONSTRAINTS"), "a default run leaves the query of DBCC CHECKCONSTRAINTS out")
+        check(repro("m_daily"), "a default run keeps an UPDATE of a table StatisticsDaily")
+        check(all(repro(m) and undeclared not in repro(m) for m in ("m_many", "m_mail1", "m_mail3")),
+              "2,000 parameters or e-mail addresses give no warning")
         check(repro("m_manager"), "a default run keeps a query on a column StatManager")
     finally:
         _run_inline(server, password, VARS_TEARDOWN, "vars_teardown")

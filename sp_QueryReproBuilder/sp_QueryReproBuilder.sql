@@ -1965,6 +1965,11 @@ CREATE TABLE
     has_compile_replay_script bit NULL,
     is_optimized_plan_forcing_disabled bit NULL,
     plan_type_desc nvarchar(120) NULL,
+    /*What the warnings need to know about the plan, read from it once*/
+    has_operators bit NOT NULL DEFAULT 0,
+    has_temp_table bit NOT NULL DEFAULT 0,
+    has_table_variable bit NOT NULL DEFAULT 0,
+    has_trigger_table bit NOT NULL DEFAULT 0,
     INDEX plan_id_query_id CLUSTERED (plan_id, query_id)
 );
 
@@ -4235,9 +4240,11 @@ AND   qsp.query_id IN
     WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
     OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
     OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
-    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS%''
+    OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS[^A-Z0-9_@#$]%''
     OR    u.query_sql_text_start LIKE N''DBCC%''
     OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
+    /* The internal query of DBCC CHECKCONSTRAINTS */
+    OR    u.query_sql_text_start LIKE N''(@PRIV[_]CC[_]%''
     OR    u.query_sql_text_start LIKE N''(DUMMY INT)%''
     OR    u.query_sql_text_start LIKE N''WAITFOR%''
     OR
@@ -8565,6 +8572,58 @@ FROM #query_store_query_text AS qsqt
 OPTION(RECOMPILE);
 
 /*
+Plans can be megabytes, so each is searched here once, and only for names
+that the text can hold. The text that comes with a plan in XML mode can be cut
+off, so there the plan is always searched.
+*/
+UPDATE
+    qsp
+SET
+    qsp.has_operators =
+        CASE
+            WHEN CHARINDEX(N'<RelOp ', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+            THEN 1
+            ELSE 0
+        END,
+    qsp.has_temp_table =
+        CASE
+            WHEN @query_plan_xml IS NULL
+            AND  CHARINDEX(N'#', qtn.query_sql_text_normalized) = 0
+            THEN 0
+            WHEN CHARINDEX(N'Table="[#', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+            THEN 1
+            ELSE 0
+        END,
+    qsp.has_table_variable =
+        CASE
+            WHEN @query_plan_xml IS NULL
+            AND  CHARINDEX(N'@', qtn.query_sql_text_normalized) = 0
+            THEN 0
+            WHEN CHARINDEX(N'Table="[@', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+            THEN 1
+            ELSE 0
+        END,
+    qsp.has_trigger_table =
+        CASE
+            WHEN @query_plan_xml IS NULL
+            AND  CHARINDEX(N'INSERTED', qtn.query_sql_text_normalized) = 0
+            AND  CHARINDEX(N'DELETED', qtn.query_sql_text_normalized) = 0
+            THEN 0
+            WHEN CHARINDEX(N'PhysicalOp="Inserted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+            OR   CHARINDEX(N'PhysicalOp="Deleted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+            OR   CHARINDEX(N'<Object Table="[inserted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+            OR   CHARINDEX(N'<Object Table="[deleted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+            THEN 1
+            ELSE 0
+        END
+FROM #query_store_plan AS qsp
+JOIN #query_store_query AS qsq
+  ON qsq.query_id = qsp.query_id
+JOIN #query_text_normalized AS qtn
+  ON qtn.query_text_id = qsq.query_text_id
+OPTION(RECOMPILE);
+
+/*
 Statements whose text does not run as Query Store keeps it. remaining is the
 text from the first word of the statement, past white space and comments.
 */
@@ -8888,40 +8947,80 @@ CREATE TABLE
     query_text_id bigint NOT NULL PRIMARY KEY CLUSTERED
 );
 
+/*The XML of a text is stored, so that it is parsed once and not for each piece*/
+CREATE TABLE
+    #variable_xml
+(
+    query_text_id bigint NOT NULL,
+    pieces xml NULL
+);
+
+CREATE TABLE
+    #variable_names
+(
+    query_text_id bigint NOT NULL,
+    compare_name nvarchar(131) COLLATE Latin1_General_100_BIN2 NOT NULL
+);
+
+/*Parameter names in the form that names are compared in, for a seek*/
+CREATE TABLE
+    #parameter_names
+(
+    plan_id bigint NOT NULL,
+    compare_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
+    PRIMARY KEY CLUSTERED (plan_id, compare_name)
+);
+
 IF @query_plan_xml IS NULL
 BEGIN
     INSERT
-        #variable_texts
+        #variable_xml
     WITH
         (TABLOCK)
     (
-        query_text_id
+        query_text_id,
+        pieces
+    )
+    SELECT
+        sl.query_text_id,
+        pieces =
+            TRY_CONVERT
+            (
+                xml,
+                N'<a t="' +
+                REPLACE(REPLACE(REPLACE(REPLACE(
+                    sl.remaining,
+                N'&', N'&amp;'),
+                N'<', N'&lt;'),
+                N'"', N'&quot;'),
+                N'@', N'"/><a t="') +
+                N'"/>'
+            )
+    FROM #statement_leads AS sl
+    WHERE CHARINDEX(N'@', sl.remaining) > 0
+    AND   NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #repro_text_starts AS rts
+              WHERE rts.query_text_id = sl.query_text_id
+              AND   rts.declaration_failed = 1
+          )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    INSERT
+        #variable_names
+    WITH
+        (TABLOCK)
+    (
+        query_text_id,
+        compare_name
     )
     SELECT DISTINCT
-        sl.query_text_id
-    FROM #statement_leads AS sl
-    JOIN #query_store_query AS qsq
-      ON qsq.query_text_id = sl.query_text_id
-    JOIN #query_store_plan AS qsp
-      ON qsp.query_id = qsq.query_id
-    CROSS APPLY
-    (
-        SELECT
-            pieces =
-                TRY_CONVERT
-                (
-                    xml,
-                    N'<a t="' +
-                    REPLACE(REPLACE(REPLACE(REPLACE(
-                        sl.remaining,
-                    N'&', N'&amp;'),
-                    N'<', N'&lt;'),
-                    N'"', N'&quot;'),
-                    N'@', N'"/><a t="') +
-                    N'"/>'
-                )
-    ) AS x
-    CROSS APPLY x.pieces.nodes(N'/a[position() > 1]') AS p (n)
+        vx.query_text_id,
+        v.compare_name
+    FROM #variable_xml AS vx
+    CROSS APPLY vx.pieces.nodes(N'/a[position() > 1]') AS p (n)
     CROSS APPLY
     (
         SELECT
@@ -8931,33 +9030,67 @@ BEGIN
     (
         SELECT
             name = N'@' + LEFT(t.piece, PATINDEX(@variable_end, t.piece) - 1)
+    ) AS n
+    CROSS APPLY
+    (
+        SELECT
+            compare_name =
+                CASE
+                    WHEN @case_sensitive = 1
+                    THEN n.name
+                    ELSE UPPER(n.name)
+                END
     ) AS v
-    WHERE CHARINDEX(N'@', sl.remaining) > 0
-    AND   v.name <> N'@'
-    AND   NOT EXISTS
-          (
-              SELECT
-                  1/0
-              FROM #query_parameters AS qp
-              WHERE qp.plan_id = qsp.plan_id
-              AND
-              (
-                   qp.parameter_name COLLATE Latin1_General_100_BIN2 = v.name
-                OR
-                (
-                     @case_sensitive = 0
-                 AND UPPER(qp.parameter_name) COLLATE Latin1_General_100_BIN2 = UPPER(v.name)
-                )
-              )
-          )
-    AND   NOT EXISTS
-          (
-              SELECT
-                  1/0
-              FROM #repro_text_starts AS rts
-              WHERE rts.query_text_id = sl.query_text_id
-              AND   rts.declaration_failed = 1
-          )
+    WHERE n.name <> N'@'
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    INSERT
+        #parameter_names
+    WITH
+        (TABLOCK)
+    (
+        plan_id,
+        compare_name
+    )
+    SELECT DISTINCT
+        qp.plan_id,
+        v.compare_name
+    FROM #query_parameters AS qp
+    CROSS APPLY
+    (
+        SELECT
+            compare_name =
+                CASE
+                    WHEN @case_sensitive = 1
+                    THEN qp.parameter_name COLLATE Latin1_General_100_BIN2
+                    ELSE UPPER(qp.parameter_name COLLATE Latin1_General_100_BIN2)
+                END
+    ) AS v
+    WHERE v.compare_name IS NOT NULL
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    INSERT
+        #variable_texts
+    WITH
+        (TABLOCK)
+    (
+        query_text_id
+    )
+    SELECT DISTINCT
+        vn.query_text_id
+    FROM #variable_names AS vn
+    JOIN #query_store_query AS qsq
+      ON qsq.query_text_id = vn.query_text_id
+    JOIN #query_store_plan AS qsp
+      ON qsp.query_id = qsq.query_id
+    WHERE NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #parameter_names AS pn
+        WHERE pn.plan_id = qsp.plan_id
+        AND   pn.compare_name = vn.compare_name
+    )
     OPTION(RECOMPILE, MAXDOP 1);
 END;
 
@@ -9045,7 +9178,7 @@ WHERE EXISTS
           AND
           (
                po.plan_is_statement = 0
-            OR CHARINDEX(N'Table="[#', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+            OR qsp.has_temp_table = 0
           )
       )
       OR
@@ -9064,7 +9197,7 @@ WHERE EXISTS
           AND
           (
                po.plan_is_statement = 0
-            OR CHARINDEX(N'Table="[@', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+            OR qsp.has_table_variable = 0
           )
       )
       OR
@@ -9083,7 +9216,7 @@ WHERE EXISTS
            (
                  (
                       po.plan_is_statement = 0
-                   OR CHARINDEX(N'<RelOp ', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
+                   OR qsp.has_operators = 0
                  )
              AND
              (
@@ -9095,13 +9228,7 @@ WHERE EXISTS
           AND
           (
                po.plan_is_statement = 0
-            OR
-            (
-                  CHARINDEX(N'PhysicalOp="Inserted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
-              AND CHARINDEX(N'PhysicalOp="Deleted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
-              AND CHARINDEX(N'<Object Table="[inserted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
-              AND CHARINDEX(N'<Object Table="[deleted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) = 0
-            )
+            OR qsp.has_trigger_table = 0
           )
       )
     )
@@ -9406,7 +9533,7 @@ statement.
 WHERE
 (
       (@query_plan_xml IS NULL OR @synthetic_statement_count = 1)
-  AND CHARINDEX(N'Table="[#', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+  AND qsp.has_temp_table = 1
 )
 OR qtn.query_sql_text_normalized LIKE N'% FROM #%'
 OR qtn.query_sql_text_normalized LIKE N'% JOIN #%'
@@ -9416,7 +9543,8 @@ OR qtn.query_sql_text_normalized LIKE N'%UPDATE #%'
 OR qtn.query_sql_text_normalized LIKE N'%DELETE #%'
 OR qtn.query_sql_text_normalized LIKE N'%MERGE #%'
 OR qtn.query_sql_text_normalized LIKE N'%MERGE INTO #%'
-OPTION(RECOMPILE);
+/*Without the hint, each text can be matched against every plan before the join*/
+OPTION(RECOMPILE, FORCE ORDER);
 
 INSERT
     #reproduction_warnings
@@ -9444,7 +9572,7 @@ statement.
 WHERE
 (
       (@query_plan_xml IS NULL OR @synthetic_statement_count = 1)
-  AND CHARINDEX(N'Table="[@', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+  AND qsp.has_table_variable = 1
 )
 OR qtn.query_sql_text_normalized LIKE N'% FROM @%'
 OR qtn.query_sql_text_normalized LIKE N'% JOIN @%'
@@ -9454,7 +9582,8 @@ OR qtn.query_sql_text_normalized LIKE N'%UPDATE @%'
 OR qtn.query_sql_text_normalized LIKE N'%DELETE @%'
 OR qtn.query_sql_text_normalized LIKE N'%MERGE @%'
 OR qtn.query_sql_text_normalized LIKE N'%MERGE INTO @%'
-OPTION(RECOMPILE);
+/*Without the hint, each text can be matched against every plan before the join*/
+OPTION(RECOMPILE, FORCE ORDER);
 
 INSERT
     #reproduction_warnings
@@ -9529,7 +9658,7 @@ CROSS APPLY
     SELECT
         has_operators =
             CASE
-                WHEN CHARINDEX(N'<RelOp ', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
+                WHEN qsp.has_operators = 1
                 AND  (@query_plan_xml IS NULL OR @synthetic_statement_count = 1)
                 THEN 1
                 ELSE 0
@@ -9538,13 +9667,7 @@ CROSS APPLY
 WHERE
 (
       po.has_operators = 1
-  AND
-  (
-          CHARINDEX(N'PhysicalOp="Inserted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
-       OR CHARINDEX(N'PhysicalOp="Deleted Scan"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
-       OR CHARINDEX(N'<Object Table="[inserted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
-       OR CHARINDEX(N'<Object Table="[deleted]"', qsp.query_plan COLLATE Latin1_General_100_BIN2) > 0
-  )
+  AND qsp.has_trigger_table = 1
 )
 OR
 (
@@ -9576,7 +9699,8 @@ OR
       AND qtn.query_sql_text_normalized NOT LIKE N'%WITH DELETED[ (]%'
       AND qtn.query_sql_text_normalized NOT LIKE N'%, DELETED AS (%'
 )
-OPTION(RECOMPILE);
+/*Without the hint, each text can be matched against every plan before the join*/
+OPTION(RECOMPILE, FORCE ORDER);
 
 /*
 Variables that the statement uses and the repro would not declare. Each text
@@ -9612,6 +9736,52 @@ BEGIN
         PRIMARY KEY CLUSTERED (query_text_id, piece_number)
     );
 
+    /*Stored first, for the same reason as #variable_xml*/
+    CREATE TABLE
+        #code_xml
+    (
+        query_text_id bigint NOT NULL,
+        pieces xml NULL
+    );
+
+    INSERT
+        #code_xml
+    WITH
+        (TABLOCK)
+    (
+        query_text_id,
+        pieces
+    )
+    SELECT
+        tc.query_text_id,
+        pieces =
+            TRY_CONVERT
+            (
+                xml,
+                /*The double quotes first: the elements have their own*/
+                N'<a c=" " t="' +
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    tc.code,
+                N'&', N'&amp;'),
+                N'<', N'&lt;'),
+                N'"', N'"/><a c="&quot;" t="'),
+                N'@', N'"/><a c="@" t="'),
+                N'[', N'"/><a c="[" t="'),
+                N']', N'"/><a c="]" t="'),
+                N'(', N'"/><a c="(" t="'),
+                N')', N'"/><a c=")" t="') +
+                N'"/>'
+            )
+    FROM #text_code AS tc
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #variable_texts AS vt
+        WHERE vt.query_text_id = tc.query_text_id
+    )
+    OPTION(RECOMPILE, MAXDOP 1);
+
     INSERT
         #code_pieces
     WITH
@@ -9623,48 +9793,19 @@ BEGIN
         piece
     )
     SELECT
-        tc.query_text_id,
+        cx.query_text_id,
         piece_number =
             ROW_NUMBER() OVER
             (
                 PARTITION BY
-                    tc.query_text_id
+                    cx.query_text_id
                 ORDER BY
                     p.n
             ),
         cut = p.n.value(N'@c', N'nchar(1)'),
         piece = p.n.value(N'@t', N'nvarchar(max)')
-    FROM #text_code AS tc
-    CROSS APPLY
-    (
-        SELECT
-            pieces =
-                TRY_CONVERT
-                (
-                    xml,
-                    /*The double quotes first: the elements have their own*/
-                    N'<a c=" " t="' +
-                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                        tc.code,
-                    N'&', N'&amp;'),
-                    N'<', N'&lt;'),
-                    N'"', N'"/><a c="&quot;" t="'),
-                    N'@', N'"/><a c="@" t="'),
-                    N'[', N'"/><a c="[" t="'),
-                    N']', N'"/><a c="]" t="'),
-                    N'(', N'"/><a c="(" t="'),
-                    N')', N'"/><a c=")" t="') +
-                    N'"/>'
-                )
-    ) AS x
-    CROSS APPLY x.pieces.nodes(N'/a') AS p (n)
-    WHERE EXISTS
-    (
-        SELECT
-            1/0
-        FROM #variable_texts AS vt
-        WHERE vt.query_text_id = tc.query_text_id
-    )
+    FROM #code_xml AS cx
+    CROSS APPLY cx.pieces.nodes(N'/a') AS p (n)
     OPTION(RECOMPILE, MAXDOP 1);
 
     INSERT
@@ -9770,6 +9911,12 @@ BEGIN
     (
         SELECT
             name = N'@' + LEFT(c.piece, l.name_length),
+            compare_name =
+                CASE
+                    WHEN @case_sensitive = 1
+                    THEN N'@' + LEFT(c.piece, l.name_length)
+                    ELSE UPPER(N'@' + LEFT(c.piece, l.name_length))
+                END,
             after = LEFT(LTRIM(SUBSTRING(c.piece, l.name_length + 1, 200)), 1)
     ) AS v
     JOIN #query_store_query AS qsq
@@ -9804,7 +9951,17 @@ BEGIN
               v.after <> N'.'
           AND
           (
-               l.before LIKE N'%[^A-Z0-9_@#$]FROM'
+               (
+                    l.before LIKE N'%[^A-Z0-9_@#$]FROM'
+                    /*IS DISTINCT FROM @x and TRIM(N'a' FROM @x) take a value*/
+                AND l.before NOT LIKE N'%[^A-Z0-9_@#$]DISTINCT FROM'
+                AND
+                (
+                     l.before NOT LIKE N' (%'
+                  OR l.before LIKE N'%SELECT%'
+                  OR l.before LIKE N'%DELETE%'
+                )
+               )
             OR l.before LIKE N'%[^A-Z0-9_@#$]JOIN'
             OR l.before LIKE N'%[^A-Z0-9_@#$]INTO'
             OR l.before LIKE N'%[^A-Z0-9_@#$]INSERT'
@@ -9814,34 +9971,38 @@ BEGIN
             OR l.before LIKE N'%[^A-Z0-9_@#$]USING'
           )
           )
-    AND   CHARINDEX
-          (
-              N'TABLE="[' + UPPER(v.name) + N']"',
-              UPPER(qsp.query_plan) COLLATE Latin1_General_100_BIN2
-          ) = 0
     AND   NOT EXISTS
           (
               SELECT
                   1/0
-              FROM #query_parameters AS qp
-              WHERE qp.plan_id = qsp.plan_id
-              AND
-              (
-                   qp.parameter_name COLLATE Latin1_General_100_BIN2 = v.name
-                OR
-                (
-                     @case_sensitive = 0
-                 AND UPPER(qp.parameter_name) COLLATE Latin1_General_100_BIN2 = UPPER(v.name)
-                )
-              )
+              FROM #parameter_names AS pn
+              WHERE pn.plan_id = qsp.plan_id
+              AND   pn.compare_name = v.compare_name
           )
     GROUP BY
         qsp.plan_id,
-        CASE
-            WHEN @case_sensitive = 1
-            THEN v.name
-            ELSE UPPER(v.name)
-        END
+        v.compare_name
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Table variables that the plan names. This reads the whole plan for each
+    name, so it runs only for the names that are left.
+    */
+    DELETE
+        uv
+    FROM #undeclared_variables AS uv
+    JOIN #query_store_plan AS qsp
+      ON qsp.plan_id = uv.plan_id
+    WHERE CASE
+              WHEN qsp.has_table_variable = 0
+              THEN 0
+              ELSE
+                  CHARINDEX
+                  (
+                      N'TABLE="[' + UPPER(uv.variable_name) + N']"',
+                      UPPER(qsp.query_plan) COLLATE Latin1_General_100_BIN2
+                  )
+          END > 0
     OPTION(RECOMPILE, MAXDOP 1);
 END;
 
