@@ -1107,24 +1107,36 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         AND   os.database_id = ISNULL(@database_id, os.database_id)
         OPTION(RECOMPILE, MAXDOP 1);
 
-        EXECUTE sys.sp_executesql
-            @read_names;
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @read_names;
+        END;
 
-        INSERT
-            #quickie_cache_locked_modules
-        WITH
-            (TABLOCK)
+        IF EXISTS
         (
-            sql_handle
+            SELECT
+                1/0
+            FROM #quickie_cache_object_names AS n
+            WHERE n.is_read = 0
         )
-        SELECT DISTINCT
-            os.sql_handle
-        FROM sys.dm_exec_trigger_stats AS os
-        JOIN #quickie_cache_object_names AS n
-          ON  n.database_id = os.database_id
-          AND n.object_id = os.object_id
-        WHERE n.is_read = 0
-        OPTION(RECOMPILE, MAXDOP 1);
+        BEGIN
+            INSERT
+                #quickie_cache_locked_modules
+            WITH
+                (TABLOCK)
+            (
+                sql_handle
+            )
+            SELECT DISTINCT
+                os.sql_handle
+            FROM sys.dm_exec_trigger_stats AS os
+            JOIN #quickie_cache_object_names AS n
+              ON  n.database_id = os.database_id
+              AND n.object_id = os.object_id
+            WHERE n.is_read = 0
+            OPTION(RECOMPILE, MAXDOP 1);
+        END;
 
         /*
         One read of the DMV, without the texts: at 10 KB for each statement
@@ -3191,24 +3203,36 @@ OPTION(RECOMPILE, MAXDOP 1);';
     FROM #quickie_cache_dm_exec_object_stats AS os
     OPTION(RECOMPILE, MAXDOP 1);
 
-    EXECUTE sys.sp_executesql
-        @read_names;
+    IF ROWCOUNT_BIG() > 0
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @read_names;
+    END;
 
-    INSERT
-        #quickie_cache_locked_modules
-    WITH
-        (TABLOCK)
+    IF EXISTS
     (
-        sql_handle
+        SELECT
+            1/0
+        FROM #quickie_cache_object_names AS n
+        WHERE n.is_read = 0
     )
-    SELECT DISTINCT
-        os.sql_handle
-    FROM #quickie_cache_dm_exec_object_stats AS os
-    JOIN #quickie_cache_object_names AS n
-      ON  n.database_id = os.database_id
-      AND n.object_id = os.object_id
-    WHERE n.is_read = 0
-    OPTION(RECOMPILE, MAXDOP 1);
+    BEGIN
+        INSERT
+            #quickie_cache_locked_modules
+        WITH
+            (TABLOCK)
+        (
+            sql_handle
+        )
+        SELECT DISTINCT
+            os.sql_handle
+        FROM #quickie_cache_dm_exec_object_stats AS os
+        JOIN #quickie_cache_object_names AS n
+          ON  n.database_id = os.database_id
+          AND n.object_id = os.object_id
+        WHERE n.is_read = 0
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
 
     /*
     Name the statement rows of procedures, functions, and triggers. The
@@ -4042,8 +4066,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
           )
     OPTION(RECOMPILE, MAXDOP 1);
 
-    EXECUTE sys.sp_executesql
-        @read_names;
+    IF ROWCOUNT_BIG() > 0
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @read_names;
+    END;
 
     /* A trigger is named by its table, read further down */
     UPDATE
@@ -4430,8 +4457,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
         AND   CHARINDEX(ho.object_name, c.statement_text) > 0
         OPTION(RECOMPILE);
 
-        EXECUTE sys.sp_executesql
-            @read_synonyms;
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @read_synonyms;
+        END;
 
         /* What each object keeps of its work, one measure at a time */
         WITH
@@ -5730,8 +5760,11 @@ OPTION(RECOMPILE, MAXDOP 1);';
           )
     OPTION(RECOMPILE, MAXDOP 1);
 
-    EXECUTE sys.sp_executesql
-        @read_names;
+    IF ROWCOUNT_BIG() > 0
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @read_names;
+    END;
 
     /* Name the rows that show a variant */
     UPDATE

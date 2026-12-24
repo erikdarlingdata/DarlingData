@@ -33,6 +33,8 @@ Typical result set will show you:
 
 A blocked process report that shows no blocking is left out: the spid waits on itself, or no blocker is named and the wait is not for a lock.
 
+A plan that another session's schema change has locked (an open `ALTER TABLE`, an offline index rebuild) is left empty after a short wait. The row stays, and a message counts those plans. A locked procedure shows its database and object ids in place of its name.
+
 With `@database_name`, a blocking pair or a deadlock is shown whole when any of its sessions is in that database.
 
 The blocking results name the batch times `last_batch_started` and `last_batch_completed`. The blocking logging table stores the same batch times (not transaction times) in `last_transaction_started` and `last_transaction_completed`, and does not have `blocking_spid`.

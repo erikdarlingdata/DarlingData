@@ -7383,8 +7383,11 @@ AND   ca.utc_timestamp < @end_date';
               )
         OPTION(RECOMPILE);
 
-        EXECUTE sys.sp_executesql
-            @read_names;
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @read_names;
+        END;
 
         /*Put it together*/
         IF @debug = 1
@@ -7977,8 +7980,11 @@ AND   ca.utc_timestamp < @end_date';
               )
         OPTION(RECOMPILE);
 
-        EXECUTE sys.sp_executesql
-            @read_names;
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @read_names;
+        END;
 
         UPDATE
             dp
@@ -8389,8 +8395,11 @@ AND   ca.utc_timestamp < @end_date';
         ) AS deqs
         OPTION(RECOMPILE, MAXDOP 1);
 
-        EXECUTE sys.sp_executesql
-            @read_plans;
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @read_plans;
+        END;
 
         /* A plan nested more than 128 levels deep does not convert */
         UPDATE
