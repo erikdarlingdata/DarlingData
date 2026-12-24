@@ -54,7 +54,7 @@ The `@dedupe_by` parameter controls how duplicates are identified after text fil
 | `all` | Both query_hash and plan_hash |
 | `none` | Skip hash deduplication entirely; send all text-matched queries directly to removal |
 
-**Note:** Hash deduplication removes all copies of duplicated hashes, not all-but-one. This is intentional, as the queries targeted are noise that will be recaptured by Query Store if they execute again. The exception is the variant queries of a parameter sensitive or optional parameter query: they are not captured again until their plan is compiled again. `sp_recompile` on a table of the query does that. When a removal took variants, the procedure prints a line that says so.
+**Note:** Hash deduplication removes all copies of duplicated hashes, not all-but-one. This is intentional, as the queries targeted are noise that will be recaptured by Query Store if they execute again. The exception is a parameter sensitive or optional parameter query. When its variants or its parent are removed, it is not captured again until its plan is compiled again. `sp_recompile` on a table of the query does that. The procedure prints a line that says so.
 
 On SQL Server 2022 or later, a parameter sensitive plan (PSP) query, or an optional parameter plan query (SQL Server 2025), has one variant query per plan, each with its own `query_id` and the same `query_hash`. The variants of one parent count as one query, so a family of variants is not a duplicate of itself. It is still a duplicate when another query shares its hash, and then its variants are removed too.
 

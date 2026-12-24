@@ -2512,6 +2512,9 @@ JOIN sys.query_store_query_text AS qsqt
             and after == before - expected and family["b"] <= after,
             "%s, left %s %s" % (m.group(0) if m else "no Finished line", sorted(after),
                                 find_sql_errors(all_text)[:1]))
+    R.check(G, "after a removal of only parents, one line says that they need sp_recompile",
+            out.count("sp_recompile") == 1
+            and out.find("sp_recompile") > out.find("Finished:") >= 0, out[-300:])
 
     # A query with no variants that shares c's query_hash.
     ok, state, errors = query_store_on(server, password, EMPTY_DB,

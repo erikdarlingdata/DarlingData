@@ -2675,6 +2675,7 @@ END;';
                     @variants_removed =
                         CASE
                             WHEN @parent_query_id IS NOT NULL
+                            OR   @is_parent = 1
                             THEN 1
                             ELSE @variants_removed
                         END;
@@ -2768,7 +2769,7 @@ END;';
 
     IF @variants_removed = 1
     BEGIN
-        RAISERROR('Variants of a parameter sensitive or optional parameter query were removed. Query Store does not capture them again until their plan is compiled again: sp_recompile on a table of the query does that.', 0, 1) WITH NOWAIT;
+        RAISERROR('Variants or the parent of a parameter sensitive or optional parameter query were removed. Query Store does not capture that query again until its plan is compiled again: sp_recompile on a table of the query does that.', 0, 1) WITH NOWAIT;
     END;
 
 compact_tables:
