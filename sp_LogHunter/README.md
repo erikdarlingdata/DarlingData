@@ -18,6 +18,14 @@ It helps you give you a fuller, better picture of any bad stuff happening.
 
 sp_LogHunter needs EXECUTE permission on `master.dbo.xp_readerrorlog`, or `rdsadmin.dbo.rds_read_error_log` if that procedure exists. It does not need sysadmin. To read archived error logs, the login needs `VIEW SERVER STATE`, or membership in the securityadmin fixed server role. On SQL Server 2022 and later, `VIEW ANY ERROR LOG` is enough. Without one of these, sp_LogHunter reads only the current error log and prints a message. It does not run on Azure SQL Database.
 
+## Lines it leaves out
+
+sp_LogHunter leaves out many lines that say nothing is wrong. `@custom_message` always finds them. Among them are:
+
+* The lines of a snapshot backup (`I/O is frozen on database`, `I/O was resumed on database`, and `originally suspended for snapshot backup`), when I/O on that database was resumed within 10 seconds. If it took longer, or if the log has no resume, the lines stay, because writes wait during a freeze. A resume without a freeze in the time you search is left out.
+* The lines that start a new error log file. The version and the system manufacturer stay.
+* `DBCC CHECKDB` and similar checks that `found 0 errors and repaired 0 errors`.
+
 ## Deadlocks
 
 If trace flag 1204 or 1222 writes deadlocks to the error log, sp_LogHunter returns the lines that show that a deadlock happened, and not most of its details. Search for those with `@custom_message`.

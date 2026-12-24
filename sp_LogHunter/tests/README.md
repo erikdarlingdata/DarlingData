@@ -58,6 +58,8 @@ passes vacuously by returning an empty set.
 
 A NoiseFilter group checks the "dumb message" DELETE from both sides. It writes lines that look like what that DELETE removes (a login failure, a database start-up line, an SPN registration message) and one real error for a database named `ESPN_...`. A default run must not return the noise lines, because the canned searches find them and the filter removes them. A `@custom_message` search for the same text must return them, because the caller asked for it by name. The `ESPN_` error must survive the default run, because the filter used to match `%SPN%` anywhere in a line.
 
+A Healthy group runs a temporary copy of the procedure on made-up logs. The lines of a snapshot backup must go when I/O was resumed within 10 seconds, and stay when it took longer or never happened. The lines of a new log file and of DBCC checks without errors must go, and checks that found or repaired errors must stay. Two one-line errors must be found.
+
 A separate Validation group checks the parameter guards. An invalid `@language_id` is rejected. `@custom_message_only = 1` without a search string is rejected. A `@language_id` other than 1033 must print a warning. The harness skips that check when the server has no non-English message set installed.
 
 ## Bug found and fixed by this harness
