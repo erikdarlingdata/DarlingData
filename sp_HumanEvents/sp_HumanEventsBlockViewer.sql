@@ -4163,18 +4163,25 @@ SELECT
     kheb.event_id,
     kheb.wait_id,
     kheb.victim_key,
-    kheb.loop_time_utc
+    kheb.loop_time_utc,
+    /*
+    One per row: a report has one row for each side. The final result sorts it
+    in place of the wide columns. An IDENTITY here makes this insert slower.
+    */
+    block_id = CONVERT(bigint, kheb.event_id) * 2 + kheb.side
 INTO #blocks
 FROM
 (
     SELECT
-        bg.*
+        bg.*,
+        side = 0
     FROM #blocking AS bg
 
     UNION ALL
 
     SELECT
-        bd.*
+        bd.*,
+        side = 1
     FROM #blocked AS bd
 ) AS kheb
 /* both rows of a report, when either of them matches */
@@ -4873,7 +4880,17 @@ JOIN #blocks AS resolved
 WHERE unresolved.contentious_object LIKE N'Unresolved%'
 OPTION(RECOMPILE);
 
-/*Either return results or log to a table*/
+CREATE INDEX
+    block_id
+ON #blocks
+    (block_id);
+
+/*
+Either return results or log to a table.
+The sorts only carry narrow columns, and the loop join reads the wide columns
+and the XML in that order: a sort that carries them asks for about 110 KB of
+memory for each report.
+*/
 SET @dsql = N'
 SELECT
     blocked_process_report =
@@ -4910,7 +4927,22 @@ SELECT
 FROM
 (
     SELECT
-        b.*,
+        b.block_id,
+        b.loop_time_utc,
+        b.monitor_loop,
+        b.sort_order,
+        activity_order =
+            CASE
+                WHEN b.activity = ''blocking''
+                THEN -1
+                ELSE +1
+            END,
+        b.spid,
+        b.ecid,
+        b.transaction_id,
+        b.wait_id,
+        b.contentious_object,
+        b.event_time_utc,
         n =
             ROW_NUMBER() OVER
             (
@@ -4926,9 +4958,11 @@ FROM
                     b.event_id DESC
             )
     FROM #blocks AS b
-) AS b
-WHERE b.n = 1
-AND  (b.contentious_object = @object_name
+) AS bs
+JOIN #blocks AS b
+  ON b.block_id = bs.block_id
+WHERE bs.n = 1
+AND  (bs.contentious_object = @object_name
       OR @object_name IS NULL)';
 
 /* Add the WHERE clause only for table logging */
@@ -4974,25 +5008,21 @@ BEGIN
         @fallback_date = @start_date_fallback;
 
     SET @dsql += N'
-AND   b.event_time_utc > @max_event_time';
+AND   bs.event_time_utc > @max_event_time';
 END;
 
 /* Add the ORDER BY clause */
 SET @dsql += N'
 ORDER BY
-    b.loop_time_utc,
-    b.monitor_loop,
-    b.sort_order,
-    CASE
-        WHEN b.activity = ''blocking''
-        THEN -1
-        ELSE +1
-    END,
-    b.spid,
-    b.ecid,
-    b.transaction_id,
-    b.wait_id /*with n = 1 above, unique per row*/
-OPTION(RECOMPILE);';
+    bs.loop_time_utc,
+    bs.monitor_loop,
+    bs.sort_order,
+    bs.activity_order,
+    bs.spid,
+    bs.ecid,
+    bs.transaction_id,
+    bs.wait_id /*with n = 1 above, unique per row*/
+OPTION(RECOMPILE, LOOP JOIN, FORCE ORDER);';
 
 /* Handle table logging */
 IF @log_to_table = 1

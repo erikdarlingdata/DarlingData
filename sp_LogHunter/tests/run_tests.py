@@ -1140,6 +1140,20 @@ def healthy_lines_tests(server, password, R):
         R.check(grp, name, got == [control[1]] + [line[1] for line in expected], "got %s" % str(got)[:400])
 
 
+def null_warning_tests(server, password, R):
+    """A snapshot that ends, and one that has no resume line: no NULL reaches an aggregate."""
+    lines = [("spid1", "corrupt control", -86400)]
+    for name, words, at in (("a", "is frozen", 0), ("a", "was resumed", 1), ("b", "is frozen", 5)):
+        lines.append(("spid9", "I/O %s on database %s. No user action is required.%s"
+                      % (words, name, " However, if I/O is not resumed promptly, you could cancel the backup."
+                         if words == "is frozen" else ""), at))
+    out, err = run_fake_log(server, password, lines)
+    text = out + "\n" + err
+    R.check("NullWarning", "a run sends no warning about NULLs in an aggregate",
+            "corrupt control" in out and not find_sql_errors(text)
+            and "Null value is eliminated" not in text, text[-300:])
+
+
 def archive_tests(server, password, R):
     """Which archives are read, when a clock change puts their dates an hour off."""
     grp = "Archives"
@@ -1221,6 +1235,7 @@ def main():
     read_tests(args.server, args.password, R)
     lines_tests(args.server, args.password, R)
     healthy_lines_tests(args.server, args.password, R)
+    null_warning_tests(args.server, args.password, R)
     archive_tests(args.server, args.password, R)
     date_range_tests(args.server, args.password, R)
     generated_command_tests(args.server, args.password, R)
