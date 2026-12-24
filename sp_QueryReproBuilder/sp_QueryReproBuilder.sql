@@ -4290,25 +4290,6 @@ OPTION(RECOMPILE, HASH JOIN, OPTIMIZE FOR (@all_rows = 100)/*sp_QueryReproBuilde
     EXECUTE sys.sp_executesql
         @sql;
 
-    /*
-    Run from inside the database, the statement above is stored there too,
-    and it cannot list its own plan the first time, so list them again.
-    */
-    IF DB_ID() = @database_id
-    BEGIN
-        TRUNCATE TABLE
-            #maintenance_plans;
-
-        INSERT
-            #maintenance_plans
-        WITH
-            (TABLOCK)
-        (
-            plan_id
-        )
-        EXECUTE sys.sp_executesql
-            @sql;
-    END;
 END;
 
 /*
@@ -4351,6 +4332,39 @@ BEGIN
               FROM #maintenance_plans AS mp
               WHERE mp.plan_id = qsrs.plan_id
           )';
+
+    /*
+    Run from inside the database, this run's own statements are stored there
+    too, and the list above can miss them. So the statement that picks the
+    plans looks for their mark, and for the procedure's object id, itself.
+    */
+    IF DB_ID() = @database_id
+    BEGIN
+        SELECT
+            @runtime_filters += N'
+    AND   qsrs.plan_id NOT IN
+          (
+              SELECT
+                  own_plans.plan_id
+              FROM ' + @database_name_quoted + N'.sys.query_store_plan AS own_plans
+              JOIN ' + @database_name_quoted + N'.sys.query_store_query AS own_queries
+                ON own_queries.query_id = own_plans.query_id
+              WHERE own_queries.query_text_id IN
+                    (
+                        SELECT
+                            own_texts.query_text_id
+                        FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS own_texts
+                        WHERE CHARINDEX(N''/*sp_QueryReproBuilder own statement*/'', own_texts.query_sql_text COLLATE Latin1_General_100_BIN2) > 0
+                    )
+              OR    own_queries.object_id IN
+                    (
+                        SELECT
+                            o.object_id
+                        FROM ' + @database_name_quoted + N'.sys.objects AS o
+                        WHERE o.name = N''sp_QueryReproBuilder''
+                    )
+          )';
+    END;
 END;
 
 /*Add include plan IDs filter if specified*/
@@ -6091,6 +6105,190 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
         @sql,
       N'@database_id integer',
         @database_id;
+END;
+
+/*
+Ids from the lists that Query Store has, with no runtime stats in the window.
+The views are read only when an id from a list came back with no row.
+*/
+IF
+(
+    @include_plan_ids IS NOT NULL
+AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #include_plan_ids AS ipi
+        WHERE NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #query_store_runtime_stats AS qsrs
+                  WHERE qsrs.plan_id = ipi.plan_id
+              )
+    )
+)
+OR
+(
+    @include_query_ids IS NOT NULL
+AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #include_query_ids AS iqi
+        WHERE NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #query_store_plan AS qsp
+                  WHERE qsp.query_id = iqi.query_id
+              )
+    )
+)
+BEGIN
+    CREATE TABLE
+        #ids_without_stats
+    (
+        id_type nvarchar(10) NOT NULL,
+        id bigint NOT NULL
+    );
+
+    SELECT
+        @sql = @isolation_level,
+        @current_table = N'checking for ids without runtime stats';
+
+    IF @include_plan_ids IS NOT NULL
+    BEGIN
+        SELECT
+            @sql += N'
+SELECT DISTINCT
+    id_type = N''plan'',
+    id = qsp.plan_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+JOIN #include_plan_ids AS ipi
+  ON ipi.plan_id = qsp.plan_id
+WHERE NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+          WHERE qsrs.plan_id = qsp.plan_id' + @runtime_date_filter + N'
+      )' +
+            /*A dispatcher plan has a message of its own above*/
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN N'
+AND   NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+          WHERE qsqv.dispatcher_plan_id = qsp.plan_id
+      )'
+                ELSE N''
+            END;
+    END;
+
+    IF  @include_plan_ids IS NOT NULL
+    AND @include_query_ids IS NOT NULL
+    BEGIN
+        SELECT
+            @sql += N'
+
+UNION ALL
+';
+    END;
+
+    IF @include_query_ids IS NOT NULL
+    BEGIN
+        SELECT
+            @sql += N'
+SELECT DISTINCT
+    id_type = N''query'',
+    id = qsq.query_id
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+JOIN #include_query_ids AS iqi
+  ON iqi.query_id = qsq.query_id
+WHERE NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+          JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+            ON qsrs.plan_id = qsp.plan_id
+          WHERE qsp.query_id = qsq.query_id' + @runtime_date_filter + N'
+      )' +
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN N'
+AND   NOT EXISTS
+      (
+          SELECT
+              1/0
+          FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+          WHERE qsqv.parent_query_id = qsq.query_id
+      )'
+                ELSE N''
+            END;
+    END;
+
+    SELECT
+        @sql += N'
+OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #ids_without_stats
+    WITH
+        (TABLOCK)
+    (
+        id_type,
+        id
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@start_date datetimeoffset(7),
+        @end_date datetimeoffset(7)',
+        @start_date,
+        @end_date;
+
+    DECLARE
+        @ids_without_stats nvarchar(max) =
+            STUFF
+            (
+                (
+                    SELECT
+                        N', ' +
+                        iws.id_type +
+                        N' ' +
+                        RTRIM(iws.id)
+                    FROM #ids_without_stats AS iws
+                    ORDER BY
+                        iws.id_type,
+                        iws.id
+                    FOR XML
+                        PATH(N''),
+                        TYPE
+                ).value(N'./text()[1]', N'nvarchar(max)'),
+                1,
+                2,
+                N''
+            ),
+        @window_start nvarchar(20) =
+            CONVERT(nvarchar(16), @start_date, 120),
+        @window_end nvarchar(20) =
+            CONVERT(nvarchar(16), @end_date, 120);
+
+    IF @ids_without_stats IS NOT NULL
+    BEGIN
+        /*The ids are last: RAISERROR stops at 2,047 characters*/
+        RAISERROR('These ids are in Query Store for database %s, but have no runtime stats from %s to %s UTC, so there is no script for them. They did not run in that time, or Query Store removed the stats: %s', 10, 1, @database_name, @window_start, @window_end, @ids_without_stats) WITH NOWAIT;
+    END;
 END;
 
 END; /*end of @query_plan_xml IS NULL Query Store population gate*/
@@ -10270,9 +10468,16 @@ OPTION(RECOMPILE);
 /*
 The plan has the value from the call. A module that assigns to its parameter
 may have run the statement with another one. A module over 1 MB of text is
-left out. Each module is read into a variable once and searched for each name
+left out. Each module is read into a variable once and searched for each name.
+A plan passed in @query_plan_xml has no module: its statements are read instead
 */
-IF @query_plan_xml IS NULL
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #query_parameters AS qp
+    WHERE qp.parameter_compiled_value <> N'?'
+)
 BEGIN
     SELECT
         @current_table = N'checking for parameters that a module changes';
@@ -10283,47 +10488,6 @@ BEGIN
         object_id bigint NOT NULL PRIMARY KEY CLUSTERED,
         definition nvarchar(max) NOT NULL
     );
-
-    SELECT
-        @sql = @isolation_level;
-
-    SELECT
-        @sql += N'
-    INSERT
-        #module_texts
-    WITH
-        (TABLOCK)
-    (
-        object_id,
-        definition
-    )
-    SELECT
-        sm.object_id,
-        sm.definition
-    FROM ' + @database_name_quoted + N'.sys.sql_modules AS sm
-    WHERE DATALENGTH(sm.definition) <= 2097152
-    AND   EXISTS
-          (
-              SELECT
-                  1/0
-              FROM #query_store_query AS qsq
-              JOIN #query_store_plan AS qsp
-                ON qsp.query_id = qsq.query_id
-              JOIN #query_parameters AS qp
-                ON qp.plan_id = qsp.plan_id
-              WHERE qsq.object_id = sm.object_id
-              AND   qp.parameter_compiled_value <> N''?''
-          )
-    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
-
-    IF @debug = 1
-    BEGIN
-        PRINT LEN(@sql);
-        PRINT @sql;
-    END;
-
-    EXECUTE sys.sp_executesql
-        @sql;
 
     /*
     The parameters to look for in each module, and WHILE: an assignment in a
@@ -10336,38 +10500,197 @@ BEGIN
         name sysname NOT NULL
     );
 
-    INSERT
-        #module_names
-    WITH
-        (TABLOCK)
-    (
-        object_id,
-        name
-    )
-    SELECT
-        qsq.object_id,
-        qp.parameter_name
-    FROM #query_store_query AS qsq
-    JOIN #query_store_plan AS qsp
-      ON qsp.query_id = qsq.query_id
-    JOIN #query_parameters AS qp
-      ON qp.plan_id = qsp.plan_id
-    WHERE qp.parameter_compiled_value <> N'?'
-    AND   EXISTS
-          (
-              SELECT
-                  1/0
-              FROM #module_texts AS mt
-              WHERE mt.object_id = qsq.object_id
-          )
+    IF @query_plan_xml IS NULL
+    BEGIN
+        SELECT
+            @sql = @isolation_level;
 
-    UNION
+        SELECT
+            @sql += N'
+        INSERT
+            #module_texts
+        WITH
+            (TABLOCK)
+        (
+            object_id,
+            definition
+        )
+        SELECT
+            sm.object_id,
+            sm.definition
+        FROM ' + @database_name_quoted + N'.sys.sql_modules AS sm
+        WHERE DATALENGTH(sm.definition) <= 2097152
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #query_store_query AS qsq
+                  JOIN #query_store_plan AS qsp
+                    ON qsp.query_id = qsq.query_id
+                  JOIN #query_parameters AS qp
+                    ON qp.plan_id = qsp.plan_id
+                  WHERE qsq.object_id = sm.object_id
+                  AND   qp.parameter_compiled_value <> N''?''
+              )
+        OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
-    SELECT
-        mt.object_id,
-        N'WHILE'
-    FROM #module_texts AS mt
-    OPTION(RECOMPILE);
+        IF @debug = 1
+        BEGIN
+            PRINT LEN(@sql);
+            PRINT @sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @sql;
+
+        INSERT
+            #module_names
+        WITH
+            (TABLOCK)
+        (
+            object_id,
+            name
+        )
+        SELECT
+            qsq.object_id,
+            qp.parameter_name
+        FROM #query_store_query AS qsq
+        JOIN #query_store_plan AS qsp
+          ON qsp.query_id = qsq.query_id
+        JOIN #query_parameters AS qp
+          ON qp.plan_id = qsp.plan_id
+        WHERE qp.parameter_compiled_value <> N'?'
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #module_texts AS mt
+                  WHERE mt.object_id = qsq.object_id
+              )
+
+        UNION
+
+        SELECT
+            mt.object_id,
+            N'WHILE'
+        FROM #module_texts AS mt
+        OPTION(RECOMPILE);
+    END;
+    ELSE
+    BEGIN
+        /*
+        The batch, procedure or function that holds the statement of the script,
+        with its statements only. A called procedure has variables of its own
+        */
+        DECLARE
+            @plan_scope xml = @query_plan_xml;
+
+        SET @plan_scope.modify
+        (
+            N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+              delete //QueryPlan/*'
+        );
+
+        SELECT
+            @plan_scope =
+                @plan_scope.query
+                (
+                    N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                      (//*[local-name(.) = "Batch" or local-name(.) = "StoredProc" or local-name(.) = "UDF"]
+                          [(.//StmtSimple/QueryPlan)[1] is (//StmtSimple/QueryPlan)[1]])[last()]'
+                );
+
+        SET @plan_scope.modify
+        (
+            N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+              delete /*//*[local-name(.) = "StoredProc" or local-name(.) = "UDF"]'
+        );
+
+        /*
+        The statements before it, and all of a WHILE loop that it is in. A text
+        that is cut off can end inside a name, so the last name gets a _
+        */
+        INSERT
+            #module_texts
+        WITH
+            (TABLOCK)
+        (
+            object_id,
+            definition
+        )
+        SELECT
+            object_id =
+                ROW_NUMBER() OVER
+                (
+                    ORDER BY
+                        (SELECT NULL)
+                ),
+            definition =
+                st.statement_text +
+                CASE
+                    WHEN DATALENGTH(st.statement_text) / 2 >= 3999
+                    THEN N'_'
+                    ELSE N''
+                END
+        FROM
+        (
+            SELECT
+                statement_text =
+                    s.n.value(N'@StatementText', N'nvarchar(max)')
+            FROM @plan_scope.nodes
+            (
+                N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                  //*[local-name(.) = "StmtSimple" or local-name(.) = "StmtCursor"]
+                     [not(QueryPlan)]
+                     [. << (//StmtSimple/QueryPlan)[1]]'
+            ) AS s (n)
+
+            UNION
+
+            SELECT
+                statement_text =
+                    s.n.value(N'@StatementText', N'nvarchar(max)')
+            FROM @plan_scope.nodes
+            (
+                N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+                  //StmtCond[upper-case(substring(@StatementText, 1, 5)) = "WHILE"]
+                            [(Then//StmtSimple/QueryPlan)[1] is (//StmtSimple/QueryPlan)[1]]
+                  /Then//*[local-name(.) = "StmtSimple" or local-name(.) = "StmtCursor"]'
+            ) AS s (n)
+        ) AS st
+        WHERE CHARINDEX(N'@', st.statement_text) > 0
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /*A runtime value is the one that the statement ran with*/
+        INSERT
+            #module_names
+        WITH
+            (TABLOCK)
+        (
+            object_id,
+            name
+        )
+        SELECT
+            mt.object_id,
+            qp.parameter_name
+        FROM #module_texts AS mt
+        JOIN #query_parameters AS qp
+          ON CHARINDEX
+             (
+                 UPPER(qp.parameter_name) COLLATE Latin1_General_100_BIN2,
+                 UPPER(mt.definition) COLLATE Latin1_General_100_BIN2
+             ) > 0
+        WHERE qp.parameter_compiled_value <> N'?'
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #parameter_shred AS ps
+                  WHERE LTRIM(RTRIM(ps.param_column)) = qp.parameter_name
+                  AND   ps.param_compiled_value IS NOT NULL
+              )
+        OPTION(RECOMPILE);
+    END;
 
     /* The first place in a module that assigns to a name (or says WHILE) */
     CREATE TABLE
@@ -10703,123 +11026,147 @@ BEGIN
             @module_name;
     END;
 
-    /*
-    Where each statement starts in its module, from Query Store, and only
-    where the module still has the statement there
-    */
-    CREATE TABLE
-        #statement_positions
-    (
-        query_id bigint NOT NULL,
-        statement_at bigint NOT NULL
-    );
-
-    SELECT
-        @sql = @isolation_level;
-
-    SELECT
-        @sql += N'
-    INSERT
-        #statement_positions
-    WITH
-        (TABLOCK)
-    (
-        query_id,
-        statement_at
-    )
-    SELECT
-        qsq.query_id,
-        statement_at =
-            q.last_compile_batch_offset_start / 2 + 1
-    FROM #query_store_query AS qsq
-    JOIN ' + @database_name_quoted + N'.sys.query_store_query AS q
-      ON q.query_id = qsq.query_id
-    WHERE EXISTS
-          (
-              SELECT
-                  1/0
-              FROM #module_assignments AS ma
-              WHERE ma.object_id = qsq.object_id
-              AND   ma.name <> N''WHILE''
-          )
-    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
-
-    IF @debug = 1
+    IF @query_plan_xml IS NULL
     BEGIN
-        PRINT LEN(@sql);
-        PRINT @sql;
-    END;
+        /*
+        Where each statement starts in its module, from Query Store, and only
+        where the module still has the statement there
+        */
+        CREATE TABLE
+            #statement_positions
+        (
+            query_id bigint NOT NULL,
+            statement_at bigint NOT NULL
+        );
 
-    EXECUTE sys.sp_executesql
-        @sql;
+        SELECT
+            @sql = @isolation_level;
 
-    /* The texts are compared apart, so no sort or hash holds them */
-    DELETE
-        sp
-    FROM #statement_positions AS sp
-    WHERE NOT EXISTS
-          (
-              SELECT
-                  1/0
-              FROM #query_store_query AS qsq
-              JOIN #query_store_query_text AS qsqt
-                ON qsqt.query_text_id = qsq.query_text_id
-              LEFT JOIN #repro_text_starts AS rts
-                ON rts.query_text_id = qsq.query_text_id
-              JOIN #module_texts AS mt
-                ON mt.object_id = qsq.object_id
-              CROSS APPLY
+        SELECT
+            @sql += N'
+        INSERT
+            #statement_positions
+        WITH
+            (TABLOCK)
+        (
+            query_id,
+            statement_at
+        )
+        SELECT
+            qsq.query_id,
+            statement_at =
+                q.last_compile_batch_offset_start / 2 + 1
+        FROM #query_store_query AS qsq
+        JOIN ' + @database_name_quoted + N'.sys.query_store_query AS q
+          ON q.query_id = qsq.query_id
+        WHERE EXISTS
               (
                   SELECT
-                      statement_start =
-                          SUBSTRING(qsqt.query_sql_text COLLATE Latin1_General_100_BIN2, ISNULL(rts.text_start, 1), 100)
-              ) AS p
-              WHERE qsq.query_id = sp.query_id
-              AND   SUBSTRING(mt.definition COLLATE Latin1_General_100_BIN2, sp.statement_at, DATALENGTH(p.statement_start) / 2) =
-                    p.statement_start
-          )
-    OPTION(LOOP JOIN, RECOMPILE);
+                      1/0
+                  FROM #module_assignments AS ma
+                  WHERE ma.object_id = qsq.object_id
+                  AND   ma.name <> N''WHILE''
+              )
+        OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
-    /*
-    No warning when the statement starts before the first assignment and
-    before any WHILE
-    */
-    INSERT
-        #reproduction_warnings
-    WITH
-        (TABLOCK)
-    (
-        plan_id,
-        warning_type,
-        warning_message
-    )
-    SELECT DISTINCT
-        qp.plan_id,
-        warning_type = N'changed parameter value',
-        warning_message =
-            N'The procedure assigns a value to ' +
-            qp.parameter_name +
-            N', so the query may have run with another value than the one here.'
-    FROM #query_parameters AS qp
-    JOIN #query_store_plan AS qsp
-      ON qsp.plan_id = qp.plan_id
-    JOIN #query_store_query AS qsq
-      ON qsq.query_id = qsp.query_id
-    JOIN #module_assignments AS ma
-      ON  ma.object_id = qsq.object_id
-      AND ma.name = qp.parameter_name
-    JOIN #statement_positions AS sp
-      ON sp.query_id = qsq.query_id
-    LEFT JOIN #module_assignments AS w
-      ON  w.object_id = qsq.object_id
-      AND w.name = N'WHILE'
-    WHERE qp.parameter_compiled_value <> N'?'
-    AND
-    (
-        sp.statement_at > ma.found_at
-     OR sp.statement_at > w.found_at
-    )
-    OPTION(RECOMPILE);
+        IF @debug = 1
+        BEGIN
+            PRINT LEN(@sql);
+            PRINT @sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @sql;
+
+        /* The texts are compared apart, so no sort or hash holds them */
+        DELETE
+            sp
+        FROM #statement_positions AS sp
+        WHERE NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #query_store_query AS qsq
+                  JOIN #query_store_query_text AS qsqt
+                    ON qsqt.query_text_id = qsq.query_text_id
+                  LEFT JOIN #repro_text_starts AS rts
+                    ON rts.query_text_id = qsq.query_text_id
+                  JOIN #module_texts AS mt
+                    ON mt.object_id = qsq.object_id
+                  CROSS APPLY
+                  (
+                      SELECT
+                          statement_start =
+                              SUBSTRING(qsqt.query_sql_text COLLATE Latin1_General_100_BIN2, ISNULL(rts.text_start, 1), 100)
+                  ) AS p
+                  WHERE qsq.query_id = sp.query_id
+                  AND   SUBSTRING(mt.definition COLLATE Latin1_General_100_BIN2, sp.statement_at, DATALENGTH(p.statement_start) / 2) =
+                        p.statement_start
+              )
+        OPTION(LOOP JOIN, RECOMPILE);
+
+        /*
+        No warning when the statement starts before the first assignment and
+        before any WHILE
+        */
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        SELECT DISTINCT
+            qp.plan_id,
+            warning_type = N'changed parameter value',
+            warning_message =
+                N'The procedure assigns a value to ' +
+                qp.parameter_name +
+                N', so the query may have run with another value than the one here.'
+        FROM #query_parameters AS qp
+        JOIN #query_store_plan AS qsp
+          ON qsp.plan_id = qp.plan_id
+        JOIN #query_store_query AS qsq
+          ON qsq.query_id = qsp.query_id
+        JOIN #module_assignments AS ma
+          ON  ma.object_id = qsq.object_id
+          AND ma.name = qp.parameter_name
+        JOIN #statement_positions AS sp
+          ON sp.query_id = qsq.query_id
+        LEFT JOIN #module_assignments AS w
+          ON  w.object_id = qsq.object_id
+          AND w.name = N'WHILE'
+        WHERE qp.parameter_compiled_value <> N'?'
+        AND
+        (
+            sp.statement_at > ma.found_at
+         OR sp.statement_at > w.found_at
+        )
+        OPTION(RECOMPILE);
+    END;
+    ELSE
+    BEGIN
+        INSERT
+            #reproduction_warnings
+        WITH
+            (TABLOCK)
+        (
+            plan_id,
+            warning_type,
+            warning_message
+        )
+        SELECT DISTINCT
+            plan_id = @synthetic_plan_id,
+            warning_type = N'changed parameter value',
+            warning_message =
+                N'A statement in the plan assigns a value to ' +
+                ma.name +
+                N', so the query may have run with another value than the one here.'
+        FROM #module_assignments AS ma
+        OPTION(RECOMPILE);
+    END;
 END;
 
 /*
