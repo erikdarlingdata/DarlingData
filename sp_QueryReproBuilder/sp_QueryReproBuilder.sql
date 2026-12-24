@@ -10597,7 +10597,7 @@ BEGIN
                 (
                     N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
                       (//*[local-name(.) = "Batch" or local-name(.) = "StoredProc" or local-name(.) = "UDF"]
-                          [(.//StmtSimple[QueryPlan])[1] is (//StmtSimple[QueryPlan])[1]])[last()]'
+                          [(.//StmtSimple/QueryPlan)[1] is (//StmtSimple/QueryPlan)[1]])[last()]'
                 );
 
         SET @plan_scope.modify
@@ -10641,7 +10641,8 @@ BEGIN
             (
                 N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
                   //*[local-name(.) = "StmtSimple" or local-name(.) = "StmtCursor"]
-                     [. << (//StmtSimple[QueryPlan])[1]]'
+                     [not(QueryPlan)]
+                     [. << (//StmtSimple/QueryPlan)[1]]'
             ) AS s (n)
 
             UNION
@@ -10653,7 +10654,7 @@ BEGIN
             (
                 N'declare default element namespace "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
                   //StmtCond[upper-case(substring(@StatementText, 1, 5)) = "WHILE"]
-                            [(Then//StmtSimple[QueryPlan])[1] is (//StmtSimple[QueryPlan])[1]]
+                            [(Then//StmtSimple/QueryPlan)[1] is (//StmtSimple/QueryPlan)[1]]
                   /Then//*[local-name(.) = "StmtSimple" or local-name(.) = "StmtCursor"]'
             ) AS s (n)
         ) AS st
