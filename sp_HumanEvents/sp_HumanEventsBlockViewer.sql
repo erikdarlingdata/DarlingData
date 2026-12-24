@@ -358,6 +358,8 @@ DECLARE
             )
         ),
     @server_time_zone sysname = NULL,
+    @file_sql nvarchar(max) = N'',
+    @file_time_filter nvarchar(max) = N'',
     @resolve_sql nvarchar(max),
     @resolve_database_id integer,
     @resolve_file_id integer,
@@ -1248,6 +1250,7 @@ END;
 CREATE TABLE
     #x
 (
+    id integer IDENTITY NOT NULL,
     x xml
 );
 
@@ -1540,6 +1543,36 @@ BEGIN
     RAISERROR(N'Warning: the ring buffer XML for session %s was truncated, so the newest events are missing and counts and totals are not complete. Use an event_file target.', 10, 1, @session_name) WITH NOWAIT;
 END;
 
+/*
+Event files are filtered by time while they are read, before the conversion
+to XML. SQL Server 2016 has no timestamp_utc column, so the reads that use it
+are dynamic SQL, and 2016 only has the date filter on the XML. Up to SQL
+Server 2022 the column finds no rows unless it is converted to datetimeoffset.
+The same rule as sp_HealthParser. @start_date and @end_date are UTC here.
+*/
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM sys.all_columns AS ac
+    WHERE ac.object_id = OBJECT_ID(N'sys.fn_xe_file_target_read_file')
+    AND   ac.name = N'timestamp_utc'
+)
+BEGIN
+    SELECT
+        @file_time_filter =
+            CASE
+                WHEN @product_version > 16
+                OR   CONVERT(integer, SERVERPROPERTY('EngineEdition')) = 8
+                THEN N'
+    AND   fx.timestamp_utc >= CONVERT(datetimeoffset(7), @start_date)
+    AND   fx.timestamp_utc <  CONVERT(datetimeoffset(7), @end_date)'
+                ELSE N'
+    AND   CONVERT(datetimeoffset(7), fx.timestamp_utc) >= CONVERT(datetimeoffset(7), @start_date)
+    AND   CONVERT(datetimeoffset(7), fx.timestamp_utc) <  CONVERT(datetimeoffset(7), @end_date)'
+            END;
+END;
+
 IF  LOWER(@target_type) = N'event_file'
 AND @is_system_health = 0
 BEGIN
@@ -1659,22 +1692,39 @@ BEGIN
         RAISERROR('File name: %s', 0, 1, @file_name) WITH NOWAIT;
     END;
 
+    SELECT
+        @file_sql = N'
     INSERT
         #x WITH(TABLOCKX)
     (
         x
     )
     SELECT
-        x = TRY_CAST(f.event_data AS xml)
+        x = TRY_CAST(fx.event_data AS xml)
     FROM sys.fn_xe_file_target_read_file
          (
              @file_name,
              NULL,
              NULL,
              NULL
-         ) AS f
-    WHERE f.file_name NOT LIKE N'%' + @file_name_like + N'[_]0[_]%[^0-9]%.xel'
-    OPTION(RECOMPILE);
+         ) AS fx
+    WHERE fx.object_name = N''blocked_process_report''
+    AND   fx.file_name NOT LIKE N''%'' + @file_name_like + N''[_]0[_]%[^0-9]%.xel''' +
+        @file_time_filter + N'
+    OPTION(RECOMPILE);';
+
+    IF @debug = 1 BEGIN PRINT @file_sql; END;
+
+    EXECUTE sys.sp_executesql
+        @file_sql,
+      N'@file_name nvarchar(4000),
+        @file_name_like nvarchar(4000),
+        @start_date datetime2(7),
+        @end_date datetime2(7)',
+        @file_name,
+        @file_name_like,
+        @start_date,
+        @end_date;
 END;
 
 
@@ -1725,20 +1775,24 @@ BEGIN
     (
         human_events_xml
     )
+    /*
+    Each row of #x is one event here. The sort only carries the id, and the
+    XML is joined back: a sort that carries the XML asks for gigabytes.
+    */
     SELECT
-        human_events_xml
+        human_events_xml = x.x
     FROM
     (
         SELECT TOP (CASE WHEN @max_blocking_events > 0 THEN @max_blocking_events ELSE 2147483647 END)
-            human_events_xml = e.x.query('.'),
-            event_timestamp = e.x.value('@timestamp', 'datetime2')
+            x.id,
+            event_timestamp = x.x.value('(/event/@timestamp)[1]', 'datetime2')
         FROM #x AS x
-        CROSS APPLY x.x.nodes('/event') AS e(x)
-        WHERE e.x.exist('@name[ .= "blocked_process_report"]') = 1
-        AND   e.x.exist('@timestamp[. >= sql:variable("@start_date") and .< sql:variable("@end_date")]') = 1
+        WHERE x.x.exist('/event/@timestamp[. >= sql:variable("@start_date") and .< sql:variable("@end_date")]') = 1
         ORDER BY
             event_timestamp DESC
     ) AS most_recent
+    JOIN #x AS x
+      ON x.id = most_recent.id
     OPTION(RECOMPILE);
 END;
 
@@ -1777,27 +1831,39 @@ BEGIN
     END
     ELSE
     BEGIN
-        INSERT
-            #sp_server_diagnostics_component_result
-        WITH
-            (TABLOCKX)
-        (
-            sp_server_diagnostics_component_result
-        )
         SELECT
-            xml.sp_server_diagnostics_component_result
-        FROM
-        (
-            SELECT
-                sp_server_diagnostics_component_result =
-                    TRY_CAST(fx.event_data AS xml)
-            FROM sys.fn_xe_file_target_read_file(N'system_health*.xel', NULL, NULL, NULL) AS fx
-            WHERE fx.object_name = N'sp_server_diagnostics_component_result'
-        ) AS xml
-        CROSS APPLY xml.sp_server_diagnostics_component_result.nodes('/event') AS e(x)
-        WHERE e.x.exist('//data[@name="data"]/value/queryProcessing/blockingTasks/blocked-process-report') = 1
-        AND   e.x.exist('@timestamp[. >= sql:variable("@start_date") and .< sql:variable("@end_date")]') = 1
-        OPTION(RECOMPILE);
+            @file_sql = N'
+INSERT
+    #sp_server_diagnostics_component_result
+WITH
+    (TABLOCKX)
+(
+    sp_server_diagnostics_component_result
+)
+SELECT
+    xml.sp_server_diagnostics_component_result
+FROM
+(
+    SELECT
+        sp_server_diagnostics_component_result =
+            TRY_CAST(fx.event_data AS xml)
+    FROM sys.fn_xe_file_target_read_file(N''system_health*.xel'', NULL, NULL, NULL) AS fx
+    WHERE fx.object_name = N''sp_server_diagnostics_component_result''' +
+            @file_time_filter + N'
+) AS xml
+CROSS APPLY xml.sp_server_diagnostics_component_result.nodes(''/event'') AS e(x)
+WHERE e.x.exist(''//data[@name="data"]/value/queryProcessing/blockingTasks/blocked-process-report'') = 1
+AND   e.x.exist(''@timestamp[. >= sql:variable("@start_date") and .< sql:variable("@end_date")]'') = 1
+OPTION(RECOMPILE);';
+
+        IF @debug = 1 BEGIN PRINT @file_sql; END;
+
+        EXECUTE sys.sp_executesql
+            @file_sql,
+          N'@start_date datetime2(7),
+            @end_date datetime2(7)',
+            @start_date,
+            @end_date;
     END;
 
     IF @debug = 1
