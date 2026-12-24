@@ -4358,7 +4358,7 @@ def run_small_cases(server, password, only=None, verbose=False):
                           "@query_text_search = N'qrb[_]small[_]', @top = 500, @debug = 1;", "small_debug")
         # A piece can end anywhere, so the line breaks do not count
         flat = re.sub(r"\s+", "", out)
-        check("MAX(qsrs_with_lasts.partitioned_last_execution_time)DESCOPTION(RECOMPILE,HASHJOIN" in flat,
+        check("MAX(qsrs_with_lasts.partitioned_last_execution_time)DESC,qsrs_with_lasts.plan_idOPTION(RECOMPILE,HASHJOIN" in flat,
               "@debug prints the runtime stats statement to its end")
         if version >= 14:
             check("qsws_with_lasts.wait_category_descOPTION(RECOMPILE" in flat,

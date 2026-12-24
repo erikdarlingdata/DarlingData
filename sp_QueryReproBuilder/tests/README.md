@@ -21,13 +21,13 @@ python mutation_check.py --server SQL2022
 ```
 
 Both take `--server` and `--password` (default `SQL2022` / the standard local sa
-password). Expect `482 passed, 0 failed` on SQL Server 2022 and `5 of 5 mutations caught`. The count differs by version, because the `psp:` cases run only on SQL Server 2022 and later.
+password). Expect `990 passed, 0 failed` on SQL Server 2022 and `5 of 5 mutations caught`. The count differs by version, because the `psp:` cases run only on SQL Server 2022 and later.
 
 ## What is here
 
 | File | What it does |
 | --- | --- |
-| `run_tests.py` | 482 assertions on SQL Server 2022. Most cases embed a ShowPlanXML, drive it through `@query_plan_xml`, extract the emitted repro, execute it, and assert it built, is correct, and RAN. The `procname:` family instead resolves real one/two/three-part `@procedure_name` values against scratch Query Store databases it creates and drops. The `textsearch:` cases search those same databases. The `waitwindow:` case checks wait stats in a scratch database of its own. Self-contained and self-cleaning. |
+| `run_tests.py` | 990 assertions on SQL Server 2022. Most cases embed a ShowPlanXML, drive it through `@query_plan_xml`, extract the emitted repro, execute it, and assert it built, is correct, and RAN. The `procname:` family instead resolves real one/two/three-part `@procedure_name` values against scratch Query Store databases it creates and drops. The `textsearch:` cases search those same databases. The `waitwindow:` case checks wait stats in a scratch database of its own. Self-contained and self-cleaning. |
 | `mutation_check.py` | Plants five plausible generation bugs in a scratch copy of the procedure, installs each, and asserts `run_tests.py` goes RED on every one -- proof the suite has teeth. Restores the real build afterward. |
 | `template_generate.sql` | The generation half: runs the procedure in `@query_plan_xml` mode and lets its result set print so the repro can be read off stdout. Driven by `run_tests.py`. |
 | `template_execute.sql` | The execution half: takes the repro back (as base64) into a real `nvarchar(max)` variable and runs it with `sys.sp_executesql` inside `BEGIN TRANSACTION ... ROLLBACK` and `TRY/CATCH`. Driven by `run_tests.py`. |
@@ -45,6 +45,8 @@ case-sensitive collation (`Latin1_General_100_CS_AS`), so these cases prove that
 `@query_text_search` and `@query_text_search_not` ignore case there.
 `query_sql_text` is `SQL_Latin1_General_CP1_CI_AS` in every database, so a text
 search ignores case whatever the database collation is.
+
+The `vars:` case builds a module whose statements use parameters and variables that their plans do not list, and runs the scripts with a value in place of each `?`.
 
 The `psp:` cases build a scratch database with a parameter sensitive plan and check that `@procedure_name` finds its variants. They run on SQL Server 2022 and later.
 
