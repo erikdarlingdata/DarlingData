@@ -53,6 +53,7 @@ Exits 1 if any assertion fails.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import shlex
@@ -4545,14 +4546,18 @@ def group_compiles_and_waits(server, password, R, caps):
             "(SELECT 1 FROM sys.dm_exec_sessions AS es WHERE es.host_name = N'" + host + "' "
             "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id));")
 
-    def sample(procedure, params, work):
-        """Start a one-shot sample, run the work once its session is there,
+    def sample(procedure, params, work, before=()):
+        """Start a one-shot sample, run 'before' and then the work once its session is there,
         and give the output rows split into columns."""
         proc = start("EXECUTE " + procedure + " " + params + ";")
         if _f1039_wait(lambda: value(mine) not in (None, "0"), 60, proc):
             time.sleep(1)  # the session is listed before its events are on
-            for database, sql in work:
+            for database, sql in before:
                 run(sql, database=database)
+            # at the same time: one after the other, the last ones can miss the
+            # sample on a busy server
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(lambda w: run(w[1], database=w[0]), work))
         try:
             out, err = proc.communicate(timeout=180)
         except subprocess.TimeoutExpired:
@@ -4629,11 +4634,16 @@ def group_compiles_and_waits(server, password, R, caps):
             shapes = ["t.a = 111", "t.a > 111", "t.a < 111", "t.a <> 111", "t.a >= 111",
                       "t.a <= 111", "t.a BETWEEN 111 AND 112", "t.a IN (111, 112, 113)"]
             count = "SELECT c = COUNT_BIG(*) FROM dbo.he1059 AS t WHERE "
-            work = [(db, query + first + ";"), (db, query + second + ";")]
-            work += [(db, count + s + " AND 1 = 1;") for s in shapes]
+            # these two have the query hash of the first shape, and a parameterization
+            # row shows the newest text of its hash, so they go first
+            before = [(db, query + first + ";"), (db, query + second + ";")]
+            work = [(db, count + s + " AND 1 = 1;") for s in shapes]
             work += [(db2, count + s.replace("11", "99") + " AND 1 = 1;") for s in shapes]
+            # event_file: this sample has no database filter, and on a busy server
+            # the ring buffer's XML leaves out the newest events
             out, rows = sample("dbo.sp_HumanEvents",
-                               "@event_type = N'compiles', @seconds_sample = 8", work)
+                               "@event_type = N'compiles', @seconds_sample = 8, "
+                               "@target_output = N'event_file'", work, before)
 
             compiled = [r for r in rows if r[0] == "total compiles" and r[1] == db
                         and "dbo.he1059" in r[3]]
@@ -4810,9 +4820,11 @@ def group_compiles_and_waits(server, password, R, caps):
                 run("INSERT " + table + " (event_time, database_name, sql_text, query_hash) VALUES "
                     "(SYSDATETIME(), N'd1', N'first', 0x01), (SYSDATETIME(), NULL, N'nobody', 0x01), "
                     "(SYSDATETIME(), N'd2', N'second', 0x01);", database=log)
+                # the session can have collected a real event too, so read only these rows
                 got = value(
                     "SELECT 'RESULT|v|' + (SELECT ISNULL(v.database_name, N'-') + N':' + v.sql_text + N',' "
-                    "FROM dbo.HumanEvents_Parameterization AS v ORDER BY v.sql_text "
+                    "FROM dbo.HumanEvents_Parameterization AS v "
+                    "WHERE v.sql_text IN (N'first', N'nobody', N'second') ORDER BY v.sql_text "
                     "FOR XML PATH(N''));", log)
                 R.check(G, "3: view Parameterization shows each database's own text",
                         got == "d1:first,-:nobody,d2:second,", str(got))
