@@ -1509,13 +1509,100 @@ SELECT @x = d.x FROM dbo.d_aligned AS d WITH (INDEX (a_aligned), FORCESEEK) WHER
                 + "\n".join("CREATE INDEX ix%03d_%s ON dbo.d_names (a) INCLUDE (x);"
                             % (i, "n" * 120) for i in range(1, 41)),
                 {"ix001_" + "n" * 120}),
+    # k_*: a wider unique constraint or nonclustered primary key (issue #1199)
+    # Duplicates of the narrow index, and an include that is the clustered index key
+    "k_uc": ("""CREATE TABLE dbo.k_uc (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL, id integer NOT NULL CONSTRAINT pk_k_uc PRIMARY KEY);
+ALTER TABLE dbo.k_uc ADD CONSTRAINT uq_k_uc UNIQUE (a, b);
+CREATE INDEX ix_a_1 ON dbo.k_uc (a);
+CREATE INDEX ix_a_2 ON dbo.k_uc (a);
+CREATE INDEX ix_a_inc ON dbo.k_uc (a) INCLUDE (b, id);""",
+        {"pk_k_uc", "uq_k_uc"}),
+    "k_pk": ("""CREATE TABLE dbo.k_pk (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_pk ADD CONSTRAINT pk_k_pk PRIMARY KEY NONCLUSTERED (a, b);
+CREATE INDEX ix_a ON dbo.k_pk (a) INCLUDE (b);""",
+        {"pk_k_pk"}),
+    "k_desc_same": ("""CREATE TABLE dbo.k_desc_same (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_desc_same ADD CONSTRAINT uq_k_desc_same UNIQUE (a DESC, b);
+CREATE INDEX ix_a ON dbo.k_desc_same (a DESC);""",
+        {"uq_k_desc_same"}),
+    # A narrow index under a wider index under a constraint
+    "k_chain": ("""CREATE TABLE dbo.k_chain (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_chain ADD CONSTRAINT uq_k_chain UNIQUE (a, b, c);
+CREATE INDEX ix_a ON dbo.k_chain (a);
+CREATE INDEX ix_ab ON dbo.k_chain (a, b);""",
+        {"uq_k_chain"}),
+    # The same, but the constraint lacks x: the wider index takes it and stays
+    "k_chain_missing": ("""CREATE TABLE dbo.k_chain_missing (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL, x integer NULL);
+ALTER TABLE dbo.k_chain_missing ADD CONSTRAINT uq_k_chain_missing UNIQUE (a, b, c);
+CREATE INDEX ix_a ON dbo.k_chain_missing (a) INCLUDE (x);
+CREATE INDEX ix_ab ON dbo.k_chain_missing (a, b);""",
+        {"uq_k_chain_missing", "ix_ab"}),
+    # One of the twin constraints is dropped, and the narrow index goes to the other
+    "k_twins": ("""CREATE TABLE dbo.k_twins (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_twins ADD CONSTRAINT uq_k_twins_1 UNIQUE (a, b);
+ALTER TABLE dbo.k_twins ADD CONSTRAINT uq_k_twins_2 UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_twins (a);""",
+        {"uq_k_twins_1"}),
+    # The constraint is dropped in the same run, so the narrow index goes to its replacement
+    "k_replaced": ("""CREATE TABLE dbo.k_replaced (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_replaced ADD CONSTRAINT uq_k_replaced UNIQUE (a, b);
+CREATE INDEX ix_ab ON dbo.k_replaced (a, b) INCLUDE (c);
+CREATE INDEX ix_a ON dbo.k_replaced (a);""",
+        {"ix_ab"}),
+    # The narrow index becomes unique in place of a constraint, so it stays
+    "k_replaces": ("""CREATE TABLE dbo.k_replaces (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_replaces ADD CONSTRAINT uq_k_replaces_a UNIQUE (a);
+ALTER TABLE dbo.k_replaces ADD CONSTRAINT uq_k_replaces_ab UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_replaces (a);""",
+        {"ix_a", "uq_k_replaces_ab"}),
+    # No advice from here on
+    "k_missing": ("""CREATE TABLE dbo.k_missing (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_missing ADD CONSTRAINT uq_k_missing UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_missing (a) INCLUDE (b, c);""",
+        {"uq_k_missing", "ix_a"}),
+    "k_missing_dupe": ("""CREATE TABLE dbo.k_missing_dupe (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_missing_dupe ADD CONSTRAINT uq_k_missing_dupe UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_missing_dupe (a);
+CREATE INDEX ix_a_c ON dbo.k_missing_dupe (a) INCLUDE (c);""",
+        {"uq_k_missing_dupe", "ix_a_c"}),
+    "k_desc": ("""CREATE TABLE dbo.k_desc (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_desc ADD CONSTRAINT uq_k_desc UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_desc (a DESC);""",
+        {"uq_k_desc", "ix_a"}),
+    "k_filtered": ("""CREATE TABLE dbo.k_filtered (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_filtered ADD CONSTRAINT uq_k_filtered UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_filtered (a) WHERE b > 0;""",
+        {"uq_k_filtered", "ix_a"}),
+    "k_unique": ("""CREATE TABLE dbo.k_unique (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_unique ADD CONSTRAINT uq_k_unique UNIQUE (a, b);
+CREATE UNIQUE INDEX ix_a ON dbo.k_unique (a);""",
+        {"uq_k_unique", "ix_a"}),
+    "k_same_keys": ("""CREATE TABLE dbo.k_same_keys (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_same_keys ADD CONSTRAINT pk_k_same_keys PRIMARY KEY NONCLUSTERED (a, b);
+CREATE INDEX ix_ab ON dbo.k_same_keys (a, b);""",
+        {"pk_k_same_keys", "ix_ab"}),
+    "k_clustered": ("""CREATE TABLE dbo.k_clustered (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_clustered ADD CONSTRAINT pk_k_clustered PRIMARY KEY CLUSTERED (a, b);
+CREATE INDEX ix_a ON dbo.k_clustered (a);""",
+        {"pk_k_clustered", "ix_a"}),
+    "k_disabled": ("""CREATE TABLE dbo.k_disabled (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_disabled ADD CONSTRAINT uq_k_disabled UNIQUE (a, b);
+CREATE INDEX ix_a ON dbo.k_disabled (a);
+ALTER INDEX uq_k_disabled ON dbo.k_disabled DISABLE;""",
+        {"ix_a"}),
+    # Uses the partition scheme of d_aligned
+    "k_partitioned": ("""CREATE TABLE dbo.k_partitioned (a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+ALTER TABLE dbo.k_partitioned ADD CONSTRAINT pk_k_partitioned PRIMARY KEY NONCLUSTERED (a, b) ON ps_d (b);
+CREATE INDEX ix_a ON dbo.k_partitioned (a) ON [PRIMARY];""",
+        {"pk_k_partitioned", "ix_a"}),
 }
 
-# One line per index: table|index|unique|disabled|key column ids|include column ids
+# One line per index: table|index|unique|disabled|clustered|key column ids|include column ids
 INDEX_SNAPSHOT = """SET NOCOUNT ON;
 SELECT
     'IX|' + t.name + '|' + i.name + '|' +
     CONVERT(varchar(1), i.is_unique) + '|' + CONVERT(varchar(1), i.is_disabled) + '|' +
+    CASE WHEN i.type = 1 THEN '1' ELSE '0' END + '|' +
     ISNULL(STUFF((SELECT ',' + CONVERT(varchar(10), ic.column_id) FROM sys.index_columns AS ic
         WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0 AND ic.key_ordinal > 0
         ORDER BY ic.key_ordinal FOR XML PATH('')), 1, 1, ''), '') + '|' +
@@ -1547,15 +1634,15 @@ def run_dedupe_tests(server, password):
         indexes = {}
         for line in out.splitlines():
             if line.startswith("IX|"):
-                _, table, index, unique, disabled, keys, includes = line.strip().split("|")
+                _, table, index, unique, disabled, clustered, keys, includes = line.strip().split("|")
                 indexes.setdefault(table, {})[index] = {
-                    "unique": unique == "1", "disabled": disabled == "1",
+                    "unique": unique == "1", "disabled": disabled == "1", "clustered": clustered == "1",
                     "keys": keys.split(","), "includes": set(filter(None, includes.split(",")))}
         return indexes, "FK|0" in out
 
-    def covers(new, old):
+    def covers(new, old, cluster_keys):
         return (new["keys"][:len(old["keys"])] == old["keys"]
-                and old["includes"] <= set(new["keys"]) | new["includes"])
+                and old["includes"] <= set(new["keys"]) | new["includes"] | cluster_keys)
 
     try:
         out = run_text(server, password,
@@ -1566,6 +1653,16 @@ def run_dedupe_tests(server, password):
         errors = find_sql_errors(out)
         before, _ = snapshot()
         assert_test("23a: fixture builds", not errors and len(before) >= len(DEDUPE_TABLES),
+                    "; ".join(errors[:3]))
+
+        # The narrow index clears @min_reads and the primary key does not
+        out = run_text(server, password,
+                       "SELECT n = COUNT_BIG(*) FROM dbo.k_pk AS k WITH (INDEX (ix_a));\nGO\n"
+                       + procedure.rstrip(";") + ", @table_name = N'k_pk', @min_reads = 1;", DEDUPE_DB)
+        errors = find_sql_errors(out)
+        found = find_rows(parse_output(out), index_name="ix_a")
+        assert_test("23k: a primary key under @min_reads takes no index's place",
+                    not errors and found and not any(r.get("script_type") == "DISABLE SCRIPT" for r in found),
                     "; ".join(errors[:3]))
 
         out = run_text(server, password, wide + procedure, DEDUPE_DB)
@@ -1589,10 +1686,11 @@ def run_dedupe_tests(server, password):
             enabled = {n: i for n, i in after.get(table, {}).items() if not i["disabled"]}
             assert_test("23d: %s: one run leaves %s" % (table, ", ".join(sorted(stay))),
                         set(enabled) == stay, "enabled: %s" % ", ".join(sorted(enabled)))
-            lost = [n for n, o in old.items()
-                    if not any(covers(i, o) for i in enabled.values())
+            cluster_keys = {k for i in old.values() if i["clustered"] for k in i["keys"]}
+            lost = [n for n, o in old.items() if not o["disabled"]
+                    and (not any(covers(i, o, cluster_keys) for i in enabled.values())
                     or (o["unique"] and not any(i["unique"] and i["keys"] == o["keys"]
-                                                for i in enabled.values()))]
+                                                for i in enabled.values())))]
             assert_test("23e: %s: no key, include or uniqueness is lost" % table,
                         old and not lost, "lost: %s" % ", ".join(sorted(lost)))
 
@@ -1608,6 +1706,24 @@ def run_dedupe_tests(server, password):
             text = superseded(table, index)
             assert_test("23i: %s: %s takes the place of s" % (table, index),
                         "Supersedes s" in text, text)
+
+        for table, index, target in (("k_uc", "ix_a_1", "uq_k_uc"), ("k_uc", "ix_a_inc", "uq_k_uc"),
+                                     ("k_pk", "ix_a", "pk_k_pk"), ("k_chain", "ix_a", "uq_k_chain"),
+                                     ("k_chain", "ix_ab", "uq_k_chain"), ("k_twins", "ix_a", "uq_k_twins_1"),
+                                     ("k_replaced", "ix_a", "ix_ab")):
+            found = find_rows(rows, table_name=table, index_name=index, script_type="DISABLE SCRIPT")
+            assert_test("23l: %s: %s is a Key Subset of %s" % (table, index, target),
+                        len(found) == 1 and found[0].get("consolidation_rule") == "Key Subset"
+                        and found[0].get("target_index_name") == target, str(found)[:300])
+        touched = [r["script"] for r in scripts
+                   if r.get("script_type") in ("MERGE SCRIPT", "DISABLE SCRIPT", "DISABLE CONSTRAINT SCRIPT")
+                   and re.search(r"\[(uq|pk)_k_\w+\]", r["script"])
+                   and not re.search(r"DROP CONSTRAINT \[uq_k_(twins_2|replaced|replaces_a)\]", r["script"])]
+        assert_test("23m: no script for a constraint that takes an index's place",
+                    not touched, "; ".join(touched[:3]))
+        text = superseded("k_uc", "uq_k_uc")
+        assert_test("23n: the constraint names the indexes it supersedes",
+                    "Supersedes ix_a_1, ix_a_2, ix_a_inc" in text, text)
 
         out = run_text(server, password, wide + procedure, DEDUPE_DB)
         errors = find_sql_errors(out)
@@ -2088,7 +2204,7 @@ def run_aged_tests(server, password):
         for test, change, after, expected in (
                 ("24m: READ_COMMITTED_SNAPSHOT on",
                  "ALTER DATABASE {0} SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;",
-                 "", "No use of a user table"),
+                 "", ". No use of a user table is recorded, so the usage numbers"),
                 ("24n: READ_ONLY then READ_WRITE",
                  "ALTER DATABASE {0} SET READ_ONLY WITH ROLLBACK IMMEDIATE;\n"
                  "ALTER DATABASE {0} SET READ_WRITE WITH ROLLBACK IMMEDIATE;",
