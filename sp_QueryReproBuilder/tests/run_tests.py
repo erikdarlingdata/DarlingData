@@ -2023,6 +2023,40 @@ UPDATE t SET c = N'/*schema_update*/' WHERE id > @a AND id < @b;
 DELETE t WHERE c = N'/*schema_delete*/' AND id > @a AND id < @b;
 INSERT INTO t (id, c) SELECT x.id + 100, N'/*schema_insert*/' FROM sales.t AS x WHERE x.id > @a AND x.id < @b;
 GO
+CREATE SCHEMA archive;
+GO
+CREATE TABLE archive.t (id integer NOT NULL PRIMARY KEY, c nvarchar(50) NOT NULL);
+CREATE SYNONYM dbo.s FOR dbo.t;
+CREATE SYNONYM sales.s FOR sales.t;
+GO
+CREATE VIEW dbo.v AS SELECT x.id FROM dbo.t AS x;
+GO
+CREATE VIEW sales.v AS SELECT x.id FROM sales.t AS x;
+GO
+CREATE VIEW dbo.v_dbo AS SELECT x.id FROM dbo.t AS x;
+GO
+CREATE SYNONYM dbo.s_dbo FOR dbo.t;
+GO
+CREATE FUNCTION dbo.f (@i integer) RETURNS TABLE AS RETURN SELECT x.id FROM dbo.t AS x WHERE x.id > @i;
+GO
+CREATE FUNCTION sales.f (@i integer) RETURNS TABLE AS RETURN SELECT x.id FROM sales.t AS x WHERE x.id > @i;
+GO
+CREATE PROCEDURE sales.p_kinds @a integer, @b integer AS
+SELECT /*schema_view*/ COUNT_BIG(*) FROM v WHERE id > @a AND id < @b;
+SELECT /*schema_synonym*/ COUNT_BIG(*) FROM s WHERE id > @a AND id < @b;
+SELECT /*schema_function*/ COUNT_BIG(*) FROM f(@a) AS x WHERE x.id < @b;
+SELECT /*schema_apply*/ COUNT_BIG(*) FROM sales.t AS x CROSS APPLY f(x.id) AS y WHERE x.id > @a AND x.id < @b;
+SELECT /*schema_dboview*/ COUNT_BIG(*) FROM v_dbo WHERE id > @a AND id < @b;
+SELECT /*schema_dbosynonym*/ COUNT_BIG(*) FROM s_dbo WHERE id > @a AND id < @b;
+SELECT /*schema_fullview*/ COUNT_BIG(*) FROM sales.v AS v WHERE v.id > @a AND v.id < @b;
+UPDATE t SET c = N'/*schema_targetsub*/' WHERE id > @a AND id < @b AND EXISTS (SELECT 1/0 FROM archive.t);
+UPDATE t SET c = ISNULL((SELECT MAX(t.c) FROM archive.t AS t), N'') + N'/*schema_targetset*/' WHERE id > @a AND id < @b;
+DELETE t WHERE c = N'/*schema_targetdel*/' AND id > @a AND id < @b AND id NOT IN (SELECT archive.t.id FROM archive.t);
+UPDATE t SET c = N'/*schema_targetalias*/' FROM archive.t AS t WHERE t.id > @a AND t.id < @b;
+UPDATE t SET c = N'/*schema_targetname*/' FROM archive.t WHERE t.id > @a AND t.id < @b;
+DELETE t FROM (SELECT x.id FROM archive.t AS x WHERE x.c = N'/*schema_targetderived*/') AS t WHERE t.id > @a AND t.id < @b;
+UPDATE t SET c = N'/*schema_targetjoin*/' FROM (dbo.t AS x JOIN archive.t AS t ON t.id = x.id) WHERE t.id > @a AND t.id < @b;
+GO
 CREATE PROCEDURE dbo.p_guide AS SELECT /*guide_proc*/ COUNT_BIG(*) FROM dbo.t AS a JOIN dbo.t AS b ON a.id = b.id;
 GO
 CREATE PROCEDURE dbo.p_forced AS SELECT /*forced_proc*/ COUNT_BIG(*) FROM dbo.t AS a;
@@ -2060,6 +2094,7 @@ GO
 EXECUTE sales.p_bare;
 EXECUTE sales.p_full;
 EXECUTE sales.p_names 0, 9;
+EXECUTE sales.p_kinds 0, 9;
 EXECUTE dbo.p_guide;
 EXECUTE dbo.p_forced;
 GO
@@ -2155,6 +2190,10 @@ NOTES_EXPECT = {
     "schema_ctelist": [], "schema_comment": [], "schema_string": [], "schema_dot": [],
     "schema_updalias": [], "schema_update": ["schema"], "schema_delete": ["schema"],
     "schema_insert": ["schema"],
+    "schema_view": ["schema"], "schema_synonym": ["schema"], "schema_function": ["schema"],
+    "schema_apply": ["schema"], "schema_dboview": [], "schema_dbosynonym": [], "schema_fullview": [],
+    "schema_targetsub": ["schema"], "schema_targetset": ["schema"], "schema_targetdel": ["schema"],
+    "schema_targetalias": [], "schema_targetname": [], "schema_targetderived": [], "schema_targetjoin": [],
     "fp_on": [], "fp_off": [],
     "rc_on": ["rowcount"], "rc_off": [],
     "guide_proc": ["hints"], "guide_adhoc": ["hints"], "guide_batch": ["hints"],
@@ -3228,6 +3267,12 @@ EXECUTE sys.sp_executesql
 EXECUTE sys.sp_executesql
     N'SELECT /* qrb_val_hint_after */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @g OPTION(OPTIMIZE FOR (@g UNKNOWN)) /* @g = 1 */;',
     N'@g integer', 5;
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_hint_paren */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @g AND @s IS NOT NULL OPTION(OPTIMIZE FOR (@s = N''ACME (East), 1'', @g = 1));',
+    N'@g integer, @s nvarchar(50)', 5, N'x';
+EXECUTE sys.sp_executesql
+    N'SELECT /* qrb_val_hint_string */ c = COUNT_BIG(*) FROM dbo.vt AS t WHERE t.a = @g AND @s IS NOT NULL OPTION(OPTIMIZE FOR (@s = N''@g = 1''));',
+    N'@g integer, @s nvarchar(50)', 5, N'x';
 """ + VAL_MODULE_CALLS + """GO
 """).replace("TEXT400", "a" * 400)
 # json and vector: SQL Server 2025 and later
@@ -3283,6 +3328,9 @@ VAL_CASES = [
     ("qrb_val_cr", False, [], True, "a backslash before a lone CR is kept"),
     ("qrb_val_variant_text", False, [], True, "a sql_variant with that text is kept"),
     ("qrb_val_hint_other", False, [VAL_HINT], True, "a hint for @h does not warn for @g"),
+    ("qrb_val_hint_paren", False, [VAL_HINT, "value of @g in the repro"], True,
+     "a parenthesis in a value of the hint does not end it"),
+    ("qrb_val_hint_string", False, [VAL_HINT], True, "a name inside a value of the hint does not warn"),
     ("qrb_val_hint_after", False, [], False, "@g = after the hint does not warn"),
 ] + [
     ("qrb_val_m_%s_q" % name, False,
@@ -4056,6 +4104,26 @@ EXECUTE dbo.usp_One @p = 1;
 EXECUTE dbo.[[qrb]]];
 EXECUTE dbo.usp_Gone;
 GO
+SELECT c = COUNT_BIG(*) FROM dbo.n_t AS qrb_names_first; SELECT c = MAX(id) FROM dbo.n_t AS qrb_names_second;
+GO
+CREATE TABLE dbo.n_handles (kind varchar(20) NOT NULL, handle nvarchar(131) NOT NULL);
+INSERT dbo.n_handles (kind, handle)
+SELECT DISTINCT v.kind, CONVERT(nvarchar(131), v.handle, 1)
+FROM sys.dm_exec_query_stats AS s
+CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t
+CROSS APPLY
+(
+    VALUES
+        (CASE WHEN t.objectid IS NULL THEN 'batch' ELSE 'module' END, s.sql_handle),
+        (CASE WHEN t.objectid IS NULL AND s.statement_start_offset = 0 THEN 'statement' END, s.statement_sql_handle)
+) AS v (kind, handle)
+WHERE v.kind IS NOT NULL
+AND
+(
+     t.text LIKE N'SELECT c = COUNT_BIG(*) FROM dbo.n_t AS qrb[_]names[_]first;%'
+  OR (t.dbid = DB_ID() AND t.objectid = OBJECT_ID(N'dbo.usp_One'))
+);
+GO
 EXECUTE sys.sp_query_store_flush_db;
 GO
 SELECT 'ID|' + o.name + '|' + CONVERT(varchar(20), p.plan_id)
@@ -4096,6 +4164,18 @@ GO
 USE master;
 GO
 ALTER DATABASE qrb_names_ac_db SET AUTO_CLOSE ON;
+"""
+
+
+NM_HIDDEN = "not checked for parameters that it changes"
+NM_HANDLE_MARKERS = ["qrb_names_one", "qrb_names_first", "qrb_names_second"]
+NM_HANDLE_FOUND = {"batch": NM_HANDLE_MARKERS[1:], "module": NM_HANDLE_MARKERS[:1],
+                   "statement": NM_HANDLE_MARKERS[1:2]}
+# The handles that sys.dm_exec_query_stats had right after the runs of the fixture
+NM_HANDLE = """\
+DECLARE @handle nvarchar(4000) =
+    (SELECT h.handle FROM qrb_names_db.dbo.n_handles AS h WHERE h.kind = '%(kind)s');
+SELECT 'HANDLE|' + @handle;
 """
 
 
@@ -4169,6 +4249,35 @@ def run_names_cases(server, password, only=None, verbose=False):
         check(not errs and "see its name" in out and "Unknown object_id" not in out,
               "without VIEW DEFINITION, object_name says the login can't see it",
               "errors=%s out=%s" % (errs[:2], out.strip()[:300]))
+
+        # the module of a statement in the result, named once, and only for a login that can't read it
+        both = db + ", @include_plan_ids = N'%s,%s'" % (plans["usp_One"], plans["[qrb]"])
+        out, errs = run(both, "nm_hidden", before=blind)
+        check(not errs and out.count(NM_HIDDEN) == 1,
+              "a module that the login can't read is named as not checked, once",
+              "errors=%s count=%d" % (errs[:2], out.count(NM_HIDDEN)))
+        out, errs = run(both, "nm_hidden_run", before="USE qrb_names_db;\nGRANT EXECUTE ON dbo.usp_One TO qrb_names_blind;\nUSE master;\n" + blind)
+        check(not errs and re.search(r"usp_One\]?: " + NM_HIDDEN, out) is not None,
+              "a module that the login can run but not read is named", "errors=%s" % errs[:2])
+        out, errs = run(both, "nm_shown")
+        check(not errs and "qrb_names_one" in out and NM_HIDDEN not in out,
+              "a login that can read the module gets no such message", "errors=%s" % errs[:2])
+        out, errs = run(db + ", @include_plan_ids = N'%s'" % plans["[qrb]"], "nm_hidden_none", before=blind)
+        check(not errs and NM_HIDDEN not in out,
+              "a module with no parameters in the result is not named", "errors=%s" % errs[:2])
+
+        # sql handles, of a statement and of its batch or module
+        for kind in ("batch", "module", "statement"):
+            before = NM_HANDLE % {"kind": kind}
+            out, errs = run(db + ", @include_sql_handles = @handle", "nm_handle_in", before=before)
+            found = [m for m in NM_HANDLE_MARKERS if m in out]
+            check(not errs and "HANDLE|0x" in out and found == NM_HANDLE_FOUND[kind],
+                  "@include_sql_handles takes the handle of a %s" % kind, "errors=%s found=%s" % (errs[:2], found))
+            out, errs = run(db + ", @query_text_search = N'%qrb_names_%', @ignore_sql_handles = @handle", "nm_handle_out",
+                            before=before)
+            left = [m for m in NM_HANDLE_MARKERS if m in out]
+            check(not errs and left == [m for m in NM_HANDLE_MARKERS if m not in NM_HANDLE_FOUND[kind]],
+                  "@ignore_sql_handles takes the handle of a %s" % kind, "errors=%s left=%s" % (errs[:2], left))
 
         out, errs = run(db + ", @include_plan_ids = N'%s'" % plans["usp_Gone"], "nm_gone")
         check(not errs and "Unknown object_id: " in out,

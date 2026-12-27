@@ -61,12 +61,12 @@ ALTER PROCEDURE
     @include_query_ids nvarchar(4000) = NULL, /*a list of query ids to search for*/
     @include_query_hashes nvarchar(4000) = NULL, /*a list of query hashes to search for*/
     @include_plan_hashes nvarchar(4000) = NULL, /*a list of query plan hashes to search for*/
-    @include_sql_handles nvarchar(4000) = NULL, /*a list of sql handles to search for*/
+    @include_sql_handles nvarchar(4000) = NULL, /*a list of statement or batch sql handles to search for*/
     @ignore_plan_ids nvarchar(4000) = NULL, /*a list of plan ids to ignore*/
     @ignore_query_ids nvarchar(4000) = NULL, /*a list of query ids to ignore*/
     @ignore_query_hashes nvarchar(4000) = NULL, /*a list of query hashes to ignore*/
     @ignore_plan_hashes nvarchar(4000) = NULL, /*a list of query plan hashes to ignore*/
-    @ignore_sql_handles nvarchar(4000) = NULL, /*a list of sql handles to ignore*/
+    @ignore_sql_handles nvarchar(4000) = NULL, /*a list of statement or batch sql handles to ignore*/
     @procedure_schema sysname = NULL, /*the schema of the procedure you're searching for*/
     @procedure_name sysname = NULL, /*the name of the programmable object you're searching for*/
     @query_text_search nvarchar(4000) = NULL, /*query text to search for; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless @escape_brackets = 1*/
@@ -126,12 +126,12 @@ BEGIN
                 WHEN N'@include_query_ids' THEN 'a list of query ids to search for'
                 WHEN N'@include_query_hashes' THEN 'a list of query hashes to search for'
                 WHEN N'@include_plan_hashes' THEN 'a list of query plan hashes to search for'
-                WHEN N'@include_sql_handles' THEN 'a list of sql handles to search for'
+                WHEN N'@include_sql_handles' THEN 'a list of sql handles to search for: a statement_sql_handle, or the sql_handle of a batch or module, as in sys.dm_exec_query_stats. Query Store keeps only the batch handle of the last compile of a query, so an older one matches nothing'
                 WHEN N'@ignore_plan_ids' THEN 'a list of plan ids to ignore'
                 WHEN N'@ignore_query_ids' THEN 'a list of query ids to ignore'
                 WHEN N'@ignore_query_hashes' THEN 'a list of query hashes to ignore'
                 WHEN N'@ignore_plan_hashes' THEN 'a list of query plan hashes to ignore'
-                WHEN N'@ignore_sql_handles' THEN 'a list of sql handles to ignore'
+                WHEN N'@ignore_sql_handles' THEN 'a list of sql handles to ignore: a statement_sql_handle, or the sql_handle of a batch or module, as in sys.dm_exec_query_stats. Query Store keeps only the batch handle of the last compile of a query, so an older one matches nothing'
                 WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for'
                 WHEN N'@procedure_name' THEN 'the name of the programmable object you''re searching for'
                 WHEN N'@query_text_search' THEN 'query text to search for; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless you set @escape_brackets = 1'
@@ -3284,7 +3284,8 @@ BEGIN
 END;
 
 /*
-@include_sql_handles: match plans whose query text has one of these sql handles.
+@include_sql_handles: match plans whose query text has one of these sql handles,
+or whose query was last compiled in a batch or module that has one.
 */
 IF @include_sql_handles IS NOT NULL
 BEGIN
@@ -3360,22 +3361,25 @@ BEGIN
           (
               SELECT
                   1/0
-              FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-              WHERE qsq.query_id = qsp.query_id
-              AND   EXISTS
-                    (
-                        SELECT
-                            1/0
-                        FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
-                        WHERE qsqt.query_text_id = qsq.query_text_id
-                        AND   EXISTS
-                              (
-                                  SELECT
-                                      1/0
-                                  FROM #include_sql_handles AS ish
-                                  WHERE ish.sql_handle = qsqt.statement_sql_handle
-                              )
-                    )
+              FROM
+              (
+                  SELECT
+                      qsq.query_id
+                  FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+                  JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+                    ON qsqt.query_text_id = qsq.query_text_id
+                  JOIN #include_sql_handles AS ish
+                    ON ish.sql_handle = qsqt.statement_sql_handle
+
+                  UNION ALL
+
+                  SELECT
+                      qsq.query_id
+                  FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+                  JOIN #include_sql_handles AS ish
+                    ON ish.sql_handle = qsq.last_compile_batch_sql_handle
+              ) AS h
+              WHERE h.query_id = qsp.query_id
           )';
 
     IF @include_plans_seeded = 0
@@ -3893,7 +3897,7 @@ BEGIN
         N'@ignore_sql_handles nvarchar(4000)',
         @ignore_sql_handles;
 
-    /*Convert sql handles to plan IDs for filtering*/
+    /*Convert sql handles, of a statement or of its batch or module, to plan IDs for filtering*/
     SELECT
         @sql = @isolation_level;
 
@@ -3913,22 +3917,25 @@ BEGIN
           (
               SELECT
                   1/0
-              FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-              WHERE qsq.query_id = qsp.query_id
-              AND   EXISTS
-                    (
-                        SELECT
-                            1/0
-                        FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
-                        WHERE qsqt.query_text_id = qsq.query_text_id
-                        AND   EXISTS
-                              (
-                                  SELECT
-                                      1/0
-                                  FROM #ignore_sql_handles AS ish
-                                  WHERE ish.sql_handle = qsqt.statement_sql_handle
-                              )
-                    )
+              FROM
+              (
+                  SELECT
+                      qsq.query_id
+                  FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+                  JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+                    ON qsqt.query_text_id = qsq.query_text_id
+                  JOIN #ignore_sql_handles AS ish
+                    ON ish.sql_handle = qsqt.statement_sql_handle
+
+                  UNION ALL
+
+                  SELECT
+                      qsq.query_id
+                  FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+                  JOIN #ignore_sql_handles AS ish
+                    ON ish.sql_handle = qsq.last_compile_batch_sql_handle
+              ) AS h
+              WHERE h.query_id = qsp.query_id
           )
     OPTION(RECOMPILE, HASH JOIN/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
@@ -9096,7 +9103,8 @@ IF EXISTS
 BEGIN
     /*
     The names that stand where a table can, found by cutting each text there
-    once, that are tables of the default schema. One document for all texts.
+    once, that are tables, views, synonyms, or table functions of the default schema.
+    One document for all texts.
     */
     DECLARE
         @table_pieces xml =
@@ -9106,7 +9114,7 @@ BEGIN
                 (
                     SELECT
                         N'<x i="' + c.id + N'">' +
-                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                             qtn.query_sql_text_normalized,
                         N'&', N'&amp;'),
                         N'<', N'&lt;'),
@@ -9119,7 +9127,8 @@ BEGIN
                         N'MERGE ', c.cut),
                         N'USING ', c.cut),
                         N'INSERT ', c.cut),
-                        N'TABLE ', c.cut) +
+                        N'TABLE ', c.cut),
+                        N'APPLY ', c.cut) +
                         N'</x>'
                     FROM #query_text_normalized AS qtn
                     CROSS APPLY
@@ -9204,8 +9213,9 @@ JOIN #default_schemas AS ds
   ON ds.query_text_id = tw.query_text_id
 JOIN ' + @database_name_quoted + N'.sys.schemas AS s
   ON s.name = ds.schema_name COLLATE DATABASE_DEFAULT
-JOIN ' + @database_name_quoted + N'.sys.tables AS t
+JOIN ' + @database_name_quoted + N'.sys.objects AS t
   ON  t.schema_id = s.schema_id
+  AND t.type IN (N''U'', N''V'', N''SN'', N''IF'', N''TF'', N''FT'')
   AND UPPER(t.name) COLLATE Latin1_General_100_BIN2 = tw.table_word
 OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
 
@@ -9450,6 +9460,22 @@ WHERE EXISTS
              WHERE vt.query_text_id = sl.query_text_id
          )
       OR CHARINDEX(N'CURRENT OF ', qtn.query_sql_text_normalized) > 0
+      /*A value of the hint can hold a parenthesis or a parameter name*/
+      OR
+      (
+              CHARINDEX(N'OPTIMIZE FOR', qtn.query_sql_text_normalized) > 0
+          AND
+          (
+               qtn.query_sql_text_normalized LIKE N'%OPTIMIZE FOR (%'
+            OR qtn.query_sql_text_normalized LIKE N'%OPTIMIZE FOR(%'
+          )
+          AND
+          (
+               CHARINDEX(N'''', sl.remaining) > 0
+            OR CHARINDEX(N'--', sl.remaining) > 0
+            OR CHARINDEX(N'/*', sl.remaining) > 0
+          )
+      )
       OR
       (
               CHARINDEX(N'CURSOR', qtn.query_sql_text_normalized) > 0
@@ -10518,7 +10544,7 @@ WITH
 SELECT
     qtn.query_text_id,
     hint_text =
-        /*The hint's parentheses; its values are constants*/
+        /*The hint's parentheses; its string values are blank here*/
         REPLACE(LEFT(h.hint, CHARINDEX(N')', h.hint + N')')), N' =', N'=')
 FROM #query_text_normalized AS qtn
 CROSS APPLY
@@ -10641,6 +10667,99 @@ BEGIN
 
         EXECUTE sys.sp_executesql
             @sql;
+
+        /*
+        Modules with a definition that this login can't see. With VIEW DEFINITION
+        in the database, a module that is not there was dropped
+        */
+        CREATE TABLE
+            #hidden_modules
+        (
+            module_name nvarchar(600) NOT NULL
+        );
+
+        SELECT
+            @sql = @isolation_level;
+
+        SELECT
+            @sql += N'
+        INSERT
+            #hidden_modules
+        WITH
+            (TABLOCK)
+        (
+            module_name
+        )
+        SELECT DISTINCT
+            module_name =
+                ISNULL
+                (
+                    QUOTENAME(OBJECT_SCHEMA_NAME(qsq.object_id, qsq.database_id)) +
+                    N''.'' +
+                    QUOTENAME(OBJECT_NAME(qsq.object_id, qsq.database_id)),
+                    N''object_id '' +
+                    CONVERT(nvarchar(20), qsq.object_id)
+                )
+        FROM #query_store_query AS qsq
+        JOIN #query_store_plan AS qsp
+          ON qsp.query_id = qsq.query_id
+        JOIN #query_parameters AS qp
+          ON qp.plan_id = qsp.plan_id
+        JOIN #query_store_query_text AS qsqt
+          ON qsqt.query_text_id = qsq.query_text_id
+        LEFT JOIN ' + @database_name_quoted + N'.sys.sql_modules AS sm
+          ON sm.object_id = qsq.object_id
+        WHERE qsq.object_id > 0
+        AND   qp.parameter_compiled_value <> N''?''
+        AND   qsqt.is_part_of_encrypted_module = 0
+        AND   sm.definition IS NULL
+        AND
+        (
+             sm.object_id IS NOT NULL
+          OR ISNULL(HAS_PERMS_BY_NAME(@database_name_quoted, N''DATABASE'', N''VIEW DEFINITION''), 0) = 0
+        )
+        OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);' + @nc10;
+
+        IF @debug = 1
+        BEGIN
+            PRINT LEN(@sql);
+            PRINT @sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @sql,
+            N'@database_name_quoted nvarchar(258)',
+            @database_name_quoted;
+
+        DECLARE
+            @hidden_module nvarchar(600),
+            @hidden_cursor cursor;
+
+        SET @hidden_cursor =
+            CURSOR
+            LOCAL
+            FAST_FORWARD
+        FOR
+        SELECT
+            hm.module_name
+        FROM #hidden_modules AS hm
+        ORDER BY
+            hm.module_name;
+
+        OPEN @hidden_cursor;
+
+        FETCH NEXT
+        FROM @hidden_cursor
+        INTO @hidden_module;
+
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            RAISERROR('%s: not checked for parameters that it changes, because this login can''t see its definition. A parameter value in its scripts may not be the one that the query ran with. VIEW DEFINITION on it, or in the database, fixes that', 10, 1, @hidden_module) WITH NOWAIT;
+
+            FETCH NEXT
+            FROM @hidden_cursor
+            INTO @hidden_module;
+        END;
 
         INSERT
             #module_names
@@ -11561,6 +11680,7 @@ BEGIN
     (
         query_text_id bigint NOT NULL,
         search_text nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL,
+        from_text nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL,
         INDEX query_text_id CLUSTERED (query_text_id)
     );
 
@@ -11603,6 +11723,93 @@ BEGIN
         /*Not a character of a name, or a dot*/
         @name_end nvarchar(40) = N'[^A-Z0-9_.#@$' + NCHAR(170) + N'-' + NCHAR(65535) + N']';
 
+    /*
+    The target of an UPDATE or DELETE can be a name or an alias of its FROM
+    clause, but not one of a subquery. As XML, each pair of parentheses is an
+    element, so the subqueries come out in one step.
+    */
+    CREATE TABLE
+        #target_texts
+    (
+        query_text_id bigint NOT NULL,
+        text_xml xml NULL
+    );
+
+    INSERT
+        #target_texts
+    WITH
+        (TABLOCK)
+    (
+        query_text_id,
+        text_xml
+    )
+    SELECT
+        stx.query_text_id,
+        text_xml =
+            TRY_CONVERT
+            (
+                xml,
+                N'<p>' +
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    stx.search_text,
+                N'&', N'&amp;'),
+                N'<', N'&lt;'),
+                N'>', N'&gt;'),
+                N'(', N' <p>('),
+                N')', N')</p> ') +
+                N'</p>'
+            )
+    FROM #schema_texts AS stx
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #schema_tables AS st
+        WHERE st.query_text_id = stx.query_text_id
+        AND
+        (
+             stx.search_text LIKE N'%' + @name_end + N'UPDATE ' + st.table_pattern + @name_end + N'%'
+          OR stx.search_text LIKE N'%' + @name_end + N'DELETE ' + st.table_pattern + @name_end + N'%'
+        )
+    )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    UPDATE
+        tt
+    SET
+        text_xml.modify(N'delete //p[substring((./text())[1], 1, 7) = "(SELECT"]')
+    FROM #target_texts AS tt
+    WHERE tt.text_xml IS NOT NULL
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*A text that XML can't hold is read whole*/
+    UPDATE
+        stx
+    SET
+        stx.from_text =
+            CASE
+                WHEN tt.text_xml IS NULL
+                THEN stx.search_text
+                WHEN f.from_at = 0
+                THEN N''
+                ELSE SUBSTRING(o.outer_text, f.from_at, CHARINDEX(N' WHERE ', o.outer_text + N' WHERE ', f.from_at) - f.from_at) + N' '
+            END
+    FROM #schema_texts AS stx
+    JOIN #target_texts AS tt
+      ON tt.query_text_id = stx.query_text_id
+    CROSS APPLY
+    (
+        SELECT
+            outer_text =
+                tt.text_xml.value(N'.', N'nvarchar(max)') COLLATE Latin1_General_100_BIN2
+    ) AS o
+    CROSS APPLY
+    (
+        SELECT
+            from_at = CHARINDEX(N' FROM ', o.outer_text)
+    ) AS f
+    OPTION(RECOMPILE, MAXDOP 1);
+
     INSERT
         #reproduction_warnings
     WITH
@@ -11634,6 +11841,7 @@ BEGIN
         (
              stx.search_text LIKE N'%' + @name_end + N'FROM ' + st.table_pattern + @name_end + N'%'
           OR stx.search_text LIKE N'%' + @name_end + N'JOIN ' + st.table_pattern + @name_end + N'%'
+          OR stx.search_text LIKE N'%' + @name_end + N'APPLY ' + st.table_pattern + @name_end + N'%'
           OR stx.search_text LIKE N'%' + @name_end + N'INTO ' + st.table_pattern + @name_end + N'%'
           OR stx.search_text LIKE N'%' + @name_end + N'MERGE ' + st.table_pattern + @name_end + N'%'
           OR stx.search_text LIKE N'%' + @name_end + N'USING ' + st.table_pattern + @name_end + N'%'
@@ -11646,8 +11854,8 @@ BEGIN
                  OR stx.search_text LIKE N'%' + @name_end + N'DELETE ' + st.table_pattern + @name_end + N'%'
                )
                /*These can name a table or an alias of the FROM clause*/
-               AND stx.search_text NOT LIKE N'%' + @name_end + N'AS ' + st.table_pattern + @name_end + N'%'
-               AND stx.search_text NOT LIKE N'%.' + st.table_pattern + @name_end + N'%'
+               AND stx.from_text NOT LIKE N'%' + @name_end + N'AS ' + st.table_pattern + @name_end + N'%'
+               AND stx.from_text NOT LIKE N'%.' + st.table_pattern + @name_end + N'%'
           )
         )
         /*Not a common table expression*/
