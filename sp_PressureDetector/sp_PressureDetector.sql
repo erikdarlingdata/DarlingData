@@ -620,6 +620,130 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 @log_database_schema +
                 QUOTENAME(@log_table_name_prefix + N'_CPUEvents');
 
+        /*
+        A table with the name of a log table can be somebody else's. Check the
+        columns of every existing one before the first change, and stop if one
+        is not a log table. Columns that a later version added are not in the
+        lists: the upgrade steps below add them.
+        */
+        DECLARE
+            @not_a_log_table sysname;
+
+        SET @check_sql = CONVERT(nvarchar(max), N'') + N'
+            WITH
+                layouts AS
+            (
+                SELECT
+                    l.table_suffix,
+                    l.column_list
+                FROM
+                (
+                    VALUES
+                        (
+                            N''_Waits'',
+                            N'',collection_time,wait_type,description,hours_wait_time,avg_ms_per_wait,'' +
+                            N''percent_signal_waits,waiting_tasks_count,''
+                        ),
+                        (
+                            N''_FileMetrics'',
+                            N'',collection_time,drive,database_name,database_file_details,file_size_gb,'' +
+                            N''total_gb_read,total_mb_read,total_read_count,avg_read_stall_ms,total_gb_written,'' +
+                            N''total_mb_written,total_write_count,avg_write_stall_ms,io_stall_read_ms,'' +
+                            N''io_stall_write_ms,''
+                        ),
+                        (
+                            N''_Perfmon'',
+                            N'',collection_time,object_name,counter_name,counter_name_clean,instance_name,'' +
+                            N''cntr_value,cntr_type,''
+                        ),
+                        (
+                            N''_Memory'',
+                            N'',collection_time,resource_semaphore_id,total_database_size_gb,'' +
+                            N''total_physical_memory_gb,max_server_memory_gb,memory_model,target_memory_gb,'' +
+                            N''max_target_memory_gb,total_memory_gb,available_memory_gb,granted_memory_gb,'' +
+                            N''used_memory_gb,grantee_count,waiter_count,timeout_error_count,forced_grant_count,'' +
+                            N''total_reduced_memory_grant_count,pool_id,''
+                        ),
+                        (
+                            N''_CPU'',
+                            N'',collection_time,total_threads,used_threads,available_threads,reserved_worker_count,'' +
+                            N''threads_waiting_for_cpu,requests_waiting_for_threads,current_workers,'' +
+                            N''total_active_request_count,total_queued_request_count,total_blocked_task_count,'' +
+                            N''total_active_parallel_thread_count,avg_runnable_tasks_count,high_runnable_percent,''
+                        ),
+                        (
+                            N''_MemoryConsumers'',
+                            N'',collection_time,memory_source,memory_consumer,memory_consumed_gb,''
+                        ),
+                        (
+                            N''_MemoryQueries'',
+                            N'',collection_time,session_id,database_name,duration,request_time,grant_time,'' +
+                            N''wait_time_seconds,requested_memory_gb,granted_memory_gb,used_memory_gb,'' +
+                            N''max_used_memory_gb,ideal_memory_gb,required_memory_gb,queue_id,wait_order,'' +
+                            N''is_next_candidate,wait_type,wait_duration_seconds,dop,reserved_worker_count,'' +
+                            N''used_worker_count,plan_handle,sql_text,query_plan_xml,''
+                        ),
+                        (
+                            N''_CPUQueries'',
+                            N'',collection_time,session_id,database_name,duration,status,blocking_session_id,'' +
+                            N''wait_type,wait_time_ms,wait_resource,cpu_time_ms,total_elapsed_time_ms,reads,'' +
+                            N''writes,logical_reads,granted_query_memory_gb,transaction_isolation_level,dop,'' +
+                            N''parallel_worker_count,plan_handle,sql_text,query_plan_xml,''
+                        ),
+                        (
+                            N''_CPUEvents'',
+                            N'',collection_time,sample_time,sqlserver_cpu_utilization,other_process_cpu_utilization,'' +
+                            N''total_cpu_utilization,''
+                        )
+                ) AS l (table_suffix, column_list)
+            )
+            SELECT TOP (1)
+                @not_a_log_table = t.name
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON s.schema_id = t.schema_id
+            WHERE s.name = @schema_name
+            AND   EXISTS
+            (
+                SELECT
+                    1/0
+                FROM layouts AS l
+                WHERE t.name = @table_name + l.table_suffix
+            )
+            AND   NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM layouts AS l
+                WHERE t.name = @table_name + l.table_suffix
+                /* every name in the list is a column of the table */
+                AND   LEN(l.column_list) - LEN(REPLACE(l.column_list, N'','', N'''')) - 1 =
+                (
+                    SELECT
+                        COUNT_BIG(*)
+                    FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                    WHERE c.object_id = t.object_id
+                    AND   CHARINDEX(N'','' + c.name + N'','', l.column_list) > 0
+                )
+            )
+            ORDER BY
+                t.name;';
+
+        EXECUTE sys.sp_executesql
+            @check_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @not_a_log_table sysname OUTPUT',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @not_a_log_table OUTPUT;
+
+        IF @not_a_log_table IS NOT NULL
+        BEGIN
+            RAISERROR(N'%s%s does not have the columns of a sp_PressureDetector log table, so nothing was changed or logged. Rename that table, or use another @log_table_name_prefix or @log_schema_name.', 11, 1, @log_database_schema, @not_a_log_table) WITH NOWAIT;
+            RETURN;
+        END;
+
         /* Check if schema exists and create it if needed */
         SET @check_sql = N'
             IF NOT EXISTS
@@ -722,7 +846,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
         server_hours_cpu_time columns (they were hours_uptime and hours_cpu_time)
         need the new columns added, or the insert below fails
         */
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -1162,7 +1286,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @debug;
 
         /* Memory Query Grants table */
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -1217,7 +1341,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
             @debug;
 
         /* CPU Queries table */
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT

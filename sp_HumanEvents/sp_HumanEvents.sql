@@ -166,7 +166,7 @@ BEGIN
                 WHEN N'@output_database_name' THEN N'the database you want to log data to'
                 WHEN N'@output_schema_name' THEN N'the schema you want to log data to'
                 WHEN N'@delete_retention_days' THEN N'how many days of logged data you want to keep'
-                WHEN N'@cleanup' THEN N'deletes all sessions, tables, and views. requires output database and schema.'
+                WHEN N'@cleanup' THEN N'deletes all sessions, tables, and views that sp_HumanEvents made. requires output database and schema.'
                 WHEN N'@max_memory_kb' THEN N'set a max ring buffer size to log data to. on Amazon RDS, at most 4096'
                 WHEN N'@target_output' THEN N'choose between ring_buffer or event_file (not available for Azure SQL DB or Managed Instance) for the session being created; a logging run reads each session from its own target'
                 WHEN N'@help' THEN N'well you''re here so you figured this one out'
@@ -391,6 +391,17 @@ CREATE TABLE
     session_name sysname NOT NULL,
     owner_spid integer NULL, /*from the end of the name, NULL for an older version's session*/
     create_time datetime NULL /*when the session started, NULL when it is stopped*/
+);
+
+/*
+The names that this procedure makes, in lower case. BIN2, because a range
+like [a-f] takes in accented letters in some collations.
+*/
+CREATE TABLE
+    #own_names
+(
+    name_type varchar(10) NOT NULL, /*sample, keeper (sessions and tables), or view*/
+    name_pattern nvarchar(400) COLLATE Latin1_General_BIN2 NOT NULL
 );
 
 CREATE TABLE
@@ -681,11 +692,93 @@ SELECT
     @keep_alive = ISNULL(@keep_alive, 0);
 
 /*
+The names that belong to this procedure. Other names that start with
+HumanEvents_ or keeper_HumanEvents_ are somebody else's and are never dropped.
+    sample: HumanEvents_<event_type>_<guid>_<spid>, the guid without dashes.
+            Older versions have no spid. trial is the short-lived session
+            that tests a keeper definition.
+    keeper: keeper_HumanEvents_<event_type>[_<custom_name>]
+*/
+INSERT
+    #own_names WITH(TABLOCK)
+(
+    name_type,
+    name_pattern
+)
+SELECT
+    'sample',
+    N'humanevents[_]' +
+    et.event_type +
+    N'[_]' +
+    REPLICATE(N'[0-9a-f]', 32) +
+    ISNULL(N'[_]' + REPLICATE(N'[0-9]', d.digits), N'')
+FROM
+(
+    VALUES
+        (N'wait'), (N'waits'), (N'block'), (N'blocks'),
+        (N'blocking'), (N'lock'), (N'locks'), (N'locking'),
+        (N'query'), (N'queries'), (N'compile'), (N'compiles'),
+        (N'compilation'), (N'compilations'), (N'recompile'), (N'recompiles'),
+        (N'recompilation'), (N'recompilations'), (N'trial')
+) AS et (event_type)
+CROSS JOIN
+(
+    VALUES
+        (NULL), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)
+) AS d (digits)
+
+UNION ALL
+
+SELECT
+    'keeper',
+    N'keeper[_]humanevents[_]' +
+    et.event_type +
+    cn.custom_name
+FROM
+(
+    VALUES
+        (N'wait'), (N'waits'), (N'block'), (N'blocks'),
+        (N'blocking'), (N'lock'), (N'locks'), (N'locking'),
+        (N'query'), (N'queries'), (N'compile'), (N'compiles'),
+        (N'compilation'), (N'compilations'), (N'recompile'), (N'recompiles'),
+        (N'recompilation'), (N'recompilations')
+) AS et (event_type)
+CROSS JOIN
+(
+    VALUES
+        (N''), (N'[_]%')
+) AS cn (custom_name)
+
+UNION ALL
+
+SELECT
+    'view',
+    REPLACE(v.view_name, N'_', N'[_]')
+FROM
+(
+    VALUES
+        (N'humanevents_blocking'),
+        (N'humanevents_compilesbydatabaseandobject'),
+        (N'humanevents_compilesbyduration'),
+        (N'humanevents_compilesbyquery'),
+        (N'humanevents_compiles_legacy'),
+        (N'humanevents_parameterization'),
+        (N'humanevents_queries'),
+        (N'humanevents_queries_np'),
+        (N'humanevents_recompilesbydatabaseandobject'),
+        (N'humanevents_recompilesbyduration'),
+        (N'humanevents_recompilesbyquery'),
+        (N'humanevents_recompiles_legacy'),
+        (N'humanevents_waitsbydatabase'),
+        (N'humanevents_waitsbyqueryanddatabase'),
+        (N'humanevents_waitstotal')
+) AS v (view_name);
+
+/*
 Clean up any old/dormant sessions.
 
 Only the one-shot HumanEvents_<event_type>_<guid>_<spid> sessions belong
-here. The pattern is anchored and its underscore escaped, so a user session
-like HumanEventsAudit is not matched. keeper_HumanEvents_ sessions are left
+here, and #own_names holds that form. keeper_HumanEvents_ sessions are left
 out: they exist to survive between runs, and @cleanup = 1 drops them.
 
 The spid at the end of the name is the run that created the session. The
@@ -721,7 +814,14 @@ BEGIN
     FROM sys.server_event_sessions AS ses
     LEFT JOIN sys.dm_xe_sessions AS dxe
       ON dxe.name = ses.name
-    WHERE ses.name LIKE N'HumanEvents[_]%';
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #own_names AS onn
+        WHERE onn.name_type = 'sample'
+        AND   LOWER(ses.name COLLATE Latin1_General_BIN2) LIKE onn.name_pattern
+    );
 END;
 
 IF @azure = 1
@@ -744,7 +844,14 @@ BEGIN
     FROM sys.database_event_sessions AS ses
     LEFT JOIN sys.dm_xe_database_sessions AS dxe
       ON dxe.name = ses.name
-    WHERE ses.name LIKE N'HumanEvents[_]%';
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #own_names AS onn
+        WHERE onn.name_type = 'sample'
+        AND   LOWER(ses.name COLLATE Latin1_General_BIN2) LIKE onn.name_pattern
+    );
 END;
 
 INSERT
@@ -5815,6 +5922,130 @@ BEGIN
                 RETURN;
             END;
 
+            /*
+            A table with this name can be somebody else's. It has to have the
+            columns that the insert below needs, or the retention delete
+            would remove rows that are not ours. event_time_utc is not in the
+            list: tables made by an older version get it below.
+            */
+            IF  OBJECT_ID(@object_name_check, N'U') IS NOT NULL
+            AND EXISTS
+            (
+                SELECT
+                    1/0
+                FROM
+                (
+                    VALUES
+                        (N'keeper[_]HumanEvents[_]wait%', N'server_name'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'event_time'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'event_type'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'database_name'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'wait_type'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'duration_ms'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'signal_duration_ms'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'wait_resource'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'query_plan_hash_signed'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'query_hash_signed'),
+                        (N'keeper[_]HumanEvents[_]wait%', N'plan_handle'),
+                        (N'keeper[_]HumanEvents[_]block%', N'server_name'),
+                        (N'keeper[_]HumanEvents[_]block%', N'event_time'),
+                        (N'keeper[_]HumanEvents[_]block%', N'activity'),
+                        (N'keeper[_]HumanEvents[_]block%', N'database_name'),
+                        (N'keeper[_]HumanEvents[_]block%', N'database_id'),
+                        (N'keeper[_]HumanEvents[_]block%', N'object_id'),
+                        (N'keeper[_]HumanEvents[_]block%', N'transaction_id'),
+                        (N'keeper[_]HumanEvents[_]block%', N'resource_owner_type'),
+                        (N'keeper[_]HumanEvents[_]block%', N'monitor_loop'),
+                        (N'keeper[_]HumanEvents[_]block%', N'spid'),
+                        (N'keeper[_]HumanEvents[_]block%', N'ecid'),
+                        (N'keeper[_]HumanEvents[_]block%', N'query_text'),
+                        (N'keeper[_]HumanEvents[_]block%', N'wait_time'),
+                        (N'keeper[_]HumanEvents[_]block%', N'transaction_name'),
+                        (N'keeper[_]HumanEvents[_]block%', N'last_transaction_started'),
+                        (N'keeper[_]HumanEvents[_]block%', N'wait_resource'),
+                        (N'keeper[_]HumanEvents[_]block%', N'lock_mode'),
+                        (N'keeper[_]HumanEvents[_]block%', N'status'),
+                        (N'keeper[_]HumanEvents[_]block%', N'priority'),
+                        (N'keeper[_]HumanEvents[_]block%', N'transaction_count'),
+                        (N'keeper[_]HumanEvents[_]block%', N'client_app'),
+                        (N'keeper[_]HumanEvents[_]block%', N'host_name'),
+                        (N'keeper[_]HumanEvents[_]block%', N'login_name'),
+                        (N'keeper[_]HumanEvents[_]block%', N'isolation_level'),
+                        (N'keeper[_]HumanEvents[_]block%', N'sql_handle'),
+                        (N'keeper[_]HumanEvents[_]block%', N'blocked_process_report'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'server_name'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'event_time'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'activity'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'database_name'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'database_id'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'object_id'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'transaction_id'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'resource_owner_type'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'monitor_loop'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'spid'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'ecid'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'query_text'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'wait_time'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'transaction_name'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'last_transaction_started'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'wait_resource'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'lock_mode'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'status'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'priority'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'transaction_count'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'client_app'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'host_name'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'login_name'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'isolation_level'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'sql_handle'),
+                        (N'keeper[_]HumanEvents[_]lock%', N'blocked_process_report'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'server_name'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'event_time'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'event_type'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'database_name'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'object_name'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'sql_text'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'statement'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'showplan_xml'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'cpu_ms'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'logical_reads'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'physical_reads'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'duration_ms'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'writes_mb'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'spills_mb'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'row_count'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'estimated_rows'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'dop'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'serial_ideal_memory_mb'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'requested_memory_mb'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'used_memory_mb'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'ideal_memory_mb'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'granted_memory_mb'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'query_plan_hash_signed'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'query_hash_signed'),
+                        (N'keeper[_]HumanEvents[_]quer%', N'plan_handle'),
+                        (N'keeper[_]HumanEvents[_]recomp%', N'server_name'),
+                        (N'keeper[_]HumanEvents[_]recomp%', N'event_time'),
+                        (N'keeper[_]HumanEvents[_]recomp%', N'event_type'),
+                        (N'keeper[_]HumanEvents[_]recomp%', N'database_name'),
+                        (N'keeper[_]HumanEvents[_]recomp%', N'object_name'),
+                        (N'keeper[_]HumanEvents[_]recomp%', N'recompile_cause'),
+                        (N'keeper[_]HumanEvents[_]recomp%', N'statement_text'),
+                        (N'keeper[_]HumanEvents[_]comp%', N'server_name'),
+                        (N'keeper[_]HumanEvents[_]comp%', N'event_time'),
+                        (N'keeper[_]HumanEvents[_]comp%', N'event_type'),
+                        (N'keeper[_]HumanEvents[_]comp%', N'database_name'),
+                        (N'keeper[_]HumanEvents[_]comp%', N'object_name'),
+                        (N'keeper[_]HumanEvents[_]comp%', N'statement_text')
+                ) AS v (session_pattern, column_name)
+                WHERE @event_type_check LIKE v.session_pattern
+                AND   COL_LENGTH(@object_name_check, v.column_name) IS NULL
+            )
+            BEGIN
+                RAISERROR(N'%s does not have the columns of a sp_HumanEvents log table, so it was not changed. Rename that table, or use another @output_schema_name.', 11, 1, @object_name_check) WITH NOWAIT;
+                RETURN;
+            END;
+
             IF OBJECT_ID(@object_name_check, N'U') IS NULL
             BEGIN
                 IF @debug = 1 BEGIN RAISERROR(N'Generating create table statement for %s', 0, 1, @event_type_check) WITH NOWAIT; END;
@@ -5886,6 +6117,41 @@ BEGIN
                 AND OBJECT_ID(@param_table_check, N'U') IS NULL
                 BEGIN
                     RAISERROR(N'%s exists but is not a table. sp_HumanEvents will not log through a view or synonym. Drop or rename it so the procedure can create its own table.', 11, 1, @param_table_check) WITH NOWAIT;
+                    RETURN;
+                END;
+
+                /* The same check as for the first table */
+                IF  OBJECT_ID(@param_table_check, N'U') IS NOT NULL
+                AND EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM
+                    (
+                        VALUES
+                            (N'server_name'),
+                            (N'event_time'),
+                            (N'event_type'),
+                            (N'database_name'),
+                            (N'sql_text'),
+                            (N'compile_cpu_time_ms'),
+                            (N'compile_duration_ms'),
+                            (N'query_param_type'),
+                            (N'is_cached'),
+                            (N'is_recompiled'),
+                            (N'compile_code'),
+                            (N'has_literals'),
+                            (N'is_parameterizable'),
+                            (N'parameterized_values_count'),
+                            (N'query_plan_hash'),
+                            (N'query_hash'),
+                            (N'plan_handle'),
+                            (N'statement_sql_hash')
+                    ) AS v (column_name)
+                    WHERE COL_LENGTH(@param_table_check, v.column_name) IS NULL
+                )
+                BEGIN
+                    RAISERROR(N'%s does not have the columns of a sp_HumanEvents log table, so it was not changed. Rename that table, or use another @output_schema_name.', 11, 1, @param_table_check) WITH NOWAIT;
                     RETURN;
                 END;
 
@@ -7866,7 +8132,9 @@ BEGIN
                   N'.' +
                   QUOTENAME(hew.event_type),
                   N'U'
-              ) IS NOT NULL;
+              ) IS NOT NULL
+        /* Nothing is logged for a session of an unknown type, so its table is not ours */
+        AND   hew.event_type_short <> N'?';
 
         IF @debug = 1 BEGIN RAISERROR(N'%s', 0, 1, @the_deleter_must_awaken) WITH NOWAIT; END;
 
@@ -7893,20 +8161,10 @@ BEGIN
     SET @executer = QUOTENAME(@output_database_name) + N'.sys.sp_executesql ';
 
     /*
-    Clean up sessions. Match only what sp_HumanEvents itself creates:
-      HumanEvents_<event_type>_<guid>  (one-shot, @keep_alive = 0)
-      keeper_HumanEvents_<event_type>  (@keep_alive = 1)
-
-    Previous pattern N'%HumanEvents_%' had two issues:
-      - unanchored leading % — a user session named "MyHumanEventsFoo"
-        would match and get dropped.
-      - unescaped _ — LIKE treats _ as a single-char wildcard, so
-        "HumanEventsMonitor" (no literal underscore) would match via the
-        trailing % + the _ wildcard eating any one character.
-
-    Anchored to the prefix and escaped the literal underscore with a
-    bracket class so an operator using HumanEvents-adjacent names for
-    their own XE sessions isn't collateral damage.
+    Clean up sessions. Match only the names that sp_HumanEvents itself
+    makes, which are in #own_names:
+      HumanEvents_<event_type>_<guid>[_<spid>]        (one-shot, @keep_alive = 0)
+      keeper_HumanEvents_<event_type>[_<custom_name>]  (@keep_alive = 1)
     */
     IF @azure = 0
     BEGIN
@@ -7919,8 +8177,14 @@ BEGIN
         FROM sys.server_event_sessions AS ses
         LEFT JOIN sys.dm_xe_sessions AS dxs
           ON dxs.name = ses.name
-        WHERE ses.name LIKE N'HumanEvents[_]%'
-        OR    ses.name LIKE N'keeper[_]HumanEvents[_]%';
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #own_names AS onn
+            WHERE onn.name_type IN ('sample', 'keeper')
+            AND   LOWER(ses.name COLLATE Latin1_General_BIN2) LIKE onn.name_pattern
+        );
     END;
     ELSE
     BEGIN
@@ -7933,8 +8197,14 @@ BEGIN
         FROM sys.database_event_sessions AS ses
         LEFT JOIN sys.dm_xe_database_sessions AS dxs
           ON dxs.name = ses.name
-        WHERE ses.name LIKE N'HumanEvents[_]%'
-        OR    ses.name LIKE N'keeper[_]HumanEvents[_]%';
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #own_names AS onn
+            WHERE onn.name_type IN ('sample', 'keeper')
+            AND   LOWER(ses.name COLLATE Latin1_General_BIN2) LIKE onn.name_pattern
+        );
     END;
 
     EXECUTE sys.sp_executesql
@@ -7949,11 +8219,8 @@ BEGIN
     /*
     Three deliberate things here, all learned the hard way:
 
-    The name pattern is anchored and underscore-escaped. The old
-    unanchored %HumanEvents% happily dropped any user table whose name
-    merely contained the string, in every schema of the output database.
-    The tool's own tables are all named keeper_HumanEvents_..., so that
-    is all this may match.
+    The tool's own tables have the names of its keeper sessions, some with
+    _parameterization at the end, so that is all this may match.
 
     The schema is resolved by joining the OUTPUT database's sys.schemas,
     not with SCHEMA_NAME(), which runs in the calling database's context
@@ -7978,7 +8245,14 @@ BEGIN
             FROM ' + QUOTENAME(@output_database_name) + N'.sys.tables AS s
             JOIN ' + QUOTENAME(@output_database_name) + N'.sys.schemas AS sch
               ON sch.schema_id = s.schema_id
-            WHERE s.name LIKE N''keeper[_]HumanEvents[_]%''
+            WHERE EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #own_names AS onn
+                WHERE onn.name_type = ''keeper''
+                AND   LOWER(s.name COLLATE Latin1_General_BIN2) LIKE onn.name_pattern
+            )
             AND   sch.name = @sch;';
 
     EXECUTE sys.sp_executesql
@@ -8003,8 +8277,7 @@ BEGIN
 
     /*
     Same anchoring, schema join, and schema scope as the table cleanup.
-    The tool's views are named HumanEvents_... (no keeper prefix), so
-    the anchor differs from the table pattern on purpose.
+    The tool's views have fixed names, HumanEvents_... with no keeper prefix.
     */
     SELECT
         @cleanup_views += N'
@@ -8019,7 +8292,14 @@ BEGIN
             FROM ' + QUOTENAME(@output_database_name) + N'.sys.views AS v
             JOIN ' + QUOTENAME(@output_database_name) + N'.sys.schemas AS sch
               ON sch.schema_id = v.schema_id
-            WHERE v.name LIKE N''HumanEvents[_]%''
+            WHERE EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #own_names AS onn
+                WHERE onn.name_type = ''view''
+                AND   LOWER(v.name COLLATE Latin1_General_BIN2) LIKE onn.name_pattern
+            )
             AND   sch.name = @sch;';
 
     EXECUTE sys.sp_executesql

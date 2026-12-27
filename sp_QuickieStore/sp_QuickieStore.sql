@@ -3070,6 +3070,177 @@ BEGIN
             @log_database_schema +
             QUOTENAME(@log_table_name_prefix + N'_QueryStoreOptions');
 
+    /*
+    A table with the name of a log table can be somebody else's. Check the
+    columns of every existing one before the first change, and stop if one
+    is not a log table. Columns that a later version added are not in the
+    lists: the upgrade steps below add them.
+    */
+    DECLARE
+        @not_a_log_table sysname;
+
+    SET @create_sql = CONVERT(nvarchar(max), N'') + N'
+        WITH
+            layouts AS
+        (
+            SELECT
+                l.table_suffix,
+                l.column_list
+            FROM
+            (
+                VALUES
+                    (
+                        N''_RuntimeStats'',
+                        N'',id,collection_time,source,database_name,query_id,plan_id,all_plan_ids,'' +
+                        N''query_plan_hash,query_hash,statement_sql_handle,execution_type_desc,object_name,'' +
+                        N''query_sql_text,query_plan,compatibility_level,toggle_forcing,force_failure_count,'' +
+                        N''last_force_failure_reason_desc,has_query_feedback,has_query_store_hints,'' +
+                        N''set_query_store_hints,has_plan_variants,has_compile_replay_script,'' +
+                        N''is_optimized_plan_forcing_disabled,plan_type_desc,plan_forcing_type_desc,'' +
+                        N''plan_force_recommendation_status,top_waits,first_execution_time,'' +
+                        N''first_execution_time_utc,last_execution_time,last_execution_time_utc,'' +
+                        N''from_regression_baseline_time_period,query_hash_from_regression_checking,'' +
+                        N''change_in_average_for_query_hash_since_regression_time_period,count_executions,'' +
+                        N''executions_per_second,count_executions_by_query_hash,avg_duration_ms,'' +
+                        N''last_duration_ms,min_duration_ms,max_duration_ms,total_duration_ms,'' +
+                        N''total_duration_ms_by_query_hash,avg_cpu_time_ms,last_cpu_time_ms,min_cpu_time_ms,'' +
+                        N''max_cpu_time_ms,total_cpu_time_ms,total_cpu_time_ms_by_query_hash,'' +
+                        N''avg_logical_io_reads_mb,last_logical_io_reads_mb,min_logical_io_reads_mb,'' +
+                        N''max_logical_io_reads_mb,total_logical_io_reads_mb,'' +
+                        N''total_logical_io_reads_mb_by_query_hash,avg_logical_io_writes_mb,'' +
+                        N''last_logical_io_writes_mb,min_logical_io_writes_mb,max_logical_io_writes_mb,'' +
+                        N''total_logical_io_writes_mb,total_logical_io_writes_mb_by_query_hash,'' +
+                        N''avg_physical_io_reads_mb,last_physical_io_reads_mb,min_physical_io_reads_mb,'' +
+                        N''max_physical_io_reads_mb,total_physical_io_reads_mb,'' +
+                        N''total_physical_io_reads_mb_by_query_hash,avg_clr_time_ms,last_clr_time_ms,'' +
+                        N''min_clr_time_ms,max_clr_time_ms,total_clr_time_ms,total_clr_time_ms_by_query_hash,'' +
+                        N''last_dop,min_dop,max_dop,avg_query_max_used_memory_mb,last_query_max_used_memory_mb,'' +
+                        N''min_query_max_used_memory_mb,max_query_max_used_memory_mb,'' +
+                        N''total_query_max_used_memory_mb,total_query_max_used_memory_mb_by_query_hash,'' +
+                        N''avg_rowcount,last_rowcount,min_rowcount,max_rowcount,total_rowcount,'' +
+                        N''total_rowcount_by_query_hash,avg_log_bytes_used_mb,last_log_bytes_used_mb,'' +
+                        N''min_log_bytes_used_mb,max_log_bytes_used_mb,total_log_bytes_used_mb,'' +
+                        N''total_log_bytes_used_mb_by_query_hash,avg_tempdb_space_used_mb,'' +
+                        N''last_tempdb_space_used_mb,min_tempdb_space_used_mb,max_tempdb_space_used_mb,'' +
+                        N''total_tempdb_space_used_mb,total_tempdb_space_used_mb_by_query_hash,'' +
+                        N''query_hash_from_hash_counting,plan_hash_count_for_query_hash,'' +
+                        N''total_wait_time_from_sort_order_ms,context_settings,''
+                    ),
+                    (
+                        N''_CompilationStats'',
+                        N'',id,collection_time,source,database_name,query_id,object_name,query_text_id,'' +
+                        N''query_parameterization_type_desc,initial_compile_start_time,'' +
+                        N''initial_compile_start_time_utc,last_compile_start_time,last_compile_start_time_utc,'' +
+                        N''last_execution_time,last_execution_time_utc,count_compiles,avg_compile_duration_ms,'' +
+                        N''total_compile_duration_ms,last_compile_duration_ms,avg_bind_duration_ms,'' +
+                        N''total_bind_duration_ms,last_bind_duration_ms,avg_bind_cpu_time_ms,'' +
+                        N''total_bind_cpu_time_ms,last_bind_cpu_time_ms,avg_optimize_duration_ms,'' +
+                        N''total_optimize_duration_ms,last_optimize_duration_ms,avg_optimize_cpu_time_ms,'' +
+                        N''total_optimize_cpu_time_ms,last_optimize_cpu_time_ms,avg_compile_memory_mb,'' +
+                        N''total_compile_memory_mb,last_compile_memory_mb,max_compile_memory_mb,query_hash,'' +
+                        N''batch_sql_handle,statement_sql_handle,last_compile_batch_sql_handle,'' +
+                        N''last_compile_batch_offset_start,last_compile_batch_offset_end,''
+                    ),
+                    (
+                        N''_ResourceStats'',
+                        N'',id,collection_time,source,database_name,query_id,object_name,total_grant_mb,'' +
+                        N''last_grant_mb,min_grant_mb,max_grant_mb,total_used_grant_mb,last_used_grant_mb,'' +
+                        N''min_used_grant_mb,max_used_grant_mb,total_ideal_grant_mb,last_ideal_grant_mb,'' +
+                        N''min_ideal_grant_mb,max_ideal_grant_mb,total_reserved_threads,last_reserved_threads,'' +
+                        N''min_reserved_threads,max_reserved_threads,total_used_threads,last_used_threads,'' +
+                        N''min_used_threads,max_used_threads,''
+                    ),
+                    (
+                        N''_WaitStatsByQuery'',
+                        N'',id,collection_time,source,database_name,plan_id,object_name,wait_category_desc,'' +
+                        N''total_query_wait_time_ms,total_query_duration_ms,avg_query_wait_time_ms,'' +
+                        N''avg_query_duration_ms,last_query_wait_time_ms,last_query_duration_ms,'' +
+                        N''min_query_wait_time_ms,min_query_duration_ms,max_query_wait_time_ms,'' +
+                        N''max_query_duration_ms,''
+                    ),
+                    (
+                        N''_WaitStatsTotal'',
+                        N'',id,collection_time,source,database_name,wait_category_desc,'' +
+                        N''total_query_wait_time_ms,total_query_duration_ms,avg_query_wait_time_ms,'' +
+                        N''avg_query_duration_ms,last_query_wait_time_ms,last_query_duration_ms,'' +
+                        N''min_query_wait_time_ms,min_query_duration_ms,max_query_wait_time_ms,'' +
+                        N''max_query_duration_ms,''
+                    ),
+                    (
+                        N''_PlanFeedback'',
+                        N'',id,collection_time,database_name,plan_feedback_id,plan_id,feature_desc,'' +
+                        N''feedback_data,state_desc,create_time,create_time_utc,last_updated_time,'' +
+                        N''last_updated_time_utc,''
+                    ),
+                    (
+                        N''_QueryHints'',
+                        N'',id,collection_time,database_name,query_hint_id,query_id,query_hint_text,'' +
+                        N''remove_hint,last_query_hint_failure_reason_desc,query_hint_failure_count,source_desc,''
+                    ),
+                    (
+                        N''_QueryVariants'',
+                        N'',id,collection_time,database_name,query_variant_query_id,parent_query_id,'' +
+                        N''dispatcher_plan_id,''
+                    ),
+                    (
+                        N''_QueryStoreOptions'',
+                        N'',id,collection_time,source,database_name,desired_state_desc,actual_state_desc,'' +
+                        N''readonly_reason,current_storage_size_mb,flush_interval_seconds,'' +
+                        N''interval_length_minutes,max_storage_size_mb,stale_query_threshold_days,'' +
+                        N''max_plans_per_query,query_capture_mode_desc,wait_stats_capture_mode_desc,'' +
+                        N''capture_policy_execution_count,capture_policy_total_compile_cpu_time_ms,'' +
+                        N''capture_policy_total_execution_cpu_time_ms,capture_policy_stale_threshold_hours,'' +
+                        N''size_based_cleanup_mode_desc,''
+                    )
+            ) AS l (table_suffix, column_list)
+        )
+        SELECT TOP (1) /*sp_QuickieStore own statement*/
+            @not_a_log_table = t.name
+        FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+          ON s.schema_id = t.schema_id
+        WHERE s.name = @schema_name
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM layouts AS l
+            WHERE t.name = @table_name + l.table_suffix
+        )
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM layouts AS l
+            WHERE t.name = @table_name + l.table_suffix
+            /* every name in the list is a column of the table */
+            AND   LEN(l.column_list) - LEN(REPLACE(l.column_list, N'','', N'''')) - 1 =
+            (
+                SELECT
+                    COUNT_BIG(*)
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                WHERE c.object_id = t.object_id
+                AND   CHARINDEX(N'','' + c.name + N'','', l.column_list) > 0
+            )
+        )
+        ORDER BY
+            t.name;';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @not_a_log_table sysname OUTPUT',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @not_a_log_table OUTPUT;
+
+    IF @not_a_log_table IS NOT NULL
+    BEGIN
+        RAISERROR(N'%s%s does not have the columns of a sp_QuickieStore log table, so nothing was changed or logged. Rename that table, or use another @log_table_name_prefix or @log_schema_name.', 11, 1, @log_database_schema, @not_a_log_table) WITH NOWAIT;
+        RETURN;
+    END;
+
     /* Check if schema exists and create it if needed */
     SET @create_sql = N'
         IF NOT EXISTS
@@ -3816,7 +3987,11 @@ BEGIN
                 SYSDATETIME()
             );
 
-        SET @create_sql = N'
+        /*
+        With long names the batch is longer than 4000 characters,
+        so the concatenation starts from nvarchar(max)
+        */
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
     DELETE FROM ' + @log_table_runtime_stats + N'
     WHERE collection_time < @cleanup_date /*sp_QuickieStore own statement*/;
 

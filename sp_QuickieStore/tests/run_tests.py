@@ -7018,6 +7018,61 @@ def setup_tests(server, password, R):
     setup_parameter_tests(server, password, R, G)
 
 
+def log_table_owner_tests(server, password, R):
+    """Logging stops at a table that it did not make, still upgrades an older
+    log table, and retention with long names deletes only old rows."""
+    G = "LogTableOwner"
+    # These lengths put the 4,000 character mark right after the last table name
+    long_db, schema, prefix = "fix_dd_1276_" + "d" * 98, "s" * 124, "p" * 101
+    drop = "IF DB_ID(N'%s') IS NOT NULL DROP DATABASE %s;" % (long_db, long_db)
+
+    def log(prefix, schema="dbo"):
+        # A database that is not there ends the run after the log tables are ready
+        return run_qs(server, password,
+                      ", @log_to_table = 1, @log_database_name = '%s', @log_schema_name = '%s', "
+                      "@log_table_name_prefix = '%s'" % (long_db, schema, prefix),
+                      database_name="tempdb")[1]
+
+    def sql(text):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + text, database=long_db)
+        return out + err
+
+    _sqlcmd(server, password, drop + " CREATE DATABASE %s COLLATE Latin1_General_100_BIN2;" % long_db)
+    try:
+        out = log(prefix, schema)
+        table = "%s.%s_QueryStoreOptions" % (schema, prefix)
+        made = sql("INSERT %s (desired_state_desc, collection_time) VALUES (N'1', '20200101'), (N'2', SYSDATETIME()); "
+                   "SELECT 'ROWS=' + CONVERT(varchar(10), COUNT_BIG(*)) FROM %s;" % (table, table))
+        out = log(prefix, schema)
+        left = sql("SELECT 'LEFT=' + STUFF((SELECT ',' + o.desired_state_desc "
+                   "FROM %s AS o ORDER BY o.desired_state_desc FOR XML PATH('')), 1, 1, '');" % table)
+        R.check(G, "retention with long names deletes the old row and keeps the new one",
+                "ROWS=2" in made and re.search(r"LEFT=2\s", left) is not None, (made, left, out[-300:]))
+
+        sql("CREATE TABLE dbo.Orders_QueryHints (id integer, note varchar(10), collection_time datetime2); "
+            "INSERT dbo.Orders_QueryHints VALUES (1, 'old', '20200101'), (2, 'new', SYSDATETIME());")
+        out = log("Orders")
+        state = sql("SELECT 'STATE=' + CONVERT(varchar(10), COUNT_BIG(*)) + '/' + CONVERT(varchar(10), "
+                    "(SELECT COUNT_BIG(*) FROM sys.tables AS t WHERE t.name LIKE N'Orders[_]%')) "
+                    "FROM dbo.Orders_QueryHints;")
+        R.check(G, "a table that is not a log table stops the run with nothing changed",
+                "STATE=2/1" in state and "Level 11" in out, (state, out[-300:]))
+
+        log("Old")
+        sql("ALTER TABLE dbo.Old_RuntimeStats DROP COLUMN avg_num_physical_io_reads, "
+            "last_num_physical_io_reads, min_num_physical_io_reads, max_num_physical_io_reads, "
+            "total_num_physical_io_reads, total_num_physical_io_reads_by_query_hash; "
+            "ALTER TABLE dbo.Old_WaitStatsTotal DROP COLUMN from_regression_baseline_time_period;")
+        out = log("Old")
+        state = sql("SELECT 'ADDED=' + CONVERT(varchar(10), COUNT_BIG(*)) FROM sys.columns AS c "
+                    "WHERE (c.object_id = OBJECT_ID(N'dbo.Old_RuntimeStats') AND c.name = N'avg_num_physical_io_reads') "
+                    "OR (c.object_id = OBJECT_ID(N'dbo.Old_WaitStatsTotal') "
+                    "AND c.name = N'from_regression_baseline_time_period');")
+        R.check(G, "an older log table gets its new columns", "ADDED=2" in state, (state, out[-300:]))
+    finally:
+        _sqlcmd(server, password, drop)
+
+
 def setup_parameter_tests(server, password, R, G):
     """Baseline dates are compared in UTC, ignored regression parameters are
     reported, a hash in two letter cases is one hash, a NULL bit is its default,
@@ -8540,6 +8595,7 @@ GROUPS = (
     (high_impact_tests, 2, True),
     (high_impact_fix_tests, 2, True),
     (regression_window_tests, 2, False),
+    (log_table_owner_tests, 2, False),
     # The next groups create databases and run many procedure calls, so they
     # go after the regression window tests, which read plan cache data.
     (multi_database_tests, 2, True),
