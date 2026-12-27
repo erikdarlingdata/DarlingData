@@ -93,6 +93,7 @@ SET NOCOUNT ON;
 /*A caller's SET ROWCOUNT would cut every internal insert. It comes back on exit.*/
 SET ROWCOUNT 0;
 SET XACT_ABORT OFF;
+SET IMPLICIT_TRANSACTIONS OFF; /*a caller with it on would be left with an open transaction*/
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 SELECT

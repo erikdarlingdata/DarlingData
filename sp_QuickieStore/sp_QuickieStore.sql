@@ -122,6 +122,7 @@ BEGIN
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT OFF;
+SET IMPLICIT_TRANSACTIONS OFF; /*a caller with it on would be left with an open transaction*/
 SET ROWCOUNT 0; /*a caller's SET ROWCOUNT would cut every read and write here; theirs comes back on exit*/
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 

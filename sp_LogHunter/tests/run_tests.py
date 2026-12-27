@@ -760,6 +760,16 @@ def read_tests(server, password, R):
     R.check(grp, "SET ROWCOUNT 5 in the session: no rows lost",
             len(limited) >= len(rows), "%d rows, %d without it" % (len(limited), len(rows)))
 
+    out, err = run_loghunter(
+        server, password,
+        "@custom_message = N'%s', @custom_message_only = 1; "
+        "SELECT state = CONCAT('tran ', @@TRANCOUNT, ' implicit ', @@OPTIONS & 2); "
+        "IF @@TRANCOUNT > 0 ROLLBACK" % tag,
+        preamble="SET IMPLICIT_TRANSACTIONS ON; ")
+    clean_run(R, grp, "IMPLICIT_TRANSACTIONS ON in the session", out, err)
+    R.check(grp, "IMPLICIT_TRANSACTIONS ON leaves no transaction open, and it comes back",
+            "tran 0 implicit 2" in out, out[-300:] + err[-300:])
+
     for only in (0, 1):
         for label, text in (("[@@@]", tag + " [@@@]"),
                             ("other case, and SS for sharp s", tag.upper() + " [@@@] STRASSE")):

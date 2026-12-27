@@ -135,6 +135,14 @@ def file_read_tests(T, R):
             len(everything) >= 5 and seen == everything, (list(everything), list(seen)))
 
 
+def implicit_transactions_tests(T, R):
+    out = T.run(DAY + ";\nSELECT 'TRAN|' + CONVERT(varchar(10), @@TRANCOUNT) + '|' + "
+                "CONVERT(varchar(10), @@OPTIONS & 2);\nIF @@TRANCOUNT > 0 ROLLBACK",
+                "SET IMPLICIT_TRANSACTIONS ON;")[1]
+    R.check("Session", "IMPLICIT_TRANSACTIONS ON leaves no transaction open, and it comes back",
+            "TRAN|0|2" in out and not find_sql_errors(out), out[-300:])
+
+
 def help_tests(T, R):
     out = T.run("@help = 1")[1]
     R.check("Help", "@wait_duration_ms is also the minimum average for waits by duration",

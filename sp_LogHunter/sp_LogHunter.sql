@@ -68,6 +68,7 @@ AS
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
+SET IMPLICIT_TRANSACTIONS OFF; /*a caller with it on would be left with an open transaction*/
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET DATEFORMAT MDY;
 /*A row limit set by the caller would cut the list of searches and the log rows*/

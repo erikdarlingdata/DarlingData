@@ -334,6 +334,13 @@ def group_basic(server, password, R):
         ran(lambda name, ok, detail: ok or wrong.append((name, detail)),
             parameter, T.run_proc(parameter + " = 1"), sets)
     check("each @skip_ parameter", not wrong, wrong)
+    out = T.sql("SET IMPLICIT_TRANSACTIONS ON;\nEXECUTE dbo.sp_PressureDetector @what_to_check = 'memory';\n"
+                "SELECT trans = @@TRANCOUNT, implicit = @@OPTIONS & 2;\n"
+                "IF @@TRANCOUNT > 0 ROLLBACK;\nSET IMPLICIT_TRANSACTIONS OFF;", check=False)
+    left = out.with_columns("trans", "implicit")
+    check("IMPLICIT_TRANSACTIONS of the caller: no transaction is left open, and it comes back",
+          not out.errors and [[int(v) for v in r.values()] for s in left for r in s] == [[0, 2]],
+          (out.errors[:2], left))
     ran(check, "@debug = 1", T.run_proc("@debug = 1"), 19)
     ran(check, "@help = 1", T.run_proc("@help = 1"), 3)
 

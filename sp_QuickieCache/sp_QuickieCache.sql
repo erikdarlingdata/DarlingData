@@ -86,6 +86,7 @@ BEGIN
     */
     SET ROWCOUNT 0;
     SET NUMERIC_ROUNDABORT OFF;
+    SET IMPLICIT_TRANSACTIONS OFF; /*a caller with it on would be left with an open transaction*/
 
     SELECT
         @version = '2.0',

@@ -966,6 +966,13 @@ INSERT INTO dbo.ic_cold (id, a, b, c, d) VALUES (100001, 1, 1, 1, 100001);
         check("25h: the caller's SET ROWCOUNT is still in force afterwards",
               "(3 rows affected)" in after)
 
+        out = sql("SET IMPLICIT_TRANSACTIONS ON;\n"
+                  "EXECUTE master.dbo.sp_IndexCleanup %s, @scripts_only = 1;\n"
+                  "PRINT CONCAT('IC_TRAN:', @@TRANCOUNT, ':', @@OPTIONS & 2);\n"
+                  "IF @@TRANCOUNT > 0 ROLLBACK;" % one)
+        check("25h2: IMPLICIT_TRANSACTIONS ON leaves no transaction open, and it comes back",
+              "IC_TRAN:0:2" in out)
+
         missing = ", @schema_name = N'dbo', @table_name = N'ic_nope'"
         out = proc(one + missing + ", @scripts_only = 1")
         check("25i: @scripts_only = 1 returns one result set for a missing table",
