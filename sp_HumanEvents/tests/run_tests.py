@@ -60,7 +60,6 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
 
@@ -1497,27 +1496,29 @@ def group_sample_names(server, password, R, caps):
     def blocked(seconds):
         """A session holds the row, and an RPC to dbo.n_rpc waits for it. The
         report of a wait can take 10 seconds, so hold it for about twice that."""
-        failed = []
-
-        def rpc():
-            try:
-                _qs_rpc(server, password, db, host + "_w",
-                        lambda conn: conn.cursor().execute("{CALL dbo.n_rpc}"))
-            except Exception as e:
-                failed.append(str(e))
         _sqlcmd_popen(server, password,
                       "SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo.n_a SET v = 5 WHERE id = 1; "
                       "WAITFOR DELAY '00:00:%02d'; ROLLBACK;" % seconds, database=db)
         _f1039_wait(lambda: _f1039_objects(
             server, password, db,
             "SELECT 'RESULT|v|' + CONVERT(varchar(11), a.v) FROM dbo.n_a AS a WITH (NOLOCK);") == "5", 15)
-        threading.Thread(target=rpc, daemon=True).start()
+        # the go-based sqlcmd sends a procedure name without spaces as an RPC
+        rpc = subprocess.Popen(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db,
+                                "-H", host + "_w", "-Q", "dbo.n_rpc"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         waits = _f1039_wait(lambda: _f1039_objects(
             server, password, "master",
             "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_exec_requests AS r "
             "JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id "
             "WHERE s.host_name = N'" + host + "_w' AND r.blocking_session_id > 0;") == "1", 10)
-        R.check(G, "setup: the RPC waits for the row", waits, str(failed))
+        is_rpc = _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_exec_sessions AS s "
+            "CROSS APPLY sys.dm_exec_input_buffer(s.session_id, NULL) AS ib "
+            "WHERE s.host_name = N'" + host + "_w' AND ib.event_type = N'RPC Event';")
+        R.check(G, "setup: the RPC waits for the row", waits and is_rpc == "1",
+                "%s %s %s" % (waits, is_rpc, rpc.poll()))
 
     try:
         out = run(drop_login + drop_db + "CREATE DATABASE [" + db + "];")
