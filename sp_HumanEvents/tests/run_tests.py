@@ -3370,10 +3370,11 @@ def group_review_misc(server, password, R, caps):
     """Cases from the December 2026 review.
 
     1. A session made by hand with a space in its name (HumanEvents_hand made,
-       keeper_HumanEvents_hand made%d) must not break a normal run: the startup
-       sweep built DROP EVENT SESSION from the unquoted name and every run
-       failed with a syntax error. The keeper one is left alone by the sweep
-       and has to be removed by @cleanup = 1. The name carries a % so the
+       keeper_HumanEvents_waits_hand made%d) must not break a normal run: the
+       startup sweep built DROP EVENT SESSION from the unquoted name and every
+       run failed with a syntax error. The first one is not a name that the
+       procedure makes, so it is never dropped. The sweep leaves the keeper too,
+       but @cleanup = 1 has to remove it. The name carries a % so the
        @debug line that prints the DROP also proves the text is not used as a
        RAISERROR format string.
     2. @keep_alive = 1 with a mistyped @output_schema_name must leave the
@@ -3384,7 +3385,7 @@ def group_review_misc(server, password, R, caps):
        filter as its wait_types map key.
     4. @requested_memory_mb with @skip_plans = 1 raises a warning (severity
        10, so the call still runs); without @skip_plans it does not."""
-    hand = ["HumanEvents_hand made", "keeper_HumanEvents_hand made%d"]
+    hand = ["HumanEvents_hand made", "keeper_HumanEvents_waits_hand made%d"]
     mk = ("CREATE EVENT SESSION [%s] ON SERVER ADD EVENT sqlos.wait_info(ACTION(sqlserver.session_id)) "
           "ADD TARGET package0.ring_buffer WITH (STARTUP_STATE = OFF);")
     cnt = ("SET NOCOUNT ON; SELECT line = 'RESULT|exists|' + CONVERT(varchar(11), COUNT_BIG(*)) "
@@ -3418,8 +3419,8 @@ def group_review_misc(server, password, R, caps):
         R.check("ReviewMisc", "session with a space in its name: a normal run does not fail",
                 not find_sql_errors(out + "\n" + err) and "Incorrect syntax" not in out + err,
                 (out + err)[:200])
-        R.check("ReviewMisc", "session with a space in its name: the startup sweep drops the one-shot session",
-                count(hand[0]) == 0, "left=%d" % count(hand[0]))
+        R.check("ReviewMisc", "session with a space in its name: the startup sweep leaves a session that is not ours",
+                count(hand[0]) == 1, "left=%d" % count(hand[0]))
         R.check("ReviewMisc", "session with a space in its name: the sweep leaves the keeper session alone",
                 count(hand[1]) == 1, "left=%d" % count(hand[1]))
         out, err = _sqlcmd(server, password,
