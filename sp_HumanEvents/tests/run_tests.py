@@ -5578,12 +5578,12 @@ def group_sample_attribution(server, password, R, caps):
             "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id))"
             + _F1039_EVENTS_ON + ";") not in (None, "0")
 
-    def sample(params, sql, procedure=proc_name):
+    def sample(params, sql, procedure=proc_name, seconds=8):
         args = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password]
         proc = subprocess.Popen(
             args + ["-d", "master", "-W", "-h", "-1", "-y", "0", "-s", "^", "-w", "65535",
                     "-H", host, "-t", "150", "-Q",
-                    "SET NOCOUNT ON; EXECUTE " + procedure + " @seconds_sample = 8, "
+                    "SET NOCOUNT ON; EXECUTE " + procedure + " @seconds_sample = %d, " % seconds +
                     "@client_hostname = N'" + work_host + "', " + params + ";"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if _f1039_wait(session_up, 60, proc):
@@ -5608,7 +5608,9 @@ def group_sample_attribution(server, password, R, caps):
 
     _sqlcmd(server, password, drop)
     try:
-        setup = run("CREATE DATABASE [" + db + "];", "master")
+        # 130 has no memory grant feedback, which gives a small sort the grant of a large one
+        setup = run("CREATE DATABASE [" + db + "]; ALTER DATABASE [" + db + "] "
+                    "SET COMPATIBILITY_LEVEL = 130;", "master")
         setup += run(
             "CREATE TABLE dbo.big (id integer NOT NULL PRIMARY KEY, filler char(200) NOT NULL); "
             "INSERT dbo.big (id, filler) SELECT TOP (200000) "
@@ -5641,7 +5643,7 @@ def group_sample_attribution(server, password, R, caps):
                 "@target_output = N'" + target + "'",
                 sorts(small[:6] + [170000] + small[6:]) +
                 "EXECUTE dbo.usp_sort 1500; EXECUTE dbo.usp_sort 160000; EXECUTE dbo.usp_sort 1501; "
-                "EXECUTE dbo.usp_sort 150000; EXECUTE dbo.usp_sort 1502;")
+                "EXECUTE dbo.usp_sort 150000; EXECUTE dbo.usp_sort 1502;", seconds=15)
             rows = [r for r in _qs_parse(text)[0] if "b.filler FROM dbo.big" in r["statement"]]
             got = sorted((r["object"], r["executions"], r["total_rows"].split(".")[0]) for r in rows)
             R.check(G, "1: " + target + ": counts and rows are those of the large sorts only",
@@ -5693,7 +5695,7 @@ def group_sample_attribution(server, password, R, caps):
 
         # ----- 5: waits of two statements -----------------------------------
         text = sample("@event_type = N'waits', @wait_type = N'WAITFOR', @wait_duration_ms = 100",
-                      "EXECUTE dbo.usp_waits; EXECUTE dbo.usp_waits;")
+                      "EXECUTE dbo.usp_waits; EXECUTE dbo.usp_waits; EXECUTE sys.sp_recompile N'dbo.usp_waits';")
         rows = lines(text, "total waits by query and database")
         got = sorted((r[5], re.sub(r"^<\?statement_text |\?>$", "", r[9]).strip()) for r in rows)
         R.check(G, "5: one row for each statement that waited, with its own text",

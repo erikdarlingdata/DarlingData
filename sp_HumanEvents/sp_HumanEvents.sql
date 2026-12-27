@@ -4028,6 +4028,7 @@ BEGIN
                     oa.c.value('(action[@name="query_hash_signed"]/value/text())[1]', 'bigint')
                 ),
             plan_handle = oa.c.value('xs:hexBinary((action[@name="plan_handle"]/value/text())[1])', 'varbinary(64)'),
+            sql_handle = CONVERT(varbinary(64), oa.c.value('(action[@name="tsql_frame"]/value/frame/@handle)[1]', 'varchar(130)'), 1),
             line_number = oa.c.value('(action[@name="tsql_frame"]/value/frame/@line)[1]', 'integer'),
             statement_start = oa.c.value('(action[@name="tsql_frame"]/value/frame/@offsetStart)[1]', 'integer'),
             statement_end = oa.c.value('(action[@name="tsql_frame"]/value/frame/@offsetEnd)[1]', 'integer')
@@ -4200,6 +4201,7 @@ END;';
             wa.line_number,
             wa.statement_start,
             wa.statement_end,
+            sql_handle = MAX(wa.sql_handle),
             sum_duration_ms =
                 SUM(wa.duration_ms),
             sum_signal_duration_ms =
@@ -4249,7 +4251,14 @@ END;';
     FROM plan_waits AS pw
     LEFT JOIN #wait_plans AS wp
       ON wp.plan_handle = pw.plan_handle
-    OUTER APPLY sys.dm_exec_sql_text(pw.plan_handle) AS st
+    OUTER APPLY sys.dm_exec_sql_text(pw.plan_handle) AS pt
+    /* The text of a procedure can still be there when its plan has left the cache */
+    OUTER APPLY sys.dm_exec_sql_text(CASE WHEN pt.text IS NULL THEN pw.sql_handle END) AS ht
+    CROSS APPLY
+    (
+        SELECT
+            text = ISNULL(pt.text, ht.text)
+    ) AS st
     OUTER APPLY
     (
         /*
