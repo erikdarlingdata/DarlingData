@@ -68,6 +68,7 @@ AS
 SET STATISTICS XML OFF;
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
+SET IMPLICIT_TRANSACTIONS OFF; /*a caller with it on would be left with an open transaction*/
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET DATEFORMAT MDY;
 /*A row limit set by the caller would cut the list of searches and the log rows*/
@@ -828,11 +829,18 @@ BEGIN
 
             IF @is_linux = 1
             BEGIN
+                /*The last line with the latest time: the clock can be set back after it*/
                 SELECT
-                    @from = ISNULL(CONVERT(nvarchar(30), MAX(r.log_date), 121), @from),
-                    @first_read_id = MAX(r.id)
+                    @first_read_id = NULL;
+
+                SELECT TOP (1)
+                    @from = ISNULL(CONVERT(nvarchar(30), r.log_date, 121), @from),
+                    @first_read_id = r.id
                 FROM #raw AS r
-                WHERE r.id > @last_id;
+                WHERE r.id > @last_id
+                ORDER BY
+                    r.log_date DESC,
+                    r.id DESC;
 
                 INSERT
                     #tail
@@ -878,8 +886,9 @@ BEGIN
                 OPTION(RECOMPILE);
 
                 /*
-                The second read starts at the time of the last line of the first
-                one, so it finds that line again, unless it ended early too
+                The second read starts at the latest time in the first one, so it
+                finds that line again, unless it ended early too. If
+                only the second read found lines, the first one ended before them.
                 */
                 INSERT
                     #errors
@@ -896,13 +905,17 @@ BEGIN
                     N'. On Linux, a line with an emoji can end a read of the log early.'
                 FROM #tail AS t
                 HAVING
-                    MIN(t.log_date) >
+                    COUNT_BIG(*) > 0
+                AND NOT EXISTS
                     (
                         SELECT
-                            MAX(r.log_date)
+                            1/0
                         FROM #raw AS r
-                        WHERE r.id > @last_id
-                        AND   r.id <= @first_read_id
+                        JOIN #tail AS t2
+                          ON  t2.log_date = r.log_date
+                          AND t2.process_info = r.process_info
+                          AND REPLACE(t2.text, NCHAR(10), N'') = REPLACE(r.text, NCHAR(10), N'')
+                        WHERE r.id = @first_read_id
                     )
                 OPTION(RECOMPILE);
             END;
