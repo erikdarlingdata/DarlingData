@@ -6918,14 +6918,21 @@ def group_sample_attribution(server, password, R, caps):
         marker = "DECLARE @n bigint; SELECT @n = COUNT_BIG(*) FROM dbo.big AS early_marker; "
         fill = ("DECLARE @i integer = 1, @s nvarchar(max) = N'DECLARE @n bigint; SELECT @n = COUNT_BIG(*) FROM "
                 "dbo.big AS b WHERE b.id = 1 /*' + REPLICATE(CONVERT(nvarchar(max), N'x'), 10000) + N'*/;'; "
-                "WHILE @i <= 5000 BEGIN EXECUTE (@s); SET @i += 1; END;")
+                "DECLARE @until datetime2(7) = DATEADD(SECOND, %d, SYSDATETIME()); "
+                "WHILE @i <= %d AND SYSDATETIME() < @until BEGIN EXECUTE (@s); SET @i += 1; END;")
         files = "@event_type = N'query', @skip_plans = 1, @query_duration_ms = 0, @target_output = N'event_file', @max_memory_kb = 4096"
         for label, extra, lost in (("rolled over", fill, True), ("not full", "", False)):
             # a batch each, so that the filler has its own sql_text
-            text = sample(files, "EXECUTE (N'" + marker + "'); WAITFOR DELAY '00:00:01'; " + extra,
-                          "[" + db + "].dbo.sp_HumanEvents_3mb")
-            kept = [r for r in _qs_parse(text)[0] if "AS early_marker" in r["statement"]
-                    and "SELECT @n" in r["statement"][:40]]
+            # a slow server can write too few events to fill the files, so take
+            # a longer sample with more events then
+            for seconds in (8, 20, 35):
+                text = sample(files, "EXECUTE (N'" + marker + "'); WAITFOR DELAY '00:00:01'; "
+                              + (extra % (seconds - 3, seconds * 625) if extra else ""),
+                              "[" + db + "].dbo.sp_HumanEvents_3mb", seconds=seconds)
+                kept = [r for r in _qs_parse(text)[0] if "AS early_marker" in r["statement"]
+                        and "SELECT @n" in r["statement"][:40]]
+                if not lost or not kept:
+                    break
             R.check(G, "3: files " + label + ": first event " + ("lost, with a warning" if lost else "kept, no warning"),
                     (not kept) == lost and bool(full(text)) == lost,
                     "kept=%d warnings=%s %s" % (len(kept), full(text), find_sql_errors(text)))
