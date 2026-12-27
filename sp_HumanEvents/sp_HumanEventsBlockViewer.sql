@@ -5149,7 +5149,7 @@ BEGIN
 
     /*the same rows that the results below would list*/
     SELECT
-        @unread_rows = COUNT(*)
+        @unread_rows = COUNT_BIG(*)
     FROM
     (
         SELECT DISTINCT
