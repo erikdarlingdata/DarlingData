@@ -449,6 +449,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
         */
         @cpu_utilization_external xml = N'',
         @pd_catch_msg nvarchar(2048),
+        @pd_catch_number integer,
+        @list_sql nvarchar(max) = N'',
+        @unread_statements bigint,
         @low_memory xml = N'',
         @health_history bit =
             CASE
@@ -1269,7 +1272,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
 
         /* CPU Utilization Events table */
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -1289,10 +1292,31 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     sqlserver_cpu_utilization integer NULL,
                     other_process_cpu_utilization integer NULL,
                     total_cpu_utilization integer NULL,
+                    sample_time_utc datetime NULL,
                     PRIMARY KEY CLUSTERED (collection_time, id)
                 );
                 IF @debug = 1 BEGIN RAISERROR(''Created table %s for CPU utilization events logging.'', 0, 1, ''' + REPLACE(@log_database_schema + QUOTENAME(@log_table_name_prefix + N'_CPUEvents'), N'''', N'''''') + N''') WITH NOWAIT; END;
-            END';
+            END;
+            IF COL_LENGTH(N''' + REPLACE(@log_table_cpu_events, N'''', N'''''') + N''', N''sample_time_utc'') IS NULL
+            BEGIN
+                /*A failed ALTER would doom a caller''s transaction, so none is tried in one*/
+                IF  @@TRANCOUNT = 0
+                AND HAS_PERMS_BY_NAME(N''' + REPLACE(@log_table_cpu_events, N'''', N'''''') + N''', N''OBJECT'', N''ALTER'') = 1
+                BEGIN
+                    BEGIN TRY
+                        EXECUTE sys.sp_executesql
+                            N''SET LOCK_TIMEOUT 1000; ALTER TABLE ' + REPLACE(@log_table_cpu_events, N'''', N'''''') + N' ADD sample_time_utc datetime NULL;'';
+                        IF @debug = 1 BEGIN RAISERROR(''Added sample_time_utc to %s for CPU utilization events logging.'', 0, 1, ''' + REPLACE(@log_table_cpu_events, N'''', N'''''') + N''') WITH NOWAIT; END;
+                    END TRY
+                    BEGIN CATCH
+                        /*The message below says it*/
+                    END CATCH;
+                END;
+            END;
+            IF COL_LENGTH(N''' + REPLACE(@log_table_cpu_events, N'''', N'''''') + N''', N''sample_time_utc'') IS NULL
+            BEGIN
+                RAISERROR(''sample_time_utc is missing from %s, so samples can be skipped or logged twice when the clock changes: adding it needs ALTER on the table, no open transaction, and no session that has the table locked.'', 10, 1, ''' + REPLACE(@log_table_cpu_events, N'''', N'''''') + N''') WITH NOWAIT;
+            END;';
 
         EXECUTE sys.sp_executesql
             @create_sql,
@@ -1453,6 +1477,136 @@ OPTION(MAXDOP 1, RECOMPILE);',
         wait_duration_ms bigint,
         threadpool_waits sysname
     );
+
+    /*
+    The text and plan of running statements, read one statement at a time.
+    An open transaction that altered a procedure holds a lock that these reads
+    wait on. A read gives up after 100 milliseconds, and all of them together
+    after 5 seconds. What could not be read stays NULL.
+    */
+    CREATE TABLE
+        #pressure_detector_statements
+    (
+        id integer IDENTITY PRIMARY KEY CLUSTERED,
+        query_handle varbinary(64) NOT NULL,
+        plan_handle varbinary(64) NULL,
+        statement_start_offset integer NULL,
+        statement_end_offset integer NULL,
+        text nvarchar(max) COLLATE DATABASE_DEFAULT NULL,
+        query_plan nvarchar(max) COLLATE DATABASE_DEFAULT NULL,
+        dbid integer NULL,
+        is_read bit NOT NULL DEFAULT 0,
+        is_locked bit NOT NULL DEFAULT 0
+    );
+
+    DECLARE
+        @read_statements_sql nvarchar(max) = N'
+        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+        SET LOCK_TIMEOUT 100;
+
+        DECLARE
+            @id integer,
+            @query_handle varbinary(64),
+            @plan_handle varbinary(64),
+            @statement_start_offset integer,
+            @statement_end_offset integer,
+            @text nvarchar(max),
+            @query_plan nvarchar(max),
+            @dbid integer,
+            @is_read bit,
+            @give_up_time datetime2(7) = DATEADD(SECOND, 5, SYSUTCDATETIME());
+
+        WHILE SYSUTCDATETIME() < @give_up_time
+        BEGIN
+            SELECT
+                @id = NULL,
+                @text = NULL,
+                @query_plan = NULL,
+                @dbid = NULL,
+                @is_read = 0;
+
+            SELECT TOP (1)
+                @id = s.id,
+                @query_handle = s.query_handle,
+                @plan_handle = s.plan_handle,
+                @statement_start_offset = s.statement_start_offset,
+                @statement_end_offset = s.statement_end_offset
+            FROM #pressure_detector_statements AS s
+            WHERE s.is_read = 0
+            AND   s.is_locked = 0
+            ORDER BY
+                s.id;
+
+            IF @id IS NULL
+            BEGIN
+                BREAK;
+            END;
+
+            BEGIN TRY
+                SELECT
+                    @text = dest.text,
+                    @dbid = dest.dbid
+                FROM sys.dm_exec_sql_text(@query_handle) AS dest;
+
+                IF @plan_handle IS NOT NULL
+                BEGIN
+                    SELECT
+                        @query_plan = deqp.query_plan,
+                        @dbid = ISNULL(deqp.dbid, @dbid)
+                    FROM sys.dm_exec_text_query_plan
+                    (
+                        @plan_handle,
+                        @statement_start_offset,
+                        @statement_end_offset
+                    ) AS deqp;
+                END;
+
+                SET @is_read = 1;
+            END TRY
+            BEGIN CATCH
+                /* the same text is not tried again for its other statements */
+                UPDATE
+                    s
+                SET
+                    s.is_locked = 1
+                FROM #pressure_detector_statements AS s
+                WHERE s.is_read = 0
+                AND
+                (
+                     s.id = @id
+                  OR
+                  (
+                      s.query_handle = @query_handle
+                  AND @text IS NULL
+                  )
+                );
+            END CATCH;
+
+            UPDATE
+                s
+            SET
+                s.text = @text,
+                s.query_plan = @query_plan,
+                s.dbid = @dbid,
+                s.is_read = @is_read
+            FROM #pressure_detector_statements AS s
+            WHERE s.id = @id;
+        END;
+        ',
+        @read_text_source nvarchar(max) = N'
+        (
+            SELECT TOP (1)
+                s.text,
+                s.dbid
+            FROM #pressure_detector_statements AS s
+            WHERE s.query_handle = ',
+        @read_plan_source nvarchar(max) = N'
+        (
+            SELECT TOP (1)
+                s.query_plan,
+                s.dbid
+            FROM #pressure_detector_statements AS s
+            WHERE s.plan_handle = ';
 
     /*Use a GOTO to avoid writing all the code again*/
     DO_OVER:;
@@ -3468,6 +3622,35 @@ OPTION(MAXDOP 1, RECOMPILE);',
         ) AS dconn
         OPTION(RECOMPILE, MAXDOP 1);
 
+        INSERT
+            #pressure_detector_statements
+        (
+            query_handle
+        )
+        SELECT DISTINCT
+            vsbr.sql_handle
+        FROM @version_store_blocker_rows AS vsbr
+        WHERE vsbr.sql_handle IS NOT NULL
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /*XACT_ABORT is off so a lock timeout does not doom a caller's transaction*/
+        SET XACT_ABORT OFF;
+
+        EXECUTE sys.sp_executesql
+            @read_statements_sql;
+
+        SET XACT_ABORT ON;
+
+        SELECT
+            @unread_statements = COUNT_BIG(*)
+        FROM #pressure_detector_statements AS s
+        WHERE s.is_read = 0;
+
+        IF @unread_statements > 0
+        BEGIN
+            RAISERROR(N'The text of %I64d statement(s) of sessions that hold the version store could not be read in time and is NULL: a transaction that altered a procedure is probably open.', 10, 1, @unread_statements) WITH NOWAIT;
+        END;
+
         UPDATE
             vsbr
         SET
@@ -3484,7 +3667,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     ELSE 0
                 END
         FROM @version_store_blocker_rows AS vsbr
-        CROSS APPLY sys.dm_exec_sql_text(vsbr.sql_handle) AS dest
+        JOIN #pressure_detector_statements AS dest
+          ON dest.query_handle = vsbr.sql_handle
         CROSS APPLY
         (
             SELECT
@@ -4783,7 +4967,12 @@ OPTION(MAXDOP 1, RECOMPILE);',
         SELECT
             deqmg.session_id,
             database_name =
-                DB_NAME(ISNULL(der.database_id, deqp.dbid)),
+                DB_NAME(ISNULL(der.database_id, ' +
+              CASE
+                  WHEN @skip_plan_xml = 0
+                  THEN N'deqp.dbid'
+                  ELSE N'dest.dbid'
+              END + N')),
             [dd hh:mm:ss.mss] =
                 CASE
                     WHEN e.is_seconds = 1
@@ -4917,15 +5106,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
             ORDER BY
                 dowt.wait_duration_ms DESC
         ) AS waits
-        OUTER APPLY sys.dm_exec_text_query_plan
-        (
-            deqmg.plan_handle,
-            der.statement_start_offset,
-            der.statement_end_offset
-        ) AS deqp
         OUTER APPLY sys.dm_exec_sql_text(COALESCE(deqmg.sql_handle, deqmg.plan_handle)) AS dest' +
             CASE
+                WHEN @skip_plan_xml = 0
+                THEN N'
+        OUTER APPLY sys.dm_exec_text_query_plan(deqmg.plan_handle, der.statement_start_offset, der.statement_end_offset) AS deqp'
+                ELSE N''
+            END +
+            CASE
                 WHEN @live_plans = 1
+                AND  @skip_plan_xml = 0
                 THEN N'
         OUTER APPLY
         (
@@ -4957,35 +5147,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
             END;
         END;
 
-        IF @log_to_table = 0
-        BEGIN
-            /*
-            TRY/CATCH so a failure fetching query plans does not take the
-            whole report down with it. This batch SETs LOCK_TIMEOUT to
-            fail fast, and with XACT_ABORT ON an unhandled lock timeout
-            (error 1222, plausible under the very plan-cache churn being
-            diagnosed) would abort the entire procedure, losing every
-            section after this one. Degrade to a warning instead.
-
-            This branch only runs when @log_to_table = 0, so the caller is
-            a human watching the results and a severity 10 note is the
-            right outcome. The logging path below raises instead, because
-            nobody is watching an Agent job.
-            */
-            BEGIN TRY
-                EXECUTE sys.sp_executesql
-                    @mem_sql;
-            END TRY
-            BEGIN CATCH
-                SET @pd_catch_msg = ERROR_MESSAGE();
-                RAISERROR(N'Memory-grant queries skipped: %s', 10, 1, @pd_catch_msg) WITH NOWAIT;
-            END CATCH;
-        END
-
         IF @log_to_table = 1
         BEGIN
             SET @insert_sql = N'
                 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+                SET LOCK_TIMEOUT 1000;
                 INSERT INTO ' + @log_table_memory_queries + N'
                 (
                     session_id,
@@ -5050,25 +5216,139 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     SET @print_position += 4000;
                 END;
             END;
+        END;
 
-            /*
-            Same plan-fetch TRY/CATCH as the client path above, except this
-            branch only runs when @log_to_table = 1. A logging failure here
-            (dropped table, revoked permission, schema drift) means nothing
-            was recorded, and severity 10 is informational: an Agent job
-            would swallow it and report success with an empty log. Severity
-            11 returns a real error so the job step fails and somebody finds
-            out. Execution still continues past the RAISERROR, so the rest of
-            the collection is unaffected.
-            */
+        /*
+        The list is run once for the caller or for the log table, with a lock
+        timeout of 1 second. If the text or plan of a statement waits on a lock
+        for longer (error 1222), the texts and plans are read one at a time and the
+        list is run again with those, so no request is missing from it.
+
+        XACT_ABORT is off so a lock timeout does not doom a caller's transaction.
+
+        Any other failure is a severity 10 note for a human reading the results.
+        Nobody watches an Agent job, so when logging it is severity 11: the job
+        step fails and somebody finds out. The rest of the collection still runs.
+        */
+        SELECT
+            @list_sql =
+                CASE @log_to_table
+                     WHEN 1
+                     THEN @insert_sql
+                     ELSE @mem_sql
+                END,
+            @pd_catch_msg = NULL,
+            @pd_catch_number = NULL;
+
+        SET XACT_ABORT OFF;
+
+        BEGIN TRY
+            EXECUTE sys.sp_executesql
+                @list_sql;
+        END TRY
+        BEGIN CATCH
+            SELECT
+                @pd_catch_msg = ERROR_MESSAGE(),
+                @pd_catch_number = ERROR_NUMBER();
+        END CATCH;
+
+        IF @pd_catch_number = 1222
+        BEGIN
             BEGIN TRY
+                TRUNCATE TABLE
+                    #pressure_detector_statements;
+
+                INSERT
+                    #pressure_detector_statements
+                (
+                    query_handle,
+                    plan_handle,
+                    statement_start_offset,
+                    statement_end_offset
+                )
+                SELECT DISTINCT
+                    COALESCE(deqmg.sql_handle, deqmg.plan_handle),
+                    CASE
+                        WHEN @skip_plan_xml = 0
+                        THEN deqmg.plan_handle
+                    END,
+                    der.statement_start_offset,
+                    der.statement_end_offset
+                FROM sys.dm_exec_query_memory_grants AS deqmg
+                LEFT JOIN sys.dm_exec_requests AS der
+                  ON  der.session_id = deqmg.session_id
+                  AND der.request_id = deqmg.request_id
+                WHERE deqmg.session_id <> @@SPID
+                AND   COALESCE(deqmg.sql_handle, deqmg.plan_handle) IS NOT NULL
+                OPTION(MAXDOP 1, RECOMPILE);
+
                 EXECUTE sys.sp_executesql
-                    @insert_sql;
+                    @read_statements_sql;
+
+                SELECT
+                    @unread_statements = COUNT_BIG(*)
+                FROM #pressure_detector_statements AS s
+                WHERE s.is_read = 0;
+
+                SET @list_sql =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            @list_sql,
+                            N'sys.dm_exec_sql_text(COALESCE(deqmg.sql_handle, deqmg.plan_handle))',
+                            @read_text_source + N'COALESCE(deqmg.sql_handle, deqmg.plan_handle)
+                    ORDER BY
+                        s.is_read DESC,
+                        s.id
+                )'
+                        ),
+                        N'sys.dm_exec_text_query_plan(deqmg.plan_handle, der.statement_start_offset, der.statement_end_offset)',
+                        @read_plan_source + N'deqmg.plan_handle
+                    AND   ISNULL(s.statement_start_offset, -2) = ISNULL(der.statement_start_offset, -2)
+                    AND   ISNULL(s.statement_end_offset, -2) = ISNULL(der.statement_end_offset, -2)
+                )'
+                    );
+
+                /*Only the log table can make this wait now, and that wait is the caller's to limit*/
+                IF @log_to_table = 1
+                BEGIN
+                    SET @list_sql =
+                        REPLACE
+                        (
+                            @list_sql,
+                            N'SET LOCK_TIMEOUT 1000;',
+                            N''
+                        );
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @list_sql;
+
+                SET @pd_catch_msg = NULL;
+
+                IF @unread_statements > 0
+                BEGIN
+                    RAISERROR(N'Memory-grant queries: the text or plan of %I64d statement(s) could not be read in time and is NULL: a transaction that altered a procedure is probably open.', 10, 1, @unread_statements) WITH NOWAIT;
+                END;
             END TRY
             BEGIN CATCH
                 SET @pd_catch_msg = ERROR_MESSAGE();
-                RAISERROR(N'Memory-grant query logging skipped: %s', 11, 1, @pd_catch_msg) WITH NOWAIT;
             END CATCH;
+        END;
+
+        SET XACT_ABORT ON;
+
+        IF  @pd_catch_msg IS NOT NULL
+        AND @log_to_table = 0
+        BEGIN
+            RAISERROR(N'Memory-grant queries skipped: %s', 10, 1, @pd_catch_msg) WITH NOWAIT;
+        END;
+
+        IF  @pd_catch_msg IS NOT NULL
+        AND @log_to_table = 1
+        BEGIN
+            RAISERROR(N'Memory-grant query logging skipped: %s', 11, 1, @pd_catch_msg) WITH NOWAIT;
         END;
     END;
 
@@ -5170,9 +5450,14 @@ OPTION(MAXDOP 1, RECOMPILE);',
         grants of the queries that are being looked for.
         */
         DECLARE
-            @utilization_now datetime2(7) = SYSDATETIME(),
+            @utilization_now datetimeoffset(7) = SYSDATETIMEOFFSET(),
             @utilization_ms_ticks bigint,
-            @idle_not_reported bit = 'false';
+            @idle_not_reported bit = 'false',
+            @utc_offset_minutes integer,
+            @events_have_utc bit;
+
+        SELECT
+            @utc_offset_minutes = DATEPART(TZOFFSET, @utilization_now);
 
         DECLARE
             @scheduler_records table
@@ -5187,7 +5472,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
             sample_time datetime NULL,
             sqlserver_cpu_utilization integer NULL,
             other_process_cpu_utilization integer NULL,
-            total_cpu_utilization integer NULL
+            total_cpu_utilization integer NULL,
+            sample_time_utc datetime NULL
         );
 
         SELECT
@@ -5213,7 +5499,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
             sample_time,
             sqlserver_cpu_utilization,
             other_process_cpu_utilization,
-            total_cpu_utilization
+            total_cpu_utilization,
+            sample_time_utc
         )
         SELECT
             sample_time =
@@ -5224,7 +5511,7 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     (
                         SECOND,
                         (sr.record_ms_ticks - @utilization_ms_ticks) / 1000,
-                        @utilization_now
+                        CONVERT(datetime2(7), @utilization_now)
                     )
                 ),
             sqlserver_cpu_utilization =
@@ -5232,7 +5519,18 @@ OPTION(MAXDOP 1, RECOMPILE);',
             other_process_cpu_utilization =
                 100 - v.process_utilization - v.system_idle,
             total_cpu_utilization =
-                100 - v.system_idle
+                100 - v.system_idle,
+            sample_time_utc =
+                CONVERT
+                (
+                    datetime,
+                    DATEADD
+                    (
+                        SECOND,
+                        (sr.record_ms_ticks - @utilization_ms_ticks) / 1000,
+                        CONVERT(datetime2(7), SWITCHOFFSET(@utilization_now, 0))
+                    )
+                )
         FROM @scheduler_records AS sr
         CROSS APPLY
         (
@@ -5361,15 +5659,25 @@ OPTION(MAXDOP 1, RECOMPILE);',
         BEGIN
             /*
             Get the cutoff for new samples from the CPU events table: the
-            newest logged sample_time plus a 2 second margin.
+            newest logged sample_time_utc plus a 2 second margin. UTC does not
+            move when the local clock changes. Rows from before the table had
+            that column count, at the current offset, until there is one with it.
 
-            sample_time is the run's SYSDATETIME() plus a whole-second offset
+            A sample time is the time of the run plus a whole-second offset
             from the ring buffer, so the same ring buffer record gets a time
             that differs by up to a second from one run to the next. Without
             the margin, the newest record looks newer than the logged copy of
             itself and is logged again on every run. Ring buffer records are
             about 60 seconds apart, so the margin never hides a new record.
             */
+            SELECT
+                @events_have_utc =
+                    CASE
+                        WHEN COL_LENGTH(@log_table_cpu_events, N'sample_time_utc') IS NOT NULL
+                        THEN 1
+                        ELSE 0
+                    END;
+
             SET @insert_sql = N'
                 SELECT
                     @max_sample_time_out =
@@ -5379,11 +5687,20 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             (
                                 SECOND,
                                 2,
-                                MAX(sample_time)
+                                ' +
+                CASE
+                    WHEN @events_have_utc = 1
+                    THEN N'ISNULL
+                                (
+                                    MAX(ce.sample_time_utc),
+                                    DATEADD(MINUTE, -@utc_offset_minutes, MAX(ce.sample_time))
+                                )'
+                    ELSE N'DATEADD(MINUTE, -@utc_offset_minutes, MAX(ce.sample_time))'
+                END + N'
                             ),
                             ''19000101''
                         )
-                FROM ' + @log_table_cpu_events + N'
+                FROM ' + @log_table_cpu_events + N' AS ce
                 OPTION(RECOMPILE);';
 
             IF @debug = 1
@@ -5399,7 +5716,9 @@ OPTION(MAXDOP 1, RECOMPILE);',
 
             EXECUTE sys.sp_executesql
                 @insert_sql,
-                N'@max_sample_time_out datetime OUTPUT',
+                N'@utc_offset_minutes integer,
+                  @max_sample_time_out datetime OUTPUT',
+                @utc_offset_minutes,
                 @max_sample_time OUTPUT;
 
             /*
@@ -5416,7 +5735,8 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 sample_time datetime NULL,
                 sqlserver_cpu_utilization integer NULL,
                 other_process_cpu_utilization integer NULL,
-                total_cpu_utilization integer NULL
+                total_cpu_utilization integer NULL,
+                sample_time_utc datetime NULL
             );
 
             INSERT
@@ -5425,15 +5745,17 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 sample_time,
                 sqlserver_cpu_utilization,
                 other_process_cpu_utilization,
-                total_cpu_utilization
+                total_cpu_utilization,
+                sample_time_utc
             )
             SELECT
                 ss.sample_time,
                 ss.sqlserver_cpu_utilization,
                 ss.other_process_cpu_utilization,
-                ss.total_cpu_utilization
+                ss.total_cpu_utilization,
+                ss.sample_time_utc
             FROM @scheduler_samples AS ss
-            WHERE ss.sample_time > @max_sample_time
+            WHERE ss.sample_time_utc > @max_sample_time
             AND
             (
                  ss.sqlserver_cpu_utilization >= @cpu_utilization_threshold
@@ -5448,13 +5770,25 @@ OPTION(MAXDOP 1, RECOMPILE);',
                     sample_time,
                     sqlserver_cpu_utilization,
                     other_process_cpu_utilization,
-                    total_cpu_utilization
+                    total_cpu_utilization' +
+                    CASE
+                        WHEN @events_have_utc = 1
+                        THEN N',
+                    sample_time_utc'
+                        ELSE N''
+                    END + N'
                 )
                 SELECT
                     cs.sample_time,
                     cs.sqlserver_cpu_utilization,
                     cs.other_process_cpu_utilization,
-                    cs.total_cpu_utilization
+                    cs.total_cpu_utilization' +
+                    CASE
+                        WHEN @events_have_utc = 1
+                        THEN N',
+                    cs.sample_time_utc'
+                        ELSE N''
+                    END + N'
                 FROM #pressure_detector_cpu_samples AS cs
                 OPTION(MAXDOP 1, RECOMPILE);';
 
@@ -5862,15 +6196,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
                             ELSE 0
                         END
             ) AS e
-            OUTER APPLY sys.dm_exec_sql_text(COALESCE(der.sql_handle, der.plan_handle)) AS dest
-            OUTER APPLY sys.dm_exec_text_query_plan
-            (
-                der.plan_handle,
-                der.statement_start_offset,
-                der.statement_end_offset
-            ) AS deqp' +
+            OUTER APPLY sys.dm_exec_sql_text(COALESCE(der.sql_handle, der.plan_handle)) AS dest' +
+                CASE
+                    WHEN @skip_plan_xml = 0
+                    THEN N'
+            OUTER APPLY sys.dm_exec_text_query_plan(der.plan_handle, der.statement_start_offset, der.statement_end_offset) AS deqp'
+                    ELSE N''
+                END +
                 CASE
                     WHEN @live_plans = 1
+                    AND  @skip_plan_xml = 0
                     THEN N'
             OUTER APPLY
             (
@@ -5884,7 +6219,16 @@ OPTION(MAXDOP 1, RECOMPILE);',
             N'
             WHERE der.session_id <> @@SPID
             AND   der.session_id >= 50
-            AND   dest.text LIKE N''_%''
+            AND
+            (
+                 dest.text LIKE N''_%''
+              /* no text to see, such as an encrypted module; system requests have no handle */
+              OR
+              (
+                  dest.text IS NULL
+              AND COALESCE(der.sql_handle, der.plan_handle) IS NOT NULL
+              )
+            )
             ORDER BY '
             + CASE
                   WHEN @cool_new_columns = 1
@@ -5915,27 +6259,11 @@ OPTION(MAXDOP 1, RECOMPILE);',
                 END;
             END;
 
-            IF @log_to_table = 0
-            BEGIN
-                /*
-                Same plan-fetch TRY/CATCH as the memory-grants path. Client
-                path only (@log_to_table = 0), so a failure stays a severity
-                10 note for the human reading the results.
-                */
-                BEGIN TRY
-                    EXECUTE sys.sp_executesql
-                        @cpu_sql;
-                END TRY
-                BEGIN CATCH
-                    SET @pd_catch_msg = ERROR_MESSAGE();
-                    RAISERROR(N'CPU queries skipped: %s', 10, 1, @pd_catch_msg) WITH NOWAIT;
-                END CATCH;
-            END;
-
             IF @log_to_table = 1
             BEGIN
                 SET @insert_sql = N'
                     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+                    SET LOCK_TIMEOUT 1000;
                     INSERT INTO ' + @log_table_cpu_queries + N'
                     (
                         session_id,
@@ -5999,23 +6327,137 @@ OPTION(MAXDOP 1, RECOMPILE);',
                         SET @print_position += 4000;
                     END;
                 END;
+            END;
 
-                /*
-                Same plan-fetch TRY/CATCH as the client path above, except
-                this branch only runs when @log_to_table = 1. Severity 11
-                instead of 10 for the same reason as the memory-grant
-                logging path: an informational message lets an Agent job
-                report success while recording nothing, so a logging failure
-                has to come back as a real error.
-                */
+            /*
+            The list is run once for the caller or for the log table, with a lock
+            timeout of 1 second. If the text or plan of a statement waits on a lock
+            for longer (error 1222), the texts and plans are read one at a time and the
+            list is run again with those, so no request is missing from it.
+
+            XACT_ABORT is off so a lock timeout does not doom a caller's transaction.
+
+            Any other failure is a severity 10 note for a human reading the results.
+            Nobody watches an Agent job, so when logging it is severity 11: the job
+            step fails and somebody finds out. The rest of the collection still runs.
+            */
+            SELECT
+                @list_sql =
+                    CASE @log_to_table
+                         WHEN 1
+                         THEN @insert_sql
+                         ELSE @cpu_sql
+                    END,
+                @pd_catch_msg = NULL,
+                @pd_catch_number = NULL;
+
+            SET XACT_ABORT OFF;
+
+            BEGIN TRY
+                EXECUTE sys.sp_executesql
+                    @list_sql;
+            END TRY
+            BEGIN CATCH
+                SELECT
+                    @pd_catch_msg = ERROR_MESSAGE(),
+                    @pd_catch_number = ERROR_NUMBER();
+            END CATCH;
+
+            IF @pd_catch_number = 1222
+            BEGIN
                 BEGIN TRY
+                    TRUNCATE TABLE
+                        #pressure_detector_statements;
+
+                    INSERT
+                        #pressure_detector_statements
+                    (
+                        query_handle,
+                        plan_handle,
+                        statement_start_offset,
+                        statement_end_offset
+                    )
+                    SELECT DISTINCT
+                        COALESCE(der.sql_handle, der.plan_handle),
+                        CASE
+                            WHEN @skip_plan_xml = 0
+                            THEN der.plan_handle
+                        END,
+                        der.statement_start_offset,
+                        der.statement_end_offset
+                    FROM sys.dm_exec_requests AS der
+                    WHERE der.session_id <> @@SPID
+                    AND   der.session_id >= 50
+                    AND   COALESCE(der.sql_handle, der.plan_handle) IS NOT NULL
+                    OPTION(MAXDOP 1, RECOMPILE);
+
                     EXECUTE sys.sp_executesql
-                        @insert_sql;
+                        @read_statements_sql;
+
+                    SELECT
+                        @unread_statements = COUNT_BIG(*)
+                    FROM #pressure_detector_statements AS s
+                    WHERE s.is_read = 0;
+
+                    SET @list_sql =
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @list_sql,
+                                N'sys.dm_exec_sql_text(COALESCE(der.sql_handle, der.plan_handle))',
+                                @read_text_source + N'COALESCE(der.sql_handle, der.plan_handle)
+                        ORDER BY
+                            s.is_read DESC,
+                            s.id
+                    )'
+                            ),
+                            N'sys.dm_exec_text_query_plan(der.plan_handle, der.statement_start_offset, der.statement_end_offset)',
+                            @read_plan_source + N'der.plan_handle
+                        AND   ISNULL(s.statement_start_offset, -2) = ISNULL(der.statement_start_offset, -2)
+                        AND   ISNULL(s.statement_end_offset, -2) = ISNULL(der.statement_end_offset, -2)
+                    )'
+                        );
+
+                    /*Only the log table can make this wait now, and that wait is the caller's to limit*/
+                    IF @log_to_table = 1
+                    BEGIN
+                        SET @list_sql =
+                            REPLACE
+                            (
+                                @list_sql,
+                                N'SET LOCK_TIMEOUT 1000;',
+                                N''
+                            );
+                    END;
+
+                    EXECUTE sys.sp_executesql
+                        @list_sql;
+
+                    SET @pd_catch_msg = NULL;
+
+                    IF @unread_statements > 0
+                    BEGIN
+                        RAISERROR(N'CPU queries: the text or plan of %I64d statement(s) could not be read in time and is NULL: a transaction that altered a procedure is probably open.', 10, 1, @unread_statements) WITH NOWAIT;
+                    END;
                 END TRY
                 BEGIN CATCH
                     SET @pd_catch_msg = ERROR_MESSAGE();
-                    RAISERROR(N'CPU query logging skipped: %s', 11, 1, @pd_catch_msg) WITH NOWAIT;
                 END CATCH;
+            END;
+
+            SET XACT_ABORT ON;
+
+            IF  @pd_catch_msg IS NOT NULL
+            AND @log_to_table = 0
+            BEGIN
+                RAISERROR(N'CPU queries skipped: %s', 10, 1, @pd_catch_msg) WITH NOWAIT;
+            END;
+
+            IF  @pd_catch_msg IS NOT NULL
+            AND @log_to_table = 1
+            BEGIN
+                RAISERROR(N'CPU query logging skipped: %s', 11, 1, @pd_catch_msg) WITH NOWAIT;
             END;
         END; /*End not skipping queries*/
     END; /*End CPU checks*/
