@@ -245,10 +245,9 @@ EXECUTE dbo.sp_QuickieStore
 ```
 
 ## Notes
-* `@include_sql_handles` and `@ignore_sql_handles` take a `statement_sql_handle`, or the `sql_handle` of a batch or module, as in `sys.dm_exec_query_stats`. A batch handle matches every statement of the batch or module. Query Store keeps only the batch handle of the last compile of a query. When the same statement was compiled later in another batch, or the module was changed, the older handle matches nothing: use the `statement_sql_handle`.
+* `@include_sql_handles` and `@ignore_sql_handles` take a `statement_sql_handle`, or the `sql_handle` of a batch or module, as in `sys.dm_exec_query_stats`. A batch handle matches every statement of the batch or module. Query Store keeps only the batch handle of the last compile of a query. When the same statement was compiled later in another batch, or the module was changed, the older handle matches nothing: use the `statement_sql_handle`. A Parameter Sensitive Plan variant (SQL Server 2022 and later) has a batch handle of its own, so the handle of its module does not match it.
 * With `@find_high_impact` and `@find_parameter_sensitive`, `query_sql_text` and `object_name` come from one query: the `query_id` of the row that ran most in the time window (regular executions only with `@find_parameter_sensitive`). When other modules ran the same `query_hash` or plan shape in the window, `diagnostics` or `signals` says `also in other modules (N)`.
 * With `@find_parameter_sensitive`, `top_waits` covers every plan of the shape that ran in the window, also a plan that only timed out or errored. `query_id_list`, `plan_id_list` and `query_plan` are for plans with a regular execution.
-* `set_query_store_hints` has the parent `query_id` for a Parameter Sensitive Plan variant, because SQL Server does not take a hint on a variant. The hint then applies to every variant of that parent.
 
 ## Resources
 * [YouTube playlist](https://www.youtube.com/playlist?list=PLt4QZ-7lfQie1XZHEm0HN-Zt1S7LFEx1P)

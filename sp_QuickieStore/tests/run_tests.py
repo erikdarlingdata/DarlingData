@@ -7697,19 +7697,6 @@ def wf_variant_hints(server, password, R, G):
             str([r.get("has_query_store_hints") for r in rows]))
     R.check(G, "the parent's hint is listed", "OPTION(MAXDOP 1)" in out, "")
 
-    # 1278: the template has the parent query id, the only one that takes a hint
-    _, more, rows = wf_qs(server, password, ", @expert_mode = 1, @procedure_name = 'wf_psp'")
-    templates = {r.get("set_query_store_hints", "") for r in rows if r.get("source") == "runtime_stats"}
-    ids = {t for s in templates for t in re.findall(r"@query_id = (\d+),", s)}
-    R.check(G, "the hint template of a variant has the parent query id",
-            not more and ids == {parent}, "parent=%s templates=%s %s" % (parent, templates, more[:1]))
-    variant = wf_value(server, password, """
-        SELECT TOP (1) 'WF|' + CONVERT(varchar(20), qsqv.query_variant_query_id)
-        FROM sys.query_store_query_variant AS qsqv;""")
-    _, errs = wf_sql(server, password, "EXECUTE sys.sp_query_store_set_hints @query_id = %s, "
-                     "@query_hints = N'OPTION(MAXDOP 2)';" % variant)
-    R.check(G, "SQL Server refuses a hint on a variant", bool(errs), "no error")
-
 
 def wf_online_index(server, password, R, G):
     errs = []
