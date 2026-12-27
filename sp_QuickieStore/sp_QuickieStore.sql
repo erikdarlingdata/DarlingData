@@ -4508,7 +4508,8 @@ BEGIN
     Both are fine: @server_time_zone then stays NULL.
     */
     DECLARE
-        @registry_time_zone nvarchar(256);
+        @registry_time_zone nvarchar(256),
+        @no_daylight_saving integer;
 
     BEGIN TRY
         EXECUTE sys.sp_executesql
@@ -4519,9 +4520,18 @@ BEGIN
             N''TimeZoneKeyName'',
             @registry_time_zone OUTPUT,
             N''no_output'';
+
+        EXECUTE master.dbo.xp_regread
+            N''HKEY_LOCAL_MACHINE'',
+            N''SYSTEM\CurrentControlSet\Control\TimeZoneInformation'',
+            N''DynamicDaylightTimeDisabled'',
+            @no_daylight_saving OUTPUT,
+            N''no_output'';
             ',
-            N'@registry_time_zone nvarchar(256) OUTPUT',
-            @registry_time_zone OUTPUT;
+            N'@registry_time_zone nvarchar(256) OUTPUT,
+              @no_daylight_saving integer OUTPUT',
+            @registry_time_zone OUTPUT,
+            @no_daylight_saving OUTPUT;
     END TRY
     BEGIN CATCH
         SELECT
@@ -4530,7 +4540,8 @@ BEGIN
 
     /*
     The value can end with NCHAR(0), so the name is what comes before it. It is
-    used only when AT TIME ZONE accepts it and its UTC offset now is the server's
+    used only when AT TIME ZONE accepts it and its UTC offset now is the server's.
+    With daylight saving off in Windows, today's offset is right for every date.
     */
     SELECT
         @server_time_zone = tzi.name
@@ -4547,6 +4558,7 @@ BEGIN
           )
     AND   DATEPART(TZOFFSET, SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE tzi.name) =
           DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+    AND   ISNULL(@no_daylight_saving, 0) = 0
     OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 END;
 
@@ -4556,6 +4568,7 @@ and only when it can matter: the date is in the past, Query Store existed, and a
 has another offset on that date.
 */
 IF  @server_time_zone IS NULL
+AND ISNULL(@no_daylight_saving, 0) = 0
 AND EXISTS
 (
     SELECT

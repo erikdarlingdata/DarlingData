@@ -2703,20 +2703,22 @@ ORDER BY tzi.name;
 TZ_MESSAGE = "The time zone of the server is not known"
 
 
-def tz_patch(source, zone):
+def tz_patch(source, zone, off=False):
     """The procedure as it runs before SQL Server 2022, on any version, with zone
-    as the time zone name in the registry (None: the registry has none)."""
+    as the time zone name in the registry (None: the registry has none). off is
+    for daylight saving turned off in Windows."""
     at = source.index("CURRENT_TIMEZONE_ID() exists only")
     gate = source.index(">= 16", at)
     assert gate - at < 1500
     source = source[:gate] + ">= 99" + source[gate + 5:]
     assert source.count("N''TimeZoneKeyName''") == 1
     source = source.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
+    source = source.replace("N''DynamicDaylightTimeDisabled''", "N''NoSuchValue''")
     marker = "    /*\n    The value can end with NCHAR(0)"
     assert source.count(marker) == 1
     if zone:
-        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x';\n\n%s"
-                                % (zone, marker))
+        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x', @no_daylight_saving = %d;\n\n%s"
+                                % (zone, off, marker))
     return source
 
 
@@ -2766,12 +2768,12 @@ def group_blockviewer_time_zone(server, password, R, caps):
 
         window = ", @start_date = '%s', @end_date = '%s'" % (local, shifted(local, 60))
         for name, registry, wait, said in (("tz_known", zone, "7000", 0), ("tz_wrong", wrong, "67000", 1),
-                                           ("tz_none", None, "67000", 1)):
+                                           ("tz_none", None, "67000", 1), ("tz_off", zone, "67000", 0)):
             fd, copy = tempfile.mkstemp(suffix=".sql")
             os.close(fd)
             try:
                 with open(copy, "w", encoding="utf-8-sig") as f:
-                    f.write(tz_patch(source, registry).replace("dbo.sp_HumanEventsBlockViewer", "dbo." + name))
+                    f.write(tz_patch(source, registry, name == "tz_off").replace("dbo.sp_HumanEventsBlockViewer", "dbo." + name))
                 r = subprocess.run(
                     _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", copy],
                     capture_output=True, timeout=300)

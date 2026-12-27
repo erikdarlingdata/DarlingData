@@ -46,7 +46,7 @@ You can filter queries by plan_id or query_id, and optionally specify a date ran
 | @version               | varchar(30)        | OUTPUT; for support                                                   | none; OUTPUT                                       | none; OUTPUT                     |
 | @version_date          | datetime           | OUTPUT; for support                                                   | none; OUTPUT                                       | none; OUTPUT                     |
 
-On SQL Server 2022 and later and Azure a local date gets the UTC offset in effect on that date. Older versions do the same when they can read the time zone name from the Windows registry with `xp_regread`. On Linux, or without permission for `xp_regread`, they use today's offset, so a date on the other side of a daylight saving change can be an hour off. When that can matter, a message says so. A date with its UTC offset, like `'2026-07-01 09:00 -07:00'`, is always exact.
+On SQL Server 2022 and later and Azure a local date gets the UTC offset in effect on that date. Older versions do the same when they can read the time zone name from the Windows registry with `xp_regread`. With daylight saving turned off in Windows, today's offset is right for every date, and they use it. On Linux, or without permission for `xp_regread`, they use today's offset too, so a date on the other side of a daylight saving change can be an hour off. When that can matter, a message says so. A date with its UTC offset, like `'2026-07-01 09:00 -07:00'`, is always exact.
 
 ## Examples
 

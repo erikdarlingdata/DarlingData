@@ -4549,20 +4549,22 @@ ORDER BY tzi.name;
 TZ_MESSAGE = "The time zone of the server is not known"
 
 
-def tz_patch(source, zone):
+def tz_patch(source, zone, off=False):
     """The procedure as it runs before SQL Server 2022, on any version, with zone
-    as the time zone name in the registry (None: the registry has none)."""
+    as the time zone name in the registry (None: the registry has none). off is
+    for daylight saving turned off in Windows."""
     at = source.index("CURRENT_TIMEZONE_ID() exists only")
     gate = source.index(">= 16", at)
     assert gate - at < 1500
     source = source[:gate] + ">= 99" + source[gate + 5:]
     assert source.count("N''TimeZoneKeyName''") == 1
     source = source.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
+    source = source.replace("N''DynamicDaylightTimeDisabled''", "N''NoSuchValue''")
     marker = "    /*\n    The value can end with NCHAR(0)"
     assert source.count(marker) == 1
     if zone:
-        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x';\n\n%s"
-                                % (zone, marker))
+        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x', @no_daylight_saving = %d;\n\n%s"
+                                % (zone, off, marker))
     return source
 
 
@@ -4591,8 +4593,8 @@ def time_zone_checks(server, password, check):
     same = ", @start_date = '%s', @end_date = '%s'" % (local, local)
     try:
         for name, registry, utc, said in (("tz_known", zone, exact, 0), ("tz_wrong", wrong, today, 1),
-                                          ("tz_none", None, today, 1)):
-            body = tz_patch(source, registry).replace("dbo.sp_QueryReproBuilder", "dbo." + name)
+                                          ("tz_none", None, today, 1), ("tz_off", zone, today, 0)):
+            body = tz_patch(source, registry, name == "tz_off").replace("dbo.sp_QueryReproBuilder", "dbo." + name)
             out = _run_pipe(server, password, "USE qrb_tz_db;\nGO\n" + body, name)
             check(not find_sql_errors(out), "%s: the copy is installed" % name, out[:300])
             out = run(name, same, name + "_run")
@@ -4748,7 +4750,8 @@ def run_window_cases(server, password, only=None, verbose=False):
               and "#maintenance_plans" not in out,
               "a first run with the procedure in the database does not return its own statements",
               "errors=%s workload=%s" % ((errs + run_errs)[:2], "qrb_win_warm" in out))
-        _run_inline(server, password, "USE qrb_window_db;\nGO\nDROP PROCEDURE dbo.sp_QueryReproBuilder;\n"
+        # Not DROP after USE: when the USE fails, that drops the one in master
+        _run_inline(server, password, "EXECUTE qrb_window_db.sys.sp_executesql N'DROP PROCEDURE dbo.sp_QueryReproBuilder;';\nGO\nUSE qrb_window_db;\nGO\n"
                     "ALTER DATABASE qrb_window_db SET QUERY_STORE CLEAR;\n" + WIN_WARM + WIN_BUSY_AGAIN, "win_first_drop")
 
         # Ids that are in Query Store with no runtime stats in the window

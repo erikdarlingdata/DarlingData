@@ -8475,20 +8475,22 @@ ORDER BY tzi.name;
 TZ_MESSAGE = "The time zone of the server is not known"
 
 
-def tz_patch(source, zone):
+def tz_patch(source, zone, off=False):
     """The procedure as it runs before SQL Server 2022, on any version, with zone
-    as the time zone name in the registry (None: the registry has none)."""
+    as the time zone name in the registry (None: the registry has none). off is
+    for daylight saving turned off in Windows."""
     at = source.index("CURRENT_TIMEZONE_ID() exists only")
     gate = source.index(">= 16", at)
     assert gate - at < 1500
     source = source[:gate] + ">= 99" + source[gate + 5:]
     assert source.count("N''TimeZoneKeyName''") == 1
     source = source.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
+    source = source.replace("N''DynamicDaylightTimeDisabled''", "N''NoSuchValue''")
     marker = "    /*\n    The value can end with NCHAR(0)"
     assert source.count(marker) == 1
     if zone:
-        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x';\n\n%s"
-                                % (zone, marker))
+        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x', @no_daylight_saving = %d;\n\n%s"
+                                % (zone, off, marker))
     return source
 
 
@@ -8508,11 +8510,11 @@ def time_zone_tests(server, password, R):
         if errs or not pick:
             return
         zone, local, exact, today, wrong = pick.groups()
-        for name, registry in (("tz_known", zone), ("tz_wrong", wrong), ("tz_none", None)):
+        for name, registry in (("tz_known", zone), ("tz_wrong", wrong), ("tz_none", None), ("tz_off", zone)):
             handle, copy = tempfile.mkstemp(suffix=".sql")
             try:
                 with os.fdopen(handle, "w", encoding="utf-16") as f:
-                    f.write(tz_patch(source, registry).replace("dbo.sp_QuickieStore", "dbo." + name))
+                    f.write(tz_patch(source, registry, name == "tz_off").replace("dbo.sp_QuickieStore", "dbo." + name))
                 r = subprocess.run(_sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-i", copy],
                                    capture_output=True, timeout=300)
             finally:
@@ -8530,7 +8532,7 @@ def time_zone_tests(server, password, R):
         month = day[:6]
         baseline = (", @regression_baseline_start_date = '%s', @regression_baseline_end_date = '%s18'"
                     ", @start_date = '%s17', @end_date = '%s20'" % (local, month, month, month))
-        for name, utc, said in (("tz_known", exact, 0), ("tz_wrong", today, 1), ("tz_none", today, 1)):
+        for name, utc, said in (("tz_known", exact, 0), ("tz_wrong", today, 1), ("tz_none", today, 1), ("tz_off", today, 0)):
             text = run(name, same)
             R.check(G, "%s: a local date gets the right offset" % name,
                     "@start_date (%s UTC)" % utc in text, "wanted %s: %s" % (utc, text[:400]))
