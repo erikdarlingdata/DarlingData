@@ -408,6 +408,38 @@ def sort_order_matrix(server, password, R):
                 completed(out), "footer missing")
 
 
+def wait_fallback_matrix(server, password, R):
+    """With wait capture off, a wait filter falls back to sorting by cpu. The
+    columns and joins of every other sort order have to go with it."""
+    G = "WaitFallback"
+    out, err = _sqlcmd(server, password,
+                       "SET NOCOUNT ON; SELECT v = CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));")
+    if int(re.search(r"^\d+", out, re.M).group()) < 14:
+        return
+    switch = "ALTER DATABASE " + TEST_DB + " SET QUERY_STORE (WAIT_STATS_CAPTURE_MODE = %s);"
+    try:
+        out, err = _sqlcmd(server, password, switch % "OFF")
+        R.check(G, "wait capture is off", not find_sql_errors(out + "\n" + err), (out + err)[:200])
+        plain, _ = run_qs(server, password, "")
+        plain = source_rows(plain, "runtime_stats")
+        R.check(G, "sorting by cpu returns rows", bool(plain), "no rows")
+        # A row with a line break in its text has only its first columns here
+        columns = max(map(sorted, plain), key=len, default=[])
+        for so in SORT_ORDERS:
+            if so == "recent":
+                continue
+            out, combined = run_qs(server, password,
+                                   ", @sort_order = '%s', @wait_filter = 'lock'" % _esc(so))
+            errs = re.findall(r"Msg \d+, Level 1[1-9][^\n]*", combined)
+            rows = source_rows(out, "runtime_stats")
+            R.check(G, "@sort_order = '%s' returns rows with the cpu columns" % so,
+                    not errs and completed(out) and rows
+                    and max(map(sorted, rows), key=len, default=[]) == columns,
+                    "errors=%s rows=%d" % (errs[:2], len(rows)))
+    finally:
+        _sqlcmd(server, password, switch % "ON")
+
+
 def mode_matrix(server, password, R):
     """@expert_mode and @format_output each rewrite the column list."""
     for expert in (0, 1):
@@ -1139,6 +1171,13 @@ def md_permission_tests(server, password, R):
             completed(out) and not any("%s (No" % db in out for db in MD_DBS),
             "a readable database is in the skipped list")
 
+    out, err = _sqlcmd(server, password, "ALTER ROLE db_owner ADD MEMBER %s;" % MD_PERM_LOGIN,
+                       database=MD_DBS[0])
+    errs, lines = md_log_messages(server, password, "EXECUTE AS LOGIN = N'%s';" % MD_PERM_LOGIN,
+                                  "%s,%s" % (MD_DBS[0], MD_DENIED_DB))
+    R.check("MultiDb", "logging: a database without the permission is named, with no error",
+            not errs and len([l for l in lines if MD_DENIED_DB in l]) == 1, str((errs + lines)[:3]))
+
     out, _ = _sqlcmd(server, password,
                      "SET NOCOUNT ON; SELECT 'MAJOR:' + "
                      "CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
@@ -1175,6 +1214,53 @@ def md_permission_tests(server, password, R):
 # it had no permission and the database was skipped. The apostrophe ended a
 # string literal in the plan collection query and stopped the whole run.
 MD_ODD_DB = "quickiestore_test.md_o'q"
+
+
+def md_log_messages(server, password, before, include):
+    """(errors, lines of output) of a logging run over databases."""
+    out, err = _sqlcmd(
+        server, password,
+        "SET NOCOUNT ON; %s EXECUTE dbo.sp_QuickieStore @get_all_databases = 1, @include_databases = N'%s', "
+        "@log_to_table = 1, @log_database_name = N'%s', @log_table_name_prefix = 'md_1277';"
+        % (before, include, MD_DBS[0]))
+    text = out + "\n" + err
+    return find_sql_errors(text), [line for line in text.splitlines() if line.strip()]
+
+
+def md_logging_skip_tests(server, password, R):
+    """A logging run has no footer, so a message names each database that it
+    could not read. One that is left out in a normal way has no warning."""
+    errs, lines = md_log_messages(server, password, "", MD_DBS[0])
+    R.check("MultiDb", "logging: a run that reads everything names no database",
+            not errs and not any(MD_DBS[0] in line for line in lines), str((errs + lines)[:3]))
+    errs, lines = md_log_messages(server, password, "", MD_DBS[0] + ",md_1277_none,msdb,tempdb")
+    R.check("MultiDb", "logging: a database that does not exist is named",
+            not errs and len([l for l in lines if "md_1277_none" in l]) == 1, str((errs + lines)[:3]))
+    R.check("MultiDb", "logging: databases left out in a normal way share one message",
+            len([l for l in lines if "msdb" in l and "tempdb" in l]) == 1
+            and len([l for l in lines if "msdb" in l or "tempdb" in l]) == 1, str(lines[:4]))
+    out, _ = _sqlcmd(server, password, "SET NOCOUNT ON; SELECT DISTINCT 'LOGGED|' + l.database_name "
+                     "FROM dbo.md_1277_RuntimeStats AS l;", database=MD_DBS[0])
+    R.check("MultiDb", "logging: the readable database is logged",
+            "LOGGED|" + MD_DBS[0] in out, out[:200])
+
+
+def md_azure_tests(server, password, R):
+    """On Azure SQL Database only the current database can be read. A copy of
+    the procedure takes that branch from the first of the two databases."""
+    errs = mu_install(server, password, "md_azure", True, azure_copy, MD_DBS[0], False)
+    R.check("MultiDb", "Azure copy installed", not errs, str(errs[:2]))
+    for include in ("", ", @include_databases = N'%s'" % ",".join(MD_DBS)):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; EXECUTE dbo.md_azure "
+                           "@get_all_databases = 1, @top = 50%s;" % include, database=MD_DBS[0])
+        found = set(r.get("database_name") for r in source_rows(out, "runtime_stats"))
+        R.check("MultiDb", "Azure copy%s: only the current database is read" % (include and " with a list"),
+                not find_sql_errors(out + "\n" + err) and completed(out) and found == {MD_DBS[0]},
+                "%s %s" % (find_sql_errors(out + "\n" + err)[:2], found))
+        # Without a list, the footer can be too long to be shown in full
+        if include:
+            R.check("MultiDb", "Azure copy: the other listed database is skipped",
+                    (MD_DBS[1] + " (Azure") in out, "not in the footer")
 
 
 def md_odd_quoted():
@@ -1350,6 +1436,8 @@ def multi_database_tests(server, password, R):
                 completed(out) and not find_sql_errors(combined) and runtime >= 8,
                 "completed=%s runtime_stats rows=%d" % (completed(out), runtime))
 
+        md_logging_skip_tests(server, password, R)
+        md_azure_tests(server, password, R)
         md_skipped_last_tests(server, password, R)
         md_odd_name_tests(server, password, R)
 
@@ -7266,6 +7354,26 @@ def sm_build(server, password, R, db, minutes):
     return not errs
 
 
+def primary_window_of(start, minutes, work_start, work_end):
+    """The window of an interval, by counting its minutes one at a time. The
+    work hours are in minutes from midnight."""
+    def window(when):
+        if when.weekday() >= 5:
+            return "Weekend"
+        minute = when.hour * 60 + when.minute
+        if work_start < work_end:
+            inside = work_start <= minute < work_end
+        else:
+            inside = minute >= work_start or minute < work_end
+        return "Business" if inside else "Off-hours"
+
+    each = [window(start + datetime.timedelta(minutes=k)) for k in range(minutes)]
+    most = max(each.count(w) for w in set(each))
+    if minutes > 60 and most < 0.75 * minutes:
+        return "Unknown"
+    return each[0] if each.count(each[0]) == most else max(set(each), key=each.count)
+
+
 def special_modes_tests(server, password, R):
     G = "SpecialModes"
     version = sm_query(server, password, "master",
@@ -7365,22 +7473,18 @@ def special_modes_tests(server, password, R):
                     and int(s[0]["surfaced_shapes"]) > 0,
                     str(s))
 
-    # A 1440 minute interval cannot tell the window, except on a weekend. A new
-    # store's first interval ends at midnight UTC, so from 23:00 UTC it is at
-    # most 60 minutes long, and then the procedure can tell the window.
+    # A 1440 minute interval is Unknown unless 75% of it is in one window
     if sm_build(server, password, R, SM_DAY_DB, 1440):
         _sqlcmd(server, password, SM_SELECTS_SQL, database=SM_DAY_DB)
-        shift = "SWITCHOFFSET(%s, DATENAME(TZOFFSET, SYSDATETIMEOFFSET()))"
-        weekend = "DATEDIFF(DAY, 0, CONVERT(datetime, %s)) %% 7 IN (5, 6)"
-        kind = sm_query(
+        local = "CONVERT(varchar(19), SWITCHOFFSET(%s, DATENAME(TZOFFSET, SYSDATETIMEOFFSET())), 126)"
+        found = sm_query(
             server, password, SM_DAY_DB,
-            "SELECT DISTINCT CASE WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) <= 60 "
-            "THEN 'Known' WHEN %s AND %s THEN 'Weekend (100.0%%)' "
-            "ELSE 'Unknown' END FROM sys.query_store_runtime_stats_interval AS qsrsi;"
-            % (weekend % (shift % "qsrsi.start_time"),
-               weekend % (shift % "DATEADD(MINUTE, -1, qsrsi.end_time)")))
-        expected = set(k[0] for k in kind)
-        known = "Known" in expected
+            "SELECT DISTINCT %s, DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) "
+            "FROM sys.query_store_runtime_stats_interval AS qsrsi;" % (local % "qsrsi.start_time"))
+        expected = set(primary_window_of(datetime.datetime.fromisoformat(start), int(minutes), 540, 1020)
+                       for start, minutes in found)
+        expected = set(w if w == "Unknown" else w + " (100.0%)" for w in expected)
+        known = len(expected) != 1
         out, combined = sm_run(server, password, SM_DAY_DB, ", @find_high_impact = 1")
         rows = sm_table(out, "impact_score")
         got = set(r["primary_window"] for r in rows)
@@ -8238,6 +8342,15 @@ MU_TIMES = (
 )
 MU_WAITS_ID = 20
 
+# Intervals that cross a window: (query id, day of the week from Monday = 0,
+# local start, minutes)
+MU_INTERVALS = (
+    (31, 2, "08:00", 60), (32, 2, "16:00", 60), (33, 2, "16:30", 60),
+    (34, 2, "00:00", 1440), (35, 5, "00:00", 1440), (36, 4, "19:00", 1440),
+    (37, 4, "12:00", 1440), (38, 4, "23:30", 60), (39, 4, "23:45", 60),
+    (40, 6, "23:45", 60),
+)
+
 # Shapes: query id -> (CPU ms, duration ms, page reads), each a list of runtime
 # stats rows, each row a list of (executions, value). None: as the CPU.
 MU_ONE_SLOW = 101
@@ -8345,15 +8458,27 @@ def mu_rows_sql(has_waits):
     return "\n".join(sql)
 
 
-def mu_install(server, password, name, known_time_zone):
+def azure_copy(source):
+    """The procedure, picking its databases as on Azure SQL Database."""
+    start = source.index("Azure SQL Database cannot read another database by")
+    end = source.index("Get the server's time zone name")
+    part = source[start:end]
+    assert part.count("SERVERPROPERTY('EngineEdition')") == 2
+    return source[:start] + part.replace("SERVERPROPERTY('EngineEdition')", "N'5'") + source[end:]
+
+
+def mu_install(server, password, name, known_time_zone, change=None, database=None, stand_ins=True):
     """Install the procedure from its file as dbo.<name>, reading the stand-in
     tables. Without a known time zone it takes the branch for older versions."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                         "sp_QuickieStore.sql")
     with open(path, encoding="utf-8-sig") as f:
         source = f.read()
-    source = re.sub(r"\.sys\.(%s)\b" % "|".join(MU_VIEWS), r".dbo.\1", source)
+    if stand_ins:
+        source = re.sub(r"\.sys\.(%s)\b" % "|".join(MU_VIEWS), r".dbo.\1", source)
     source = source.replace("dbo.sp_QuickieStore", "dbo." + name)
+    if change:
+        source = change(source)
     if not known_time_zone:
         assert source.count("CURRENT_TIMEZONE_ID() /*") == 1
         source = source.replace("CURRENT_TIMEZONE_ID() /*", "CONVERT(sysname, NULL) /*")
@@ -8362,7 +8487,7 @@ def mu_install(server, password, name, known_time_zone):
         with os.fdopen(handle, "w", encoding="utf-16") as f:
             f.write(source)
         r = subprocess.run(_sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password,
-                                               "-d", MU_DB, "-i", copy],
+                                               "-d", database or MU_DB, "-i", copy],
                            capture_output=True, timeout=300)
     finally:
         os.remove(copy)
@@ -8439,6 +8564,58 @@ def made_up_rows_checks(server, password, R, G):
             R.check(G, "%s: @workdays with %s" % (name, label), not errs and got == expected,
                     "errors=%s extra=%s missing=%s" % (errs[:1], [clocks[q] for q in sorted(got - expected)],
                                                        [clocks[q] for q in sorted(expected - got)]))
+
+    # 1277: an interval belongs to the window that holds most of its minutes
+    monday = datetime.date.today() - datetime.timedelta(days=28 + datetime.date.today().weekday())
+    starts = {q: datetime.datetime.combine(monday + datetime.timedelta(days=day),
+                                           datetime.time.fromisoformat(clock))
+              for q, day, clock, _ in MU_INTERVALS}
+    for name, utc in branches:
+        sql = ["SET NOCOUNT ON;"]
+        for q, _, _, minutes in MU_INTERVALS:
+            sql.append(
+                "DELETE dbo.query_store_runtime_stats WHERE plan_id = %d; "
+                "DELETE dbo.query_store_runtime_stats_interval WHERE runtime_stats_interval_id = %d; "
+                "DELETE dbo.query_store_plan WHERE plan_id = %d; DELETE dbo.query_store_query WHERE query_id = %d; "
+                "DELETE dbo.query_store_query_text WHERE query_text_id = %d;" % (q, 9000 + q, q, q, q))
+            sql.append(
+                "INSERT dbo.query_store_runtime_stats_interval (runtime_stats_interval_id, start_time, end_time) "
+                "SELECT %d, TODATETIMEOFFSET(u.utc, 0), TODATETIMEOFFSET(DATEADD(MINUTE, %d, u.utc), 0) "
+                "FROM (SELECT local_time = CONVERT(datetime2(7), '%s')) AS lt CROSS APPLY (SELECT utc = %s) AS u;"
+                % (9000 + q, minutes, starts[q].isoformat(), utc))
+            sql.append(
+                "INSERT dbo.query_store_query_text (query_text_id, query_sql_text) VALUES (%d, N'SELECT made_up_%d = 1');"
+                "INSERT dbo.query_store_query (query_id, query_text_id, query_hash, last_execution_time) VALUES (%d, %d, %s, SYSDATETIMEOFFSET());"
+                "INSERT dbo.query_store_plan (plan_id, query_id, query_plan_hash, compatibility_level, query_plan, last_execution_time, count_compiles) "
+                "VALUES (%d, %d, %s, 130, N'<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" />', SYSDATETIMEOFFSET(), 1);"
+                % (q, q, q, q, mu_hash(q), q, q, mu_hash(q)))
+            sql.append(
+                "INSERT dbo.query_store_runtime_stats (runtime_stats_id, plan_id, runtime_stats_interval_id, execution_type, execution_type_desc, "
+                "first_execution_time, last_execution_time, count_executions, avg_cpu_time, avg_duration) "
+                "SELECT %d, %d, i.runtime_stats_interval_id, 0, N'Regular', i.start_time, i.start_time, 5000, 10000, 10000 "
+                "FROM dbo.query_store_runtime_stats_interval AS i WHERE i.runtime_stats_interval_id = %d;"
+                % (9000 + q, q, 9000 + q))
+        errs = []
+        for k in range(1, len(sql), 8):
+            out, err = _sqlcmd(server, password, "\n".join(sql[:1] + sql[k:k + 8]), database=MU_DB)
+            errs += re.findall(r"Msg \d+, Level 1[1-9][^\n]*\n?[^\n]*", out + "\n" + err)
+        R.check(G, "%s: intervals are built" % name, not errs, str(errs[:2]))
+        dates = ", @start_date = '%s', @end_date = '%s'" % (
+            (monday - datetime.timedelta(days=1)).strftime("%Y%m%d"),
+            (monday + datetime.timedelta(days=9)).strftime("%Y%m%d"))
+        for start, end in (("08:15", "16:45"), ("08:30", "17:00"), ("09:00", "09:00"),
+                           ("22:00", "08:40"), ("06:00", "00:00")):
+            rows, errs = mu_run(server, password, ", @find_high_impact = 1, @top = 50, @work_start = '%s', @work_end = '%s'%s"
+                                % (start, end, dates), name)
+            got = {int(r["query_hash"], 16) & 0xFFFF: r["primary_window"].split(" ")[0]
+                   for r in rows if "primary_window" in r}
+            hours = [int(t[:2]) * 60 + int(t[3:]) for t in (start, end)]
+            expected = {q: primary_window_of(starts[q], minutes, *hours)
+                        for q, _, _, minutes in MU_INTERVALS}
+            errs = [e for e in errs if "no footer" not in e]
+            R.check(G, "%s: primary_window with work from %s to %s" % (name, start, end),
+                    not errs and got == expected,
+                    "errors=%s wrong=%s" % (errs[:1], {q: (got.get(q), w) for q, w in expected.items() if got.get(q) != w}))
 
     # 1214, part 1: top_waits ranks and shows totals
     if version >= 14:
@@ -8530,6 +8707,7 @@ PART_COUNT = 2
 GROUPS = (
     (smoke_tests, 2, True),
     (sort_order_matrix, 2, True),
+    (wait_fallback_matrix, 2, True),
     (mode_matrix, 2, True),
     (filter_matrix, 2, True),
     (plan_filter_tests, 2, True),
@@ -8562,7 +8740,7 @@ GROUPS = (
     (window_tests, 2, False),
 )
 # Test functions that a group above calls.
-SUBTESTS = ("md_permission_tests", "md_odd_name_tests", "md_skipped_last_tests",
+SUBTESTS = ("md_logging_skip_tests", "md_azure_tests", "md_permission_tests", "md_odd_name_tests", "md_skipped_last_tests",
             "regression_filter_tests", "pp_variant_hint_tests", "setup_parameter_tests")
 
 

@@ -195,7 +195,7 @@ BEGIN
                 WHEN N'@expert_mode' THEN 'returns additional columns and results. Memory grants and threads come from this database''s plan cache entries and need VIEW SERVER PERFORMANCE STATE (VIEW SERVER STATE before 2022); queries with the same text and query_hash share the totals'
                 WHEN N'@hide_help_table' THEN 'hides the "bottom table" that shows help and support information'
                 WHEN N'@format_output' THEN 'returns numbers formatted with commas and most decimals rounded away'
-                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped. The last result set names the skipped databases that have Query Store on'
+                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped. The last result set names the skipped databases that have Query Store on. With @log_to_table = 1, messages name them. Azure SQL Database can only read the current database, so run it in each database there'
                 WHEN N'@include_databases' THEN 'comma-separated (or one per line) list of databases to include (only when @get_all_databases = 1)'
                 WHEN N'@exclude_databases' THEN 'comma-separated (or one per line) list of databases to exclude (only when @get_all_databases = 1)'
                 WHEN N'@workdays' THEN 'use this to filter out weekends and after-hours queries'
@@ -454,8 +454,10 @@ BEGIN
     SELECT '    Off-hours (weekday nights), Weekend, or Spread (no single window > 50%). Percentage shown.' UNION ALL
     SELECT '    The hours are in server local time, and @timezone does not move them. A NULL hour is 8 hours' UNION ALL
     SELECT '    from the other one, or 09:00 to 17:00 when both are NULL. Equal hours mean all day.' UNION ALL
-    SELECT '    Unknown: a Query Store interval longer than 60 minutes (the 1440 minute setting) can cross a' UNION ALL
-    SELECT '    window boundary, so the window cannot be told. @primary_window leaves these queries out.' UNION ALL
+    SELECT '    Query Store only has totals for an interval, so all of its executions go to the window that holds most' UNION ALL
+    SELECT '    of its minutes. A tie goes to the window that it starts in.' UNION ALL
+    SELECT '    Unknown: a Query Store interval longer than 60 minutes (the 1440 minute setting) with less than 75%' UNION ALL
+    SELECT '    of its time in one window, so the window cannot be told. @primary_window leaves these queries out.' UNION ALL
     SELECT '    Use @primary_window = ''business'' / ''off-hours'' / ''weekend'' to filter to queries whose majority activity falls in that window.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'object_name: the stored procedure, function, or trigger this query belongs to, or "Adhoc" for ad hoc SQL' UNION ALL
@@ -4174,6 +4176,30 @@ BEGIN
 END;
 
 /*
+Azure SQL Database cannot read another database by a three-part name, so
+@get_all_databases = 1 can only read the current one there. sys.databases
+has its own database_id values in Azure, so the check is by name.
+*/
+DECLARE
+    @current_database_only bit =
+        CASE
+            WHEN CONVERT(integer, SERVERPROPERTY('EngineEdition')) = 5
+            THEN 1
+            ELSE 0
+        END,
+    @current_database_name sysname = DB_NAME(),
+    @skipped_message nvarchar(2000) = N'',
+    @skipped_name sysname = N'',
+    @skipped_reason varchar(100) = '',
+    @skipped_is_expected bit = 0;
+
+IF  @get_all_databases = 1
+AND @current_database_only = 1
+BEGIN
+    RAISERROR('Azure SQL Database cannot read other databases from this one, so @get_all_databases = 1 only covers the current database, %s. Run sp_QuickieStore in each database that you want results from.', 10, 1, @current_database_name) WITH NOWAIT;
+END;
+
+/*
 Build up the databases to process
 */
 IF
@@ -4205,6 +4231,10 @@ BEGIN
             d.name
     FROM sys.databases AS d
     WHERE @get_all_databases = 1
+    AND   (
+            @current_database_only = 0
+         OR d.name = @current_database_name
+          )
     AND   d.is_query_store_on = 1
     AND   d.database_id > 4
     AND   d.state = 0
@@ -4250,6 +4280,9 @@ BEGIN
             r.database_name,
             reason =
                 CASE
+                    WHEN @current_database_only = 1
+                    AND  r.database_name <> @current_database_name
+                    THEN 'Azure SQL Database can only read the current database'
                     WHEN d.name IS NULL
                     THEN 'Database does not exist'
                     WHEN d.state <> 0
@@ -4424,6 +4457,109 @@ BEGIN
                   WHERE db.database_name = r.database_name
               )
         OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
+    END;
+END;
+
+/*
+A secondary replica that this session cannot open reads as no access, and that
+is not a missing permission. The function that knows the role needs a server
+permission. Dynamic SQL, because not every platform has these objects.
+*/
+IF  CONVERT(integer, SERVERPROPERTY('IsHadrEnabled')) = 1
+AND @current_database_only = 0
+AND EXISTS
+(
+    SELECT
+        1/0
+    FROM #requested_but_skipped_databases AS rbs
+    WHERE rbs.reason = 'No database access'
+)
+AND ISNULL
+    (
+        HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER PERFORMANCE STATE'),
+        ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE'), 0)
+    ) = 1
+BEGIN
+    EXECUTE sys.sp_executesql
+        N'
+        UPDATE
+            rbs
+        SET
+            rbs.reason = ''Secondary replica that cannot be read''
+        FROM #requested_but_skipped_databases AS rbs
+        JOIN sys.databases AS d
+          ON d.name = rbs.database_name
+        JOIN sys.availability_replicas AS ar
+          ON ar.replica_id = d.replica_id
+        WHERE rbs.reason = ''No database access''
+        AND   ar.secondary_role_allow_connections IN (0, 1)
+        AND   sys.fn_hadr_is_primary_replica(d.name) = 0
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
+        ';
+END;
+
+/*
+A logging run returns no footer, so its skipped databases go in messages.
+Databases that are normally left out share one. Any other database gets a
+warning of its own. Databases skipped later, in the loop, have a message there.
+*/
+IF  @get_all_databases = 1
+AND @log_to_table = 1
+BEGIN
+    WHILE 1 = 1
+    BEGIN
+        SELECT TOP (1)
+            @skipped_name = rbs.database_name,
+            @skipped_reason = rbs.reason,
+            @skipped_is_expected =
+                CASE
+                    WHEN rbs.reason IN
+                         (
+                             'Query Store not enabled',
+                             'Database is in standby',
+                             'Database is read-only',
+                             'System database',
+                             'Secondary replica that cannot be read'
+                         )
+                    THEN 1
+                    /* RESTORING: a mirror or a log shipping secondary */
+                    WHEN rbs.reason = 'Database not online'
+                    AND  d.state = 1
+                    THEN 1
+                    ELSE 0
+                END
+        FROM #requested_but_skipped_databases AS rbs
+        LEFT JOIN sys.databases AS d
+          ON d.name = rbs.database_name
+        WHERE rbs.database_name > @skipped_name
+        ORDER BY
+            rbs.database_name
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
+
+        IF ROWCOUNT_BIG() = 0
+        BEGIN
+            BREAK;
+        END;
+
+        IF @skipped_is_expected = 1
+        BEGIN
+            SELECT
+                @skipped_message +=
+                    CASE WHEN @skipped_message = N'' THEN N'' ELSE N', ' END +
+                    @skipped_name +
+                    N' (' +
+                    @skipped_reason +
+                    N')';
+        END;
+        ELSE
+        BEGIN
+            RAISERROR('Warning: nothing was logged for database %s. Reason: %s. Fix that, or leave the database out with @exclude_databases.', 10, 1, @skipped_name, @skipped_reason) WITH NOWAIT;
+        END;
+    END;
+
+    IF @skipped_message <> N''
+    BEGIN
+        RAISERROR('Skipped, nothing logged: %s', 10, 1, @skipped_message) WITH NOWAIT;
     END;
 END;
 
@@ -6739,9 +6875,10 @@ BEGIN
             @sort_order_is_a_wait = 0,
             @wait_filter = NULL;
 
+        /* The columns of the old sort order come from tables that sorting by cpu does not join */
         DELETE
         FROM @ColumnDefinitions
-        WHERE metric_type IN (N'wait_time');
+        WHERE metric_group = 'sort_order';
 
         UPDATE
             @ColumnDefinitions
@@ -8151,6 +8288,18 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
         @hi_work_end time(0) =
             ISNULL(@work_end, ISNULL(DATEADD(HOUR, 8, @work_start), '17:00'));
 
+    DECLARE
+        @hi_work_start_second integer = DATEDIFF(SECOND, '00:00', @hi_work_start),
+        @hi_work_end_second integer = DATEDIFF(SECOND, '00:00', @hi_work_end);
+
+    DECLARE
+        @hi_work_wraps bit =
+            CASE WHEN @hi_work_start_second >= @hi_work_end_second THEN 1 ELSE 0 END,
+        @hi_work_low integer =
+            CASE WHEN @hi_work_start_second >= @hi_work_end_second THEN @hi_work_end_second ELSE @hi_work_start_second END,
+        @hi_work_high integer =
+            CASE WHEN @hi_work_start_second >= @hi_work_end_second THEN @hi_work_start_second ELSE @hi_work_end_second END;
+
     SELECT
         @current_table = 'inserting #hi_time_buckets',
         @sql = @isolation_level;
@@ -8171,11 +8320,17 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
     is a Monday, so the modulo is 0=Mon..5=Sat..6=Sun everywhere. The old
     DATEPART(WEEKDAY, ...) IN (1, 7) only meant Sat+Sun under @@DATEFIRST = 7;
     on a DATEFIRST = 1 server it mislabeled Monday as Weekend and Saturday as
-    a weekday. The SELECT and GROUP BY expressions below must stay identical.
+    a weekday.
 
-    An interval longer than 60 minutes (the 1440 minute setting) can cross
-    a window boundary, so its bucket is Unknown unless it starts and ends
-    on a weekend. Shorter intervals are bucketed by their start time.
+    Query Store has only totals for an interval, so its executions all go to
+    the window that holds most of its minutes, and a tie goes to the window
+    that it starts in. An interval longer than 60 minutes (the 1440 minute
+    setting) is Unknown when under 75% of it is in one window. The end is the
+    local start plus the length, so an interval touches two days at most.
+
+    Times are in seconds from local midnight. @work_low and @work_high are the
+    work hours in order, and @work_wraps = 1 means that the time between them
+    is off-hours: hours that cross midnight, or equal hours.
 
     Equal work hours mean all day.
 
@@ -8187,69 +8342,7 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
         @sql += N'
 SELECT
     sq.query_hash,
-    time_bucket =
-        CASE
-            WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) > 60
-            AND
-            (
-                DATEDIFF
-                (
-                    DAY,
-                    0,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) % 7 NOT IN (5, 6)
-             OR DATEDIFF
-                (
-                    DAY,
-                    0,
-                    DATEADD(MINUTE, @utc_minutes_original - 1, CONVERT(datetime, qsrsi.end_time))
-                ) % 7 NOT IN (5, 6)
-            )
-                THEN N''Unknown''
-            WHEN DATEDIFF
-                 (
-                     DAY,
-                     0,
-                     DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                 ) % 7 IN (5, 6)
-                THEN N''Weekend''
-            WHEN
-            (
-                @work_start < @work_end
-            AND
-                CONVERT
-                (
-                    time,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) >= @work_start
-            AND
-                CONVERT
-                (
-                    time,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) < @work_end
-            )
-            OR
-            (
-                @work_start >= @work_end
-            AND
-                (
-                    CONVERT
-                    (
-                        time,
-                        DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                    ) >= @work_start
-                 OR
-                    CONVERT
-                    (
-                        time,
-                        DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                    ) < @work_end
-                )
-            )
-                THEN N''Business''
-            ELSE N''Off-hours''
-        END,
+    iv.time_bucket,
     executions =
         SUM(qsrs.count_executions)
 FROM #hi_id_staging_queries AS sq
@@ -8257,84 +8350,136 @@ JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
     ON qsp.query_id = sq.query_id
 JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
     ON qsrs.plan_id = qsp.plan_id
-JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
-    ON qsrsi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
-WHERE qsrsi.end_time   >  @start_date
-AND   qsrsi.start_time <  @end_date' + @nc10;
-
-    /*A second append: pieces under 4000 characters would truncate as one.*/
+JOIN
+(
     SELECT
-        @sql += N'GROUP BY
+        qsrsi.runtime_stats_interval_id,
+        time_bucket =
+            CASE
+                WHEN l.seconds > 3600
+                AND  m.most_seconds < l.seconds * 0.75
+                THEN N''Unknown''
+                WHEN m.most_seconds =
+                     CASE m.start_bucket
+                         WHEN N''Business'' THEN w.business_seconds
+                         WHEN N''Weekend'' THEN w.weekend_seconds
+                         ELSE m.off_hours_seconds
+                     END
+                THEN m.start_bucket
+                WHEN m.most_seconds = w.business_seconds
+                THEN N''Business''
+                WHEN m.most_seconds = m.off_hours_seconds
+                THEN N''Off-hours''
+                ELSE N''Weekend''
+            END';
+
+    /*More appends: pieces under 4000 characters would truncate as one.*/
+    SELECT
+        @sql += N'
+    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
+    CROSS APPLY
+    (
+        SELECT
+            local_start =
+                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time)),
+            seconds =
+                DATEDIFF(SECOND, qsrsi.start_time, qsrsi.end_time)
+    ) AS l
+    CROSS APPLY
+    (
+        SELECT
+            day_number =
+                DATEDIFF(DAY, 0, l.local_start),
+            start_second =
+                DATEDIFF(SECOND, CONVERT(date, l.local_start), l.local_start)
+    ) AS d
+    /*day 1 is from start_second to day_1_end, day 2 is from midnight to day_2_end*/
+    CROSS APPLY
+    (
+        SELECT
+            day_1_weekend =
+                CASE WHEN d.day_number % 7 IN (5, 6) THEN 1 ELSE 0 END,
+            day_2_weekend =
+                CASE WHEN (d.day_number + 1) % 7 IN (5, 6) THEN 1 ELSE 0 END,
+            day_1_end =
+                CASE WHEN d.start_second + l.seconds > 86400 THEN 86400 ELSE d.start_second + l.seconds END,
+            day_2_end =
+                CASE WHEN d.start_second + l.seconds > 86400 THEN d.start_second + l.seconds - 86400 ELSE 0 END
+    ) AS e';
+
+    SELECT
+        @sql += N'
+    /*The seconds between @work_low and @work_high on each day*/
+    CROSS APPLY
+    (
+        SELECT
+            day_1_between =
+                CASE WHEN e.day_1_end < @work_low THEN @work_low WHEN e.day_1_end > @work_high THEN @work_high ELSE e.day_1_end END -
+                CASE WHEN d.start_second < @work_low THEN @work_low WHEN d.start_second > @work_high THEN @work_high ELSE d.start_second END,
+            day_2_between =
+                CASE WHEN e.day_2_end < @work_low THEN @work_low WHEN e.day_2_end > @work_high THEN @work_high ELSE e.day_2_end END -
+                @work_low
+    ) AS b
+    CROSS APPLY
+    (
+        SELECT
+            business_seconds =
+                CASE
+                    WHEN e.day_1_weekend = 1 THEN 0
+                    WHEN @work_wraps = 1 THEN e.day_1_end - d.start_second - b.day_1_between
+                    ELSE b.day_1_between
+                END +
+                CASE
+                    WHEN e.day_2_weekend = 1 THEN 0
+                    WHEN @work_wraps = 1 THEN e.day_2_end - b.day_2_between
+                    ELSE b.day_2_between
+                END,
+            weekend_seconds =
+                CASE WHEN e.day_1_weekend = 1 THEN e.day_1_end - d.start_second ELSE 0 END +
+                CASE WHEN e.day_2_weekend = 1 THEN e.day_2_end ELSE 0 END
+    ) AS w
+    CROSS APPLY
+    (
+        SELECT
+            off_hours_seconds =
+                l.seconds - w.business_seconds - w.weekend_seconds,
+            most_seconds =
+                CASE
+                    WHEN w.business_seconds >= w.weekend_seconds
+                    AND  w.business_seconds >= l.seconds - w.business_seconds - w.weekend_seconds
+                    THEN w.business_seconds
+                    WHEN w.weekend_seconds >= l.seconds - w.business_seconds - w.weekend_seconds
+                    THEN w.weekend_seconds
+                    ELSE l.seconds - w.business_seconds - w.weekend_seconds
+                END,
+            start_bucket =
+                CASE
+                    WHEN e.day_1_weekend = 1
+                    THEN N''Weekend''
+                    WHEN @work_wraps = 0
+                    AND  d.start_second >= @work_low
+                    AND  d.start_second <  @work_high
+                    THEN N''Business''
+                    WHEN @work_wraps = 1
+                    AND  (d.start_second < @work_low OR d.start_second >= @work_high)
+                    THEN N''Business''
+                    ELSE N''Off-hours''
+                END
+    ) AS m
+    WHERE qsrsi.end_time   >  @start_date
+    AND   qsrsi.start_time <  @end_date
+) AS iv
+    ON iv.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+GROUP BY
     sq.query_hash,
-    CASE
-        WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) > 60
-        AND
-        (
-            DATEDIFF
-            (
-                DAY,
-                0,
-                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-            ) % 7 NOT IN (5, 6)
-         OR DATEDIFF
-            (
-                DAY,
-                0,
-                DATEADD(MINUTE, @utc_minutes_original - 1, CONVERT(datetime, qsrsi.end_time))
-            ) % 7 NOT IN (5, 6)
-        )
-            THEN N''Unknown''
-        WHEN DATEDIFF
-             (
-                 DAY,
-                 0,
-                 DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-             ) % 7 IN (5, 6)
-            THEN N''Weekend''
-        WHEN
-        (
-            @work_start < @work_end
-        AND
-            CONVERT
-            (
-                time,
-                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-            ) >= @work_start
-        AND
-            CONVERT
-            (
-                time,
-                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-            ) < @work_end
-        )
-        OR
-        (
-            @work_start >= @work_end
-        AND
-            (
-                CONVERT
-                (
-                    time,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) >= @work_start
-             OR
-                CONVERT
-                (
-                    time,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) < @work_end
-            )
-        )
-            THEN N''Business''
-        ELSE N''Off-hours''
-    END
+    iv.time_bucket
 OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     /*
     With the time zone known, the offset is the one in effect at each interval's
     start time, not today's (#1003). It is a number, or a CASE over the daylight
-    saving change times in the time period, so it is written into every place the
-    parameter was used, the SELECT and the GROUP BY alike.
+    saving change times in the time period, so it is written in place of the
+    parameter.
     */
     IF @utc_offset_case IS NOT NULL
     BEGIN
@@ -8366,13 +8511,15 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
       N'@start_date datetimeoffset(7),
         @end_date datetimeoffset(7),
         @utc_minutes_original smallint,
-        @work_start time(0),
-        @work_end time(0)',
+        @work_low integer,
+        @work_high integer,
+        @work_wraps bit',
         @start_date,
         @end_date,
         @hi_utc_to_local,
-        @hi_work_start,
-        @hi_work_end;
+        @hi_work_low,
+        @hi_work_high,
+        @hi_work_wraps;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -8445,7 +8592,7 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
         WHERE pw.primary_window = N'Unknown'
     )
     BEGIN
-        RAISERROR('Warning: a Query Store interval longer than 60 minutes can cross a window boundary, so primary_window is Unknown for some queries. @primary_window leaves those queries out.', 10, 1) WITH NOWAIT;
+        RAISERROR('Warning: some Query Store intervals longer than 60 minutes are split between windows, so primary_window is Unknown for some queries. @primary_window leaves those queries out.', 10, 1) WITH NOWAIT;
     END;
 
     /*Step 5: Wait stats (SQL 2017+ only, two-stage approach)*/
