@@ -4458,7 +4458,7 @@ def tz_patch(source, zone):
 
 
 def time_zone_checks(server, password, check):
-    """Local dates before SQL Server 2022 (#1275), in qrb_window_db."""
+    """Local dates before SQL Server 2022 (#1275), in a database of its own."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_QueryReproBuilder.sql")
     with open(path, encoding="utf-8-sig") as f:
         source = f.read()
@@ -4468,27 +4468,35 @@ def time_zone_checks(server, password, check):
         check(False, "a time zone for the date checks", out[:300])
         return
     zone, local, exact, today, wrong = pick.groups()
+    drop = ("IF DB_ID(N'qrb_tz_db') IS NOT NULL\nBEGIN\n    ALTER DATABASE qrb_tz_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;\n"
+            "    DROP DATABASE qrb_tz_db;\nEND;\n")
+    out = _run_inline(server, password, drop + "CREATE DATABASE qrb_tz_db;\nALTER DATABASE qrb_tz_db SET QUERY_STORE = ON;\n",
+                      "tz_create")
+    check(not find_sql_errors(out), "the time zone database is built", out[:300])
 
     def run(name, extra, tag):
-        return _run_pipe(server, password, "SET NOCOUNT ON;\nUSE qrb_window_db;\nSET XACT_ABORT ON;\nBEGIN TRANSACTION;\n"
-                         "EXECUTE dbo.%s @database_name = N'qrb_window_db'%s;\n"
+        return _run_pipe(server, password, "SET NOCOUNT ON;\nUSE qrb_tz_db;\nSET XACT_ABORT ON;\nBEGIN TRANSACTION;\n"
+                         "EXECUTE dbo.%s @database_name = N'qrb_tz_db'%s;\n"
                          "SELECT 'XS!' + CONVERT(varchar(2), XACT_STATE()) + '!';\nROLLBACK;\n" % (name, extra), tag)
 
     same = ", @start_date = '%s', @end_date = '%s'" % (local, local)
-    for name, registry, utc, said in (("tz_known", zone, exact, 0), ("tz_wrong", wrong, today, 1),
-                                      ("tz_none", None, today, 1)):
-        body = tz_patch(source, registry).replace("dbo.sp_QueryReproBuilder", "dbo." + name)
-        out = _run_pipe(server, password, "USE qrb_window_db;\nGO\n" + body, name)
-        check(not find_sql_errors(out), "%s: the copy is installed" % name, out[:300])
-        out = run(name, same, name + "_run")
-        check("@start_date (%s UTC)" % utc in out, "%s: a local date gets the right offset" % name,
-              "wanted %s: %s" % (utc, out[:400]))
-        check(out.count(TZ_MESSAGE) == said, "%s: %d messages about the time zone" % (name, said), out[:400])
-        check("XS!1!" in out, "%s: the caller's transaction is not doomed" % name, out[-300:])
-    for label, extra in (("the default dates", ""),
-                         ("dates with an offset", ", @start_date = '2025-01-15 09:00 +05:00', @end_date = '2025-07-15 09:00 +05:00'")):
-        out = run("tz_none", extra, "tz_quiet")
-        check(TZ_MESSAGE not in out and "XS!" in out, "no time zone message with %s" % label, out[:400])
+    try:
+        for name, registry, utc, said in (("tz_known", zone, exact, 0), ("tz_wrong", wrong, today, 1),
+                                          ("tz_none", None, today, 1)):
+            body = tz_patch(source, registry).replace("dbo.sp_QueryReproBuilder", "dbo." + name)
+            out = _run_pipe(server, password, "USE qrb_tz_db;\nGO\n" + body, name)
+            check(not find_sql_errors(out), "%s: the copy is installed" % name, out[:300])
+            out = run(name, same, name + "_run")
+            check("@start_date (%s UTC)" % utc in out, "%s: a local date gets the right offset" % name,
+                  "wanted %s: %s" % (utc, out[:400]))
+            check(out.count(TZ_MESSAGE) == said, "%s: %d messages about the time zone" % (name, said), out[:400])
+            check("XS!1!" in out, "%s: the caller's transaction is not doomed" % name, out[-300:])
+        for label, extra in (("the default dates", ""),
+                             ("dates with an offset", ", @start_date = '2025-01-15 09:00 +05:00', @end_date = '2025-07-15 09:00 +05:00'")):
+            out = run("tz_none", extra, "tz_quiet")
+            check(TZ_MESSAGE not in out and "XS!" in out, "no time zone message with %s" % label, out[:400])
+    finally:
+        _run_inline(server, password, drop, "tz_drop")
 
 
 def run_window_cases(server, password, only=None, verbose=False):
