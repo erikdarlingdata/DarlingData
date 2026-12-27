@@ -1368,15 +1368,21 @@ def group_blocking_sample(server, password, R, caps):
                 "UPDATE dbo.bs_c SET v += 1 WHERE id = %d; ROLLBACK;" % (i, i - 1)))
         actors.sort(key=lambda a: a[1])
 
-        out, rows, spids = sample(", @seconds_sample = 50, @client_app_name = N'nosuchapp'", actors)
+        def of(name, activity):
+            return [r for r in rows if r["spid"] == spids.get(name) and r["activity"] == activity]
+
+        # now and then SQL Server raises no report for a wait: try again
+        for _ in range(3):
+            _sqlcmd(server, password, "SET NOCOUNT ON; DELETE g FROM dbo.bs_go AS g;", database=db)
+            out, rows, spids = sample(", @seconds_sample = 50, @client_app_name = N'nosuchapp'", actors)
+            if (len(of("two_waits", "blocked")) >= 2
+                    and all(of(name, "blocked") for name in ["app1", "app2"] + ["c%d" % i for i in range(1, chain + 1)])):
+                break
         sql_err = find_sql_errors(out)
         R.check(group, "sample: no SQL error", not sql_err, str(sql_err))
         R.check(group, "@client_app_name: the message says it does not apply",
                 "@client_app_name and @client_hostname do not apply to blocking" in out,
                 out[:600])
-
-        def of(name, activity):
-            return [r for r in rows if r["spid"] == spids.get(name) and r["activity"] == activity]
 
         got = sorted(r["contentious_object"] for r in of("two_waits", "blocked"))
         R.check(group, "one transaction, two waits: a row for each, named by its table",

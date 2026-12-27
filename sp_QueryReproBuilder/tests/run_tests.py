@@ -3960,13 +3960,15 @@ WHERE t.query_sql_text LIKE N'%qrb[_]win[_]busy%';
 
 # Texts of the procedure without its mark. A monitoring tool on the server can
 # put its own Query Store queries in any database; those name it as an alias.
+# SQL Server's telemetry reads the Query Store options of each database too.
 WIN_UNMARKED = """\
 SET NOCOUNT ON;
 SELECT 'UNMARKED', COUNT_BIG(*), MIN(LEFT(t.query_sql_text, 200))
 FROM qrb_window_db.sys.query_store_query_text AS t
 WHERE t.query_sql_text LIKE N'%query[_]store[_]%'
 AND   t.query_sql_text NOT LIKE N'%sp[_]QueryReproBuilder own statement%'
-AND   t.query_sql_text NOT LIKE N'%PerformanceMonitor%';
+AND   t.query_sql_text NOT LIKE N'%PerformanceMonitor%'
+AND   t.query_sql_text NOT LIKE N'%AS QueryStoreDesiredState%';
 """
 
 # Query Store can miss what runs right after it is cleared: wait for one statement
