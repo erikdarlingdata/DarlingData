@@ -2242,7 +2242,23 @@ CREATE TABLE
 );
 
 /*
-Columns an anti semi join compares for equality (eq) and
+Rule 9: the conditions of a large scan's predicate, whether an index could seek
+on each one (part_seeks), and the columns of the scanned table that it reads
+*/
+CREATE TABLE
+    #plan_scan_parts
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    part_seeks integer NOT NULL,
+    part_columns nvarchar(max) NULL
+);
+
+/*
+Columns an anti semi join compares for equality (eq, or seekeq in the keys of an index seek) and
 columns that an operator tests with IS NULL (isnull), for the NOT IN rule
 */
 CREATE TABLE
@@ -21021,9 +21037,23 @@ BEGIN
         @pp_database_name_quoted nvarchar(258);
 
     /*
+    The default @end_date is tomorrow at midnight, but no runtime stats exist past now,
+    so the window ends at the earlier of @end_date and now. Otherwise the default window
+    counts a day that has not happened yet and executions per day come out low.
+    @start_date and @end_date are UTC here. No LEAST before SQL Server 2022.
+    */
+    SELECT
+        @pp_window_end =
+            CASE
+                WHEN @end_date > SYSUTCDATETIME()
+                THEN SYSUTCDATETIME()
+                ELSE @end_date
+            END;
+
+    /*
     With @workdays = 1 the runtime stats only cover weekdays, Monday to Friday in server local time
     (the same test the @workdays filter uses), so rule 7 divides by the weekdays in the window:
-    executions per work day. The window is @start_date up to, not including, @end_date.
+    executions per work day. The window is @start_date up to, not including, @pp_window_end.
     @start_date and @end_date are UTC here, set from the local dates with the offset in effect on
     each date, so they are turned back into local dates with the same time zone. Today's offset
     would shift local midnight an hour across a daylight saving change and could add a weekday (#1003).
@@ -21079,8 +21109,8 @@ BEGIN
                                 -1,
                                 CASE
                                     WHEN @server_time_zone IS NOT NULL
-                                    THEN CONVERT(datetime2(7), @end_date AT TIME ZONE @server_time_zone)
-                                    ELSE DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @end_date))
+                                    THEN CONVERT(datetime2(7), @pp_window_end AT TIME ZONE @server_time_zone)
+                                    ELSE DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @pp_window_end))
                                 END
                             )
                         )
@@ -21088,20 +21118,8 @@ BEGIN
         ) AS wd;
     END;
 
-    /*
-    The default @end_date is tomorrow at midnight, but no runtime stats exist past now,
-    so the window ends at the earlier of @end_date and now. Otherwise the default window
-    counts a day that has not happened yet and executions per day come out low.
-    @start_date and @end_date are UTC here. No LEAST before SQL Server 2022.
-    */
     SELECT
-        @current_table = 'plan parsing: converting plans to xml',
-        @pp_window_end =
-            CASE
-                WHEN @end_date > SYSUTCDATETIME()
-                THEN SYSUTCDATETIME()
-                ELSE @end_date
-            END;
+        @current_table = 'plan parsing: converting plans to xml';
 
     SELECT
         @pp_window_minutes =
@@ -22018,8 +22036,11 @@ BEGIN
 
     /*
     A written CAST, CONVERT or TRY_CAST does not stop a seek for every pair of types, such as
-    datetime to date or int to bigint. The plan has no column types, so they are read from the database.
-    With @get_all_databases = 1 the plans come from many databases, so each one is read in turn.
+    datetime to date or int to bigint. The plan has no column types, so they are read from the database
+    of the scanned object, which can be another one than the query ran in. Each database is read in turn.
+    The NULL row is for the objects whose types cannot be read: temp tables, table variables, and
+    objects in a database that is gone, offline or closed to the caller. Their pred_cast becomes NULL
+    (not known), unless the conversion cannot seek whatever the column type is.
     */
     SET @pp_database_cursor =
         CURSOR
@@ -22029,7 +22050,12 @@ BEGIN
         READ_ONLY
     FOR
     SELECT DISTINCT
-        po.database_id
+        object_database_id =
+            CASE
+                WHEN po.obj_table NOT LIKE N'[[][@#]%'
+                AND  HAS_DBACCESS(PARSENAME(po.obj_database, 1)) = 1
+                THEN DB_ID(PARSENAME(po.obj_database, 1))
+            END
     FROM #plan_operators AS po
     WHERE po.is_scan = 1
     AND   po.pred_cast = 1;
@@ -22043,7 +22069,8 @@ BEGIN
     WHILE @@FETCH_STATUS = 0
     BEGIN
         SELECT
-            @pp_database_name_quoted = QUOTENAME(DB_NAME(@pp_database_id));
+            /* empty for the NULL row: nothing joins to the catalog views then */
+            @pp_database_name_quoted = ISNULL(QUOTENAME(DB_NAME(@pp_database_id)) + N'.', N'');
 
         SELECT
             @pp_sql = CONVERT(nvarchar(max), N'') +
@@ -22055,7 +22082,14 @@ WITH XMLNAMESPACES
 UPDATE
     po
 SET
-    po.pred_cast = 0
+    po.pred_cast =
+        CASE
+            WHEN ca.never_seeks = 1
+            THEN 1
+            WHEN ca.not_known = 1
+            THEN NULL
+            ELSE 0
+        END
 FROM #plan_operators AS po
 JOIN #plan_predicates AS pp
   ON  pp.database_id = po.database_id
@@ -22077,78 +22111,90 @@ CROSS APPLY
             END,
         obj_alias = ISNULL(po.obj_alias, N'''')
 ) AS so
-WHERE po.database_id = @database_id
-AND   po.is_scan = 1
+CROSS APPLY
+(
+    SELECT
+        never_seeks =
+            MAX(CASE WHEN cs.cast_state = ''never'' THEN 1 ELSE 0 END),
+        not_known =
+            MAX(CASE WHEN cs.cast_state = ''unknown'' THEN 1 ELSE 0 END)
+    FROM pp.pred_xml.nodes(N''Predicate//Convert[@Implicit = "0"]'') AS c (n)
+    CROSS APPLY
+    (
+        SELECT
+            target_type = c.n.value(N''@DataType'', N''nvarchar(128)''),
+            target_bytes = c.n.value(N''@Length'', N''integer''),
+            /* NULL when the conversion is around an expression, which cannot seek */
+            column_name = c.n.value(N''(ScalarOperator/Identifier/ColumnReference/@Column)[1]'', N''nvarchar(128)'')
+    ) AS v
+    LEFT JOIN ' + @pp_database_name_quoted + N'sys.columns AS sc
+      /* OBJECT_ID opens the database in the name, so only the one being read is asked for */
+      ON  sc.object_id =
+              OBJECT_ID
+              (
+                  CASE
+                      WHEN DB_ID(PARSENAME(po.obj_database, 1)) = @object_database_id
+                      AND  po.obj_table NOT LIKE N''[[][@#]%''
+                      THEN po.obj_database + N''.'' + po.obj_schema + N''.'' + po.obj_table
+                  END
+              )
+      AND sc.name COLLATE Latin1_General_BIN2 = v.column_name
+    LEFT JOIN ' + @pp_database_name_quoted + N'sys.types AS t
+      ON t.user_type_id = sc.system_type_id
+    CROSS APPLY
+    (
+        SELECT
+            source_type = ISNULL(t.name COLLATE Latin1_General_BIN2, N'''')
+    ) AS st
+    CROSS APPLY
+    (
+        SELECT
+            cast_state =
+                CASE
+                    WHEN v.column_name IS NULL
+                    THEN ''never''
+                    /* a temp table, a table variable, or a column with a CLR type: char and varchar never seek */
+                    WHEN st.source_type = N''''
+                    AND  v.target_type IN (N''char'', N''varchar'')
+                    AND  (so.obj_table_variable <> N'''' OR sc.object_id IS NOT NULL)
+                    THEN ''never''
+                    WHEN st.source_type = N''''
+                    THEN ''unknown''
+                    /* the pairs SQL Server can still seek through */
+                    WHEN st.source_type IN (N''tinyint'', N''smallint'', N''int'', N''bigint'', N''decimal'', N''numeric'', N''money'', N''smallmoney'', N''float'', N''real'', N''bit'')
+                    AND  v.target_type IN (N''tinyint'', N''smallint'', N''int'', N''bigint'', N''decimal'', N''numeric'', N''money'', N''smallmoney'', N''float'', N''real'')
+                    THEN ''seeks''
+                    WHEN st.source_type IN (N''date'', N''datetime'', N''datetime2'', N''smalldatetime'')
+                    AND  v.target_type IN (N''date'', N''datetime'', N''datetime2'', N''smalldatetime'', N''datetimeoffset'')
+                    THEN ''seeks''
+                    WHEN st.source_type = v.target_type
+                    AND  v.target_type IN (N''datetimeoffset'', N''time'', N''bit'')
+                    THEN ''seeks''
+                    /* the same type and length as the column */
+                    WHEN st.source_type = v.target_type
+                    AND  ISNULL(v.target_bytes, sc.max_length) = sc.max_length
+                    THEN ''seeks''
+                    WHEN st.source_type IN (N''char'', N''varchar'')
+                    AND  ISNULL(sc.collation_name, N'''') NOT LIKE N''SQL[_]%''
+                    AND  v.target_type IN (N''nchar'', N''nvarchar'')
+                    AND  v.target_bytes >= 2 * sc.max_length
+                    THEN ''seeks''
+                    ELSE ''never''
+                END
+    ) AS cs
+    WHERE c.n.exist(N''.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]'') = 1
+) AS ca
+WHERE po.is_scan = 1
 AND   po.pred_cast = 1
-AND   NOT EXISTS
+AND   ISNULL
       (
-          SELECT
-              1/0
-          FROM pp.pred_xml.nodes(N''Predicate//Convert[@Implicit = "0"]'') AS c (n)
-          CROSS APPLY
-          (
-              SELECT
-                  target_type = c.n.value(N''@DataType'', N''nvarchar(128)''),
-                  target_bytes = c.n.value(N''@Length'', N''integer''),
-                  /* NULL when the conversion is around an expression, which cannot seek */
-                  column_name = c.n.value(N''(ScalarOperator/Identifier/ColumnReference/@Column)[1]'', N''nvarchar(128)'')
-          ) AS v
-          LEFT JOIN ' + @pp_database_name_quoted + N'.sys.columns AS sc
-            /* OBJECT_ID opens the database in the name, so only the one being read is asked for */
-            ON  sc.object_id =
-                    OBJECT_ID
-                    (
-                        CASE
-                            WHEN PARSENAME(po.obj_database, 1) COLLATE Latin1_General_BIN2 = DB_NAME(@database_id) COLLATE Latin1_General_BIN2
-                            THEN po.obj_database + N''.'' + po.obj_schema + N''.'' + po.obj_table
-                        END
-                    )
-            AND sc.name COLLATE Latin1_General_BIN2 = v.column_name
-          LEFT JOIN ' + @pp_database_name_quoted + N'.sys.types AS t
-            ON t.user_type_id = sc.system_type_id
-          CROSS APPLY
-          (
-              SELECT
-                  source_type = ISNULL(t.name COLLATE Latin1_General_BIN2, N'''')
-          ) AS st
-          WHERE c.n.exist(N''.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 1) = "#" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]'') = 1
-          AND
-          (
-               v.column_name IS NULL
-            OR NOT
-               (
-                   /* the pairs SQL Server can still seek through */
-                   (
-                       st.source_type IN (N''tinyint'', N''smallint'', N''int'', N''bigint'', N''decimal'', N''numeric'', N''money'', N''smallmoney'', N''float'', N''real'', N''bit'')
-                   AND v.target_type IN (N''tinyint'', N''smallint'', N''int'', N''bigint'', N''decimal'', N''numeric'', N''money'', N''smallmoney'', N''float'', N''real'')
-                   )
-                OR (
-                       st.source_type IN (N''date'', N''datetime'', N''datetime2'', N''smalldatetime'')
-                   AND v.target_type IN (N''date'', N''datetime'', N''datetime2'', N''smalldatetime'', N''datetimeoffset'')
-                   )
-                OR (
-                       st.source_type = v.target_type
-                   AND v.target_type IN (N''datetimeoffset'', N''time'', N''bit'')
-                   )
-                   /* the same type and length as the column */
-                OR (
-                       st.source_type = v.target_type
-                   AND ISNULL(v.target_bytes, sc.max_length) = sc.max_length
-                   )
-                OR (
-                       st.source_type IN (N''char'', N''varchar'')
-                   AND ISNULL(sc.collation_name, N'''') NOT LIKE N''SQL[_]%''
-                   AND v.target_type IN (N''nchar'', N''nvarchar'')
-                   AND v.target_bytes >= 2 * sc.max_length
-                   )
-                   /* a column of a temp table or table variable: only char and varchar never seek */
-                OR (
-                       st.source_type = N''''
-                   AND v.target_type NOT IN (N''char'', N''varchar'')
-                   )
-               )
-          )
-      )
+          CASE
+              WHEN po.obj_table NOT LIKE N''[[][@#]%''
+              AND  HAS_DBACCESS(PARSENAME(po.obj_database, 1)) = 1
+              THEN DB_ID(PARSENAME(po.obj_database, 1))
+          END,
+          -1
+      ) = ISNULL(@object_database_id, -1)
 OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
 
         IF @debug = 1
@@ -22174,7 +22220,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
 
         EXECUTE sys.sp_executesql
             @pp_sql,
-          N'@database_id integer',
+          N'@object_database_id integer',
             @pp_database_id;
 
         FETCH NEXT
@@ -22189,6 +22235,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
     defines is read with where it comes from: an Aggregate (Stream Aggregate, Hash Match aggregate,
     Window Aggregate) or a Sequence (Sequence Project) in its definition, a table column in it, and the
     Exprs it is built from, so a Compute Scalar chain can be followed to its source.
+    A Filter in a statement with a window function (a Segment or a Window Aggregate) is read too, whatever
+    its predicate reads, as it can only move below a window when it reads nothing but PARTITION BY columns.
     */
     SELECT
         @pp_has_expr_filter =
@@ -22200,7 +22248,21 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                          FROM #plan_operators AS po
                          WHERE po.physical_op = N'Filter'
                          AND   po.startup_expr = 0
-                         AND   po.pred_expr_col = 1
+                         AND
+                         (
+                              po.pred_expr_col = 1
+                           OR EXISTS
+                              (
+                                  SELECT
+                                      1/0
+                                  FROM #plan_operators AS wo
+                                  WHERE wo.database_id = po.database_id
+                                  AND   wo.plan_id = po.plan_id
+                                  AND   wo.stmt_id = po.stmt_id
+                                  AND   wo.qp_id = po.qp_id
+                                  AND   wo.physical_op IN (N'Segment', N'Window Aggregate')
+                              )
+                         )
                      )
                 THEN 1
                 ELSE 0
@@ -22261,7 +22323,21 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
         ) AS pt (part)
         WHERE po.physical_op = N'Filter'
         AND   po.startup_expr = 0
-        AND   po.pred_expr_col = 1
+        AND
+        (
+             po.pred_expr_col = 1
+          OR EXISTS
+             (
+                 SELECT
+                     1/0
+                 FROM #plan_operators AS wo
+                 WHERE wo.database_id = po.database_id
+                 AND   wo.plan_id = po.plan_id
+                 AND   wo.stmt_id = po.stmt_id
+                 AND   wo.qp_id = po.qp_id
+                 AND   wo.physical_op IN (N'Segment', N'Window Aggregate')
+             )
+        )
         OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
         WITH XMLNAMESPACES
@@ -22698,6 +22774,71 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                       ]'
               ) = 1
         OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
+
+        /*
+        A Filter above a window function can only move below it when it drops whole partitions. Any other
+        filter takes rows away from the window and changes its result. So a part counts only when each column
+        it reads is a PARTITION BY column of every window below the Filter: the GroupBy of a Segment
+        (row mode) or the PartitionColumns of a Window Aggregate (batch mode). A window with no
+        PARTITION BY has no such columns.
+        */
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        UPDATE
+            fp
+        SET
+            fp.part_flag = 0
+        FROM #plan_filter_parts AS fp
+        JOIN #plan_statements AS ps
+          ON  ps.database_id = fp.database_id
+          AND ps.plan_id = fp.plan_id
+          AND ps.stmt_id = fp.stmt_id
+          AND ps.qp_id = fp.qp_id
+        WHERE fp.part_flag = 1
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #plan_operators AS wo
+                  WHERE wo.database_id = fp.database_id
+                  AND   wo.plan_id = fp.plan_id
+                  AND   wo.stmt_id = fp.stmt_id
+                  AND   wo.qp_id = fp.qp_id
+                  AND   wo.physical_op IN (N'Segment', N'Window Aggregate')
+              )
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM fp.part_xml.nodes(N'.//ColumnReference[not(substring(@Column, 1, 1) = "@")]') AS c (col)
+                  CROSS APPLY
+                  (
+                      SELECT
+                          col_database = ISNULL(c.col.value(N'(@Database)[1]', N'nvarchar(258)'), N''),
+                          col_schema = ISNULL(c.col.value(N'(@Schema)[1]', N'nvarchar(258)'), N''),
+                          col_table = ISNULL(c.col.value(N'(@Table)[1]', N'nvarchar(258)'), N''),
+                          col_alias = ISNULL(c.col.value(N'(@Alias)[1]', N'nvarchar(258)'), N''),
+                          col_name = c.col.value(N'(@Column)[1]', N'sysname')
+                  ) AS cv
+                  WHERE ps.qp_xml.exist
+                        (
+                            N'.//RelOp[@PhysicalOp = "Filter"][@NodeId = sql:column("fp.node_id")]//RelOp[@PhysicalOp = "Segment" or @PhysicalOp = "Window Aggregate"]
+                                [
+                                    not
+                                    (
+                                        */*[self::GroupBy or self::PartitionColumns]/ColumnReference
+                                            [@Column = sql:column("cv.col_name")]
+                                            [@Table = sql:column("cv.col_table") or empty(@Table) and sql:column("cv.col_table") = ""]
+                                            [@Alias = sql:column("cv.col_alias") or empty(@Alias) and sql:column("cv.col_alias") = ""]
+                                            [@Schema = sql:column("cv.col_schema") or empty(@Schema) and sql:column("cv.col_schema") = ""]
+                                            [@Database = sql:column("cv.col_database") or empty(@Database) and sql:column("cv.col_database") = ""]
+                                    )
+                                ]'
+                        ) = 1
+              )
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
     END;
 
     /*
@@ -22945,6 +23086,89 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
         CROSS APPLY r.rel.nodes
         (
             N'*/Predicate//Compare[@CompareOp = "EQ"]/ScalarOperator//ColumnReference[@Column]'
+        ) AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                col_ref =
+                    ISNULL(c.col.value(N'(@Database)[1]', N'nvarchar(258)') + N'.', N'') +
+                    ISNULL(c.col.value(N'(@Schema)[1]', N'nvarchar(258)') + N'.', N'') +
+                    ISNULL(c.col.value(N'(@Table)[1]', N'nvarchar(258)') + N'.', N'') +
+                    QUOTENAME(c.col.value(N'(@Column)[1]', N'sysname'))
+        ) AS cv
+        WHERE cv.col_ref IS NOT NULL
+        OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
+    END;
+
+    /*
+    The equality of a nested loops anti join can sit in the seek keys of its inner side: a key column
+    that equals a column of the outer row. A constant, a variable or a NULL is not that equality.
+    It is its own kind (seekeq), as rule 5 only counts it on the inner side of an anti join. That can be another
+    anti join than the one with the IS NULL test: SQL Server can check for NULLs first, in an anti join of its own.
+    */
+    IF @pp_has_lasj = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_anti_cols
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            col_kind,
+            col_ref
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            sv.node_id,
+            col_kind = 'seekeq',
+            cv.col_ref
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS aj
+                      WHERE aj.database_id = ps0.database_id
+                      AND   aj.plan_id = ps0.plan_id
+                      AND   aj.stmt_id = ps0.stmt_id
+                      AND   aj.qp_id = ps0.qp_id
+                      AND   aj.logical_op = N'Left Anti Semi Join'
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[@PhysicalOp = "Index Seek" or @PhysicalOp = "Clustered Index Seek"]') AS r (rel)
+        CROSS APPLY
+        (
+            SELECT
+                node_id =
+                    r.rel.value(N'(@NodeId)[1]', N'integer')
+        ) AS sv
+        CROSS APPLY r.rel.nodes(N'*/SeekPredicates//Prefix[@ScanType = "EQ"]') AS x (prefix)
+        /* a key column and its value have the same position; an index has 32 key columns at most */
+        CROSS JOIN
+        (
+            SELECT TOP (32)
+                key_ord =
+                    CONVERT(integer, ROW_NUMBER() OVER (ORDER BY (SELECT NULL)))
+            FROM sys.all_columns AS ac
+        ) AS k
+        CROSS APPLY x.prefix.nodes
+        (
+            N'.[RangeExpressions/ScalarOperator[position() = sql:column("k.key_ord")]//ColumnReference[not(substring(@Column, 1, 1) = "@")]]/RangeColumns/ColumnReference[position() = sql:column("k.key_ord")][@Column]'
         ) AS c (col)
         CROSS APPLY
         (
@@ -24772,7 +24996,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                     AND eq.stmt_id = nl.stmt_id
                     AND eq.qp_id = nl.qp_id
                     AND eq.col_ref = nl.col_ref
-                    AND eq.col_kind = 'eq'
+                    AND eq.col_kind IN ('eq', 'seekeq')
                   WHERE nl.database_id = pf.database_id
                   AND   nl.plan_id = pf.plan_id
                   AND   nl.col_kind = 'isnull'
@@ -24892,7 +25116,9 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
             finding =
                 N'The plan has an anti join that handles NULLs: it tests ' + nl.col_ref +
                 N' IS NULL, and that column is one the anti join compares. The optimizer only adds that handling when it cannot prove ' +
-                N'the column is NOT NULL, as with NOT IN over a nullable column. Rewrite with NOT EXISTS, or make the column NOT NULL.'
+                N'the column is NOT NULL, as with NOT IN over a nullable column. NOT IN returns no rows when the inner side has a NULL, ' +
+                N'and NOT EXISTS does, so a rewrite can change the result. If the NULLs do not belong there, rewrite with NOT EXISTS, ' +
+                N'or keep NOT IN and add IS NOT NULL to the subquery.'
         FROM inner_nodes AS i
         JOIN #plan_anti_cols AS nl
           ON  nl.database_id = i.database_id
@@ -24914,8 +25140,27 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                   AND   eq.plan_id = nl.plan_id
                   AND   eq.stmt_id = nl.stmt_id
                   AND   eq.qp_id = nl.qp_id
-                  AND   eq.col_kind = 'eq'
                   AND   eq.col_ref = nl.col_ref
+                  AND
+                  (
+                       eq.col_kind = 'eq'
+                    OR
+                    (
+                         eq.col_kind = 'seekeq'
+                     AND EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM inner_nodes AS i2
+                             WHERE i2.database_id = i.database_id
+                             AND   i2.plan_id = i.plan_id
+                             AND   i2.stmt_id = i.stmt_id
+                             AND   i2.qp_id = i.qp_id
+                             AND   i2.node_id = eq.node_id
+                             AND   i2.is_inner = 1
+                         )
+                    )
+                  )
               )
         GROUP BY
             pf.database_id,
@@ -25204,7 +25449,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
     A predicate that reads a computed value (an Expr) is checked part by part (the conditions of a
     top level AND). A part that reads an aggregate or window function result, directly or through a
     Compute Scalar chain, can only be checked here, so it does not count. Any other part that reads a
-    table column, directly or through a Compute Scalar, counts. The plan has no text for each part, so
+    table column, directly or through a Compute Scalar, counts, unless a window function below the Filter
+    needs the rows it would drop: a Filter in a statement with a window is checked part by part too. The plan has no text for each part, so
     the finding shows the whole predicate and says when part of it reads an aggregate or window result.
     */
     INSERT
@@ -25252,6 +25498,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
     CROSS APPLY
     (
         SELECT
+            all_parts =
+                COUNT_BIG(*),
             flag_parts =
                 ISNULL(SUM(CASE WHEN fp.part_flag = 1 THEN 1 ELSE 0 END), 0),
             agg_parts =
@@ -25272,18 +25520,112 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
         (
             ISNULL(po.pred_expr_col, 0) = 0
         AND po.pred_base_col = 1
+        AND fc.all_parts = 0
         )
-     OR
-        (
-            po.pred_expr_col = 1
-        AND fc.flag_parts > 0
-        )
+     OR fc.flag_parts > 0
     )
     OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
+    Rule 9 only promises a seek for a part of the predicate that an index can seek on: one that compares
+    a column of the scanned table with something that is not in the same row (a constant, a variable,
+    a parameter or an outer reference). a < b and a + b = 5 cannot seek. An OR can only seek when each
+    of its branches can, and an AND inside a branch when one of its conditions can.
+    A CAST or CONVERT counts when its column type is known to seek. A bitmap probe is no part at all.
+    */
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_scan_parts
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        node_id,
+        part_seeks,
+        part_columns
+    )
+    SELECT
+        po.database_id,
+        po.plan_id,
+        po.stmt_id,
+        po.qp_id,
+        po.node_id,
+        part_seeks =
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM pt.part.nodes(N'(self::*[Logical/@Operation = "OR"]/Logical/ScalarOperator, self::*[not(Logical/@Operation = "OR")])') AS b (branch)
+                         WHERE NOT EXISTS
+                               (
+                                   SELECT
+                                       1/0
+                                   FROM b.branch.nodes(N'(self::*[Logical/@Operation = "AND"]/Logical/ScalarOperator, self::*[not(Logical/@Operation = "AND")])') AS l (leaf)
+                                   WHERE l.leaf.exist(N'(Compare[ScalarOperator/Identifier/ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")]][ScalarOperator[not(.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")])]], Intrinsic[lower-case(@FunctionName) = "like"][ScalarOperator[1]/Identifier/ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")]][ScalarOperator[2][not(.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")])]])') = 1
+                                   OR
+                                   (
+                                        po.pred_cast = 0
+                                    AND l.leaf.exist(N'(Compare[ScalarOperator/Convert/ScalarOperator/Identifier/ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")]][ScalarOperator[not(.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")])]], Intrinsic[lower-case(@FunctionName) = "like"][ScalarOperator[1]/Convert/ScalarOperator/Identifier/ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")]][ScalarOperator[2][not(.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")])]])') = 1
+                                   )
+                               )
+                     )
+                THEN 0
+                ELSE 1
+            END,
+        part_columns =
+            (
+                SELECT DISTINCT
+                    [text()] =
+                        N', ' +
+                        QUOTENAME(c.col.value(N'(@Column)[1]', N'sysname'))
+                FROM pt.part.nodes(N'.//ColumnReference[@Table = sql:column("so.obj_table") or @Table = sql:column("so.obj_table_variable")][@Alias = sql:column("so.obj_alias") or empty(@Alias) and sql:column("so.obj_alias") = ""][empty(@Schema) or @Schema = sql:column("so.obj_schema")][empty(@Database) or @Database = sql:column("so.obj_database")]') AS c (col)
+                FOR
+                    XML
+                    PATH(N''),
+                    TYPE
+            ).value(N'(./text())[1]', N'nvarchar(max)')
+    FROM #plan_operators AS po
+    JOIN #plan_predicates AS pp
+      ON  pp.database_id = po.database_id
+      AND pp.plan_id = po.plan_id
+      AND pp.stmt_id = po.stmt_id
+      AND pp.qp_id = po.qp_id
+      AND pp.node_id = po.node_id
+    CROSS APPLY
+    (
+        SELECT
+            obj_database = ISNULL(po.obj_database, N''),
+            obj_schema = ISNULL(po.obj_schema, N''),
+            obj_table = ISNULL(po.obj_table, N''),
+            obj_table_variable =
+                CASE
+                    WHEN po.obj_table LIKE N'[[][@#]%'
+                    THEN SUBSTRING(po.obj_table, 2, LEN(po.obj_table) - 2)
+                    ELSE N''
+                END,
+            obj_alias = ISNULL(po.obj_alias, N'')
+    ) AS so
+    CROSS APPLY pp.pred_xml.nodes
+    (
+        N'(Predicate/ScalarOperator[Logical/@Operation = "AND"]/Logical/ScalarOperator, Predicate/ScalarOperator[not(Logical/@Operation = "AND")])'
+    ) AS pt (part)
+    WHERE po.is_scan = 1
+    AND   po.table_cardinality >= @pp_scan_rows
+    AND   ISNULL(po.pred_bitmap_only, 0) = 0
+    AND   pt.part.exist(N'Intrinsic[@FunctionName = "PROBE"]') = 0
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
+
+    /*
     Rule 9: scan with residual predicate
-    A predicate that only probes a bitmap is not residual
+    A predicate that only probes a bitmap is not residual, and neither is one with no part that an index
+    can seek on, unless rule 10 flags it or the type of the column in a CAST or CONVERT is not known
     */
     INSERT
         #plan_findings
@@ -25332,6 +25674,10 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                          THEN N'; a char or varchar column with a Windows collation can still seek when compared with nvarchar.'
                          ELSE N'.'
                      END
+                WHEN sc.seek_parts = 0
+                THEN N'. The type of the converted column could not be read, so check whether that conversion can seek before you add an index.'
+                WHEN sc.seek_parts < sc.all_parts
+                THEN N'. An index on ' + STUFF(sc.seek_columns, 1, 2, N'') + N' would let it seek for that part of the predicate.'
                 ELSE N'. An index on the predicate columns would let it seek.'
             END
     FROM #plan_operators AS po
@@ -25346,10 +25692,50 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
                 ISNULL(po.obj_schema + N'.', N'') +
                 po.obj_table
     ) AS tn
+    CROSS APPLY
+    (
+        SELECT
+            all_parts =
+                COUNT_BIG(*),
+            seek_parts =
+                ISNULL(SUM(sp.part_seeks), 0),
+            seek_columns =
+                (
+                    SELECT DISTINCT
+                        [text()] = sp2.part_columns
+                    FROM #plan_scan_parts AS sp2
+                    WHERE sp2.database_id = po.database_id
+                    AND   sp2.plan_id = po.plan_id
+                    AND   sp2.stmt_id = po.stmt_id
+                    AND   sp2.qp_id = po.qp_id
+                    AND   sp2.node_id = po.node_id
+                    AND   sp2.part_seeks = 1
+                    FOR
+                        XML
+                        PATH(N''),
+                        TYPE
+                ).value(N'(./text())[1]', N'nvarchar(max)')
+        FROM #plan_scan_parts AS sp
+        WHERE sp.database_id = po.database_id
+        AND   sp.plan_id = po.plan_id
+        AND   sp.stmt_id = po.stmt_id
+        AND   sp.qp_id = po.qp_id
+        AND   sp.node_id = po.node_id
+    ) AS sc
     WHERE po.is_scan = 1
     AND   po.pred_text IS NOT NULL
     AND   po.table_cardinality >= @pp_scan_rows
     AND   ISNULL(po.pred_bitmap_only, 0) = 0
+    AND
+    (
+         sc.seek_parts > 0
+      OR po.pred_intrinsic = 1
+      OR po.pred_convert = 1
+      OR po.pred_if = 1
+      OR po.pred_like_lead = 1
+      OR po.pred_cast = 1
+      OR po.pred_cast IS NULL
+    )
     OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*
@@ -27816,6 +28202,13 @@ BEGIN
             fp.part_agg,
             fp.part_flag
         FROM #plan_filter_parts AS fp
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
+
+        SELECT
+            table_name =
+                '#plan_scan_parts',
+            sp.*
+        FROM #plan_scan_parts AS sp
         OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
 
         SELECT
