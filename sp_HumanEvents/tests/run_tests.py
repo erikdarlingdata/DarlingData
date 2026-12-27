@@ -3207,6 +3207,11 @@ def group_blockviewer_sources(server, password, R, caps):
         # --- SET ROWCOUNT in the caller's session
         o = viewer(table_args, "SET ROWCOUNT 1; ")
         R.check(group, "SET ROWCOUNT 1: both reports are still read", "(2 total events" in o, o[-400:])
+        o = viewer(table_args + "; SELECT 'BV_TRAN:' + CONVERT(varchar(10), @@TRANCOUNT) + ':' + "
+                   "CONVERT(varchar(10), @@OPTIONS & 2); IF @@TRANCOUNT > 0 ROLLBACK",
+                   "SET IMPLICIT_TRANSACTIONS ON; ")
+        R.check(group, "IMPLICIT_TRANSACTIONS ON leaves no transaction open, and it comes back",
+                "(2 total events" in o and "BV_TRAN:0:2" in o, o[-400:])
 
         # --- dates
         old_end = time.strftime("%Y-%m-%dT%H:%M:%S",
@@ -3417,6 +3422,259 @@ def group_blockviewer_sources(server, password, R, caps):
 
 
 # ---------------------------------------------------------------- main
+def _collector_fixes_1263(server, password, R, caps):
+    """Collector cases for issue #1263. They use copies of the procedure in a
+    scratch database.
+
+    1. An output database that can't be written to is refused before the
+       running keeper session of the same name is dropped.
+    2. The retention delete leaves the table of a dropped session alone. It
+       runs in the first minutes of an hour, so its copy runs it on every pass.
+    3. A log table dropped by hand is made again and logged to, and never over
+       an object of another type.
+    4. A stopped session that the login may not start gets one warning.
+    5. A second procedure named sp_HumanEvents in another schema is ignored."""
+    G = "CollectorFixes"
+    db = "fix_dd_1263_test"
+    out_db = "fix_dd_1263_out"
+    host = "he_1263_test"
+    login = "he_low_1263"
+    q = "keeper_HumanEvents_query_fixdd1263"
+    w = "keeper_HumanEvents_waits_fixdd1263"
+    c = "keeper_HumanEvents_compiles_fixdd1263"
+    cp = c + "_parameterization"
+    target = "@output_database_name = N'" + db + "', @output_schema_name = N'dbo'"
+    drop_db = " ".join(
+        "IF DB_ID('" + d + "') IS NOT NULL BEGIN "
+        "IF DATABASEPROPERTYEX('" + d + "', 'Status') = 'ONLINE' "
+        "ALTER DATABASE [" + d + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "ELSE ALTER DATABASE [" + d + "] SET ONLINE; "
+        "DROP DATABASE [" + d + "]; END;" for d in (db, out_db))
+    drop_login = "IF SUSER_ID(N'" + login + "') IS NOT NULL DROP LOGIN " + login + ";"
+    procs = []
+
+    def run(sql, database="master"):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        return out + "\n" + err
+
+    def value(sql):
+        return _f1039_objects(server, password, db, sql)
+
+    def number(sql):
+        v = value("SELECT 'RESULT|v|' + CONVERT(varchar(20), (" + sql + "));")
+        return int(v) if v and v.isdigit() else -1
+
+    def rows(table, where="1 = 1"):
+        if not is_table(table):
+            return 0
+        return number("SELECT COUNT_BIG(*) FROM dbo." + table + " AS t WITH (NOLOCK) WHERE " + where)
+
+    def is_table(name):
+        return number("SELECT COUNT_BIG(*) FROM sys.tables AS t WHERE t.name = N'" + name + "'") == 1
+
+    def is_view(name):
+        return number("SELECT COUNT_BIG(*) FROM sys.views AS v WHERE v.name = N'" + name + "'") == 1
+
+    def copy(proc_name, *changes):
+        """Put a copy of the installed procedure in the scratch database."""
+        return run(
+            "SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; "
+            "DECLARE @d nvarchar(max) = (SELECT m.definition FROM " + QS_PROC_DB + ".sys.sql_modules AS m "
+            "WHERE m.object_id = OBJECT_ID(N'" + QS_PROC_DB + ".dbo.sp_HumanEvents')); " +
+            "".join("IF CHARINDEX(N'" + _esc(old) + "', @d) = 0 RAISERROR(N'marker not found', 16, 1); "
+                    "SET @d = REPLACE(@d, N'" + _esc(old) + "', N'" + _esc(new) + "'); "
+                    for old, new in changes) +
+            "SET @d = STUFF(@d, CHARINDEX(N'dbo.sp_HumanEvents', @d), LEN(N'dbo.sp_HumanEvents'), "
+            "N'dbo." + proc_name + "'); "
+            "EXECUTE [" + db + "].sys.sp_executesql @d;")
+
+    def session(name, extra):
+        parts = name.split("_")
+        return run("EXECUTE dbo.he_copy @event_type = N'" + parts[2] + "', @keep_alive = 1, "
+                   "@custom_name = N'" + parts[3] + "', @database_name = N'" + db + "'" + extra + ";", db)
+
+    def drop(*names):
+        run(" ".join(
+            "IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'" + n + "') "
+            "DROP EVENT SESSION " + n + " ON SERVER;" for n in names))
+
+    def running(name):
+        """The id of a running session: a session that is made again gets a new one."""
+        return value("SELECT 'RESULT|v|' + CONVERT(varchar(11), MAX(ses.event_session_id)) "
+                     "FROM sys.server_event_sessions AS ses JOIN sys.dm_xe_sessions AS s "
+                     "ON s.name = ses.name WHERE ses.name = N'" + name + "';")
+
+    def between_passes(p):
+        """A table dropped while a pass writes to it ends the run, so wait for its WAITFOR."""
+        return _f1039_wait(lambda: number(
+            "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests AS r "
+            "JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id "
+            "WHERE s.host_name = N'" + host + "' AND r.wait_type = N'WAITFOR' "
+            "AND r.wait_time < 2500") == 1, 30, p)
+
+    def start(proc_name, prefix=""):
+        p = _f1039_start(server, password,
+                         "SET NOCOUNT ON; " + prefix + "EXECUTE dbo." + proc_name +
+                         " @event_type = N'waits', " + target + ";", host, db)
+        procs.append(p)
+        return p
+
+    def stop(p):
+        return _f1039_stop(server, password, p, host)
+
+    def work():
+        run("SELECT x = COUNT_BIG(*) FROM dbo.marker_1263 AS m;", db)
+
+    old_row = "INSERT dbo.%s (event_time, event_type) VALUES ('20200101', N'old_1263');"
+    is_old = "t.event_type = N'old_1263'"
+
+    try:
+        drop(q, w, c)
+        o = run(drop_db + " CREATE DATABASE [" + db + "]; CREATE DATABASE [" + out_db + "];")
+        o += run("CREATE TABLE dbo.marker_1263 (i integer);", db)
+        o += copy("he_copy")
+        o += copy("he_purge", (") <= 5", ") <= 59"),
+                  ("SET @delete_tracker = DATEPART(HOUR, SYSDATETIME());", "SET @delete_tracker = NULL;"))
+        o += run(drop_login + " DECLARE @c nvarchar(400) = N'CREATE LOGIN " + login + " WITH PASSWORD = ''aA1!' + "
+                 "CONVERT(nvarchar(36), NEWID()) + N''';'; EXECUTE (@c); "
+                 "GRANT VIEW SERVER STATE TO " + login + "; GRANT ALTER ANY EVENT SESSION TO " + login + ";")
+        o += run("CREATE USER " + login + " FOR LOGIN " + login + "; "
+                 "ALTER ROLE db_owner ADD MEMBER " + login + ";", db)
+        R.check(G, "1263 setup", not find_sql_errors(o), o[-400:])
+
+        # ----- an output database that can't be written to -------------
+        o = session(q, ", @query_duration_ms = 0, @skip_plans = 1")
+        R.check(G, "1263 setup: query session", running(q) is not None, o[-400:])
+        for label, change, prefix in (
+                ("a database without a user for the login", "", "EXECUTE AS LOGIN = N'" + login + "'; "),
+                ("a read-only database", "SET READ_ONLY WITH ROLLBACK IMMEDIATE", ""),
+                ("an offline database", "SET OFFLINE WITH ROLLBACK IMMEDIATE", "")):
+            if change:
+                run("ALTER DATABASE [" + out_db + "] " + change + ";")
+            before = running(q)
+            o, e = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; " + prefix + "EXECUTE dbo.he_copy @event_type = N'query', "
+                           "@keep_alive = 1, @custom_name = N'fixdd1263', @output_database_name = N'" + out_db +
+                           "', @output_schema_name = N'dbo';", database=db, query_timeout=20, subprocess_timeout=60)
+            R.check(G, label + " for output: the call fails and the running session stays",
+                    before is not None and running(q) == before and "Level 11" in o + e and out_db in o + e,
+                    "%s, then %s: %s" % (before, running(q), (o + e)[-400:]))
+
+        # ----- the retention delete and a dropped session --------------
+        tables = [w]
+        session(w, ", @wait_duration_ms = 60000")
+        if caps["compile_events"] and caps["param_events"]:
+            session(c, "")
+            tables += [c, cp]
+        p = start("he_purge")
+        _f1039_wait(lambda: is_view("HumanEvents_WaitsTotal"), 60, p)
+        run(" ".join(old_row % name for name in tables), db)
+        R.check(G, "old rows of sessions that exist are deleted",
+                _f1039_wait(lambda: all(is_table(n) and rows(n, is_old) == 0 for n in tables), 40, p),
+                "%s" % [(n, rows(n, is_old)) for n in tables])
+        drop(w, c)
+        run(" ".join(old_row % name for name in tables), db)
+        time.sleep(13)
+        kept = [(n, rows(n, is_old)) for n in tables]
+        o = stop(p)
+        R.check(G, "old rows of dropped sessions stay",
+                all(n == 1 for _, n in kept) and not find_sql_errors(o.split("Msg 596")[0]), "%s %s" % (kept, o[-300:]))
+
+        # ----- a log table dropped by hand -----------------------------
+        run(" ".join("DROP TABLE IF EXISTS dbo." + n + ";" for n in tables), db)
+        session(w, ", @wait_duration_ms = 60000")
+        if len(tables) > 1:
+            session(c, "")
+        p = start("he_copy")
+
+        def logs():
+            before = rows(q)
+            work()
+            return _f1039_wait(lambda: rows(q) > before, 40, p)
+
+        R.check(G, "setup: the collector logs", logs(), "no row in " + q)
+        _f1039_wait(lambda: is_view("HumanEvents_WaitsTotal") and all(is_table(n) for n in tables), 40, p)
+        between_passes(p)
+        run("DROP TABLE dbo." + q + ";", db)
+        R.check(G, "a dropped log table is made again",
+                _f1039_wait(lambda: is_table(q), 40, p), "no table")
+        R.check(G, "events are logged to the table that was made again", logs(), "no new row")
+        if len(tables) > 1:
+            for name in (cp, c):
+                between_passes(p)
+                run("DROP TABLE dbo." + name + ";", db)
+                R.check(G, "a dropped table of a compiles session is made again: " + name,
+                        _f1039_wait(lambda: is_table(name), 40, p), "ended: %s" % p.poll())
+        # a dropped session does not get its table back
+        between_passes(p)
+        drop(c)
+        run("DROP TABLE IF EXISTS dbo." + c + ", dbo." + cp + ";", db)
+        run("DROP TABLE dbo." + w + "; EXECUTE (N'CREATE VIEW dbo." + w + " AS SELECT x = 1;');", db)
+        time.sleep(13)
+        R.check(G, "a view with the name of a dropped log table stays, and other sessions are logged",
+                is_view(w) and not is_table(w) and logs(), "view %s, ended: %s" % (is_view(w), p.poll()))
+        R.check(G, "the table of a dropped session is not made again", not is_table(c), "made again")
+        between_passes(p)
+        run("DROP VIEW dbo." + w + ";", db)
+        R.check(G, "the table is made again when the view is gone",
+                _f1039_wait(lambda: is_table(w), 40, p), "no table")
+        o = stop(p)
+        R.check(G, "the run names the tables that were gone",
+                q in o and w in o, o[-600:])
+
+        # ----- a stopped session that can't be started -----------------
+        run("REVOKE ALTER ANY EVENT SESSION TO " + login + ";")
+        run("ALTER EVENT SESSION " + q + " ON SERVER STATE = STOP; "
+            "ALTER EVENT SESSION " + w + " ON SERVER STATE = STOP;")
+        p = start("he_copy", "EXECUTE AS LOGIN = N'" + login + "'; ")
+        time.sleep(17)
+        alive = p.poll() is None
+        o = stop(p)
+        R.check(G, "a login that can't start a stopped session is told once for each session",
+                alive and running(q) is None
+                and all(sum(1 for line in o.splitlines() if n in line) == 1 for n in (q, w)), o[-600:])
+        # a session dropped between the check and the start
+        o = copy("he_gone", ("    ALTER EVENT SESSION {name} ON SERVER STATE = START;",
+                             "    DROP EVENT SESSION {name} ON SERVER; ALTER EVENT SESSION {name} ON SERVER STATE = START;"))
+        p = start("he_gone")
+        time.sleep(8)
+        alive = p.poll() is None
+        o += stop(p)
+        R.check(G, "a session dropped before it could be started gets no warning",
+                alive and "marker not found" not in o and q not in o and w not in o
+                and number("SELECT COUNT_BIG(*) FROM sys.server_event_sessions AS s "
+                           "WHERE s.name IN (N'" + q + "', N'" + w + "')") == 0, o[-600:])
+
+        # ----- two procedures with the same name -----------------------
+        o = copy("sp_HumanEvents")
+        proc = "EXECUTE [" + db + "].dbo.sp_HumanEvents "
+        alone = run(proc + "@help = 1;", db)
+        o += run("EXECUTE (N'CREATE SCHEMA he1263;'); EXECUTE (N'CREATE PROCEDURE he1263.sp_HumanEvents "
+                 "@sample_divisor integer AS SELECT x = 1;');", db)
+        R.check(G, "@help = 1 lists only the parameters of the procedure that runs",
+                "@sample_divisor" in alone and run(proc + "@help = 1;", db) == alone, o[-300:])
+        run("EXECUTE (N'DROP VIEW IF EXISTS dbo.HumanEvents_WaitsTotal;');", db)
+        session(w, ", @wait_duration_ms = 60000")
+        p = start("sp_HumanEvents")
+        ok = _f1039_wait(lambda: is_view("HumanEvents_WaitsTotal"), 40, p)
+        time.sleep(7)
+        ok = ok and p.poll() is None
+        o = stop(p)
+        R.check(G, "a second sp_HumanEvents in another schema does not stop the collector", ok, o[-400:])
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                stop(p)
+        drop(q, w, c)
+        run(drop_db + " " + drop_login)
+        left = run("SELECT line = 'RESULT|left|' + CONVERT(varchar(11), "
+                   "(SELECT COUNT_BIG(*) FROM sys.databases WHERE name IN (N'" + db + "', N'" + out_db + "')) + "
+                   "(SELECT COUNT_BIG(*) FROM sys.server_event_sessions WHERE name LIKE N'%fixdd1263%') + "
+                   "(SELECT COUNT_BIG(*) FROM sys.server_principals WHERE name = N'" + login + "') + "
+                   "(SELECT COUNT_BIG(*) FROM sys.dm_exec_sessions WHERE host_name = N'" + host + "'));")
+        R.check(G, "1263 cleanup: nothing is left", "RESULT|left|0" in left, left)
+
+
 def group_collector_fixes(server, password, R, caps):
     """Collector cases from the December 2026 review.
 
@@ -3432,7 +3690,9 @@ def group_collector_fixes(server, password, R, caps):
        leave it spinning (the insert loop never moved past a worker row
        whose table was missing, and had no wait), and a keeper session
        created after the collector started has to get its table and view
-       (the worker table was only filled while empty)."""
+       (the worker table was only filled while empty).
+    The cases of issue #1263 come first, in _collector_fixes_1263."""
+    _collector_fixes_1263(server, password, R, caps)
     db = "sp_HumanEvents_test_fix"
     drop_db = (
         "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
@@ -3525,15 +3785,16 @@ def group_collector_fixes(server, password, R, caps):
             return (int(m.group(1)), int(m.group(2))) if m else None
 
         time.sleep(3)
+        # The collector makes the table and its views again, so it does real work here. A spin is near 100 percent.
         s1 = sample()
         time.sleep(7)
         s2 = sample()
         if s1 and s2 and s2[1] > s1[1]:
             ratio = (s2[0] - s1[0]) / float(s2[1] - s1[1])
-            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 20 percent of elapsed)",
-                    ratio < 0.2, "cpu %d ms over %d ms" % (s2[0] - s1[0], s2[1] - s1[1]))
+            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 50 percent of elapsed)",
+                    ratio < 0.5, "cpu %d ms over %d ms" % (s2[0] - s1[0], s2[1] - s1[1]))
         else:
-            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 20 percent of elapsed)",
+            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 50 percent of elapsed)",
                     False, "collector request not found: %s %s" % (s1, s2))
         o, _ = _sqlcmd(server, password, obj_chk, database=db)
         d = parse_results(o)

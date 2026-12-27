@@ -1097,14 +1097,15 @@ def rights_tests(server, password, R):
         return False
 
     def in_transactions(who):
-        for label, begin in (("open", "BEGIN TRANSACTION; "),
-                             ("implicit", "SET IMPLICIT_TRANSACTIONS ON; "),
-                             ("XACT_ABORT", "SET XACT_ABORT ON; BEGIN TRANSACTION; ")):
+        # The procedure turns IMPLICIT_TRANSACTIONS off for its run, so it leaves none open.
+        for label, begin, state in (("open", "BEGIN TRANSACTION; ", 1),
+                                    ("implicit", "SET IMPLICIT_TRANSACTIONS ON; ", 0),
+                                    ("XACT_ABORT", "SET XACT_ABORT ON; BEGIN TRANSACTION; ", 1)):
             out, errors, rows = run(as_login + begin + proc +
                                     "SELECT 'state ' + CONVERT(varchar(5), XACT_STATE()); "
                                     "IF @@TRANCOUNT > 0 ROLLBACK;")
-            R.check(grp, "%s: an %s transaction gets results and stays usable" % (who, label),
-                    not errors and SERVER_INFO_MARKER in out and "state 1" in out
+            R.check(grp, "%s: an %s transaction gets results and ends in state %d" % (who, label, state),
+                    not errors and SERVER_INFO_MARKER in out and "state %d" % state in out
                     and find_db_finding(rows, "Database Not Checked", db) is not None, str(errors))
 
     _sqlcmd(server, password, drop)
