@@ -69,12 +69,12 @@ ALTER PROCEDURE
     @include_query_ids nvarchar(4000) = NULL, /*a list of query ids to search for*/
     @include_query_hashes nvarchar(4000) = NULL, /*a list of query hashes to search for*/
     @include_plan_hashes nvarchar(4000) = NULL, /*a list of query plan hashes to search for*/
-    @include_sql_handles nvarchar(4000) = NULL, /*a list of sql handles to search for*/
+    @include_sql_handles nvarchar(4000) = NULL, /*a list of statement or batch sql handles to search for*/
     @ignore_plan_ids nvarchar(4000) = NULL, /*a list of plan ids to ignore*/
     @ignore_query_ids nvarchar(4000) = NULL, /*a list of query ids to ignore*/
     @ignore_query_hashes nvarchar(4000) = NULL, /*a list of query hashes to ignore*/
     @ignore_plan_hashes nvarchar(4000) = NULL, /*a list of query plan hashes to ignore*/
-    @ignore_sql_handles nvarchar(4000) = NULL, /*a list of sql handles to ignore*/
+    @ignore_sql_handles nvarchar(4000) = NULL, /*a list of statement or batch sql handles to ignore*/
     @query_text_search nvarchar(4000) = NULL, /*query text to search for; matched with LIKE, so _ % [ ] are wildcards unless @escape_brackets = 1*/
     @query_text_search_not nvarchar(4000) = NULL, /*query text to exclude; matched with LIKE, so _ % [ ] are wildcards unless @escape_brackets = 1*/
     @escape_brackets bit = 0, /*Set this bit to 1 to treat [, ], and _ as literals (not LIKE wildcards) in the query text search; helpful for .NET Entity Framework and other ORM queries. Percent (%) stays a wildcard.*/
@@ -175,12 +175,12 @@ BEGIN
                 WHEN N'@include_query_ids' THEN 'a list of query ids to search for; on 2022+ a parent query id covers its variants. With more than one include list, a plan that matches any of them is returned'
                 WHEN N'@include_query_hashes' THEN 'a list of query hashes to search for. With more than one include list, a plan that matches any of them is returned'
                 WHEN N'@include_plan_hashes' THEN 'a list of query plan hashes to search for. With more than one include list, a plan that matches any of them is returned'
-                WHEN N'@include_sql_handles' THEN 'a list of sql handles to search for. With more than one include list, a plan that matches any of them is returned'
+                WHEN N'@include_sql_handles' THEN 'a list of sql handles to search for: a statement_sql_handle, or the sql_handle of a batch or module, as in sys.dm_exec_query_stats. Query Store keeps only the batch handle of the last compile of a query, so an older one matches nothing. With more than one include list, a plan that matches any of them is returned'
                 WHEN N'@ignore_plan_ids' THEN 'a list of plan ids to ignore; on 2022+ a dispatcher plan id covers the plans of its variants'
                 WHEN N'@ignore_query_ids' THEN 'a list of query ids to ignore; on 2022+ a parent query id covers its variants'
                 WHEN N'@ignore_query_hashes' THEN 'a list of query hashes to ignore'
                 WHEN N'@ignore_plan_hashes' THEN 'a list of query plan hashes to ignore'
-                WHEN N'@ignore_sql_handles' THEN 'a list of sql handles to ignore'
+                WHEN N'@ignore_sql_handles' THEN 'a list of sql handles to ignore: a statement_sql_handle, or the sql_handle of a batch or module, as in sys.dm_exec_query_stats. Query Store keeps only the batch handle of the last compile of a query, so an older one matches nothing'
                 WHEN N'@query_text_search' THEN 'query text to search for; matched with LIKE, so _ % [ ] are treated as wildcards unless you set @escape_brackets = 1'
                 WHEN N'@query_text_search_not' THEN 'query text to exclude; matched with LIKE, so _ % [ ] are treated as wildcards unless you set @escape_brackets = 1'
                 WHEN N'@escape_brackets' THEN 'Set this bit to 1 to treat [, ], and _ as literals (not LIKE wildcards) in @query_text_search / @query_text_search_not; helpful for .NET Entity Framework and other ORM query text. Percent (%) stays a wildcard.'
@@ -458,8 +458,9 @@ BEGIN
     SELECT '    window boundary, so the window cannot be told. @primary_window leaves these queries out.' UNION ALL
     SELECT '    Use @primary_window = ''business'' / ''off-hours'' / ''weekend'' to filter to queries whose majority activity falls in that window.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
-    SELECT 'object_name: the stored procedure, function, or trigger this query belongs to, or "Adhoc" for ad hoc SQL' UNION ALL
-    SELECT 'query_sql_text: representative query text (the most-executed variant for this query_hash)' UNION ALL
+    SELECT 'object_name: the stored procedure, function, or trigger that query_sql_text belongs to, or "Adhoc" for ad hoc SQL.' UNION ALL
+    SELECT '    When other modules ran this query_hash in the window too, diagnostics says "also in other modules (N)".' UNION ALL
+    SELECT 'query_sql_text: representative query text (the query_id with this query_hash that ran most in the time window)' UNION ALL
     SELECT 'query_plan: the most recent execution plan (XML) for this query_hash' UNION ALL
     SELECT 'top_waits: top 3 Query Store wait categories with total wait time in ms (SQL 2017+ with wait stats enabled, omitted otherwise)' UNION ALL
     SELECT 'query_hash: the query_hash that groups all parameterized variants of the same query' UNION ALL
@@ -497,6 +498,7 @@ BEGIN
     SELECT '    spills/spools (N MB/exec) - at least 1 MB/exec of writes, or of tempdb space (2017+), on a query without' UNION ALL
     SELECT '        the words INSERT, UPDATE, DELETE, MERGE or INTO. N is the larger of the two.' UNION ALL
     SELECT '        This typically means tempdb spills from underestimated memory grants, or worktable spools.' UNION ALL
+    SELECT '    also in other modules (N) - N modules besides object_name ran a query with this query_hash in the window.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'volatile_metrics: flags metrics with extreme variance: (max - min) / avg > 10x.' UNION ALL
     SELECT '    Only flagged when the absolute max exceeds meaningful thresholds (1s duration, 100ms CPU, 1MB physical reads/writes/memory).' UNION ALL
@@ -538,10 +540,12 @@ BEGIN
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'database_name: the database being analyzed' UNION ALL
     SELECT 'start_date, end_date: the time window analyzed' UNION ALL
-    SELECT 'object_name: the stored procedure, function, or trigger this query belongs to, or "Adhoc" for ad hoc SQL' UNION ALL
+    SELECT 'object_name: the stored procedure, function, or trigger that query_sql_text belongs to, or "Adhoc" for ad hoc SQL.' UNION ALL
+    SELECT '    When other modules ran this shape in the window too, signals says "also in other modules (N)".' UNION ALL
     SELECT 'query_sql_text: representative query text (the most-executed query_id in this shape)' UNION ALL
     SELECT 'query_plan: the most recently executed plan (XML) for this shape' UNION ALL
-    SELECT 'top_waits: top 3 Query Store wait categories for this shape with total wait time in ms (SQL 2017+ with wait stats enabled, omitted otherwise)' UNION ALL
+    SELECT 'top_waits: top 3 Query Store wait categories for this shape with total wait time in ms (SQL 2017+ with wait stats enabled, omitted otherwise).' UNION ALL
+    SELECT '    They cover every plan of the shape that ran in the window, also one that only timed out or errored.' UNION ALL
     SELECT 'query_hash, query_plan_hash: the grouping keys' UNION ALL
     SELECT 'query_count, plan_count: distinct query_ids and plan_ids that make up this shape' UNION ALL
     SELECT 'shapes_for_query_hash: how many distinct plan shapes this query_hash has in the time window.' UNION ALL
@@ -579,6 +583,7 @@ BEGIN
     SELECT '    psp variants involved (2022+) - Parameter Sensitive Plan optimization already dispatched variants here.' UNION ALL
     SELECT '    other plan shapes exist (N, avg cpu X to Y ms) - the same query_hash compiled to other shapes whose' UNION ALL
     SELECT '        averages diverge: the optimizer is flipping between good and bad plans.' UNION ALL
+    SELECT '    also in other modules (N) - N modules besides object_name ran this shape in the window.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'total_executions, aborted_executions, exception_executions: execution counts for this shape in the window' UNION ALL
     SELECT 'min/avg/max cpu, duration (ms) and rows, each with a volatility (coefficient of variation) column' UNION ALL
@@ -2500,7 +2505,7 @@ VALUES
     /* SQL 2022 specific columns */
     (40, 'sql_2022', 'feedback', 'has_query_feedback', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_plan_feedback AS qspf WHERE qspf.plan_id = qsp.plan_id AND qspf.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
     (50, 'sql_2022', 'hints', 'has_query_store_hints', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_query_hints AS qsqh WHERE qsqh.query_id = qsp.query_id AND qsqh.database_id = qsp.database_id) OR EXISTS (SELECT 1/0 FROM #query_store_query_variant AS qsqv JOIN #query_store_query_hints AS qsqh ON qsqh.query_id = qsqv.parent_query_id AND qsqh.database_id = qsqv.database_id WHERE qsqv.query_variant_query_id = qsp.query_id AND qsqv.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
-    (55, 'sql_2022', 'hints', 'set_query_store_hints', '''EXECUTE ''+ QUOTENAME(DB_NAME(qsp.database_id)) + ''.sys.sp_query_store_set_hints @query_id = '' + CONVERT(nvarchar(20), qsq.query_id) + '', @query_hints = N''''OPTION(older_hints_go_here, USE HINT(''''''''newer_hints_go_here''''''''))'''';''', 1, 'sql_2022_views', 1, 1, NULL),
+    (55, 'sql_2022', 'hints', 'set_query_store_hints', '''EXECUTE ''+ QUOTENAME(DB_NAME(qsp.database_id)) + ''.sys.sp_query_store_set_hints @query_id = '' + CONVERT(nvarchar(20), ISNULL((SELECT MAX(qsqv.parent_query_id) FROM #query_store_query_variant AS qsqv WHERE qsqv.query_variant_query_id = qsp.query_id AND qsqv.database_id = qsp.database_id), qsq.query_id)) + '', @query_hints = N''''OPTION(older_hints_go_here, USE HINT(''''''''newer_hints_go_here''''''''))'''';''', 1, 'sql_2022_views', 1, 1, NULL),
     (60, 'sql_2022', 'variants', 'has_plan_variants', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_query_variant AS qsqv WHERE qsqv.query_variant_query_id = qsp.query_id AND qsqv.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
     (70, 'sql_2022', 'replay', 'has_compile_replay_script', 'qsp.has_compile_replay_script', 1, 'sql_2022_views', 1, 0, NULL),
     (80, 'sql_2022', 'opt_forcing', 'is_optimized_plan_forcing_disabled', 'qsp.is_optimized_plan_forcing_disabled', 1, 'sql_2022_views', 1, 0, NULL),
@@ -7159,10 +7164,12 @@ BEGIN
     CREATE TABLE
         #hi_representative_text
     (
-        query_hash binary(8) NOT NULL
-            PRIMARY KEY CLUSTERED,
+        query_hash binary(8) NOT NULL,
+        query_id bigint NOT NULL,
         query_sql_text nvarchar(max) NULL,
-        rn bigint NOT NULL
+        rn bigint NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_id)
     );
 
     CREATE TABLE
@@ -7207,7 +7214,8 @@ BEGIN
             PRIMARY KEY CLUSTERED,
         query_id_list nvarchar(max) NULL,
         plan_id_list nvarchar(max) NULL,
-        object_name nvarchar(500) NULL
+        object_name nvarchar(500) NULL,
+        other_object_count bigint NOT NULL
     );
 
     CREATE TABLE
@@ -7235,6 +7243,7 @@ BEGIN
     (
         query_hash binary(8) NOT NULL,
         object_id integer NOT NULL,
+        is_representative bit NOT NULL,
         PRIMARY KEY CLUSTERED
             (query_hash, object_id)
     );
@@ -8030,7 +8039,9 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     END;
 
     /*
-    Step 3c: Representative query text per query_hash.
+    Step 3c: The queries that ran in the window, ranked by executions per
+    query_hash. The first one gives the query text and the object name,
+    so only that row has the text.
     query_text_id comes from the staging table, so this does not read
     sys.query_store_query again. The hash join reads each view once:
     nested loops read the in-memory part of the plan and query views
@@ -8055,18 +8066,20 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         @sql += N'
 SELECT
     ranked.query_hash,
+    ranked.query_id,
     qsqt.query_sql_text,
     ranked.rn
 FROM
 (
     SELECT
         sq.query_hash,
+        sq.query_id,
         sq.query_text_id,
         rn =
             ROW_NUMBER() OVER
             (
                 PARTITION BY sq.query_hash
-                ORDER BY SUM(qsrs.count_executions) DESC, sq.query_text_id
+                ORDER BY SUM(qsrs.count_executions) DESC, sq.query_id
             )
     FROM #hi_id_staging_queries AS sq
     JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
@@ -8081,11 +8094,12 @@ FROM
     SELECT
         @sql += N'    GROUP BY
         sq.query_hash,
+        sq.query_id,
         sq.query_text_id
 ) AS ranked
-JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
-    ON qsqt.query_text_id = ranked.query_text_id
-WHERE ranked.rn = 1
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+    ON  qsqt.query_text_id = ranked.query_text_id
+    AND ranked.rn = 1
 OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
@@ -8098,6 +8112,7 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
         #hi_representative_text WITH (TABLOCK)
     (
         query_hash,
+        query_id,
         query_sql_text,
         rn
     )
@@ -8613,16 +8628,48 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     SELECT
         @sql = @isolation_level;
 
+    /*
+    The objects whose queries ran in the window. A Parameter Sensitive
+    Plan variant has object_id 0, so it takes the object of its parent.
+    */
     SELECT
-        @sql += N'
-SELECT DISTINCT
-    qsq.query_hash,
-    qsq.object_id
-FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-JOIN #hi_interesting AS i
-    ON qsq.query_hash = i.query_hash
+        @sql +=
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN CONVERT(nvarchar(max), N'
+SELECT
+    rt.query_hash,
+    object_id =
+        ISNULL(qsq_parent.object_id, qsq.object_id),
+    is_representative =
+        MAX(CASE WHEN rt.rn = 1 THEN 1 ELSE 0 END)
+FROM #hi_representative_text AS rt
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    ON qsq.query_id = rt.query_id
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+    ON qsqv.query_variant_query_id = qsq.query_id
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq_parent
+    ON qsq_parent.query_id = qsqv.parent_query_id
+WHERE ISNULL(qsq_parent.object_id, qsq.object_id) > 0
+GROUP BY
+    rt.query_hash,
+    ISNULL(qsq_parent.object_id, qsq.object_id)')
+                ELSE CONVERT(nvarchar(max), N'
+SELECT
+    rt.query_hash,
+    object_id =
+        qsq.object_id,
+    is_representative =
+        MAX(CASE WHEN rt.rn = 1 THEN 1 ELSE 0 END)
+FROM #hi_representative_text AS rt
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    ON qsq.query_id = rt.query_id
 WHERE qsq.object_id > 0
-OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
+GROUP BY
+    rt.query_hash,
+    qsq.object_id')
+            END + N'
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -8634,7 +8681,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         #hi_id_staging_objects WITH (TABLOCK)
     (
         query_hash,
-        object_id
+        object_id,
+        is_representative
     )
     EXECUTE sys.sp_executesql
         @sql;
@@ -8646,7 +8694,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         query_hash,
         query_id_list,
         plan_id_list,
-        object_name
+        object_name,
+        other_object_count
     )
     SELECT
         i.query_hash,
@@ -8702,6 +8751,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                                 so.object_id
                             FROM #hi_id_staging_objects AS so
                             WHERE so.query_hash = i.query_hash
+                            AND   so.is_representative = 1
                             ORDER BY
                                 so.object_id
                         ),
@@ -8718,6 +8768,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                                 so.object_id
                             FROM #hi_id_staging_objects AS so
                             WHERE so.query_hash = i.query_hash
+                            AND   so.is_representative = 1
                             ORDER BY
                                 so.object_id
                         ),
@@ -8731,11 +8782,20 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                             1/0
                         FROM #hi_id_staging_objects AS so
                         WHERE so.query_hash = i.query_hash
+                        AND   so.is_representative = 1
                     )
                     THEN N'Unknown object_id'
                     ELSE N'Adhoc'
                 END
-            )
+            ),
+        other_object_count =
+        (
+            SELECT
+                COUNT_BIG(*)
+            FROM #hi_id_staging_objects AS so
+            WHERE so.query_hash = i.query_hash
+            AND   so.is_representative = 0
+        )
     FROM #hi_interesting AS i;
 
     /*Step 6: Assemble output (static SQL, no plans yet)*/
@@ -9066,6 +9126,17 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                                  CONVERT(decimal(10, 1), sc.scan_mb)
                              ) +
                              N' MB/exec)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN qi.other_object_count > 0
+                        THEN N'also in other modules (' +
+                             CONVERT(nvarchar(20), qi.other_object_count) +
+                             N')'
                     END,
                     N''
                 ),
@@ -9895,10 +9966,11 @@ BEGIN
     (
         query_hash binary(8) NOT NULL,
         query_plan_hash binary(8) NOT NULL,
+        query_id bigint NOT NULL,
         query_sql_text nvarchar(max) NULL,
         rn bigint NOT NULL,
         PRIMARY KEY CLUSTERED
-            (query_hash, query_plan_hash)
+            (query_hash, query_plan_hash, query_id)
     );
 
     CREATE TABLE
@@ -9917,6 +9989,7 @@ BEGIN
         query_hash binary(8) NOT NULL,
         query_plan_hash binary(8) NOT NULL,
         object_id integer NOT NULL,
+        is_representative bit NOT NULL,
         PRIMARY KEY CLUSTERED
             (query_hash, query_plan_hash, object_id)
     );
@@ -9961,6 +10034,7 @@ BEGIN
         query_id_list nvarchar(max) NULL,
         plan_id_list nvarchar(max) NULL,
         object_name nvarchar(500) NULL,
+        other_object_count bigint NOT NULL,
         PRIMARY KEY CLUSTERED
             (query_hash, query_plan_hash)
     );
@@ -10958,7 +11032,9 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     END;
 
     /*
-    Step 4b: Representative query text per shape (the most-executed query_id in the window).
+    Step 4b: The queries of each shape, ranked by regular executions in the window.
+    The first one gives the query text and the object name, so only that
+    row has the text.
     query_text_id comes from the staging table, so this does not read
     sys.query_store_query, whose in-memory part nested loops read again
     for every staged row, about 14 ms each.
@@ -10982,6 +11058,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 SELECT
     ranked.query_hash,
     ranked.query_plan_hash,
+    ranked.query_id,
     qsqt.query_sql_text,
     ranked.rn
 FROM
@@ -10989,6 +11066,7 @@ FROM
     SELECT
         s.query_hash,
         s.query_plan_hash,
+        s.query_id,
         s.query_text_id,
         rn =
             ROW_NUMBER() OVER
@@ -10998,7 +11076,7 @@ FROM
                     s.query_plan_hash
                 ORDER BY
                     SUM(qsrs.count_executions) DESC,
-                    s.query_text_id
+                    s.query_id
             )
     FROM #ps_id_staging AS s
     JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
@@ -11014,11 +11092,12 @@ FROM
     GROUP BY
         s.query_hash,
         s.query_plan_hash,
+        s.query_id,
         s.query_text_id
 ) AS ranked
-JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
-    ON qsqt.query_text_id = ranked.query_text_id
-WHERE ranked.rn = 1
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+    ON  qsqt.query_text_id = ranked.query_text_id
+    AND ranked.rn = 1
 OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
@@ -11032,6 +11111,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     (
         query_hash,
         query_plan_hash,
+        query_id,
         query_sql_text,
         rn
     )
@@ -11081,32 +11161,47 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         @sql = @isolation_level;
 
     SELECT
-        @sql += N'
-SELECT DISTINCT
-    s.query_hash,
-    s.query_plan_hash,
-    qsq.object_id
-FROM #ps_id_staging AS s
-JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-    ON qsq.query_id = s.query_id
-WHERE qsq.object_id > 0' +
-    CASE
-        WHEN @sql_2022_views = 1
-        THEN N'
-UNION
+        @sql +=
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN CONVERT(nvarchar(max), N'
 SELECT
-    s.query_hash,
-    s.query_plan_hash,
-    qsq_parent.object_id
-FROM #ps_id_staging AS s
-JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
-    ON qsqv.query_variant_query_id = s.query_id
-JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq_parent
+    rt.query_hash,
+    rt.query_plan_hash,
+    object_id =
+        ISNULL(qsq_parent.object_id, qsq.object_id),
+    is_representative =
+        MAX(CASE WHEN rt.rn = 1 THEN 1 ELSE 0 END)
+FROM #ps_representative_text AS rt
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    ON qsq.query_id = rt.query_id
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+    ON qsqv.query_variant_query_id = qsq.query_id
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq_parent
     ON qsq_parent.query_id = qsqv.parent_query_id
-WHERE qsq_parent.object_id > 0'
-        ELSE N''
-    END + N'
-OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
+WHERE ISNULL(qsq_parent.object_id, qsq.object_id) > 0
+GROUP BY
+    rt.query_hash,
+    rt.query_plan_hash,
+    ISNULL(qsq_parent.object_id, qsq.object_id)')
+                ELSE CONVERT(nvarchar(max), N'
+SELECT
+    rt.query_hash,
+    rt.query_plan_hash,
+    object_id =
+        qsq.object_id,
+    is_representative =
+        MAX(CASE WHEN rt.rn = 1 THEN 1 ELSE 0 END)
+FROM #ps_representative_text AS rt
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    ON qsq.query_id = rt.query_id
+WHERE qsq.object_id > 0
+GROUP BY
+    rt.query_hash,
+    rt.query_plan_hash,
+    qsq.object_id')
+            END + N'
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -11119,12 +11214,18 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     (
         query_hash,
         query_plan_hash,
-        object_id
+        object_id,
+        is_representative
     )
     EXECUTE sys.sp_executesql
         @sql;
 
-    /*Step 5: Wait stats per shape (SQL 2017+ only, two-stage approach)*/
+    /*
+    Step 5: Wait stats per shape (SQL 2017+ only, two-stage approach).
+    The waits are for every plan of the shape that ran in the window, as
+    in aborted_executions. #ps_id_staging has only the plans with a
+    regular execution.
+    */
     IF
     (
         @new = 1
@@ -11165,8 +11266,13 @@ SELECT
                 qsws.wait_category_desc
         )
 FROM ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
-JOIN #ps_id_staging AS s
-    ON qsws.plan_id = s.plan_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+    ON qsp.plan_id = qsws.plan_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    ON qsq.query_id = qsp.query_id
+JOIN #ps_interesting AS s
+    ON  s.query_hash = qsq.query_hash
+    AND s.query_plan_hash = qsp.query_plan_hash
 WHERE EXISTS
 (
     SELECT
@@ -11174,11 +11280,27 @@ WHERE EXISTS
     FROM #ps_intervals AS pi
     WHERE pi.runtime_stats_interval_id = qsws.runtime_stats_interval_id
 )
+AND EXISTS
+(
+    SELECT
+        1/0
+    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    JOIN #ps_intervals AS pi
+        ON pi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+    WHERE qsrs.plan_id = qsws.plan_id
+)
+AND NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #maintenance_plans AS mp
+    WHERE mp.plan_id = qsws.plan_id
+)
 GROUP BY
     s.query_hash,
     s.query_plan_hash,
     qsws.wait_category_desc
-OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
         IF @debug = 1
         BEGIN
@@ -11309,7 +11431,8 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         query_plan_hash,
         query_id_list,
         plan_id_list,
-        object_name
+        object_name,
+        other_object_count
     )
     SELECT
         i.query_hash,
@@ -11369,6 +11492,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                             FROM #ps_object_staging AS os
                             WHERE os.query_hash = i.query_hash
                             AND   os.query_plan_hash = i.query_plan_hash
+                            AND   os.is_representative = 1
                             ORDER BY
                                 os.object_id
                         ),
@@ -11386,6 +11510,7 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                             FROM #ps_object_staging AS os
                             WHERE os.query_hash = i.query_hash
                             AND   os.query_plan_hash = i.query_plan_hash
+                            AND   os.is_representative = 1
                             ORDER BY
                                 os.object_id
                         ),
@@ -11400,11 +11525,21 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                         FROM #ps_object_staging AS os
                         WHERE os.query_hash = i.query_hash
                         AND   os.query_plan_hash = i.query_plan_hash
+                        AND   os.is_representative = 1
                     )
                     THEN N'Unknown object_id'
                     ELSE N'Adhoc'
                 END
-            )
+            ),
+        other_object_count =
+        (
+            SELECT
+                COUNT_BIG(*)
+            FROM #ps_object_staging AS os
+            WHERE os.query_hash = i.query_hash
+            AND   os.query_plan_hash = i.query_plan_hash
+            AND   os.is_representative = 0
+        )
     FROM #ps_interesting AS i;
 
     /*Step 6: Assemble output (static SQL, no plans yet)*/
@@ -11680,6 +11815,17 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                              N' to ' +
                              CONVERT(nvarchar(20), CONVERT(decimal(19, 1), qr.max_shape_avg_cpu_ms)) +
                              N' ms)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN qi.other_object_count > 0
+                        THEN N'also in other modules (' +
+                             CONVERT(nvarchar(20), qi.other_object_count) +
+                             N')'
                     END,
                     N''
                 ),
@@ -12977,6 +13123,7 @@ BEGIN
             IF @param_name = 'include_sql_handles'
             OR @param_name = 'ignore_sql_handles'
             BEGIN
+                /*The handle of a statement, or of the batch or module that the query was last compiled in*/
                 SET @secondary_sql = @isolation_level;
 
                 SELECT @secondary_sql += N'
@@ -12987,27 +13134,35 @@ BEGIN
                       (
                           SELECT
                               1/0
-                          FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-                          WHERE qsp.query_id = qsq.query_id
-                          AND EXISTS
-                              (
-                                  SELECT
-                                      1/0
-                                  FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
-                                  WHERE qsqt.query_text_id = qsq.query_text_id
-                                  AND   EXISTS
-                                        (
-                                            SELECT
-                                                1/0
-                                            FROM #' +
-                                                CASE
-                                                    WHEN @is_include = 1
-                                                    THEN N'include'
-                                                    ELSE N'ignore'
-                                                END + N'_sql_handles AS ish
-                                            WHERE ish.sql_handle = qsqt.statement_sql_handle
-                                        )
-                              )
+                          FROM
+                          (
+                              SELECT
+                                  qsq.query_id
+                              FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+                              JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+                                ON qsqt.query_text_id = qsq.query_text_id
+                              JOIN #' +
+                                      CASE
+                                          WHEN @is_include = 1
+                                          THEN N'include'
+                                          ELSE N'ignore'
+                                      END + N'_sql_handles AS ish
+                                ON ish.sql_handle = qsqt.statement_sql_handle
+
+                              UNION ALL
+
+                              SELECT
+                                  qsq.query_id
+                              FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+                              JOIN #' +
+                                      CASE
+                                          WHEN @is_include = 1
+                                          THEN N'include'
+                                          ELSE N'ignore'
+                                      END + N'_sql_handles AS ish
+                                ON ish.sql_handle = qsq.last_compile_batch_sql_handle
+                          ) AS h
+                          WHERE h.query_id = qsp.query_id
                       )
                 OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
             END;

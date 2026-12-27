@@ -7697,6 +7697,19 @@ def wf_variant_hints(server, password, R, G):
             str([r.get("has_query_store_hints") for r in rows]))
     R.check(G, "the parent's hint is listed", "OPTION(MAXDOP 1)" in out, "")
 
+    # 1278: the template has the parent query id, the only one that takes a hint
+    _, more, rows = wf_qs(server, password, ", @expert_mode = 1, @procedure_name = 'wf_psp'")
+    templates = {r.get("set_query_store_hints", "") for r in rows if r.get("source") == "runtime_stats"}
+    ids = {t for s in templates for t in re.findall(r"@query_id = (\d+),", s)}
+    R.check(G, "the hint template of a variant has the parent query id",
+            not more and ids == {parent}, "parent=%s templates=%s %s" % (parent, templates, more[:1]))
+    variant = wf_value(server, password, """
+        SELECT TOP (1) 'WF|' + CONVERT(varchar(20), qsqv.query_variant_query_id)
+        FROM sys.query_store_query_variant AS qsqv;""")
+    _, errs = wf_sql(server, password, "EXECUTE sys.sp_query_store_set_hints @query_id = %s, "
+                     "@query_hints = N'OPTION(MAXDOP 2)';" % variant)
+    R.check(G, "SQL Server refuses a hint on a variant", bool(errs), "no error")
+
 
 def wf_online_index(server, password, R, G):
     errs = []
@@ -8382,6 +8395,85 @@ def mu_run(server, password, extra, name="mu_unknown", fmt=0):
     return [dict(zip(h, r)) for h, rows in result_sets(out) for r in rows], errs
 
 
+# 1278: queries that share a hash or a shape. Each row: query id, hash id,
+# owner, days ago, execution type, executions, wait.
+MU_OWNERS = 201    # the first module ran only before the time period
+MU_SHARED = 211    # two modules ran it, the second one more often
+MU_ABORTED = 221   # one plan has regular executions, the other one timed out
+MU_NAME_ROWS = (
+    (201, MU_OWNERS, "names_a", 60, 0, 900000, None),
+    (202, MU_OWNERS, "names_b", 2, 0, 20000, None),
+    (211, MU_SHARED, "names_a", 2, 0, 20000, None),
+    (212, MU_SHARED, "names_c", 2, 0, 90000, None),
+    (221, MU_ABORTED, None, 2, 0, 20000, (1, "CPU", 10)),
+    (222, MU_ABORTED, None, 1, 3, 30000, (3, "Lock", 5000)),
+)
+
+
+def mu_name_rows_sql(has_waits):
+    sql = ["SET NOCOUNT ON;"]
+    for name in ("names_a", "names_b", "names_c"):
+        sql.append("EXECUTE (N'CREATE PROCEDURE dbo.%s AS RETURN 0;');" % name)
+    for q, h, owner, days, kind, n, wait in MU_NAME_ROWS:
+        when = "DATEADD(DAY, -%d, SYSDATETIMEOFFSET())" % days
+        sql.append(
+            "INSERT dbo.query_store_query_text (query_text_id, query_sql_text, statement_sql_handle) VALUES (%(q)d, N'SELECT made_up_%(q)d = 1', 0x01%(q)04d); "
+            "INSERT dbo.query_store_query (query_id, query_text_id, query_hash, object_id, last_execution_time, last_compile_batch_sql_handle) "
+            "VALUES (%(q)d, %(q)d, %(hash)s, %(owner)s, %(when)s, 0x02%(h)04d); "
+            "INSERT dbo.query_store_plan (plan_id, query_id, query_plan_hash, compatibility_level, query_plan, last_execution_time, count_compiles) "
+            "VALUES (%(q)d, %(q)d, %(hash)s, 130, N'<plan_%(q)d />', %(when)s, 1); "
+            "INSERT dbo.query_store_runtime_stats_interval (runtime_stats_interval_id, start_time, end_time) "
+            "VALUES (%(i)d, DATEADD(MINUTE, -30, %(when)s), DATEADD(MINUTE, 30, %(when)s)); "
+            "INSERT dbo.query_store_runtime_stats (runtime_stats_id, plan_id, runtime_stats_interval_id, execution_type, execution_type_desc, "
+            "first_execution_time, last_execution_time, count_executions, avg_cpu_time, stdev_cpu_time, min_cpu_time, max_cpu_time, "
+            "avg_duration, stdev_duration, min_duration, max_duration, avg_rowcount, min_rowcount, max_rowcount) "
+            "VALUES (%(i)d, %(q)d, %(i)d, %(kind)d, N'%(desc)s', %(when)s, %(when)s, %(n)d, 90000, 400000, 50, 9000000, 90000, 400000, 50, 9000000, 1, 1, 1);"
+            % {"q": q, "h": h, "i": q + 5000, "hash": mu_hash(h), "when": when, "kind": kind, "n": n,
+               "desc": "Aborted" if kind else "Regular",
+               "owner": "OBJECT_ID(N'dbo.%s')" % owner if owner else "0"})
+        if wait and has_waits:
+            sql.append(
+                "INSERT dbo.query_store_wait_stats (wait_stats_id, plan_id, runtime_stats_interval_id, wait_category, wait_category_desc, "
+                "execution_type, execution_type_desc, total_query_wait_time_ms) VALUES (%d, %d, %d, %d, N'%s', %d, N'x', %d);"
+                % (q + 5000, q, q + 5000, wait[0], wait[1], kind, wait[2]))
+    return "\n".join(sql)
+
+
+def mu_name_checks(server, password, R, G, has_waits):
+    """1278: the name and the text are of one query, waits of timed out plans, batch handles."""
+    out, err = _sqlcmd(server, password, mu_name_rows_sql(has_waits), database=MU_DB)
+    errs = re.findall(r"Msg \d+, Level 1[1-9][^\n]*\n?[^\n]*", out + "\n" + err)
+    R.check(G, "rows with shared hashes are built", not errs, str(errs[:2]))
+    for mode, notes in (("@find_high_impact", "diagnostics"), ("@find_parameter_sensitive", "signals")):
+        rows, errs = mu_run(server, password, ", @top = 50, %s = 1" % mode)
+        errs = [e for e in errs if not e.startswith("no footer")]
+        found = {int(r["query_hash"], 16) & 0xFFFF: r for r in rows if "query_id_list" in r}
+        for h, owner, text, others in ((MU_OWNERS, "[dbo].[names_b]", 202, False),
+                                       (MU_SHARED, "[dbo].[names_c]", 212, True)):
+            row = found.get(h, {})
+            R.check(G, "%s: hash %d has the name and the text of the query that ran most" % (mode, h),
+                    not errs and row.get("object_name") == owner and "made_up_%d " % text in row.get("query_sql_text", ""),
+                    "errors=%s row=%s" % (errs[:1], str(row)[:500]))
+            R.check(G, "%s: hash %d %s other modules" % (mode, h, "counts the" if others else "has no"),
+                    re.findall(r"modules \((\d+)\)", row.get(notes, "")) == (["1"] if others else []), row.get(notes))
+    row = found.get(MU_ABORTED, {})
+    if has_waits:
+        R.check(G, "the waits of a plan that only timed out are in top_waits",
+                row.get("top_waits") == "Lock (5000 ms), CPU (10 ms)", row.get("top_waits"))
+    R.check(G, "text, plan and ids are of the plan with a regular execution",
+            "made_up_221 " in row.get("query_sql_text", "") and "plan_221" in row.get("query_plan", "")
+            and row.get("plan_id_list") == "221" and row.get("query_id_list") == "221"
+            and number(row.get("aborted_executions")) == 30000, str(row)[:600])
+    ids = {q for q, _, _, days, _, _, _ in MU_NAME_ROWS if days < 7}
+    for what, handle, expected in (("statement", "0x010211", {211}), ("batch", "0x020211", {211, 212})):
+        for extra, want in ((", @include_sql_handles = '%s'" % handle, expected),
+                            (", @query_text_search = 'made_up_2__ =', @ignore_sql_handles = '%s'" % handle, ids - expected)):
+            rows, errs = mu_run(server, password, ", @top = 50" + extra)
+            got = {int(r["query_id"]) for r in rows if r.get("source") == "runtime_stats"}
+            R.check(G, "%s takes a %s handle" % (extra.split("@")[-1].split(" ")[0], what),
+                    not errs and got == want, "errors=%s got=%s want=%s" % (errs[:1], got, want))
+
+
 def made_up_rows_tests(server, password, R):
     G = "MadeUpRows"
     try:
@@ -8519,6 +8611,8 @@ def made_up_rows_checks(server, password, R, G):
     R.check(G, "aborted executions are counted, and not in the metrics",
             not errs and number(row.get("aborted_executions")) == 20000 and number(row.get("total_executions")) == 20600,
             "errors=%s row=%s" % (errs[:1], row))
+
+    mu_name_checks(server, password, R, G, version >= 14)
 
 
 # Every group, in run order: (function, CI part, needs build_fixture to pass).
