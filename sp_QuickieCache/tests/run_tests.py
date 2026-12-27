@@ -830,6 +830,13 @@ def group_totals(server, password, R):
                         ("SELECT c FROM dbo.reuse; ", False)):
         total("a batch that starts with: " + start.strip(), 1000 if held else 1900,
               [filler, caller(start + "SELECT dbo.made_fa(1);", 900, db="master", start=2 * len(start))] + fn, both)
+    # USE names another database, or is a hint and not a database.
+    for start, held in (("USE tempdb; ", False), ("USE [tempdb]; ", False), ('USE "tempdb"\r\n', False),
+                        ("USE tempdb; USE %s; " % q, True), ("USE %s; USE [tempdb]; " % q, False),
+                        ("USE %s; SELECT 1 OPTION (USE HINT('FORCE_LEGACY_CARDINALITY_ESTIMATION')); " % q, True)):
+        text = start + "SELECT dbo.made_fa(1);"
+        total("the database of USE: " + start.strip(), 1000 if held else 1900,
+              [filler, caller(text, 900, db="master", start=2 * len(start))] + fn, both)
     total("USE after the call", 1900,
           [filler, caller("SELECT dbo.made_fa(1); USE %s;" % q, 900, db="master")] + fn, both)
     # A synonym with the module's name, in the caller's database.
@@ -1354,6 +1361,28 @@ def group_outside(server, password, R):
         check("same name in two databases: " + text[34:], len(got) == 1 and abs(got[0]["duration_share"] - want) < 0.011,
               (want, got))
 
+    # The same name in two schemas: the schema in the text says which one is called.
+    T.sql("IF SCHEMA_ID(N'made_reporting') IS NULL EXECUTE(N'CREATE SCHEMA made_reporting;');")
+    head = "CREATE PROCEDURE dbo.made_refresh AS "
+    for text, held in ((head + "WAITFOR DELAY '00:01';", 10),
+                       ("CREATE PROCEDURE [dbo].[made_refresh] AS WAITFOR DELAY '00:01';", 10),
+                       (head + "EXEC made_refresh;", 10),
+                       (head + "EXEC made_reporting.made_refresh;", 1010),
+                       (head + "EXEC [made_reporting] . [Made_Refresh];", 1010),
+                       (head + "EXEC other.made_single;", 10),
+                       (head + "EXEC made_single;", 110),
+                       (head + "EXEC dbo.made_single;", 110)):
+        rows = flat[:88] + module("dbo.made_refresh", 101, 10, 9000, text)
+        rows += module("made_reporting.made_refresh", 102, 1000, 1000,
+                       "CREATE PROCEDURE made_reporting.made_refresh AS SELECT 1;")
+        rows += module("dbo.made_single", 103, 100, 100, "CREATE PROCEDURE dbo.made_single AS SELECT 1;")
+        out = T.run_proc("@impact_threshold = 0, @top = 500", T.workload(rows))
+        ran(check, "same name in two schemas", out, 3)
+        got = [q for q in out.sets[1] if q["query_type"] != "Statement"
+               and q["object_name"] == "[dbo].[made_refresh]"]
+        check("same name in two schemas: " + text, len(got) == 1
+              and abs(got[0]["duration_share"] - percent(held, 1990)) < 0.011, (percent(held, 1990), got))
+
     # Two procedures that call each other, and a name inside a longer name
     _, got = run(flat + module("dbo.made_ping", 101, 10, 9000, "CREATE PROC dbo.made_ping AS EXEC dbo.made_pong;")
                  + module("dbo.made_pong", 102, 20, 9000, "CREATE PROC dbo.made_pong AS EXEC dbo.made_ping;")
@@ -1586,6 +1615,34 @@ def rows_workload():
     ]
 
 
+def group_table_functions(server, password, R):
+    """Statements of multi-statement table functions, which no object stats hold."""
+    T, check = begin(server, password, R, "table functions")
+    other = DATABASE + "_tvf"
+    drop = ("IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK "
+            "IMMEDIATE; DROP DATABASE %s; END;" % ((other,) * 3))
+    T.sql(drop + "\nGO\nCREATE DATABASE %s;" % other, "master")
+    try:
+        # The same statement in two functions, run from another database.
+        body = ("CREATE FUNCTION dbo.qc_tvf_%s () RETURNS @r TABLE (n bigint NULL) AS BEGIN "
+                "INSERT @r (n) SELECT COUNT_BIG(*) FROM sys.all_columns AS qc_tvf_mark; RETURN; END;\nGO\n")
+        T.sql(body % "one" + body % "two", other)
+        T.sql("DECLARE @i integer = 0; WHILE @i < 20 BEGIN SET @i += 1; "
+              "SELECT x = (SELECT MAX(o.n) FROM {0}.dbo.qc_tvf_one() AS o) INTO #o; DROP TABLE #o; "
+              "SELECT x = (SELECT MAX(o.n) FROM {0}.dbo.qc_tvf_two() AS o) INTO #t; DROP TABLE #t; END;"
+              .format(other))
+        parameters = "@impact_threshold = 0, @database_name = N'%s'" % other
+
+        out = T.run_proc(parameters)
+        ran(check, "call without error", out, 3)
+        got = [q for q in (out.sets[1] if len(out.sets) == 3 else []) if "INSERT @r" in (q["query_text"] or "")]
+        check("the statement has the name of a function", len(got) == 1
+              and got[0]["object_name"] in ("[dbo].[qc_tvf_one]", "[dbo].[qc_tvf_two]"), got)
+        check("both functions are counted", len(got) == 1 and "In 2 objects" in (got[0]["diagnostics"] or ""), got)
+    finally:
+        T.sql(drop, "master")
+
+
 def group_rows(server, password, R):
     T, check = made(server, password, R, "rows")
     rows = rows_workload()
@@ -1719,6 +1776,7 @@ GROUPS = [
     group_lists,
     group_text,
     group_outside,
+    group_table_functions,
     group_warnings,
     group_rdsadmin,
 ]
