@@ -53,6 +53,11 @@ missing from it.
   and later). Online index builds use no places in `@top`, and
   `@include_maintenance = 1` shows them. The wait checks need 2017 or later,
   and the group waits for a few one minute Query Store intervals.
+- **MadeUpRows, regression cutoff** (2017 and later): the waits of an interval
+  with runtime stats rows on both sides of the cutoff count in one period only,
+  the one with more executions, or the current one on a tie.
+- **UnicodeName**: the plan force and unforce commands run for a database whose
+  name is outside the code page of `master`.
 
 The matrix is the point. Every axis below rewrites the generated statement, and
 each run *executes* what it built:

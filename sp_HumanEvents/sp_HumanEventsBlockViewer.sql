@@ -125,7 +125,7 @@ BEGIN
                  WHEN N'@start_date' THEN 'filter by date'
                  WHEN N'@end_date' THEN 'filter by date; without @start_date, the 7 days before it'
                  WHEN N'@database_name' THEN 'filter by database name'
-                 WHEN N'@object_name' THEN 'filter by schema.table name (ignored for the system_health session)'
+                 WHEN N'@object_name' THEN 'filter by schema.table name (ignored for the system_health session; keeps page and row locks whose table is not sure)'
                  WHEN N'@target_database' THEN 'database containing the table with blocked process report data'
                  WHEN N'@target_schema' THEN 'schema of the table containing blocked process report data'
                  WHEN N'@target_table' THEN 'table containing blocked process report data'
@@ -2242,8 +2242,9 @@ OPTION(RECOMPILE);';
             spid = CONVERT(integer, p.spid),
             ecid = CONVERT(integer, p.ecid),
             wait_time = CONVERT(bigint, p.waittime),
-            last_transaction_started = CONVERT(datetime2, p.lastbatchstarted),
-            last_transaction_completed = CONVERT(datetime2, p.lastbatchcompleted),
+            /* this report has batch times only */
+            last_transaction_started = CONVERT(datetime2, NULL),
+            last_transaction_completed = CONVERT(datetime2, NULL),
             wait_resource = CONVERT(nvarchar(1024), p.waitresource),
             status = CONVERT(nvarchar(10), p.status),
             priority = CONVERT(integer, p.priority),
@@ -2271,8 +2272,6 @@ OPTION(RECOMPILE);';
                 spid,
                 ecid,
                 waittime,
-                lastbatchstarted,
-                lastbatchcompleted,
                 waitresource,
                 status,
                 priority,
@@ -2362,8 +2361,9 @@ OPTION(RECOMPILE);';
             spid = CONVERT(integer, p.spid),
             ecid = CONVERT(integer, p.ecid),
             wait_time = CONVERT(bigint, p.waittime),
-            last_transaction_started = CONVERT(datetime2, p.lastbatchstarted),
-            last_transaction_completed = CONVERT(datetime2, p.lastbatchcompleted),
+            /* this report has batch times only */
+            last_transaction_started = CONVERT(datetime2, NULL),
+            last_transaction_completed = CONVERT(datetime2, NULL),
             wait_resource = CONVERT(nvarchar(1024), p.waitresource),
             status = CONVERT(nvarchar(10), p.status),
             priority = CONVERT(integer, p.priority),
@@ -2391,8 +2391,6 @@ OPTION(RECOMPILE);';
                 spid,
                 ecid,
                 waittime,
-                lastbatchstarted,
-                lastbatchcompleted,
                 waitresource,
                 status,
                 priority,
@@ -2950,6 +2948,16 @@ OPTION(RECOMPILE);';
             WHERE deqs.sql_handle = ap.sql_handle
             AND   deqs.statement_start_offset = ap.stmtstart
             AND   deqs.statement_end_offset = ap.stmtend
+            /*
+            The handle of ad hoc text (0x02) is the same in every database, so
+            its plan has to come from the database of the report. The handle of
+            a module (0x03) holds its own database.
+            */
+            AND
+            (
+                 SUBSTRING(ap.sql_handle, 1, 1) = 0x03
+              OR deps.dbid = DB_ID(ap.currentdbname)
+            )
         ) AS c
     ) AS ap
     WHERE ap.has_plan_text = 1
@@ -3283,7 +3291,8 @@ OUTER APPLY
         wait_time = CONVERT(bigint, p.waittime),
         transaction_name = CONVERT(nvarchar(1024), p.transactionname),
         last_transaction_started = CONVERT(datetime2, p.lasttranstarted),
-        last_transaction_completed = CONVERT(datetime2, p.lastbatchcompleted),
+        /* the report has no time for this, only the end of the last batch */
+        last_transaction_completed = CONVERT(datetime2, NULL),
         wait_resource = CONVERT(nvarchar(1024), p.waitresource),
         lock_mode = CONVERT(nvarchar(10), p.lockMode),
         status = CONVERT(nvarchar(10), p.status),
@@ -3317,7 +3326,6 @@ OUTER APPLY
             transactionname,
             lasttranstarted,
             lastbatchstarted,
-            lastbatchcompleted,
             waitresource,
             lockMode,
             status,
@@ -3626,7 +3634,8 @@ SELECT
         ),
     database_id = pd.database_id,
     object_id = pd.object_id,
-    transaction_id = pd.transaction_id,
+    /* the blocker's own transaction: the event's transaction_id is the victim's */
+    transaction_id = pa.transaction_id,
     resource_owner_type = pd.resource_owner_type,
     /* ISNULL: a BPR with no monitorLoop attribute otherwise NULLs this,
        which fails the NOT NULL #chain_edges inserts and turns every
@@ -3657,7 +3666,7 @@ SELECT
     clientoption2 = pa.clientoption2,
     currentdbname = pa.currentdbname,
     currentdbid = pa.currentdbid,
-    session_key = CONVERT(nvarchar(50), CONCAT(pa.blocking_spid, N':', CONVERT(nvarchar(33), pa.last_transaction_started, 126))),
+    session_key = CONVERT(nvarchar(50), CONCAT(pa.blocking_spid, N':', CONVERT(nvarchar(33), pa.batch_started, 126))),
     blocking_level = 0,
     sort_order = CONVERT(varchar(400), ''),
     activity = CASE WHEN oa.c.exist('//blocked-process-report/blocking-process') = 1 THEN 'blocking' END,
@@ -3685,7 +3694,6 @@ OUTER APPLY
         database_name = CONVERT(sysname, p.database_name),
         database_id = CONVERT(integer, p.database_id),
         object_id = CONVERT(integer, p.object_id),
-        transaction_id = CONVERT(bigint, p.transaction_id),
         resource_owner_type = CONVERT(nvarchar(256), p.resource_owner_type)
     FROM
     (
@@ -3707,7 +3715,6 @@ OUTER APPLY
             database_name,
             database_id,
             object_id,
-            transaction_id,
             resource_owner_type
         )
     ) AS p
@@ -3729,8 +3736,10 @@ OUTER APPLY
         blocking_ecid = CONVERT(integer, p.ecid),
         wait_time = CONVERT(bigint, p.waittime),
         transaction_name = CONVERT(nvarchar(1024), p.transactionname),
-        last_transaction_started = CONVERT(datetime2, p.lastbatchstarted),
-        last_transaction_completed = CONVERT(datetime2, p.lastbatchcompleted),
+        /* the report has batch times only for the blocking process */
+        last_transaction_started = CONVERT(datetime2, NULL),
+        last_transaction_completed = CONVERT(datetime2, NULL),
+        batch_started = CONVERT(datetime2, p.lastbatchstarted),
         wait_resource = CONVERT(nvarchar(1024), p.waitresource),
         lock_mode = CONVERT(nvarchar(10), p.lockMode),
         status = CONVERT(nvarchar(10), p.status),
@@ -3744,7 +3753,8 @@ OUTER APPLY
         clientoption1 = CONVERT(bigint, p.clientoption1),
         clientoption2 = CONVERT(bigint, p.clientoption2),
         currentdbname = CONVERT(sysname, p.currentdbname),
-        currentdbid = CONVERT(integer, p.currentdb)
+        currentdbid = CONVERT(integer, p.currentdb),
+        transaction_id = CONVERT(bigint, p.xactid)
     FROM
     (
         SELECT
@@ -3762,7 +3772,6 @@ OUTER APPLY
             waittime,
             transactionname,
             lastbatchstarted,
-            lastbatchcompleted,
             waitresource,
             lockMode,
             status,
@@ -3776,7 +3785,8 @@ OUTER APPLY
             clientoption1,
             clientoption2,
             currentdbname,
-            currentdb
+            currentdb,
+            xactid
         )
     ) AS p
 ) AS pa
@@ -4162,6 +4172,8 @@ SELECT
     resource_file_id = CONVERT(integer, NULL),
     resource_page_id = CONVERT(bigint, NULL),
     resource_object_id = CONVERT(integer, NULL),
+    /* 1 = a PAGE or RID lock, and nothing in the report confirms the table */
+    object_is_uncertain = CONVERT(bit, 0),
     kheb.activity,
     blocking_tree =
         REPLICATE(' > ', kheb.blocking_level) +
@@ -4434,7 +4446,9 @@ DATABASE has no object, so its row says 'Database: ' and the name.
 Anything else (XACT, METADATA, APPLICATION, ...) has no user object and
 keeps the 'Unresolved' sentinel the findings/output logic depends on. Compound resources
 ('XACT: ... KEY: ...') resolve off the embedded KEY/PAGE token. The resolved value stays
-plain schema.object so the @object_name filter still matches.
+plain schema.object so the @object_name filter still matches. The owner of a page
+is read now, not when the report was made, so a PAGE or RID name that the victim's
+statement does not confirm gets the 'Unresolved' label with the owner in it.
 */
 
 /* Classify by the resolvable token (prefers an embedded KEY/PAGE in a compound resource). */
@@ -4915,6 +4929,171 @@ BEGIN
 END;
 
 /*
+A page can go to another table after the report. The report has no object for
+a PAGE or RID lock, so the name counts only when the victim's input buffer or
+one of its cached statements has the table name in it as a whole word. Other
+names say that they are the owner at the time of the run, and the @object_name
+filter keeps those rows.
+*/
+SELECT
+    b.block_id,
+    table_name =
+        N'%[^a-z0-9_@#$]' +
+        REPLACE(REPLACE(REPLACE(
+            SUBSTRING(b.contentious_object, CHARINDEX(N'.', b.contentious_object) + 1, 4000),
+            N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') +
+        N'[^a-z0-9_@#$]%',
+    is_confirmed = CONVERT(bit, 0)
+INTO #page_owners
+FROM #blocks AS b
+WHERE b.lock_type IN ('PAGE', 'RID')
+AND   b.activity = 'blocked'
+AND   b.resource_object_id > 0
+AND   b.resource_object_id <> ISNULL(b.object_id, 0)
+AND
+(
+      b.contentious_object NOT LIKE N'Unresolved%'
+   OR b.contentious_object LIKE N'%(name lookup timed out)%'
+)
+OPTION(RECOMPILE);
+
+UPDATE
+    po
+SET
+    po.is_confirmed = 1
+FROM #page_owners AS po
+JOIN #blocks AS b
+  ON b.block_id = po.block_id
+WHERE N' ' + b.blocked_process_report.value('(/event/data/value/blocked-process-report/blocked-process/process/inputbuf/text())[1]', 'nvarchar(max)') + N' '
+      LIKE po.table_name COLLATE Latin1_General_100_CI_AS
+OPTION(RECOMPILE);
+
+IF EXISTS
+(
+    SELECT
+        1/0
+    FROM #page_owners AS po
+    WHERE po.is_confirmed = 0
+)
+BEGIN
+    IF @@LOCK_TIMEOUT = -1
+    BEGIN
+        SET LOCK_TIMEOUT 1000;
+        SET @lock_timeout_changed = 1;
+    END;
+
+    BEGIN TRY
+        SELECT DISTINCT
+            po.block_id,
+            sql_handle =
+                CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
+            stmtstart =
+                ISNULL(n.c.value('@stmtstart', 'integer'), 0),
+            stmtend =
+                ISNULL(n.c.value('@stmtend', 'integer'), -1)
+        INTO #page_frames
+        FROM #page_owners AS po
+        JOIN #blocks AS b
+          ON b.block_id = po.block_id
+        CROSS APPLY b.blocked_process_report.nodes('/event/data/value/blocked-process-report/blocked-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]') AS n(c)
+        WHERE po.is_confirmed = 0
+        OPTION(RECOMPILE);
+
+        SELECT
+            h.sql_handle,
+            text = t.text
+        INTO #page_texts
+        FROM
+        (
+            SELECT DISTINCT
+                pf.sql_handle
+            FROM #page_frames AS pf
+            WHERE pf.sql_handle IS NOT NULL
+        ) AS h
+        CROSS APPLY sys.dm_exec_sql_text(h.sql_handle) AS t
+        OPTION(RECOMPILE);
+
+        UPDATE
+            po
+        SET
+            po.is_confirmed = 1
+        FROM #page_owners AS po
+        WHERE po.is_confirmed = 0
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM #page_frames AS pf
+            JOIN #page_texts AS pt
+              ON pt.sql_handle = pf.sql_handle
+            WHERE pf.block_id = po.block_id
+            AND   N' ' +
+                  SUBSTRING
+                  (
+                      pt.text,
+                      pf.stmtstart / 2 + 1,
+                      CASE
+                          WHEN pf.stmtend < pf.stmtstart
+                          THEN 2147483647
+                          ELSE (pf.stmtend - pf.stmtstart) / 2 + 1
+                      END
+                  ) +
+                  N' ' LIKE po.table_name COLLATE Latin1_General_100_CI_AS
+        )
+        OPTION(RECOMPILE);
+    END TRY
+    BEGIN CATCH
+        /* no statement text -> the names stay unconfirmed */
+        IF @debug = 1 BEGIN PRINT ERROR_MESSAGE(); END;
+    END CATCH;
+
+    IF @lock_timeout_changed = 1
+    BEGIN
+        SET LOCK_TIMEOUT -1;
+        SET @lock_timeout_changed = 0;
+    END;
+END;
+
+UPDATE
+    b
+SET
+    b.object_is_uncertain =
+        CASE
+            WHEN @object_name LIKE N'Unresolved%'
+            OR   @object_name LIKE N'Database: %'
+            THEN 0
+            ELSE 1
+        END,
+    b.contentious_object =
+        CASE
+            WHEN b.contentious_object LIKE N'Unresolved%'
+            THEN REPLACE(b.contentious_object, N' lock, object id: ', N' lock, owner at the time of the run: object id ')
+            ELSE N'Unresolved: ' +
+                 LOWER(b.lock_type) +
+                 N' lock, owner at the time of the run: ' +
+                 b.contentious_object +
+                 N', database: ' +
+                 ISNULL(b.database_name, N'unknown')
+        END
+FROM #blocks AS b
+JOIN #page_owners AS po
+  ON po.block_id = b.block_id
+WHERE po.is_confirmed = 0
+OPTION(RECOMPILE);
+
+IF  @object_name IS NOT NULL
+AND EXISTS
+(
+    SELECT
+        1/0
+    FROM #blocks AS b
+    WHERE b.object_is_uncertain = 1
+)
+BEGIN
+    RAISERROR('Nothing in some page and row lock reports confirms the table, so @object_name does not filter them out. Their contentious_object starts with Unresolved and has the owner of the page at the time of the run.', 10, 1) WITH NOWAIT;
+END;
+
+/*
 A blocker in the middle of a chain waits on the object its own blocker
 holds, so decoding its own wait_resource names the wrong object: its
 victims were counted under the table it was waiting on, not the one it
@@ -4925,7 +5104,8 @@ own.
 UPDATE
     blocking_row
 SET
-    blocking_row.contentious_object = blocked_row.contentious_object
+    blocking_row.contentious_object = blocked_row.contentious_object,
+    blocking_row.object_is_uncertain = blocked_row.object_is_uncertain
 FROM #blocks AS blocking_row
 JOIN #blocks AS blocked_row
   ON  blocked_row.monitor_loop = blocking_row.monitor_loop
@@ -4948,7 +5128,8 @@ real object and once under Unresolved.
 UPDATE
     unresolved
 SET
-    unresolved.contentious_object = resolved.contentious_object
+    unresolved.contentious_object = resolved.contentious_object,
+    unresolved.object_is_uncertain = resolved.object_is_uncertain
 FROM #blocks AS unresolved
 JOIN #blocks AS resolved
   ON  resolved.monitor_loop = unresolved.monitor_loop
@@ -5021,16 +5202,19 @@ FROM
         b.wait_id,
         b.contentious_object,
         b.event_time_utc,
+        /*
+        The newest report of each wait and blocker, with both of its rows.
+        wait_id has the victim and its transaction in it. The transaction of
+        the blocker is not a key: a session can hold a lock through several.
+        */
         n =
             ROW_NUMBER() OVER
             (
                 PARTITION BY
-                    b.transaction_id,
-                    b.spid,
-                    b.ecid,
+                    b.wait_id,
+                    b.blocking_desc,
                     b.activity,
-                    b.contentious_object,
-                    b.wait_id
+                    b.contentious_object
                 ORDER BY
                     b.event_time_utc DESC,
                     b.event_id DESC
@@ -5041,6 +5225,7 @@ JOIN #blocks AS b
   ON b.block_id = bs.block_id
 WHERE bs.n = 1
 AND  (bs.contentious_object = @object_name
+      OR b.object_is_uncertain = 1
       OR @object_name IS NULL)';
 
 /* Add the WHERE clause only for table logging */
@@ -5099,7 +5284,8 @@ ORDER BY
     bs.spid,
     bs.ecid,
     bs.transaction_id,
-    bs.wait_id /*with n = 1 above, unique per row*/
+    bs.wait_id,
+    bs.block_id /*unique per row*/
 OPTION(RECOMPILE, LOOP JOIN, FORCE ORDER);';
 
 /* Handle table logging */
@@ -5230,6 +5416,7 @@ BEGIN
                 OR @database_name IS NULL)
         )
         AND  (b.contentious_object = @object_name
+                OR b.object_is_uncertain = 1
                 OR @object_name IS NULL)
 
         UNION ALL
@@ -5260,6 +5447,7 @@ BEGIN
                 OR @database_name IS NULL)
         )
         AND  (b.contentious_object = @object_name
+                OR b.object_is_uncertain = 1
                 OR @object_name IS NULL)
     ) AS b
     OPTION(RECOMPILE);
@@ -5622,6 +5810,7 @@ BEGIN
             WHERE b.activity = 'blocked'
             AND   b.event_time IS NOT NULL
             AND  (b.contentious_object = @object_name
+                  OR b.object_is_uncertain = 1
                   OR @object_name IS NULL)
         ) AS d
     ) AS x;
@@ -5770,6 +5959,7 @@ BEGIN
     WHERE (b.resource_owner_type = N'LOCK'
            OR b.resource_owner_type IS NULL)
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -5824,6 +6014,7 @@ BEGIN
     WHERE (b.resource_owner_type = N'LOCK'
            OR b.resource_owner_type IS NULL)
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name,
@@ -5904,7 +6095,17 @@ BEGIN
          ISNULL(b.status, N'') <> N'background'
       OR b.transaction_name = N'SELECT'
     )
+    /*
+    RCSI changes only reads at read committed. Checks 4 and 5 count repeatable
+    read and serializable. A row with no isolation level still counts.
+    */
+    AND
+    (
+         ISNULL(b.isolation_level, N'') = N''
+      OR b.isolation_level LIKE N'read committed%'
+    )
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -5947,6 +6148,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.isolation_level LIKE N'repeatable%'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -5987,6 +6189,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.isolation_level LIKE N'serializable%'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6027,6 +6230,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.status = N'sleeping'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6067,6 +6271,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.status = N'background'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6107,6 +6312,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.status = N'done'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6147,6 +6353,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.wait_resource LIKE N'%COMPILE%'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6187,6 +6394,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.wait_resource LIKE N'APPLICATION%'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6236,6 +6444,7 @@ BEGIN
          )
     )
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6289,6 +6498,7 @@ BEGIN
          )
     )
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6329,6 +6539,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.transaction_name = N'UpdateQPStats'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6364,6 +6575,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.transaction_name = N'sqlsource_transform'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6419,6 +6631,7 @@ BEGIN
            ROW_NUMBER() OVER (ORDER BY COUNT_BIG(DISTINCT b.victim_key) DESC)
     FROM #blocks AS b
     WHERE (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name,
@@ -6714,6 +6927,7 @@ BEGIN
         AND
         (
             bl.contentious_object = @object_name
+         OR bl.object_is_uncertain = 1
          OR @object_name IS NULL
         )
     ) AS w
@@ -6894,6 +7108,7 @@ BEGIN
     FROM #blocks AS b
     WHERE b.resource_owner_type <> N'LOCK'
     AND   (b.contentious_object = @object_name
+           OR b.object_is_uncertain = 1
            OR @object_name IS NULL)
     GROUP BY
         b.database_name
@@ -6917,6 +7132,7 @@ BEGIN
         WHERE (b.resource_owner_type = N'LOCK'
                OR b.resource_owner_type IS NULL)
         AND   (b.contentious_object = @object_name
+               OR b.object_is_uncertain = 1
                OR @object_name IS NULL)
         /*
         Victim rows only: blocking-activity rows carry the blocker's
@@ -7012,6 +7228,7 @@ BEGIN
         WHERE (b.resource_owner_type = N'LOCK'
                OR b.resource_owner_type IS NULL)
         AND   (b.contentious_object = @object_name
+               OR b.object_is_uncertain = 1
                OR @object_name IS NULL)
         /* Victim rows only — same reasoning as check_id 1000 above. */
         AND   b.activity = 'blocked'
@@ -7080,8 +7297,6 @@ BEGIN
        sort_order =
            ROW_NUMBER() OVER (ORDER BY SUM(CONVERT(bigint, b.wait_time_ms)) DESC)
     FROM b AS b
-    WHERE (b.contentious_object = @object_name
-           OR @object_name IS NULL)
     GROUP BY
         b.database_name,
         b.contentious_object

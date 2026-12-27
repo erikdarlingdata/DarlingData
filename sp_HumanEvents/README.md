@@ -229,7 +229,13 @@ This was originally a companion script to analyze the blocked process report Ext
 
 It will work on any Extended Event that captures the blocked process report. If you need to set that up, run the next two pieces of code.
 
-The system_health Extended Event works, but its blocked process report is much less comprehensive than the real thing. I do not allow logging to a table from system_health, because the set of columns and available data is too incomplete, and I don't want to juggle multiple table definitions. With system_health, only reports with another session as the blocker, or with no blocker and a lock wait, are returned, and a message says how many were left out.
+The system_health Extended Event works, but its blocked process report is much less comprehensive than the real thing. I do not allow logging to a table from system_health, because the set of columns and available data is too incomplete, and I don't want to juggle multiple table definitions. With system_health, only reports with another session as the blocker, or with no blocker and a lock wait, are returned, and a message says how many were left out. Its reports have no transaction times, so `last_transaction_started` and `last_transaction_completed` are NULL. For ad hoc text, only plans that were compiled in the database of the report are listed, because other databases can have the same text.
+
+With a full blocked process report, `last_transaction_started` is NULL on blocking rows and `last_transaction_completed` is NULL on all rows, because the report has only batch times there.
+
+A page or row (RID) lock has only a page number in the report, and the page can belong to another table by the time you run the procedure. The name of the table is used when the blocked statement has that name in it. If not, `contentious_object` looks like `Unresolved: page lock, owner at the time of the run: dbo.t, database: d`, and `@object_name` does not filter the row out. A message says so.
+
+With other sources, the list of blocking has two rows, one for each side, from the newest report of each wait and blocker. A wait that has several blockers in turn has a pair of rows for each. On a blocking row, `transaction_id` is the blocker's own transaction, and NULL if the report does not have it.
 
 Reading a session needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE is enough on SQL Server 2022 and later), or VIEW DATABASE STATE on Azure SQL Database. SQL Server returns about 4 MB of a ring buffer, oldest events first; the procedure warns when the newest events are missing, and an event_file target avoids that.
 
@@ -292,7 +298,7 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @start_date           | datetime2 | filter by date                                     | a reasonable date                                                                                | NULL; will shortcut to last 7 days |
 | @end_date             | datetime2 | filter by date; alone, the 7 days before it        | a reasonable date                                                                                | NULL                               |
 | @database_name        | sysname   | filter by database name                            | a database name. A name not on this server gives a warning and matches only reports recorded under that name                                                            | NULL                               |
-| @object_name          | sysname   | filter by schema.table (ignored for system_health) | a schema-prefixed table name                                                                     | NULL                               |
+| @object_name          | sysname   | filter by schema.table (ignored for system_health; keeps page and row locks whose table is not sure) | a schema-prefixed table name                                                                     | NULL                               |
 | @target_database      | sysname   | database containing the table with BPR data        | a valid database name                                                                            | NULL                               |
 | @target_schema        | sysname   | schema of the table containing blocked process report data                                | a schema in the target database                                                                              | NULL                               |
 | @target_table         | sysname   | table containing blocked process report data                                         | a table in the target schema                                                                               | NULL                               |
