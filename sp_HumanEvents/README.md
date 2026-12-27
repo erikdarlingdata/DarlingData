@@ -84,7 +84,7 @@ Add your own login options, such as -E for Windows authentication. The -C option
 | @output_database_name  | sysname        | the database you want to log data to                                                         | a valid database name                                                                                               | intentionally left blank                        |
 | @output_schema_name    | sysname        | the schema you want to log data to                                                           | a valid schema                                                                                                      | dbo                                             |
 | @delete_retention_days | integer        | how many days of logged data you want to keep                                                | a POSITIVE integer                                                                                                  | 3 (days)                                        |
-| @cleanup               | bit            | deletes all sessions, tables, and views. requires output database and schema.                | 1 or 0                                                                                                              | 0                                               |
+| @cleanup               | bit            | deletes all sessions, tables, and views that sp_HumanEvents made. requires output database and schema.                | 1 or 0                                                                                                              | 0                                               |
 | @max_memory_kb         | bigint         | set a max ring buffer size to log data to. on Amazon RDS, at most 4096                       | an integer                                                                                                          | 102400                                          |
 | @version               | varchar        | to make sure you have the most recent bits                                                   | none, output                                                                                                        | none, output                                    |
 | @version_date          | datetime       | to make sure you have the most recent bits                                                   | none, output                                                                                                        | none, output                                    |
@@ -136,6 +136,8 @@ EXECUTE dbo.sp_HumanEvents
 One logging run per output database and schema is enough: it logs every `keeper_HumanEvents` session on the server, whatever its own `@event_type`, including sessions created after it started. A second run for the same database and schema creates its session if it was asked to, says that another run already logs there, and returns. The first run holds an application lock in the output database to do this. A run that was stopped by an Agent job or `KILL` has let go of it. A run that was cancelled in a client such as SSMS keeps it until that window is closed, although the same window can start the run again.
 
 A logging run never ends, so it refuses to start inside a transaction.
+
+`sp_HumanEvents` only drops sessions, tables and views whose names have a form that it makes: `HumanEvents_<event type>_<guid>_<session id>`, `keeper_HumanEvents_<event type>` with or without `_<custom name>`, and the fixed names of its views. A session of yours such as `HumanEvents_Audit` stays, also with `@cleanup = 1`. A logging run stops with an error, and leaves the table alone, if a table with the name of a log table does not have the columns of one.
 
 `@delete_retention_days` only reaches the tables of sessions that exist. The table of a dropped session keeps its rows. `@cleanup = 1` leaves the .xel files of `event_file` sessions on disk, and a new session with the same name logs their events again. If a run is writing to a table at the moment that `@cleanup = 1` drops it, the run ends with error 208. Start it again. `@custom_name` can't be `parameterization`.
 
@@ -207,9 +209,24 @@ This was originally a companion script to analyze the blocked process report Ext
 
 It will work on any Extended Event that captures the blocked process report. If you need to set that up, run the next two pieces of code.
 
-The system_health Extended Event works, but its blocked process report is much less comprehensive than the real thing. I do not allow logging to a table from system_health, because the set of columns and available data is too incomplete, and I don't want to juggle multiple table definitions. With system_health, only reports with another session as the blocker, or with no blocker and a lock wait, are returned, and a message says how many were left out.
+The system_health Extended Event works, but its blocked process report is much less comprehensive than the real thing. I do not allow logging to a table from system_health, because the set of columns and available data is too incomplete, and I don't want to juggle multiple table definitions. With system_health, only reports with another session as the blocker, or with no blocker and a lock wait, are returned, and a message says how many were left out. Its reports have no transaction times, so `last_transaction_started` and `last_transaction_completed` are NULL. For ad hoc text, only plans that were compiled in the database of the report are listed, because other databases can have the same text.
+
+With a full blocked process report, `last_transaction_started` is NULL on blocking rows and `last_transaction_completed` is NULL on all rows, because the report has only batch times there.
+
+A page or row (RID) lock has only a page number in the report, and the page can belong to another table by the time you run the procedure. The name of the table is used when the blocked statement has that name in it. If not, `contentious_object` looks like `Unresolved: page lock, owner at the time of the run: dbo.t, database: d`, and `@object_name` does not filter the row out. A message says so.
+
+With other sources, the list of blocking has two rows, one for each side, from the newest report of each wait and blocker. A wait that has several blockers in turn has a pair of rows for each. On a blocking row, `transaction_id` is the blocker's own transaction, and NULL if the report does not have it.
 
 Reading a session needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE is enough on SQL Server 2022 and later), or VIEW DATABASE STATE on Azure SQL Database. SQL Server returns about 4 MB of a ring buffer, oldest events first; the procedure warns when the newest events are missing, and an event_file target avoids that.
+
+A full ring buffer removes its oldest events. The procedure warns when the time window starts before the oldest event that is left, or, for a logging run, when events may have been removed before they were logged. It also warns when the ring buffer dropped events. An event that can't be converted to XML, such as a query plan with more than 128 levels, is skipped, and a message says how many were.
+
+If you leave @target_type NULL, the event_file target is read if the session has one, and the ring_buffer target if not. This is also true for system_health. Event files in Azure Blob Storage are found by the start of their name: a session with the file name `https://.../blocking.xel` reads every blob that starts with `https://.../blocking_0_`. The credential for the container has to exist.
+
+Reading a table with `@target_type = 'table'` needs only SELECT on it, and two parts of the results need more:
+
+* The execution plans need VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later). On Azure SQL Database they need VIEW DATABASE STATE, or the `##MS_ServerStateReader##` server role on Basic, S0, S1 and elastic pools. Without it, a message says that the plans were left out, and the findings are still returned.
+* Object names, and so `@object_name`, need metadata access in the databases with the blocking: a user with VIEW DEFINITION in each one, or CONNECT ANY DATABASE and VIEW ANY DEFINITION. When `@object_name` leaves rows out because a name could not be read, a message says how many rows and in which databases. This is the same when you read a session. Names for page and row locks (SQL Server 2019 and later) also need VIEW DATABASE STATE.
 
 ## Setup
 
@@ -229,6 +246,8 @@ GO
 ```
 
 On Amazon RDS, `sp_configure` is not allowed. Set `blocked process threshold (s)` in the DB parameter group instead.
+
+While the threshold is 0, no new reports are made, but a session can still have older ones. They are shown, with a message about the threshold. If there are none in the time range, or with `@log_to_table = 1`, the run stops with an error that has the setup commands.
 
 Set up the Extended Event:
 ```sql
@@ -270,7 +289,7 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @start_date           | datetime2 | filter by date, in server local time               | a reasonable date                                                                                | NULL; will shortcut to last 7 days |
 | @end_date             | datetime2 | filter by date, in server local time; alone, the 7 days before it | a reasonable date                                                                                | NULL                               |
 | @database_name        | sysname   | filter by database name                            | a database name. A name not on this server gives a warning and matches only reports recorded under that name                                                            | NULL                               |
-| @object_name          | sysname   | filter by schema.table (ignored for system_health) | a schema-prefixed table name                                                                     | NULL                               |
+| @object_name          | sysname   | filter by schema.table (ignored for system_health; keeps page and row locks whose table is not sure). Needs metadata access (VIEW DEFINITION) in the databases with the blocking | a schema-prefixed table name                                                                     | NULL                               |
 | @target_database      | sysname   | database containing the table with BPR data        | a valid database name                                                                            | NULL                               |
 | @target_schema        | sysname   | schema of the table containing blocked process report data                                | a schema in the target database                                                                              | NULL                               |
 | @target_table         | sysname   | table containing blocked process report data                                         | a table in the target schema                                                                               | NULL                               |
@@ -291,6 +310,8 @@ The setup session above does not work in Azure SQL Database as written. There, c
 On SQL Server 2022 and later and Azure `@start_date`, `@end_date` and the times in the results get the UTC offset in effect on that date. Older versions do the same when they can read the time zone name from the Windows registry with `xp_regread`. With daylight saving turned off in Windows, today's offset is right for every date, and they use it. On Linux, or without permission for `xp_regread`, they use today's offset too, so a time on the other side of a daylight saving change can be an hour off. When that can matter for the dates you give, a message says so. These parameters take no UTC offset, so start an hour earlier and end an hour later to miss nothing.
 
 When logging with @log_retention_days above 0, a run never reads blocking older than the retention period, so rows that the cleanup deleted are not logged again.
+
+If a table with the name of a log table already exists and does not have the columns of one, the run stops with an error and changes nothing. Rename that table, or use another @log_table_name_prefix or @log_schema_name.
 
 With `@log_to_table = 1`, a run only logs reports newer than the newest one in the table. To log more than one time window, log the oldest one first.
 

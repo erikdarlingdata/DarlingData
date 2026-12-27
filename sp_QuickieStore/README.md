@@ -91,6 +91,8 @@ Use the `@expert_mode` parameter to return additional details.
 
 On SQL Server 2022 and later and Azure a local date gets the UTC offset in effect on that date. Older versions do the same when they can read the time zone name from the Windows registry with `xp_regread`. With daylight saving turned off in Windows, today's offset is right for every date, and they use it. On Linux, or without permission for `xp_regread`, they use today's offset too, so a date on the other side of a daylight saving change can be an hour off. When that can matter, a message says so. A date with its UTC offset, like `'2026-07-01 09:00 -07:00'`, is always exact.
 
+If a table with the name of a log table already exists and does not have the columns of one, the run stops with an error and changes nothing. Rename that table, or use another @log_table_name_prefix or @log_schema_name.
+
 In the main result, `top_waits` shows the top 5 wait categories for each plan with the total wait time in ms (SQL Server 2017 and later, with wait stats capture on).
 
 ## Plan findings
