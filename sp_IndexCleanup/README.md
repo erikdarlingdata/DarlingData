@@ -102,6 +102,8 @@ EXECUTE dbo.sp_IndexCleanup
 - In a case-sensitive database, names that differ by case only are different columns, indexes and tables, whatever the collation of the server is.
 - Index usage statistics start over when SQL Server restarts. They also start over when a database is restored or created.
 - The `DATABASE` row in the summary shows `usage_since` and `usage_since_reason`. `usage_since` is the latest of the server start, the last restore of the database in `msdb.dbo.restorehistory`, and the `create_date` of the database. `usage_since_reason` says which of those it was.
+- The restore date needs `SELECT` on `msdb.dbo.restorehistory`. The `public` role has it by default. Without it, the procedure prints a message and adds a note to `usage_since_reason`. A recent restore can then make the usage data younger than it looks, so check unused index suggestions before you run them.
+- A nonclustered index on a table with a clustered rowstore index always holds the clustering key columns. A filter column that is one of them is not reported as missing.
 - Uptime and usage windows are counted in whole 24-hour days, rounded down.
 - If the usage window of a database is 7 days or less, Rule 1 (unused indexes) is skipped for that database only. Its `DATABASE` row says so.
 - Rule 1 is also skipped for a database that has AUTO_CLOSE on, because SQL Server empties the usage stats each time that database closes. It is also skipped for a database on an availability group replica that is not the primary. The usage stats on that replica only cover reads on that replica. The `DATABASE` row gives the reason.

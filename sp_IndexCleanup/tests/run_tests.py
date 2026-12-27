@@ -806,6 +806,7 @@ G25_DB = "ic_inputs_test"
 G25_DB2 = "ic_inputs_two"
 G25_PROC = "master.dbo.sp_IndexCleanup"
 G25_MARK = "Foreign keys may be hidden from this login"
+G25_RESTORE_MARK = "Restore history could not be read:"
 
 G25_TABLES = """
 CREATE TABLE dbo.%(t)s
@@ -1008,14 +1009,43 @@ INSERT INTO dbo.ic_cold (id, a, b, c, d) VALUES (100001, 1, 1, 1, 100001);
         check("25o: INSERT ... EXECUTE shows Msg 8164",
               "Msg 8164" in out and "Msg 3915" not in out)
 
+        # A filter column that is a clustering key is in every nonclustered index.
+        out = sql("""
+CREATE TABLE dbo.ic_ck (id integer NOT NULL, id2 integer NOT NULL, a integer NOT NULL, b integer NOT NULL, c integer NOT NULL,
+    CONSTRAINT pk_ic_ck PRIMARY KEY CLUSTERED (id, id2));
+CREATE INDEX ix_ck_carried ON dbo.ic_ck (a) WHERE id2 > 100;
+CREATE INDEX ix_ck_mixed ON dbo.ic_ck (b) WHERE id > 100 AND c > 5;
+CREATE INDEX ix_ck_missing ON dbo.ic_ck (c) WHERE b > 5;
+CREATE TABLE dbo.ic_heap (id integer NOT NULL CONSTRAINT pk_ic_heap PRIMARY KEY NONCLUSTERED, a integer NOT NULL);
+CREATE INDEX ix_heap ON dbo.ic_heap (a) WHERE id > 100;
+CREATE TABLE dbo.ic_cci (id integer NOT NULL, a integer NOT NULL, INDEX cci CLUSTERED COLUMNSTORE);
+CREATE INDEX ix_cci ON dbo.ic_cci (a) WHERE id > 100;
+""", G25_DB)
+        errors = find_sql_errors(out)
+        out = proc(one + ", @dedupe_only = 1")
+        found = {f["index_name"]: (f.get("missing_included_columns"), f.get("create_index_script", ""))
+                 for f in parse_findings(out)
+                 if f["finding_type"] == "FILTERED INDEXES NEEDING INCLUDED COLUMNS"}
+        check("25u: a clustering key column in a filter is not missing",
+              not errors and "ix_ck_missing" in found and "ix_ck_carried" not in found,
+              "; ".join(errors[:2]) or str(sorted(found)))
+        for label, index, column in (
+                ("25v: only the column that is not a clustering key is added", "ix_ck_mixed", "[c]"),
+                ("25w: a missing filter column still gets its script", "ix_ck_missing", "[b]"),
+                ("25x: a heap carries no clustering key", "ix_heap", "[id]"),
+                ("25y: a clustered columnstore index carries no key", "ix_cci", "[id]")):
+            missing_columns, script = found.get(index, ("", ""))
+            check(label, missing_columns == column and "INCLUDE (%s)" % column in script,
+                  missing_columns)
+
         # Logins: random passwords, never printed, dropped in finally.
-        for role in ("owner", "reader", "denied", "partial"):
+        for role in ("owner", "reader", "denied", "partial", "direct", "schema", "restore"):
             name = "ic_g25_%s_%s" % (role, secrets.token_hex(4))
             secret = "T3st!" + secrets.token_hex(12) + "aA"
             out = sql("CREATE LOGIN [%s] WITH PASSWORD = N'%s';\n"
                       "GRANT VIEW SERVER STATE TO [%s];" % (name, secret, name))
             if find_sql_errors(out):
-                print("SKIPPED 25p to 25t: this server does not let the suite create a login")
+                print("SKIPPED 25p to 25t and 25z to 25ac: this server does not let the suite create a login")
                 return results
             logins[role] = (name, secret)
 
@@ -1025,7 +1055,12 @@ INSERT INTO dbo.ic_cold (id, a, b, c, d) VALUES (100001, 1, 1, 1, 100001);
             "denied": "ALTER ROLE db_datareader ADD MEMBER [%s];"
                       " DENY SELECT ON dbo.ic_child TO [%s];",
             "partial": "GRANT SELECT ON dbo.ic_parent TO [%s];",
+            # No role: the grants and the DENY are the user's own.
+            "direct": "GRANT SELECT TO [%s]; DENY SELECT ON dbo.ic_child TO [%s];",
+            "schema": "GRANT SELECT TO [%s]; DENY SELECT ON SCHEMA::ic_other TO [%s];",
+            "restore": "GRANT SELECT TO [%s];",
         }
+        sql("CREATE SCHEMA ic_other;", G25_DB)
         for role, grant in grants.items():
             name = logins[role][0]
             sql("CREATE USER [%s] FOR LOGIN [%s];\n%s" % (name, name, grant.replace("%s", name)),
@@ -1033,6 +1068,10 @@ INSERT INTO dbo.ic_cold (id, a, b, c, d) VALUES (100001, 1, 1, 1, 100001);
             proc_db, proc_name = G25_PROC.split(".", 1)
             sql("CREATE USER [%s] FOR LOGIN [%s];\nGRANT EXECUTE ON %s TO [%s];"
                 % (name, name, proc_name, name), proc_db)
+
+        name = logins["restore"][0]
+        sql("CREATE USER [%s] FOR LOGIN [%s];\nDENY SELECT ON dbo.restorehistory TO [%s];"
+            % (name, name, name), "msdb")
 
         seen = {
             role: proc(one, login=logins[role]) for role in grants
@@ -1047,7 +1086,10 @@ INSERT INTO dbo.ic_cold (id, a, b, c, d) VALUES (100001, 1, 1, 1, 100001);
         for label, role, expected in (
                 ("25q: SELECT on some tables warns", "partial", True),
                 ("25r: db_datareader with a DENY warns", "denied", True),
-                ("25s: db_datareader and db_owner do not warn", "reader", False)):
+                ("25s: db_datareader and db_owner do not warn", "reader", False),
+                ("25z: a user's own DENY on a table warns", "direct", True),
+                ("25aa: a user's own DENY on a schema warns", "schema", True),
+                ("25ab: SELECT on the database and no DENY does not warn", "restore", False)):
             out = seen[role]
             if expected:
                 passed = G25_MARK in out and "foreign keys may be hidden" in out
@@ -1059,11 +1101,17 @@ INSERT INTO dbo.ic_cold (id, a, b, c, d) VALUES (100001, 1, 1, 1, 100001);
         out = proc(one)
         check("25t: sysadmin does not warn",
               ran(out) and G25_MARK not in out and "foreign keys may be hidden" not in out)
+        check("25ac: only a login that cannot read the restore history is told so",
+              ran(seen["restore"]) and G25_RESTORE_MARK in seen["restore"]
+              and "msdb.dbo.restorehistory" in seen["restore"]
+              and G25_RESTORE_MARK not in out + seen["reader"]
+              and "msdb.dbo.restorehistory" not in out + seen["reader"])
     finally:
         drop_databases()
         for name, _ in logins.values():
             sql("IF USER_ID(N'%s') IS NOT NULL DROP USER [%s];" % (name, name),
                 G25_PROC.split(".", 1)[0])
+            sql("IF USER_ID(N'%s') IS NOT NULL DROP USER [%s];" % (name, name), "msdb")
             sql("DROP LOGIN [%s];" % name)
     return results
 
