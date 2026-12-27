@@ -76,6 +76,7 @@ BEGIN
 SET NOCOUNT ON;
 /* A caller's SET ROWCOUNT would cut the inserts into the working tables; this reverts on return */
 SET ROWCOUNT 0;
+SET IMPLICIT_TRANSACTIONS OFF; /*a caller with it on would be left with an open transaction*/
 BEGIN TRY
     SELECT
         @version = '3.0',

@@ -4236,6 +4236,14 @@ def run_names_cases(server, password, only=None, verbose=False):
               "SET ROWCOUNT 1 in the caller cuts nothing and is still set afterwards",
               "errors=%s found=%s rc=%s" % (errs[:2], "qrb_names_one" in out, re.findall(r"RC\|\d+", out)))
 
+        out, errs = run(db + ", @procedure_name = N'usp_One'", "nm_implicit",
+                        before="SET IMPLICIT_TRANSACTIONS ON;",
+                        after="SELECT CONCAT('TRAN|', @@TRANCOUNT, '|', @@OPTIONS & 2);\n"
+                              "IF @@TRANCOUNT > 0 ROLLBACK;")
+        check(not errs and "qrb_names_one" in out and "TRAN|0|2" in out,
+              "IMPLICIT_TRANSACTIONS ON leaves no transaction open, and it comes back",
+              "errors=%s tran=%s" % (errs[:2], re.findall(r"TRAN\|\S+", out)))
+
         blind = "EXECUTE AS LOGIN = N'qrb_names_blind';"
         for label, args, tag in (
             ("by name", db + ", @procedure_name = N'usp_One'", "nm_blind_name"),

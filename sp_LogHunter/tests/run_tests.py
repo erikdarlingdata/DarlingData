@@ -760,6 +760,16 @@ def read_tests(server, password, R):
     R.check(grp, "SET ROWCOUNT 5 in the session: no rows lost",
             len(limited) >= len(rows), "%d rows, %d without it" % (len(limited), len(rows)))
 
+    out, err = run_loghunter(
+        server, password,
+        "@custom_message = N'%s', @custom_message_only = 1; "
+        "SELECT state = CONCAT('tran ', @@TRANCOUNT, ' implicit ', @@OPTIONS & 2); "
+        "IF @@TRANCOUNT > 0 ROLLBACK" % tag,
+        preamble="SET IMPLICIT_TRANSACTIONS ON; ")
+    clean_run(R, grp, "IMPLICIT_TRANSACTIONS ON in the session", out, err)
+    R.check(grp, "IMPLICIT_TRANSACTIONS ON leaves no transaction open, and it comes back",
+            "tran 0 implicit 2" in out, out[-300:] + err[-300:])
+
     for only in (0, 1):
         for label, text in (("[@@@]", tag + " [@@@]"),
                             ("other case, and SS for sharp s", tag.upper() + " [@@@] STRASSE")):
@@ -851,12 +861,27 @@ def read_tests(server, password, R):
              ["corrupt 2", "text", e(824, 24), "corrupt 1"]),
             ("two lines end a read each",
              [("s1", "corrupt 1", 1), ("s1", "STOP", 2), ("s1", "corrupt lost", 3), ("s1", "STOP", 4), ("s1", "corrupt 2", 5)],
+             ["corrupt 2", "corrupt 1"]),
+            ("the first read finds nothing",
+             [("s1", "STOP", 1), ("s1", "corrupt lost", 2), ("s1", "STOP", 3), ("s1", "corrupt 2", 4)],
+             ["corrupt 2"]),
+            ("both reads end in one moment",
+             [("s1", "corrupt 1", 1), ("s1", "STOP", 1), ("s1", "corrupt lost", 1), ("s1", "STOP", 1), ("s1", "corrupt 2", 1)],
              ["corrupt 2", "corrupt 1"])):
         out, err = run_fake_log(server, password, lines)
         got = [l.split("\t")[-1].strip() for l in out.splitlines() if l.startswith("#error_log\t")]
         R.check(grp, name + ": the lines before and after it are there", got == expected, "got %s" % str(got)[:300])
         R.check(grp, name + ": #errors says where lines can be missing",
                 len(failed_commands(out)) == 1 and "Lines can be missing from" in out, (out + err)[-400:])
+
+    for name, lines in (
+            ("several lines in one moment", [("s1", "corrupt 1", 1), ("s1", "corrupt 2", 1), ("s2", "corrupt 3", 1)]),
+            ("an equal line twice in one moment", [("s1", "corrupt 1", 1), ("s1", "corrupt 1", 1)]),
+            ("the last line ends with a line feed", [("s1", "corrupt 1", 2), ("s1", "corrupt last", 2)]),
+            ("no line in the window", [("s1", "corrupt old", -86400 * 200)])):
+        out, err = run_fake_log(server, password, lines)
+        R.check(grp, "both reads have every line, %s: #errors has no gap" % name,
+                "Lines can be missing from" not in out and not failed_commands(out), (out + err)[-400:])
 
     # ---- reads that fail -------------------------------------------------
     state = "SELECT state = CONCAT('tran ', @@TRANCOUNT, ' state ', XACT_STATE()); IF @@TRANCOUNT > 0 ROLLBACK;"
