@@ -76,6 +76,8 @@ With `@use_ring_buffer = 1`, and always on Azure SQL Managed Instance, a message
 | @version                     | varchar        | OUTPUT; for support                                                 | none                                                                  | none; OUTPUT    |
 | @version_date                | datetime       | OUTPUT; for support                                                 | none                                                                  | none; OUTPUT    |
 
+If a table with the name of a log table already exists and does not have the columns of one, the run stops with an error and changes nothing. Rename that table, or use another @log_table_name_prefix or @log_schema_name. An empty scheduler issues table from an old version is made again. One with rows stays, and the run stops the same way.
+
 In the memory broker log table, `new_target`, `overall` and the `currently_` and `previously_` columns are raw counts of 8 KB pages.
 
 ## Examples

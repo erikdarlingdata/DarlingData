@@ -640,6 +640,98 @@ def group_orphan_cleanup(server, password, R, caps):
     sweep_he_sessions(server, password)
 
 
+def group_foreign_names(server, password, R, caps):
+    """Sessions, tables and views that only look like the procedure's own are
+    kept by a normal run, by @cleanup = 1 and by the logging run."""
+    G = "ForeignNames"
+    db = "fix_dd_1256_test"
+    guid = "cccccccccccccccccccccccccccccccc"
+    foreign = ("HumanEvents_Audit", "HumanEvents_waits_audit", "HumanEvents_audit_" + guid,
+               "HumanEvents_waits_" + guid + "_12x")
+    foreign_keeper = "keeper_HumanEvents_Audit"
+    ours = ("HumanEvents_waits_" + guid, "HumanEvents_WAITS_" + guid.upper() + "_9999")
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END;")
+
+    def run(sql, database="master", timeout=60):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql,
+                           database=database, subprocess_timeout=timeout)
+        return out + "\n" + err
+
+    def make(*names):
+        return run(" ".join("CREATE EVENT SESSION [" + n + "] ON SERVER "
+                            "ADD EVENT sqlserver.error_reported;" for n in names))
+
+    def sessions():
+        return parse_results(run("SELECT line = 'RESULT|event|' + s.name "
+                                 "FROM sys.server_event_sessions AS s;"))["events"]
+
+    def objects():
+        d = parse_results(run("SELECT line = 'RESULT|table|' + t.name FROM sys.tables AS t; "
+                              "SELECT line = 'RESULT|view|' + v.name FROM sys.views AS v;", db))
+        return d["tables"] | d["views"]
+
+    def drop_sessions():
+        run(" ".join("IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'" + n + "') "
+                     "DROP EVENT SESSION [" + n + "] ON SERVER;"
+                     for n in foreign + (foreign_keeper,) + ours))
+
+    drop_sessions()
+    try:
+        o = run(drop_db + " CREATE DATABASE [" + db + "];")
+        o += make(*(foreign + (foreign_keeper,) + ours))
+        R.check(G, "setup", not find_sql_errors(o), str(find_sql_errors(o)))
+
+        o = run("EXECUTE dbo.sp_HumanEvents @event_type = N'waits', @seconds_sample = 1, "
+                "@wait_duration_ms = 100000;")
+        left = sessions()
+        R.check(G, "a normal run keeps sessions that are not in the full form",
+                set(foreign + (foreign_keeper,)) <= left and not find_sql_errors(o),
+                "%s %s" % (sorted(left), find_sql_errors(o)))
+        R.check(G, "a normal run drops its own stopped sessions, with and without a spid",
+                not set(ours) & left, sorted(left))
+
+        make(*(ours + ("keeper_HumanEvents_waits_custom",)))
+        for sql in ("CREATE TABLE dbo.keeper_HumanEvents_audit (id integer);",
+                    "CREATE TABLE dbo.keeper_HumanEvents_waits_custom (id integer);",
+                    "CREATE TABLE dbo.keeper_HumanEvents_compiles_parameterization (id integer);",
+                    "EXECUTE (N'CREATE VIEW dbo.HumanEvents_Mine AS SELECT x = 1;');",
+                    "EXECUTE (N'CREATE VIEW dbo.HumanEvents_WaitsTotal AS SELECT x = 1;');"):
+            run(sql, db)
+        o = run("EXECUTE dbo.sp_HumanEvents @cleanup = 1, @output_database_name = N'" + db + "', "
+                "@output_schema_name = N'dbo';")
+        left = sessions()
+        R.check(G, "@cleanup = 1 keeps sessions that are not its own",
+                set(foreign + (foreign_keeper,)) <= left and not find_sql_errors(o),
+                "%s %s" % (sorted(left), find_sql_errors(o)))
+        R.check(G, "@cleanup = 1 drops its own sessions",
+                not (set(ours) | {"keeper_HumanEvents_waits_custom"}) & left, sorted(left))
+        left = objects()
+        R.check(G, "@cleanup = 1 drops its own tables and views and keeps the others",
+                left == {"keeper_HumanEvents_audit", "HumanEvents_Mine"}, sorted(left))
+
+        # A log table of the right name that somebody else made
+        drop_sessions()
+        run("CREATE TABLE dbo.keeper_HumanEvents_waits (id integer, note varchar(10), event_time datetime2); "
+            "INSERT dbo.keeper_HumanEvents_waits VALUES (1, 'old', '20200101'), (2, 'new', SYSDATETIME());", db)
+        out, err = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; EXECUTE dbo.sp_HumanEvents @event_type = N'waits', "
+                           "@keep_alive = 1, @output_database_name = N'" + db + "', "
+                           "@output_schema_name = N'dbo';", query_timeout=15, subprocess_timeout=60)
+        state = run("SELECT line = 'RESULT|table|' + CONVERT(varchar(10), COUNT_BIG(*)) + '/' + "
+                    "ISNULL(CONVERT(varchar(10), COL_LENGTH(N'dbo.keeper_HumanEvents_waits', N'event_time_utc')), 'none') "
+                    "FROM dbo.keeper_HumanEvents_waits;", db)
+        R.check(G, "logging stops at a table that is not a log table, and changes nothing in it",
+                parse_results(state)["tables"] == {"2/none"} and "Level 11" in out + err,
+                state.strip() + (out + err)[-300:])
+    finally:
+        drop_sessions()
+        sweep_he_sessions(server, password)
+        run(drop_db)
+
+
 def group_collector(server, password, R, caps):
     """Logging-to-table mode: @keep_alive = 1 with @output_database_name enters
     an unbounded collector loop that creates permanent tables/views for keeper
@@ -1848,6 +1940,19 @@ def group_blockviewer_logging(server, password, R, caps):
         has_col = scalar("SELECT COUNT_BIG(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'" +
                          log_table + "') AND name = N'event_time_utc'")
         R.check(group, "old log table: event_time_utc is added", has_col == "1", "columns=%s" % has_col)
+
+        # --- a table with the name of the log table that somebody else made
+        _sqlcmd(server, password,
+                "SET NOCOUNT ON; CREATE TABLE dbo.Orders_BlockedProcessReport "
+                "(id integer, note varchar(10), collection_time datetime2); "
+                "INSERT dbo.Orders_BlockedProcessReport VALUES (1, 'old', '20200101'), (2, 'new', SYSDATETIME());",
+                database=db)
+        o = run_viewer("bv_l1", log_args + ", @log_table_name_prefix = N'Orders', @log_retention_days = 30")
+        state = scalar("SELECT CONCAT(COUNT_BIG(*), '/', (SELECT COUNT_BIG(*) FROM sys.columns AS c "
+                       "WHERE c.object_id = OBJECT_ID(N'dbo.Orders_BlockedProcessReport'))) "
+                       "FROM dbo.Orders_BlockedProcessReport")
+        R.check(group, "a table that is not a log table keeps its rows and columns, and the run stops",
+                state == "2/3" and "Level 11" in o, "rows/columns=%s %s" % (state, o[-300:]))
         old_rows = scalar("SELECT COUNT_BIG(*) FROM " + log_table)
         R.check(group, "old log table: a row newer than every report keeps those reports from being logged again",
                 old_rows == "1", "rows=%s" % old_rows)
@@ -5645,6 +5750,7 @@ GROUPS = (
     (group_query_samples, 2),
     (group_query_sample_messages, 1),
     (group_logging_fixes, 1),
+    (group_foreign_names, 1),
     (group_compiles_and_waits, 1),
     (group_xml_end_mark, 1),
     (group_blockviewer_analysis, 2),

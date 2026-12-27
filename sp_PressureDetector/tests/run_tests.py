@@ -1098,6 +1098,29 @@ def group_logging(server, password, R):
               ("PressureDetector_" + n for n in ("CPU", "FileMetrics", "Memory", "Perfmon"))),
           (first, second))
 
+    # Tables from an older version do not have every column. They are upgraded.
+    T.sql("ALTER TABLE dbo.PressureDetector_Waits DROP COLUMN server_hours_uptime, "
+          "server_hours_cpu_time, max_wait_time_ms;\n"
+          "ALTER TABLE dbo.PressureDetector_FileMetrics DROP COLUMN server_hours_uptime, "
+          "avg_read_kb, avg_write_kb, num_of_bytes_read, num_of_bytes_written;")
+    out = T.run_proc(parameters)
+    third = counts()
+    check("an older log table is still logged to",
+          not out.errors and third["PressureDetector_FileMetrics"] > second["PressureDetector_FileMetrics"],
+          (out.errors[:3], second, third))
+
+    # A table with the name of a log table that somebody else made
+    T.sql("DROP TABLE IF EXISTS dbo.Orders_Waits;\n"
+          "CREATE TABLE dbo.Orders_Waits (id integer, note varchar(10), collection_time datetime2);\n"
+          "INSERT dbo.Orders_Waits VALUES (1, 'old', '20200101'), (2, 'new', SYSDATETIME());")
+    out = T.run_proc(parameters + ", @log_table_name_prefix = N'Orders'")
+    state = T.rows("SELECT row_count = COUNT_BIG(*), columns = (SELECT COUNT_BIG(*) FROM sys.columns AS c "
+                   "WHERE c.object_id = OBJECT_ID(N'dbo.Orders_Waits')), tables = (SELECT COUNT_BIG(*) "
+                   "FROM sys.tables AS t WHERE t.name LIKE N'Orders[_]%') FROM dbo.Orders_Waits;")[0]
+    check("a table that is not a log table stops the run with nothing changed",
+          (state["row_count"], state["columns"], state["tables"]) == (2, 3, 1) and out.errors,
+          (dict(state), out.errors[:3]))
+
 
 def group_memory(server, password, R):
     """Memory results, read from made-up tables in the place of the system views."""

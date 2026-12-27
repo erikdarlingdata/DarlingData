@@ -84,7 +84,7 @@ Add your own login options, such as -E for Windows authentication. The -C option
 | @output_database_name  | sysname        | the database you want to log data to                                                         | a valid database name                                                                                               | intentionally left blank                        |
 | @output_schema_name    | sysname        | the schema you want to log data to                                                           | a valid schema                                                                                                      | dbo                                             |
 | @delete_retention_days | integer        | how many days of logged data you want to keep                                                | a POSITIVE integer                                                                                                  | 3 (days)                                        |
-| @cleanup               | bit            | deletes all sessions, tables, and views. requires output database and schema.                | 1 or 0                                                                                                              | 0                                               |
+| @cleanup               | bit            | deletes all sessions, tables, and views that sp_HumanEvents made. requires output database and schema.                | 1 or 0                                                                                                              | 0                                               |
 | @max_memory_kb         | bigint         | set a max ring buffer size to log data to. on Amazon RDS, at most 4096                       | an integer                                                                                                          | 102400                                          |
 | @version               | varchar        | to make sure you have the most recent bits                                                   | none, output                                                                                                        | none, output                                    |
 | @version_date          | datetime       | to make sure you have the most recent bits                                                   | none, output                                                                                                        | none, output                                    |
@@ -136,6 +136,8 @@ EXECUTE dbo.sp_HumanEvents
 One logging run per output database and schema is enough: it logs every `keeper_HumanEvents` session on the server, whatever its own `@event_type`, including sessions created after it started. A second run for the same database and schema creates its session if it was asked to, says that another run already logs there, and returns. The first run holds an application lock in the output database to do this. A run that was stopped by an Agent job or `KILL` has let go of it. A run that was cancelled in a client such as SSMS keeps it until that window is closed, although the same window can start the run again.
 
 A logging run never ends, so it refuses to start inside a transaction.
+
+`sp_HumanEvents` only drops sessions, tables and views whose names have a form that it makes: `HumanEvents_<event type>_<guid>_<session id>`, `keeper_HumanEvents_<event type>` with or without `_<custom name>`, and the fixed names of its views. A session of yours such as `HumanEvents_Audit` stays, also with `@cleanup = 1`. A logging run stops with an error, and leaves the table alone, if a table with the name of a log table does not have the columns of one.
 
 `@delete_retention_days` only reaches the tables of sessions that exist. The table of a dropped session keeps its rows. `@cleanup = 1` leaves the .xel files of `event_file` sessions on disk, and a new session with the same name logs their events again. If a run is writing to a table at the moment that `@cleanup = 1` drops it, the run ends with error 208. Start it again. `@custom_name` can't be `parameterization`.
 
@@ -289,6 +291,8 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @version_date         | datetime  | OUTPUT; for support                                | none; OUTPUT                                                                                     | none; OUTPUT                       |
 
 When logging with @log_retention_days above 0, a run never reads blocking older than the retention period, so rows that the cleanup deleted are not logged again.
+
+If a table with the name of a log table already exists and does not have the columns of one, the run stops with an error and changes nothing. Rename that table, or use another @log_table_name_prefix or @log_schema_name.
 
 With `@log_to_table = 1`, a run only logs reports newer than the newest one in the table. To log more than one time window, log the oldest one first.
 

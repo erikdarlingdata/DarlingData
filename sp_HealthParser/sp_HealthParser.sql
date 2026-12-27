@@ -1037,6 +1037,239 @@ AND   ca.utc_timestamp < @end_date';
                 @log_database_schema +
                 QUOTENAME(@log_table_name_prefix + N'_Deadlocks');
 
+        /*
+        Old versions of the scheduler issues table were shaped around per-scheduler
+        columns (scheduler_id, status, ...) that the scheduler event never carried,
+        so nothing was ever inserted into them. An empty one is dropped below and
+        made again. One with rows has rows that somebody else put there: it stays,
+        and the check after this one stops the run.
+        */
+        DECLARE
+            @drop_scheduler_issues bit = 0;
+
+        IF  OBJECT_ID(@log_table_scheduler_issues, N'U') IS NOT NULL
+        AND COL_LENGTH(@log_table_scheduler_issues, N'sql_cpu_utilization') IS NULL
+        AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM
+            (
+                VALUES
+                    (N'id'),
+                    (N'collection_time'),
+                    (N'event_time'),
+                    (N'scheduler_id'),
+                    (N'cpu_id'),
+                    (N'status'),
+                    (N'is_online'),
+                    (N'is_runnable'),
+                    (N'is_running'),
+                    (N'non_yielding_time_ms'),
+                    (N'thread_quantum_ms')
+            ) AS v (column_name)
+            WHERE COL_LENGTH(@log_table_scheduler_issues, v.column_name) IS NULL
+        )
+        BEGIN
+            SET @check_sql = N'
+                IF NOT EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM ' + @log_table_scheduler_issues + N' AS si
+                )
+                BEGIN
+                    SET @drop_scheduler_issues = 1;
+                END;';
+
+            EXECUTE sys.sp_executesql
+                @check_sql,
+              N'@drop_scheduler_issues bit OUTPUT',
+                @drop_scheduler_issues OUTPUT;
+        END;
+
+        /*
+        A table with the name of a log table can be somebody else's. Check the
+        columns of every existing one before the first change, and stop if one
+        is not a log table. Columns that a later version added are not in the
+        lists: the upgrade steps below add them.
+        A table with two lists had two layouts.
+        */
+        DECLARE
+            @not_a_log_table sysname;
+
+        SET @check_sql = CONVERT(nvarchar(max), N'') + N'
+            WITH
+                layouts AS
+            (
+                SELECT
+                    l.table_suffix,
+                    l.column_list
+                FROM
+                (
+                    VALUES
+                        (
+                            N''_SignificantWaits'',
+                            N'',id,collection_time,event_time,wait_type,duration_ms,signal_duration_ms,'' +
+                            N''wait_resource,query_text,session_id,''
+                        ),
+                        (
+                            N''_WaitsByCount'',
+                            N'',id,collection_time,event_time_rounded,wait_type,waits,average_wait_time_ms,'' +
+                            N''max_wait_time_ms,''
+                        ),
+                        (
+                            N''_WaitsByDuration'',
+                            N'',id,collection_time,event_time_rounded,wait_type,average_wait_time_ms,'' +
+                            N''max_wait_time_ms,''
+                        ),
+                        (
+                            N''_IOIssues'',
+                            N'',id,collection_time,event_time,state,ioLatchTimeouts,intervalLongIos,totalLongIos,'' +
+                            N''longestPendingRequests_duration_ms,longestPendingRequests_filePath,''
+                        ),
+                        (
+                            N''_CPUTasks'',
+                            N'',id,collection_time,event_time,state,maxWorkers,workersCreated,workersIdle,'' +
+                            N''tasksCompletedWithinInterval,pendingTasks,oldestPendingTaskWaitingTime,'' +
+                            N''hasUnresolvableDeadlockOccurred,hasDeadlockedSchedulersOccurred,didBlockingOccur,''
+                        ),
+                        (
+                            N''_MemoryConditions'',
+                            N'',id,collection_time,event_time,lastNotification,outOfMemoryExceptions,'' +
+                            N''isAnyPoolOutOfMemory,processOutOfMemoryPeriod,available_physical_memory_gb,'' +
+                            N''available_virtual_memory_gb,available_paging_file_gb,working_set_gb,'' +
+                            N''percent_of_committed_memory_in_ws,page_faults,system_physical_memory_high,'' +
+                            N''system_physical_memory_low,process_physical_memory_low,process_virtual_memory_low,'' +
+                            N''vm_reserved_gb,vm_committed_gb,locked_pages_allocated,large_pages_allocated,'' +
+                            N''emergency_memory_gb,emergency_memory_in_use_gb,target_committed_gb,'' +
+                            N''current_committed_gb,pages_allocated,pages_reserved,pages_free,pages_in_use,'' +
+                            N''page_alloc_potential,numa_growth_phase,last_oom_factor,last_os_error,''
+                        ),
+                        (
+                            N''_SystemHealth'',
+                            N'',id,collection_time,event_time,state,spinlockBackoffs,sickSpinlockType,'' +
+                            N''sickSpinlockTypeAfterAv,latchWarnings,isAccessViolationOccurred,'' +
+                            N''writeAccessViolationCount,totalDumpRequests,intervalDumpRequests,'' +
+                            N''nonYieldingTasksReported,pageFaults,systemCpuUtilization,sqlCpuUtilization,'' +
+                            N''BadPagesDetected,BadPagesFixed,''
+                        ),
+                        (
+                            N''_SevereErrors'',
+                            N'',id,collection_time,event_time,error_number,severity,state,message,database_name,'' +
+                            N''database_id,''
+                        ),
+                        (
+                            N''_Blocking'',
+                            N'',id,collection_time,event_time,currentdbname,activity,spid,ecid,query_text,'' +
+                            N''wait_time_ms,status,isolation_level,transaction_count,last_transaction_started,'' +
+                            N''last_transaction_completed,client_option_1,client_option_2,wait_resource,priority,'' +
+                            N''log_used,client_app,host_name,login_name,process_id,scheduler_id,kpid,sbid,'' +
+                            N''last_attention,xactid,currentdb,lock_timeout,host_pid,task_priority,owner_id,'' +
+                            N''transaction_name,last_tran_started,xdes,lock_mode,blocked_process_report,''
+                        ),
+                        (
+                            N''_Deadlocks'',
+                            N'',id,collection_time,event_date,is_victim,database_name,current_database_name,'' +
+                            N''query_text,deadlock_resources,isolation_level,lock_mode,status,wait_time,log_used,'' +
+                            N''transaction_name,transaction_count,client_option_1,client_option_2,'' +
+                            N''last_tran_started,last_batch_started,last_batch_completed,client_app,host_name,'' +
+                            N''login_name,priority,deadlock_graph,''
+                        ),
+                        (
+                            N''_PendingTasks'',
+                            N'',id,collection_time,event_time,pending_tasks,entry_point_name,module_name,'' +
+                            N''image_base,size,address,entry_point_count,''
+                        ),
+                        (
+                            N''_MemoryBroker'',
+                            N'',id,collection_time,event_time,broker_id,pool_metadata_id,delta_time,memory_ratio,'' +
+                            N''new_target,overall,rate,currently_predicated,currently_allocated,'' +
+                            N''previously_allocated,broker,notification,''
+                        ),
+                        (
+                            N''_MemoryBroker'',
+                            N'',id,collection_time,event_time,node_id,memory_available_gb,memory_requested_gb,'' +
+                            N''memory_allocator,memory_allocation_type,memory_clerk_name,os_error,''
+                        ),
+                        (
+                            N''_MemoryNodeOOM'',
+                            N'',id,collection_time,event_time,node_id,memory_node_id,memory_utilization_pct,'' +
+                            N''total_physical_memory_kb,available_physical_memory_kb,total_page_file_kb,'' +
+                            N''available_page_file_kb,total_virtual_address_space_kb,'' +
+                            N''available_virtual_address_space_kb,target_kb,reserved_kb,committed_kb,'' +
+                            N''shared_committed_kb,awe_kb,pages_kb,failure_type,failure_value,resources,'' +
+                            N''factor_text,factor_value,last_error,pool_metadata_id,is_process_in_job,'' +
+                            N''is_system_physical_memory_high,is_system_physical_memory_low,'' +
+                            N''is_process_physical_memory_low,is_process_virtual_memory_low,''
+                        ),
+                        (
+                            N''_MemoryNodeOOM'',
+                            N'',id,collection_time,event_time,node_id,memory_available_kb,memory_requested_kb,'' +
+                            N''memory_available_mb,memory_requested_mb,memory_allocator,memory_allocation_type,'' +
+                            N''memory_clerk_name,os_error,''
+                        ),
+                        (
+                            N''_SchedulerIssues'',
+                            N'',id,collection_time,event_time,sql_cpu_utilization,other_process_cpu,system_idle,'' +
+                            N''memory_utilization,page_faults,working_set_delta_mb,''
+                        )
+                ) AS l (table_suffix, column_list)
+            )
+            SELECT TOP (1)
+                @not_a_log_table = t.name
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON s.schema_id = t.schema_id
+            WHERE s.name = @schema_name
+            AND   EXISTS
+            (
+                SELECT
+                    1/0
+                FROM layouts AS l
+                WHERE t.name = @table_name + l.table_suffix
+            )
+            AND   NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM layouts AS l
+                WHERE t.name = @table_name + l.table_suffix
+                /* every name in the list is a column of the table */
+                AND   LEN(l.column_list) - LEN(REPLACE(l.column_list, N'','', N'''')) - 1 =
+                (
+                    SELECT
+                        COUNT_BIG(*)
+                    FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                    WHERE c.object_id = t.object_id
+                    AND   CHARINDEX(N'','' + c.name + N'','', l.column_list) > 0
+                )
+            )
+            AND NOT
+            (
+                  @drop_scheduler_issues = 1
+              AND t.name = @table_name + N''_SchedulerIssues''
+            )
+            ORDER BY
+                t.name;';
+
+        EXECUTE sys.sp_executesql
+            @check_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @drop_scheduler_issues bit,
+            @not_a_log_table sysname OUTPUT',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @drop_scheduler_issues,
+            @not_a_log_table OUTPUT;
+
+        IF @not_a_log_table IS NOT NULL
+        BEGIN
+            RAISERROR(N'%s%s does not have the columns of a sp_HealthParser log table, so nothing was changed or logged. Rename that table, or use another @log_table_name_prefix or @log_schema_name.', 11, 1, @log_database_schema, @not_a_log_table) WITH NOWAIT;
+            RETURN;
+        END;
+
         /* Check if schema exists and create it if needed */
         SET @check_sql = N'
             IF NOT EXISTS
@@ -1214,7 +1447,7 @@ AND   ca.utc_timestamp < @end_date';
             @debug;
 
         /* Create CPUTasks table if it doesn't exist */
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -1289,7 +1522,7 @@ AND   ca.utc_timestamp < @end_date';
         first memory report's name. It is nullable in every version, so
         the insert below, which leaves it out, works against them too.
         */
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -1397,7 +1630,7 @@ AND   ca.utc_timestamp < @end_date';
             @debug;
 
         /* Create MemoryNodeOOM table if it doesn't exist */
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -1505,28 +1738,9 @@ AND   ca.utc_timestamp < @end_date';
             @debug;
 
         /* Create SchedulerIssues table if it doesn't exist */
-        SET @create_sql = N'
-            /*
-            Old versions of this table were shaped around per-scheduler
-            columns (scheduler_id, status, ...) that the scheduler event
-            never actually carried, so nothing was ever inserted into
-            them — the collection filtered on an event name that does
-            not exist. That makes dropping an old-shape table lossless,
-            and it has to happen or the reshaped INSERT fails against it.
-            */
-            IF EXISTS
-            (
-                SELECT
-                    1/0
-                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
-                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
-                  ON s.schema_id = t.schema_id
-                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
-                  ON c.object_id = t.object_id
-                WHERE t.name = @table_name + N''_SchedulerIssues''
-                AND   s.name = @schema_name
-                AND   c.name = N''scheduler_id''
-            )
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
+            /* An empty table with the old layout, checked above */
+            IF @drop_scheduler_issues = 1
             BEGIN
                 DROP TABLE ' + @log_table_scheduler_issues + N';
             END;
@@ -1563,10 +1777,12 @@ AND   ca.utc_timestamp < @end_date';
             @create_sql,
           N'@schema_name sysname,
             @table_name sysname,
-            @debug bit',
+            @debug bit,
+            @drop_scheduler_issues bit',
             @log_schema_name,
             @log_table_name_prefix,
-            @debug;
+            @debug,
+            @drop_scheduler_issues;
 
         /* Create SevereErrors table if it doesn't exist */
         SET @create_sql = N'
@@ -1608,7 +1824,7 @@ AND   ca.utc_timestamp < @end_date';
             @debug;
 
         /* Create Blocking table if it doesn't exist */
-        SET @create_sql = N'
+        SET @create_sql = CONVERT(nvarchar(max), N'') + N'
             IF NOT EXISTS
             (
                 SELECT
@@ -1789,8 +2005,12 @@ AND   ca.utc_timestamp < @end_date';
                     SYSDATETIME()
                 );
 
-            /* Clean up each log table */
-            SET @dsql = N'
+            /*
+            Clean up each log table.
+            With long names the batch is longer than 4000 characters,
+            so the concatenation starts from nvarchar(max)
+            */
+            SET @dsql = CONVERT(nvarchar(max), N'') + N'
     DELETE FROM ' + @log_table_significant_waits + '
     WHERE collection_time < @cleanup_date;
 
