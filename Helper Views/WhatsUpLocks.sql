@@ -59,13 +59,7 @@ SELECT TOP (9223372036854775807)
       blocked_by =
           ISNULL
           (
-              (
-                  SELECT
-                      der.blocking_session_id
-                  FROM sys.dm_exec_requests AS der
-                      WITH(NOLOCK)
-                  WHERE dtl.request_session_id = der.session_id
-              ),
+              der.blocking_session_id,
               0
           ),
       dtl.request_mode,
@@ -110,11 +104,13 @@ SELECT TOP (9223372036854775807)
                   ELSE 0
               END
           ),
-      total_locks = SUM(dtl.lock_count)
+      total_locks = SUM(dtl.lock_count),
+      der.request_id
   FROM
   (
       SELECT
           dtl.request_session_id,
+          dtl.request_request_id,
           dtl.request_mode,
           dtl.resource_type,
           dtl.request_status,
@@ -131,12 +127,18 @@ SELECT TOP (9223372036854775807)
       AND    dtl.resource_database_id = DB_ID()
       GROUP BY
           dtl.request_session_id,
+          dtl.request_request_id,
           dtl.request_mode,
           dtl.resource_type,
           dtl.request_status,
           dtl.request_owner_type,
           dtl.resource_associated_entity_id
   ) AS dtl
+  /*a session can have several requests, so match the one that owns the lock*/
+  LEFT JOIN sys.dm_exec_requests AS der
+      WITH(NOLOCK)
+    ON  der.session_id = dtl.request_session_id
+    AND der.request_id = dtl.request_request_id
   LEFT JOIN sys.partitions AS p
       WITH(NOLOCK)
     ON dtl.resource_associated_entity_id = p.hobt_id
@@ -171,6 +173,8 @@ SELECT TOP (9223372036854775807)
   WHERE ISNULL(l.locked_object, N'') <> N'WhatsUpLocks'
   GROUP BY
       dtl.request_session_id,
+      der.request_id,
+      der.blocking_session_id,
       dtl.resource_type,
       dtl.request_mode,
       dtl.request_status,

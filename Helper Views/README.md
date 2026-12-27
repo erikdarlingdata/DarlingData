@@ -24,7 +24,8 @@ A view that provides detailed information about index sizes in the current datab
 - Shows LOB (Large Object) pages size in MB
 - Shows row-overflow pages size in MB
 - Reports number of in-row used pages
-- Displays row count for each index
+- Displays row count for each partition of an index
+- Shows the partition number in the last column. A partitioned index has one row per partition, so add up the rows of an index to get its total. An index that is not partitioned has one row, with partition number 1
 - Filters out system objects and table-valued functions
 
 Usage:
@@ -53,6 +54,7 @@ A table-valued function that provides information about locks taken by specific 
 - Lists locks that do not belong to an object (for example APPLICATION and METADATA locks) with a NULL locked_object
 - Counts different lock types (HOBT, object, page, and row locks)
 - Reports total lock count
+- Shows the active request that sys.dm_tran_locks reports as the owner of the locks in the last column (request_id). A session with several active requests (MARS) can have rows for more than one request, and blocked_by is for the request in the row. request_id is NULL and blocked_by is 0 when the owning request is no longer active, for example for a sleeping session with an open transaction
 
 Usage:
 ```sql
