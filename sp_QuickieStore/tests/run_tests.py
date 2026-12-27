@@ -1736,6 +1736,16 @@ def access_state_tests(server, password, R):
         R.check(group, "the session gets its SET ROWCOUNT back",
                 re.search(r"AS_AFTER:1\s*$", out, re.M), "rowcount after the call was not 1")
 
+        out, err = _sqlcmd(
+            server, password,
+            "SET NOCOUNT ON; SET IMPLICIT_TRANSACTIONS ON; EXECUTE dbo.sp_QuickieStore "
+            "@database_name = N'%s'%s; SELECT 'AS_TRAN:' + CONVERT(varchar(10), @@TRANCOUNT) "
+            "+ ':' + CONVERT(varchar(10), @@OPTIONS & 2); IF @@TRANCOUNT > 0 ROLLBACK;"
+            % (AS_DATA, AS_TOP))
+        R.check(group, "IMPLICIT_TRANSACTIONS ON leaves no transaction open, and it comes back",
+                completed(out) and re.search(r"AS_TRAN:0:2\s*$", out, re.M),
+                re.findall(r"AS_TRAN:\S+", out))
+
         # Option values in capitals with the procedure in a Turkish database.
         bad = ("so out of this world", "is invalid", "can only take one of")
         out, combined = run_qs(

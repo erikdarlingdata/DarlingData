@@ -2905,6 +2905,11 @@ def group_blockviewer_sources(server, password, R, caps):
         # --- SET ROWCOUNT in the caller's session
         o = viewer(table_args, "SET ROWCOUNT 1; ")
         R.check(group, "SET ROWCOUNT 1: both reports are still read", "(2 total events" in o, o[-400:])
+        o = viewer(table_args + "; SELECT 'BV_TRAN:' + CONVERT(varchar(10), @@TRANCOUNT) + ':' + "
+                   "CONVERT(varchar(10), @@OPTIONS & 2); IF @@TRANCOUNT > 0 ROLLBACK",
+                   "SET IMPLICIT_TRANSACTIONS ON; ")
+        R.check(group, "IMPLICIT_TRANSACTIONS ON leaves no transaction open, and it comes back",
+                "(2 total events" in o and "BV_TRAN:0:2" in o, o[-400:])
 
         # --- dates
         old_end = time.strftime("%Y-%m-%dT%H:%M:%S",

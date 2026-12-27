@@ -1560,6 +1560,12 @@ def group_text(server, password, R):
                 "SELECT r = SESSIONPROPERTY('NUMERIC_ROUNDABORT');" % (options, proc), check=False)
     check("SET options of the caller come back",
           len(out.sets[-2]) == 1 and out.sets[-1][0]["r"] == 1, out.sets[-2:])
+    out = T.sql("SET IMPLICIT_TRANSACTIONS ON;\nEXECUTE %s;\n"
+                "SELECT trans = @@TRANCOUNT, implicit = @@OPTIONS & 2;\n"
+                "IF @@TRANCOUNT > 0 ROLLBACK;\nSET IMPLICIT_TRANSACTIONS OFF;" % proc, check=False)
+    check("IMPLICIT_TRANSACTIONS of the caller: no transaction is left open, and it comes back",
+          not out.errors and out.sets[-1][0] == {"trans": 0, "implicit": 2},
+          (out.errors[:2], out.sets[-1:]))
     # A caller's temp tables are visible in the procedure: one with a name that it uses breaks it.
     names = ("query_stats", "scored", "candidates", "callers", "dm_exec_query_stats",
              "dm_exec_object_stats", "plan_cache_health", "health_plans", "single_use_plans",
