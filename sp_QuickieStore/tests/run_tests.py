@@ -4313,9 +4313,17 @@ SELECT /*pp_r8hav*/ @i = s.a FROM dbo.pp_small AS s GROUP BY s.a HAVING COUNT_BI
 /* 8, negative: a Filter on ROW_NUMBER(), which a Sequence Project computes */
 SELECT /*pp_r8rn*/ @i = d.id FROM (SELECT s.id, rn = ROW_NUMBER() OVER (PARTITION BY s.a ORDER BY s.id) FROM dbo.pp_small AS s) AS d WHERE d.rn = 2;
 
-/* 8, positive: the Filter reads an Expr a Compute Scalar builds from table columns. The TOP
-   keeps the Filter above the scan */
+/* 8, negative: the Filter reads an Expr a Compute Scalar builds from table columns, above a TOP.
+   Below the TOP it would change which rows the TOP picks. r8tn has a TopN Sort, r8tc a plain column */
 SELECT /*pp_r8cs*/ @s = d.u FROM (SELECT TOP (1000) s.id, u = UPPER(s.c) + CONVERT(varchar(10), s.b * 2) FROM dbo.pp_small AS s ORDER BY s.id) AS d WHERE d.u LIKE 'X%';
+SELECT /*pp_r8tn*/ @s = d.u FROM (SELECT TOP (1000) s.id, u = UPPER(s.c) + CONVERT(varchar(10), s.b * 2) FROM dbo.pp_small AS s ORDER BY s.b, s.c) AS d WHERE d.u LIKE 'X%';
+SELECT /*pp_r8tc*/ @i = d.id FROM (SELECT TOP (1000) s.id, s.b FROM dbo.pp_small AS s ORDER BY s.id) AS d WHERE d.b = 3;
+
+/* 8, positive: the same Expr with no TOP. The outer join keeps the Filter above it */
+SELECT /*pp_r8cn*/ @i = s.id FROM dbo.pp_small AS s LEFT JOIN (SELECT h.id, u = UPPER(h.c) + CONVERT(varchar(10), h.b * 2) FROM dbo.pp_small AS h) AS d ON d.id = s.a WHERE d.u IS NULL OR d.u LIKE 'X%';
+
+/* 8, positive: a TOP on one side of a join does not keep a Filter on the other side's column above the join */
+SELECT /*pp_r8tj*/ @i = s.id FROM (SELECT TOP (1000) t.id, t.a FROM dbo.pp_small AS t ORDER BY t.id) AS s LEFT JOIN dbo.pp_small AS d ON d.id = s.a WHERE d.b IS NULL OR d.b = 3;
 
 /* 8, negative: a mixed predicate, a window aggregate and a column that is not in its PARTITION BY.
    The column part cannot filter earlier, as the window counts the rows it would drop */
@@ -4743,7 +4751,7 @@ def plan_parsing_tests(server, password, R):
         ids = pp_markers(server, password)
         want = {c[2] for c in PP_RULE_CASES} | {
             "r2cheap", "clean", "r14old", "r0", "r1b", "r4b", "r4self", "r5nn", "r5ne",
-            "r5c", "r8cat", "r8expr", "r8hav", "r8rn", "r8cs", "r8mix", "r8upd", "r8semi", "r8semiL", "r8val", "r1tv", "r1tvmax", "r3m", "cond", "curs", "curk", "curn", "curd", "r2c", "r5pk",
+            "r5c", "r8cat", "r8expr", "r8hav", "r8rn", "r8cs", "r8tn", "r8tc", "r8cn", "r8tj", "r8mix", "r8upd", "r8semi", "r8semiL", "r8val", "r1tv", "r1tvmax", "r3m", "cond", "curs", "curk", "curn", "curd", "r2c", "r5pk",
             "r5pk2", "r5tr", "r5wild", "r10tv",
             "r10out", "r10self", "r10own", "r10na", "r15bulk", "r7x"}
         missing = sorted(want - set(ids))
@@ -4994,9 +5002,24 @@ def plan_parsing_tests(server, password, R):
         quiet("r8expr", 8, "rule 8 stays quiet for a filter on an aggregate result (an Expr from another operator)")
         quiet("r8hav", 8, "rule 8 stays quiet for HAVING (a filter on Hash Match aggregate values)")
         quiet("r8rn", 8, "rule 8 stays quiet for a filter on ROW_NUMBER()")
-        R.check(G, "rule 8 fires for a filter on a Compute Scalar over table columns",
-                pp_has(found, ids["r8cs"], 8),
-                "no row" + pp_operators(server, password, ids["r8cs"]))
+        # Each plan has to have the shape, or the check proves nothing
+        for marker, shape in (("r8cs", "Top"), ("r8tn", "TopN Sort"), ("r8tc", "Top"), ("r8tj", "Top")):
+            out, _ = _sqlcmd(server, password,
+                             "SET NOCOUNT ON; SELECT 'TOPFILTER:' + CONVERT(varchar(10), COUNT(*)) FROM "
+                             "sys.query_store_plan AS p CROSS APPLY (SELECT x = TRY_CONVERT(xml, p.query_plan)) AS c "
+                             "WHERE p.query_id = %d AND c.x.exist('declare default element namespace "
+                             "\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\"; "
+                             "//RelOp[@PhysicalOp = \"Filter\"]//RelOp[@LogicalOp = \"%s\"]') = 1;"
+                             % (ids[marker], shape), database=PP_DB)
+            R.check(G, "%s fixture has a Filter over a %s" % (marker, shape), "TOPFILTER:1" in out,
+                    out[:200] + pp_operators(server, password, ids[marker]))
+        quiet("r8cs", 8, "rule 8 stays quiet for a filter on a Compute Scalar above a TOP")
+        quiet("r8tn", 8, "rule 8 stays quiet for a filter above a TopN Sort")
+        quiet("r8tc", 8, "rule 8 stays quiet for a filter on a plain column above a TOP")
+        for marker, what in (("r8cn", "a filter on a Compute Scalar over table columns"),
+                             ("r8tj", "a filter above a join with a TOP on one side")):
+            R.check(G, "rule 8 fires for " + what, pp_has(found, ids[marker], 8),
+                    "no row" + pp_operators(server, password, ids[marker]))
         # The wide UPDATE has to have the shape the rule skips, or the check proves nothing
         out, _ = _sqlcmd(server, password,
                          "SET NOCOUNT ON; SELECT 'SPLITFILTER:' + CONVERT(varchar(10), COUNT(*)) FROM "
@@ -6545,9 +6568,14 @@ def regression_date_tests(server, password, R):
                 "is at or before @start_date" in combined
                 and "The end date used is 2020-01-17" in combined, combined[:400])
 
-        # 2022 and later show each date with its own offset, older with today's
+        # Each date has its own offset, or today's when the time zone cannot be read
         offset = value(
-            "DECLARE @o varchar(6) = DATENAME(TZOFFSET, SYSDATETIMEOFFSET()); "
+            "DECLARE @o varchar(6) = DATENAME(TZOFFSET, SYSDATETIMEOFFSET()), @z nvarchar(256); "
+            "BEGIN TRY EXECUTE master.dbo.xp_regread N'HKEY_LOCAL_MACHINE', "
+            "N'SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation', N'TimeZoneKeyName', "
+            "@z OUTPUT, N'no_output'; END TRY BEGIN CATCH SET @z = NULL; END CATCH; "
+            "SELECT @o = DATENAME(TZOFFSET, CONVERT(datetime2(0), '20260701') AT TIME ZONE t.name) "
+            "FROM sys.time_zone_info AS t WHERE t.name = @z; "
             "IF CONVERT(integer, SERVERPROPERTY('ProductMajorVersion')) >= 16 "
             "EXECUTE sys.sp_executesql N'SELECT @o = DATENAME(TZOFFSET, "
             "CONVERT(datetime2(0), ''20260701'') AT TIME ZONE CURRENT_TIMEZONE_ID());', "
@@ -8634,6 +8662,8 @@ def mu_install(server, password, name, known_time_zone, change=None, database=No
     if not known_time_zone:
         assert source.count("CURRENT_TIMEZONE_ID() /*") == 1
         source = source.replace("CURRENT_TIMEZONE_ID() /*", "CONVERT(sysname, NULL) /*")
+        assert source.count("N''TimeZoneKeyName''") == 1
+        source = source.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
     handle, copy = tempfile.mkstemp(suffix=".sql")
     try:
         with os.fdopen(handle, "w", encoding="utf-16") as f:
@@ -8657,6 +8687,103 @@ def mu_run(server, password, extra, name="mu_unknown", fmt=0):
     if "@find_parameter_sensitive" not in extra and not completed(out):
         errs.append("no footer: " + text[:200])
     return [dict(zip(h, r)) for h, rows in result_sets(out) for r in rows], errs
+
+
+# A time zone with the server's UTC offset now and another offset on a date, that
+# date read with the zone and with today's offset, and a zone with another offset
+# now. A server in UTC has one all year: UK time in winter, the Azores in summer.
+TZ_PICK_SQL = """
+SET NOCOUNT ON;
+DECLARE @now integer = DATEPART(TZOFFSET, SYSDATETIMEOFFSET());
+SELECT TOP (1)
+    'TZ!' + tzi.name + '!' + CONVERT(varchar(19), d.d, 120) + '!' +
+    CONVERT(varchar(19), CONVERT(datetime2(0), d.d AT TIME ZONE tzi.name AT TIME ZONE 'UTC'), 120) + '!' +
+    CONVERT(varchar(19), DATEADD(MINUTE, -@now, d.d), 120) + '!' +
+    (SELECT MIN(o.name) FROM sys.time_zone_info AS o WHERE o.current_utc_offset <> tzi.current_utc_offset) + '!'
+FROM sys.time_zone_info AS tzi
+CROSS JOIN (VALUES (CONVERT(datetime2(0), '20250115 09:00')), (CONVERT(datetime2(0), '20250715 09:00'))) AS d (d)
+WHERE tzi.current_utc_offset = DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
+AND   DATEPART(TZOFFSET, d.d AT TIME ZONE tzi.name) <> @now
+ORDER BY tzi.name;
+"""
+TZ_MESSAGE = "The time zone of the server is not known"
+
+
+def tz_patch(source, zone, off=False):
+    """The procedure as it runs before SQL Server 2022, on any version, with zone
+    as the time zone name in the registry (None: the registry has none). off is
+    for daylight saving turned off in Windows."""
+    at = source.index("CURRENT_TIMEZONE_ID() exists only")
+    gate = source.index(">= 16", at)
+    assert gate - at < 1500
+    source = source[:gate] + ">= 99" + source[gate + 5:]
+    assert source.count("N''TimeZoneKeyName''") == 1
+    source = source.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
+    source = source.replace("N''DynamicDaylightTimeDisabled''", "N''NoSuchValue''")
+    marker = "    /*\n    The value can end with NCHAR(0)"
+    assert source.count(marker) == 1
+    if zone:
+        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x', @no_daylight_saving = %d;\n\n%s"
+                                % (zone, off, marker))
+    return source
+
+
+def time_zone_tests(server, password, R):
+    """Local dates before SQL Server 2022 (#1275)."""
+    G = "TimeZone"
+    db = "quickiestore_test_tz"
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_QuickieStore.sql")
+    with open(path, encoding="utf-8-sig") as f:
+        source = f.read()
+    try:
+        out, err = _sqlcmd(server, password, MU_CREATE_SQL.format(db=db))
+        errs = find_sql_errors(out + "\n" + err)
+        out, err = _sqlcmd(server, password, TZ_PICK_SQL)
+        pick = re.search(r"TZ!(.+?)!(.+?)!(.+?)!(.+?)!(.+?)!", out)
+        R.check(G, "setup: a database and a time zone", not errs and bool(pick), str(errs[:2]) + out[:200])
+        if errs or not pick:
+            return
+        zone, local, exact, today, wrong = pick.groups()
+        for name, registry in (("tz_known", zone), ("tz_wrong", wrong), ("tz_none", None), ("tz_off", zone)):
+            handle, copy = tempfile.mkstemp(suffix=".sql")
+            try:
+                with os.fdopen(handle, "w", encoding="utf-16") as f:
+                    f.write(tz_patch(source, registry, name == "tz_off").replace("dbo.sp_QuickieStore", "dbo." + name))
+                r = subprocess.run(_sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-i", copy],
+                                   capture_output=True, timeout=300)
+            finally:
+                os.remove(copy)
+            errs += re.findall(r"Msg \d+, Level 1[1-9][^\n]*", (r.stdout + r.stderr).decode("utf-8", errors="replace"))
+        R.check(G, "setup: the copies are installed", not errs, str(errs[:2]))
+
+        def run(name, extra):
+            out, err = _sqlcmd(server, password, "SET XACT_ABORT ON; BEGIN TRANSACTION; EXECUTE dbo.%s @database_name = N'%s'%s; "
+                               "SELECT 'XS!' + CONVERT(varchar(2), XACT_STATE()) + '!'; ROLLBACK;" % (name, db, extra), database=db)
+            return out + "\n" + err
+
+        same = ", @start_date = '%s', @end_date = '%s'" % (local, local)
+        day = local[:10].replace("-", "")
+        month = day[:6]
+        baseline = (", @regression_baseline_start_date = '%s', @regression_baseline_end_date = '%s18'"
+                    ", @start_date = '%s17', @end_date = '%s20'" % (local, month, month, month))
+        for name, utc, said in (("tz_known", exact, 0), ("tz_wrong", today, 1), ("tz_none", today, 1), ("tz_off", today, 0)):
+            text = run(name, same)
+            R.check(G, "%s: a local date gets the right offset" % name,
+                    "@start_date (%s UTC)" % utc in text, "wanted %s: %s" % (utc, text[:400]))
+            R.check(G, "%s: %d messages about the time zone" % (name, said),
+                    text.count(TZ_MESSAGE) == said, text[:400])
+            R.check(G, "%s: the caller's transaction is not doomed" % name, "XS!1!" in text, text[-300:])
+            text = run(name, baseline)
+            R.check(G, "%s: a baseline date gets the same offset" % name,
+                    "The baseline period (%s to" % utc in text and text.count(TZ_MESSAGE) == said,
+                    "wanted %s: %s" % (utc, text[:400]))
+        for label, extra in (("the default dates", ""),
+                             ("dates with an offset", ", @start_date = '2025-01-15 09:00 +05:00', @end_date = '2025-07-15 09:00 +05:00'"),
+                             ("dates after now", ", @start_date = '20900115', @end_date = '20900715'")):
+            text = run("tz_none", extra)
+            R.check(G, "no message with %s" % label, TZ_MESSAGE not in text and "XS!" in text, text[:400])
+    finally:
+        _sqlcmd(server, password, CLEANUP_SQL.replace(TEST_DB, db))
 
 
 # 1278: queries that share a hash or a shape. Each row: query id, hash id,
@@ -9174,6 +9301,7 @@ GROUPS = (
     (special_modes_tests, 2, False),
     (waits_forcing_tests, 1, False),
     (made_up_rows_tests, 1, False),
+    (time_zone_tests, 1, False),
     (unicode_name_tests, 1, False),
     (filter_grain_tests, 1, False),
     (window_tests, 2, False),

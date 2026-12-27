@@ -191,7 +191,8 @@ The smaller scratch databases get the same `finally` cleanup. The `@debug`
 check uses `quickiestore_test_empty`, which has Query Store on and no queries.
 The text search checks use `quickiestore_test_cs`, which is case sensitive.
 The regression and wait checks use `quickiestore_test_rm`, and the logging
-checks create their log tables there. The multi-database checks use
+checks create their log tables there. The time zone checks install changed copies in
+`quickiestore_test_tz`. The multi-database checks use
 `quickiestore_test_md1` and `quickiestore_test_md2`, which have colliding
 Query Store ids. `quickiestore_test_md_locked` and `quickiestore_test_md_denied`
 hold the databases the caller cannot use, and the logins `quickiestore_test_md_perm`

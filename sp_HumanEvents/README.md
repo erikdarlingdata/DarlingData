@@ -239,6 +239,15 @@ With other sources, the list of blocking has two rows, one for each side, from t
 
 Reading a session needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE is enough on SQL Server 2022 and later), or VIEW DATABASE STATE on Azure SQL Database. SQL Server returns about 4 MB of a ring buffer, oldest events first; the procedure warns when the newest events are missing, and an event_file target avoids that.
 
+A full ring buffer removes its oldest events. The procedure warns when the time window starts before the oldest event that is left, or, for a logging run, when events may have been removed before they were logged. It also warns when the ring buffer dropped events. An event that can't be converted to XML, such as a query plan with more than 128 levels, is skipped, and a message says how many were.
+
+If you leave @target_type NULL, the event_file target is read if the session has one, and the ring_buffer target if not. This is also true for system_health. Event files in Azure Blob Storage are found by the start of their name: a session with the file name `https://.../blocking.xel` reads every blob that starts with `https://.../blocking_0_`. The credential for the container has to exist.
+
+Reading a table with `@target_type = 'table'` needs only SELECT on it, and two parts of the results need more:
+
+* The execution plans need VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later). On Azure SQL Database they need VIEW DATABASE STATE, or the `##MS_ServerStateReader##` server role on Basic, S0, S1 and elastic pools. Without it, a message says that the plans were left out, and the findings are still returned.
+* Object names, and so `@object_name`, need metadata access in the databases with the blocking: a user with VIEW DEFINITION in each one, or CONNECT ANY DATABASE and VIEW ANY DEFINITION. When `@object_name` leaves rows out because a name could not be read, a message says how many rows and in which databases. This is the same when you read a session. Names for page and row locks (SQL Server 2019 and later) also need VIEW DATABASE STATE.
+
 ## Setup
 
 Enable the blocked process report:
@@ -257,6 +266,8 @@ GO
 ```
 
 On Amazon RDS, `sp_configure` is not allowed. Set `blocked process threshold (s)` in the DB parameter group instead.
+
+While the threshold is 0, no new reports are made, but a session can still have older ones. They are shown, with a message about the threshold. If there are none in the time range, or with `@log_to_table = 1`, the run stops with an error that has the setup commands.
 
 Set up the Extended Event:
 ```sql
@@ -295,10 +306,10 @@ The setup session above does not work in Azure SQL Database as written. There, c
 |-----------------------|-----------|----------------------------------------------------|--------------------------------------------------------------------------------------------------|------------------------------------|
 | @session_name         | sysname   | name of the extended event session to pull from    | extended event session name capturing sqlserver.blocked_process_report, system_health also works | keeper_HumanEvents_blocking        |
 | @target_type          | sysname   | target type of the extended event session (ring_buffer, event_file) or 'table' to read from a table. NULL detects it from the session | event_file or ring_buffer or table                                                               | NULL                               |
-| @start_date           | datetime2 | filter by date                                     | a reasonable date                                                                                | NULL; will shortcut to last 7 days |
-| @end_date             | datetime2 | filter by date; alone, the 7 days before it        | a reasonable date                                                                                | NULL                               |
+| @start_date           | datetime2 | filter by date, in server local time               | a reasonable date                                                                                | NULL; will shortcut to last 7 days |
+| @end_date             | datetime2 | filter by date, in server local time; alone, the 7 days before it | a reasonable date                                                                                | NULL                               |
 | @database_name        | sysname   | filter by database name                            | a database name. A name not on this server gives a warning and matches only reports recorded under that name                                                            | NULL                               |
-| @object_name          | sysname   | filter by schema.table (ignored for system_health; keeps page and row locks whose table is not sure) | a schema-prefixed table name                                                                     | NULL                               |
+| @object_name          | sysname   | filter by schema.table (ignored for system_health; keeps page and row locks whose table is not sure). Needs metadata access (VIEW DEFINITION) in the databases with the blocking | a schema-prefixed table name                                                                     | NULL                               |
 | @target_database      | sysname   | database containing the table with BPR data        | a valid database name                                                                            | NULL                               |
 | @target_schema        | sysname   | schema of the table containing blocked process report data                                | a schema in the target database                                                                              | NULL                               |
 | @target_table         | sysname   | table containing blocked process report data                                         | a table in the target schema                                                                               | NULL                               |
@@ -315,6 +326,8 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @debug                | bit       | dumps raw temp table contents                      | 0 or 1                                                                                           | 0                                  |
 | @version              | varchar   | OUTPUT; for support                                | none; OUTPUT                                                                                     | none; OUTPUT                       |
 | @version_date         | datetime  | OUTPUT; for support                                | none; OUTPUT                                                                                     | none; OUTPUT                       |
+
+On SQL Server 2022 and later and Azure `@start_date`, `@end_date` and the times in the results get the UTC offset in effect on that date. Older versions do the same when they can read the time zone name from the Windows registry with `xp_regread`. With daylight saving turned off in Windows, today's offset is right for every date, and they use it. On Linux, or without permission for `xp_regread`, they use today's offset too, so a time on the other side of a daylight saving change can be an hour off. When that can matter for the dates you give, a message says so. These parameters take no UTC offset, so start an hour earlier and end an hour later to miss nothing.
 
 When logging with @log_retention_days above 0, a run never reads blocking older than the retention period, so rows that the cleanup deleted are not logged again.
 
