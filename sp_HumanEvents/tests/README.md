@@ -263,3 +263,7 @@ Cases for issue #1264: `@requested_memory_mb` limits executions and totals, `@ob
 ## Startup group
 
 Cases for issue #1061: runs that start at the same moment or from another caller, sessions left by an earlier request, a keeper definition that SQL Server refuses, NULL settings, SET ROWCOUNT, .xel files, and the installer. It creates and drops a login and a database, and takes about a minute.
+
+## SampleNames group
+
+Cases for issue #1264: a blocking sample with an RPC to a procedure that an open transaction altered, `@object_name` when the table of a key lock can't be looked up, and compiles and recompiles of two procedures with one name in different schemas. It creates and drops a database and a login, needs `blocked process threshold` at 5 seconds, and takes about a minute.

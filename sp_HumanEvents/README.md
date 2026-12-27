@@ -147,9 +147,13 @@ If you drop a log table while its session is still there, a logging run says so 
 
 `@delete_retention_days` only reaches the tables of sessions that exist. The table of a dropped session keeps its rows. `@cleanup = 1` leaves the .xel files of `event_file` sessions on disk, and a new session with the same name logs their events again. If a run is writing to a table at the moment that `@cleanup = 1` drops it, the run ends with error 208. Start it again. `@custom_name` can't be `parameterization`.
 
+In a sample of compiles or recompiles, totals are for one module and one statement text. `object_name` has the schema too, such as `dbo.Refresh`, so two procedures with one name in different schemas have their own rows. The log tables and views of compiles have the name without the schema. So does a sample on a build without the `sql_statement_post_compile` event.
+
 A blocking sample returns one row for each transaction, blocking pair, side (blocked or blocking) and lock resource, with the newest report of that wait.
 
 * `contentious_object` is named for table (OBJECT) and key lock waits. Other waits show "Unresolved".
+* With `@object_name`, a key lock wait whose table can't be looked up stays in the result, marked "Unresolved", because it can be on that table. A message says so.
+* For a remote procedure call, `query_text` is the name of the procedure. When the name can't be read, because of an open transaction that changed the procedure for example, it is the text of the input buffer with the ids, and a message counts the names that are missing.
 * `client_option_1` and `client_option_2` list the SET options that are on.
 * `last_transaction_started` and `last_transaction_completed` are NULL on blocking rows, because the report has no transaction times for the blocking process. `last_batch_started` and `last_batch_completed` are on both kinds of row.
 * On a blocking row, `wait_resource`, `wait_time_ms` and `status` describe the blocking process itself. In a chain (A blocks B, B blocks C), the row for B blocking C shows what B waits on, not the lock that B holds. The lock that C waits for is on C's blocked row.
@@ -199,7 +203,8 @@ Logging also creates views over the log tables, in the output database and schem
 
 * A view that already reads a table stays on that table while the table exists, also after a restart.
 * Otherwise it reads the session without a `@custom_name` if there is one, and the first session by name if not.
-* `HumanEvents_Queries` reads a session that collects plans, and `HumanEvents_Queries_np` one that does not (created with `@skip_plans = 1`). The rules above apply to each of these two groups.
+* `HumanEvents_Queries` reads a session that collects plans, and `HumanEvents_Queries_np` one that does not (created with `@skip_plans = 1`). The two rules above apply to each of these two groups.
+* `HumanEvents_Queries` shows statements that have no plan in the log too, with a NULL plan. If the session was made with `@requested_memory_mb`, it leaves them out: without the plan, the memory grant is unknown.
 
 When an event type has more than one session, the collector prints which table the views read as it makes them. To move the views to another session, drop them and restart logging. Query the other sessions' tables directly.
 
