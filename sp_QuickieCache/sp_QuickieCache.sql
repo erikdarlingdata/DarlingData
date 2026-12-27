@@ -86,6 +86,7 @@ BEGIN
     */
     SET ROWCOUNT 0;
     SET NUMERIC_ROUNDABORT OFF;
+    SET IMPLICIT_TRANSACTIONS OFF; /*a caller with it on would be left with an open transaction*/
 
     SELECT
         @version = '2.0',
@@ -4119,7 +4120,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             logical_writes bigint NOT NULL,
             execution_count bigint NOT NULL,
             statement_text nvarchar(4000) COLLATE Latin1_General_100_BIN2 NULL,
-            has_use bit NOT NULL,
+            use_text nvarchar(402) COLLATE Latin1_General_100_BIN2 NULL,
             exec_position integer NOT NULL DEFAULT 0,
             is_data_change bit NOT NULL DEFAULT 0
         );
@@ -4137,7 +4138,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             logical_writes,
             execution_count,
             statement_text,
-            has_use
+            use_text
         )
         SELECT
             c.sql_handle,
@@ -4148,15 +4149,42 @@ OPTION(RECOMPILE, MAXDOP 1);';
             c.logical_writes,
             c.execution_count,
             z.statement_text,
-            /* After USE in a batch, the plan still has the database the batch started in */
-            has_use =
+            /*
+            What follows the last USE before the statement, with room for a
+            long name in brackets. USE HINT and USE PLAN name no database.
+            */
+            use_text =
                 CASE
                     WHEN SUBSTRING(c.sql_handle, 1, 1) <> 0x02
-                    THEN 0
+                    THEN NULL
                     WHEN N' ' + SUBSTRING(st.text, 1, c.statement_start_offset / 2) COLLATE Latin1_General_100_CI_AS
                            LIKE N'%[^A-Z0-9_@#$]USE[^A-Z0-9_@#$]%'
-                    THEN 1
-                    ELSE 0
+                    THEN
+                    (
+                        SELECT
+                            REVERSE(RIGHT(LEFT(r.batch_text, PATINDEX(N'%[^A-Za-z0-9_@#$][Ee][Ss][Uu][^A-Za-z0-9_@#$]%', r.batch_text)), 400))
+                        FROM
+                        (
+                            /* Binary, and the hints only when there is one: that is much cheaper */
+                            SELECT
+                                batch_text =
+                                    REVERSE
+                                    (
+                                        CASE
+                                            WHEN a.batch_text LIKE N'%[Uu][Ss][Ee] [HhPp][IiLl][NnAa][TtNn]%'
+                                            THEN REPLACE(REPLACE(
+                                                     a.batch_text COLLATE Latin1_General_100_CI_AS,
+                                                 N'USE HINT', N' '), N'USE PLAN', N' ') COLLATE Latin1_General_100_BIN2
+                                            ELSE a.batch_text
+                                        END
+                                    )
+                            FROM
+                            (
+                                SELECT
+                                    batch_text = (N' ' + SUBSTRING(st.text, 1, c.statement_start_offset / 2)) COLLATE Latin1_General_100_BIN2
+                            ) AS a
+                        ) AS r
+                    )
                 END
         FROM
         (
@@ -4242,6 +4270,39 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     N' ', N' ' + NCHAR(1)), NCHAR(1) + N' ', N''), NCHAR(1), N''),
                     N' .', N'.'), N'. ', N'.'), N' (', N'(')
         ) AS z
+        OPTION(RECOMPILE);
+
+        /*
+        After USE in a batch, the plan still has the database the batch started
+        in. A word after USE that is not a database changes nothing.
+        */
+        UPDATE
+            c
+        SET
+            c.database_id = ISNULL(DB_ID(d.database_name), c.database_id)
+        FROM #quickie_cache_callers AS c
+        CROSS APPLY
+        (
+            SELECT
+                name_text =
+                    LTRIM(REPLACE(REPLACE(REPLACE(REPLACE(
+                        c.use_text,
+                    NCHAR(9), N' '), NCHAR(10), N' '), NCHAR(13), N' '), N']]', NCHAR(1))) + N' '
+        ) AS u
+        CROSS APPLY
+        (
+            SELECT
+                database_name =
+                    CASE
+                        WHEN u.name_text LIKE N'[[]%]%'
+                        THEN REPLACE(SUBSTRING(u.name_text, 2, CHARINDEX(N']', u.name_text) - 2), NCHAR(1), N']')
+                        WHEN u.name_text LIKE N'"%"%'
+                        THEN SUBSTRING(u.name_text, 2, CHARINDEX(N'"', u.name_text, 2) - 2)
+                        WHEN u.name_text LIKE N'_%[- ;/]%'
+                        THEN LEFT(u.name_text, PATINDEX(N'%[- ;/]%', u.name_text) - 1)
+                    END
+        ) AS d
+        WHERE c.use_text IS NOT NULL
         OPTION(RECOMPILE);
 
         /* The words of each caller, found once and from the stored text */
@@ -4403,6 +4464,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
         The four ways to write the name: d.s.o, d..o, s.o, and o. A dot
         before one of them means that it has another qualifier in front.
         A dot after it means that it names a schema or a column's table.
+        A name without its schema says nothing when another schema of the
+        database has a cached module with that name.
         */
         UPDATE
             ho
@@ -4411,15 +4474,40 @@ OPTION(RECOMPILE, MAXDOP 1);';
             ho.database_pattern =
                 CASE
                     WHEN ho.is_scalar_function = 0
+                    AND  s.is_shared = 0
                     THEN p.name_start + n.database_name + N'..' + n.object_name + p.name_end
                 END,
             ho.schema_pattern = p.name_start + n.schema_name + N'.' + n.object_name + p.name_end,
             ho.name_pattern =
                 CASE
                     WHEN ho.is_scalar_function = 0
+                    AND  s.is_shared = 0
                     THEN p.name_start + n.object_name + p.name_end
                 END
         FROM #quickie_cache_held_objects AS ho
+        CROSS APPLY
+        (
+            SELECT
+                is_shared =
+                    CASE
+                        /* A trigger has the name of its table here */
+                        WHEN ho.is_trigger = 0
+                        AND  EXISTS
+                             (
+                                 SELECT
+                                     1/0
+                                 FROM #quickie_cache_object_names AS n1
+                                 JOIN #quickie_cache_object_names AS n2
+                                   ON  n2.database_id = n1.database_id
+                                   AND UPPER(n2.object_name COLLATE Latin1_General_100_BIN2) = UPPER(n1.object_name COLLATE Latin1_General_100_BIN2)
+                                   AND UPPER(n2.schema_name COLLATE Latin1_General_100_BIN2) <> UPPER(n1.schema_name COLLATE Latin1_General_100_BIN2)
+                                 WHERE n1.database_id = ho.database_id
+                                 AND   n1.object_id = ho.object_id
+                             )
+                        THEN 1
+                        ELSE 0
+                    END
+        ) AS s
         CROSS APPLY
         (
             SELECT
@@ -4469,8 +4557,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
         FROM #quickie_cache_held_objects AS ho
         JOIN #quickie_cache_callers AS c
           ON c.database_id <> ho.database_id
-        WHERE c.has_use = 0
-        AND   CHARINDEX(ho.object_name, c.statement_text) > 0
+        WHERE CHARINDEX(ho.object_name, c.statement_text) > 0
         OPTION(RECOMPILE);
 
         IF ROWCOUNT_BIG() > 0
@@ -4547,8 +4634,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     AND  c.exec_position = 0
                     THEN 0
                     /*
-                    A name without its database counts from the same database, after
-                    USE, or when a synonym in the caller's database has that name
+                    A name without its database counts from the same database, or
+                    when a synonym in the caller's database has that name
                     */
                     WHEN CASE
                              WHEN x.search_text LIKE ho.schema_pattern
@@ -4556,7 +4643,6 @@ OPTION(RECOMPILE, MAXDOP 1);';
                              THEN
                                  CASE
                                      WHEN c.database_id = ho.database_id
-                                     OR   c.has_use = 1
                                      THEN 1
                                      WHEN EXISTS
                                           (
@@ -4740,7 +4826,9 @@ OPTION(RECOMPILE, MAXDOP 1);';
             object_id integer NOT NULL,
             database_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
             object_name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
-            name_pattern nvarchar(600) COLLATE Latin1_General_100_BIN2 NOT NULL
+            schema_pattern nvarchar(1200) COLLATE Latin1_General_100_BIN2 NOT NULL,
+            /* NULL when another schema has a cached module with that name */
+            name_pattern nvarchar(600) COLLATE Latin1_General_100_BIN2 NULL
         );
 
         INSERT
@@ -4752,6 +4840,7 @@ OPTION(RECOMPILE, MAXDOP 1);';
             object_id,
             database_name,
             object_name,
+            schema_pattern,
             name_pattern
         )
         SELECT TOP (200)
@@ -4759,10 +4848,21 @@ OPTION(RECOMPILE, MAXDOP 1);';
             os.object_id,
             n.database_name,
             n.object_name,
+            schema_pattern =
+                N'%[^A-Z0-9_@#$]' + p.schema_name + N'.' + p.object_name + N'[^A-Z0-9_@#$.]%',
             name_pattern =
-                N'%[^A-Z0-9_@#$]' +
-                REPLACE(REPLACE(REPLACE(n.object_name, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') +
-                N'[^A-Z0-9_@#$]%'
+                CASE
+                    WHEN NOT EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #quickie_cache_object_names AS n2
+                             WHERE n2.database_id = os.database_id
+                             AND   UPPER(n2.object_name COLLATE Latin1_General_100_BIN2) = UPPER(names.object_name COLLATE Latin1_General_100_BIN2)
+                             AND   UPPER(n2.schema_name COLLATE Latin1_General_100_BIN2) <> UPPER(names.schema_name COLLATE Latin1_General_100_BIN2)
+                         )
+                    THEN N'%[^A-Z0-9_@#$.]' + p.object_name + N'[^A-Z0-9_@#$.]%'
+                END
         FROM
         (
             SELECT
@@ -4781,33 +4881,69 @@ OPTION(RECOMPILE, MAXDOP 1);';
         (
             SELECT
                 database_name = UPPER(DB_NAME(os.database_id) COLLATE Latin1_General_100_BIN2),
-                object_name = UPPER(names.object_name COLLATE Latin1_General_100_BIN2)
+                /* The names in the form of the texts */
+                schema_name =
+                    LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        UPPER(names.schema_name COLLATE Latin1_General_100_BIN2),
+                    N'[', N' '), N']', N' '), N'"', N' '),
+                    N' ', N' ' + NCHAR(1)), NCHAR(1) + N' ', N''), NCHAR(1), N''),
+                    N' .', N'.'), N'. ', N'.'))),
+                object_name =
+                    LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        UPPER(names.object_name COLLATE Latin1_General_100_BIN2),
+                    N'[', N' '), N']', N' '), N'"', N' '),
+                    N' ', N' ' + NCHAR(1)), NCHAR(1) + N' ', N''), NCHAR(1), N''),
+                    N' .', N'.'), N'. ', N'.')))
         ) AS n
+        CROSS APPLY
+        (
+            SELECT
+                schema_name = REPLACE(REPLACE(n.schema_name, N'%', N'[%]'), N'_', N'[_]'),
+                object_name = REPLACE(REPLACE(n.object_name, N'%', N'[%]'), N'_', N'[_]')
+        ) AS p
         WHERE n.object_name IS NOT NULL
+        AND   n.schema_name IS NOT NULL
         AND   n.database_name IS NOT NULL
         ORDER BY
             os.total_elapsed_time DESC
         OPTION(RECOMPILE);
 
+        /* The texts of the modules of one call level */
+        CREATE TABLE
+            #quickie_cache_module_texts
+        (
+            database_id integer NOT NULL,
+            object_id integer NOT NULL,
+            module_text nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL
+        );
+
         WHILE @call_rows > 0
         AND   @call_level < 32
         BEGIN
+            TRUNCATE TABLE
+                #quickie_cache_module_texts;
+
             INSERT
-                #quickie_cache_module_calls
+                #quickie_cache_module_texts
             WITH
                 (TABLOCK)
             (
-                id,
                 database_id,
                 object_id,
-                call_level
+                module_text
             )
-            SELECT DISTINCT
-                mc.id,
-                cm.database_id,
-                cm.object_id,
-                call_level = @call_level + 1
-            FROM #quickie_cache_module_calls AS mc
+            SELECT
+                mc.database_id,
+                mc.object_id,
+                y.module_text
+            FROM
+            (
+                SELECT DISTINCT
+                    mc.database_id,
+                    mc.object_id
+                FROM #quickie_cache_module_calls AS mc
+                WHERE mc.call_level = @call_level
+            ) AS mc
             CROSS APPLY
             (
                 SELECT TOP (1)
@@ -4832,11 +4968,83 @@ OPTION(RECOMPILE, MAXDOP 1);';
                     )
                 )
             ) AS st
+            /* One way to write a name, as in the search for the callers of an object */
             CROSS APPLY
             (
                 SELECT
-                    module_text = UPPER(N' ' + st.text + N' ' COLLATE Latin1_General_100_BIN2)
-            ) AS x
+                    module_text =
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                            UPPER(N' ' + st.text + N' ' COLLATE Latin1_General_100_BIN2),
+                        N'[', N' '), N']', N' '), N'"', N' '), NCHAR(9), N' '), NCHAR(10), N' '), NCHAR(13), N' ')
+            ) AS w
+            CROSS APPLY
+            (
+                SELECT
+                    module_text =
+                        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                            w.module_text,
+                        N' ', N' ' + NCHAR(1)), NCHAR(1) + N' ', N''), NCHAR(1), N''),
+                        N' .', N'.'), N'. ', N'.')
+            ) AS y
+            OPTION(RECOMPILE);
+
+            /* The header holds the module's own name, which is not a call */
+            UPDATE
+                mt
+            SET
+                mt.module_text =
+                    N' ' +
+                    SUBSTRING
+                    (
+                        mt.module_text,
+                        hs.header_start + ns.name_start - 1 + LEN(own.object_name),
+                        LEN(mt.module_text)
+                    ) +
+                    N' '
+            FROM #quickie_cache_module_texts AS mt
+            JOIN #quickie_cache_called_modules AS own
+              ON  own.database_id = mt.database_id
+              AND own.object_id = mt.object_id
+            CROSS APPLY
+            (
+                SELECT
+                    header_start = MIN(v.position)
+                FROM
+                (
+                    VALUES
+                        (NULLIF(PATINDEX(N'%[^A-Z0-9_@#$]CREATE PROC%', mt.module_text), 0)),
+                        (NULLIF(PATINDEX(N'%[^A-Z0-9_@#$]CREATE FUNCTION %', mt.module_text), 0)),
+                        (NULLIF(PATINDEX(N'%[^A-Z0-9_@#$]CREATE TRIGGER %', mt.module_text), 0)),
+                        (NULLIF(PATINDEX(N'%[^A-Z0-9_@#$]CREATE OR ALTER %', mt.module_text), 0))
+                ) AS v (position)
+            ) AS hs
+            CROSS APPLY
+            (
+                SELECT
+                    name_start = CHARINDEX(own.object_name, SUBSTRING(mt.module_text, hs.header_start, 300))
+            ) AS ns
+            WHERE ns.name_start > 0
+            OPTION(RECOMPILE);
+
+            INSERT
+                #quickie_cache_module_calls
+            WITH
+                (TABLOCK)
+            (
+                id,
+                database_id,
+                object_id,
+                call_level
+            )
+            SELECT DISTINCT
+                mc.id,
+                cm.database_id,
+                cm.object_id,
+                call_level = @call_level + 1
+            FROM #quickie_cache_module_calls AS mc
+            JOIN #quickie_cache_module_texts AS x
+              ON  x.database_id = mc.database_id
+              AND x.object_id = mc.object_id
             JOIN #quickie_cache_called_modules AS cm
               /*
               CHARINDEX first: it is much cheaper than LIKE.
@@ -4849,7 +5057,8 @@ OPTION(RECOMPILE, MAXDOP 1);';
                      WHEN cm.database_id <> mc.database_id
                      AND  CHARINDEX(cm.database_name, x.module_text) = 0
                      THEN 0
-                     WHEN x.module_text LIKE cm.name_pattern
+                     WHEN x.module_text LIKE cm.schema_pattern
+                     OR   x.module_text LIKE cm.name_pattern
                      THEN 1
                      ELSE 0
                  END = 1
@@ -5670,6 +5879,32 @@ OPTION(RECOMPILE, MAXDOP 1);';
     OPTION(RECOMPILE, MAXDOP 1);
 
     /*
+    The stats of the objects hold no table functions, but the plan of a
+    module's statement has the object. Reading that waits for no lock.
+    */
+    UPDATE
+        ss
+    SET
+        ss.object_id = CONVERT(integer, pa.value)
+    FROM #quickie_cache_shown_statements AS ss
+    JOIN
+    (
+        SELECT
+            w.sql_handle,
+            plan_handle = MAX(w.plan_handle)
+        FROM #quickie_cache_statement_work AS w
+        WHERE w.in_date_range = 1
+        GROUP BY
+            w.sql_handle
+    ) AS p
+      ON p.sql_handle = ss.sql_handle
+    CROSS APPLY sys.dm_exec_plan_attributes(p.plan_handle) AS pa
+    WHERE ss.object_id IS NULL
+    AND   SUBSTRING(ss.sql_handle, 1, 1) = 0x03
+    AND   pa.attribute = N'objectid'
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
     A Parameter Sensitive Plan variant has its own sql_handle, so no
     object row matches it. SQL Server names the object in a hint that it
     adds to the statement's last OPTION clause, or in a new one:
@@ -5782,7 +6017,31 @@ OPTION(RECOMPILE, MAXDOP 1);';
             @read_names;
     END;
 
-    /* Name the rows that show a variant */
+    /* The text of a function whose name is locked would wait too */
+    INSERT
+        #quickie_cache_locked_modules
+    WITH
+        (TABLOCK)
+    (
+        sql_handle
+    )
+    SELECT DISTINCT
+        ss.sql_handle
+    FROM #quickie_cache_shown_statements AS ss
+    JOIN #quickie_cache_object_names AS n
+      ON  n.database_id = ss.database_id
+      AND n.object_id = ss.object_id
+    WHERE n.is_read = 0
+    AND   NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #quickie_cache_locked_modules AS lm
+              WHERE lm.sql_handle = ss.sql_handle
+          )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /* Name the rows that show a variant or a statement of a table function */
     UPDATE
         s
     SET
