@@ -1416,6 +1416,12 @@ def group_blocking_sample(server, password, R, caps):
                                 and str(r.get("last_batch_started")).startswith("20") for r in t),
                 "rows=%s" % [(r.get("last_transaction_started"), r.get("last_batch_started")) for r in t])
 
+        # each middle session of the chain is a blocked row and a blocking row
+        own = [(set(r["transaction_id"] for r in of("c%d" % i, "blocked")),
+                set(r["transaction_id"] for r in of("c%d" % i, "blocking"))) for i in range(1, chain)]
+        R.check(group, "blocking row: the transaction of the blocking process",
+                bool(own) and all(len(a) == 1 and a == b for a, b in own), "blocked, blocking=%s" % own)
+
         chain_spids = set(spids["c%d" % i] for i in range(0, chain + 1))
         levels = [r["blocking_tree"].count(" > ") - (1 if r["activity"] == "blocked" else 0)
                   for r in rows if r["spid"] in chain_spids]
@@ -5043,7 +5049,10 @@ def group_compiles_and_waits(server, password, R, caps):
     9. @wait_type = NULL is the default list.
     10. @object_name takes brackets, a schema and a database (issue #1211).
     11. A schema change does not hold up the plans of a waits sample (issue #1239).
-    4 and 8 use a copy of the procedure with only the version probe forced."""
+    12. A logging run logs compiles without sql_statement_post_compile (issue #1263).
+    13. Its tables take the rows of a build that has the event.
+    14. The session, not the logging run, decides about zero-duration waits.
+    4, 8 and 12 use a copy of the procedure with only the version probe forced."""
     G = "CompilesAndWaits"
     db = "sp_HumanEvents_test_1059"
     db2 = db + "b"
@@ -5447,6 +5456,78 @@ def group_compiles_and_waits(server, password, R, caps):
                     "FOR XML PATH(N''));", log)
                 R.check(G, "3: view Parameterization shows each database's own text",
                         got == "d1:first,-:nobody,d2:second,", str(got))
+
+        # ----- 12 and 13: logging without the event, then with it ----------
+        def count(table, where="1 = 1"):
+            if value("SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.tables AS t "
+                     "WHERE t.schema_id = SCHEMA_ID(N'old') AND t.name = N'" + table + "';", log) != "1":
+                return -1
+            got = value("SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM old." + table +
+                        " AS t WITH (NOLOCK) WHERE " + where + ";", log)
+            return int(got) if got and got.isdigit() else -1
+
+        def filled(tables, where, proc):
+            def check():
+                run("EXECUTE dbo.p1; EXECUTE dbo.p1; EXECUTE dbo.p2;", database=db)
+                return all(count(t, where) > 0 for t in tables)
+            return _f1039_wait(check, 60, proc)
+
+        def log_run(procedure):
+            return start("EXECUTE " + procedure + " @output_database_name = N'" + log + "', "
+                         "@output_schema_name = N'old';")
+
+        def make(procedure, event_type, suffix="", params=""):
+            return run("EXECUTE " + procedure + " @event_type = N'" + event_type + "', @keep_alive = 1, "
+                       "@database_name = N'" + db + "', @custom_name = N'" + name + suffix + "'" + params + ";")
+
+        run("EXECUTE (N'CREATE SCHEMA old;');", database=log)
+        run(drop_ses)
+        made = make(nopost, "compiles") + make(nopost, "recompiles")
+        collector = log_run(nopost)
+        done = filled((ses_c, ses_r), "t.statement_text LIKE N'%he1059%'", collector)
+        out = _f1039_stop(server, password, collector, host)
+        R.check(G, "12: compiles are logged without sql_statement_post_compile", done,
+                "%d %d %s" % (count(ses_c), count(ses_r), (made + out)[-500:]))
+        R.check(G, "12: only the two compile events are in the log table",
+                count(ses_c, "t.event_type NOT IN (N'uncached_sql_batch_statistics', N'sql_statement_recompile')") == 0,
+                "other events")
+        got = value("SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) "
+                    "FROM old.HumanEvents_Compiles_Legacy AS v;", log)
+        R.check(G, "12: the legacy view has rows", got not in (None, "0"), str(got))
+
+        run(drop_ses)
+        zero = ", @wait_duration_ms = 0, @wait_type = N'SOS_SCHEDULER_YIELD'"
+        made = make("dbo.sp_HumanEvents", "waits", "", zero + ", @gimme_danger = 1")
+        made += make("dbo.sp_HumanEvents", "waits", "z", zero)
+        if caps["compile_events"]:
+            before = (count(ses_c), count(ses_r))
+            made += make("dbo.sp_HumanEvents", "compiles") + make("dbo.sp_HumanEvents", "recompiles")
+        collector = log_run("dbo.sp_HumanEvents")
+        if caps["compile_events"]:
+            # NOLOCK and a missing column: the count is -1 until the column is there
+            done = filled((ses_r,), "t.compile_cpu_ms IS NOT NULL", collector)
+            run("SELECT c = COUNT_BIG(*) FROM dbo.he1059 AS t WHERE t.a = 131313;", database=db)
+            done = done and _f1039_wait(
+                lambda: count(ses_c, "t.compile_cpu_ms IS NOT NULL") > 0, 30, collector)
+            R.check(G, "13: tables made without the event take its rows and keep their own",
+                    done and count(ses_c, "t.compile_cpu_ms IS NULL") >= before[0] > 0
+                    and count(ses_r, "t.compile_cpu_ms IS NULL") >= before[1] > 0,
+                    "%s %d %d" % (before, count(ses_c), count(ses_r)))
+
+        # ----- 14: zero-duration waits of a permanent session --------------
+        run("DECLARE @x bigint, @e datetime2 = DATEADD(SECOND, 3, SYSDATETIME()); WHILE SYSDATETIME() < @e "
+            "SELECT @x = COUNT_BIG(*) FROM (SELECT TOP (300000) a.object_id FROM sys.all_columns AS a "
+            "CROSS JOIN sys.all_columns AS b) AS c OPTION (MAXDOP 1);", database=db)
+        done = _f1039_wait(lambda: count(ses_w, "t.duration_ms = 0") > 0, 30, collector)
+        out = _f1039_stop(server, password, collector, host)
+        R.check(G, "14: a session made with @gimme_danger = 1 logs its zero-duration waits", done,
+                "%d rows %s" % (count(ses_w), (made + out)[-500:]))
+        got = value("SET QUOTED_IDENTIFIER ON; SELECT 'RESULT|v|' + CONVERT(varchar(11), "
+                    "x.x.value('count(/RingBufferTarget/event[data[@name=\"duration\"]/value = 0])', 'integer')) "
+                    "FROM (SELECT x = CONVERT(xml, t.target_data) FROM sys.dm_xe_sessions AS s "
+                    "JOIN sys.dm_xe_session_targets AS t ON t.event_session_address = s.address "
+                    "WHERE s.name = N'" + ses_w + "z' AND t.target_name = N'ring_buffer') AS x;")
+        R.check(G, "14: a session made without it does not collect them", got == "0", "zero waits: %s" % got)
     finally:
         _sqlcmd(server, password, drop_ses)
         _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
@@ -5456,8 +5537,8 @@ def group_logging_fixes(server, password, R, caps):
     """Cases for issue #1062: one logging run per output database and schema,
     the lock's release, a session made again while a run goes on, implicit and
     open transactions, a ring buffer that overflowed before the first pass,
-    two refused or capped parameters, the name of a session left behind, and
-    two row waits of one blocked transaction."""
+    two refused or capped parameters, the name of a session left behind, two
+    row waits of one blocked transaction, and two on one blocker (#1263)."""
     G = "LoggingFixes"
     db = "fix_dd_1062_test"
     c = "fixdd1062"
@@ -5703,6 +5784,50 @@ def group_logging_fixes(server, password, R, caps):
         R.check(G, "a second run adds no duplicate blocking rows",
                 rows(blk, "t.activity = N'blocked'") == 2,
                 "blocked rows: %d" % rows(blk, "t.activity = N'blocked'"))
+        stop(first)
+
+        # one blocker holds two row locks, and one transaction waits on both:
+        # the first wait ends at its lock timeout
+        def sides():
+            return (rows(blk, "t.activity = N'blocked'"), rows(blk, "t.activity = N'blocking'"),
+                    number("SELECT COUNT_BIG(DISTINCT t.blocked_process_report.value("
+                           "'(//blocked-process/process/@waitresource)[1]', 'nvarchar(100)')) "
+                           "FROM dbo." + blk + " AS t WHERE t.activity = N'blocking'"))
+
+        for attempt in range(3):
+            reset()
+            run("EXECUTE dbo.sp_HumanEvents @event_type = N'blocking', @keep_alive = 1, "
+                "@database_name = N'" + db + "';")
+            first = start()
+            hold = thr * 6
+            both = [_sqlcmd_popen(
+                server, password,
+                "BEGIN TRANSACTION; UPDATE dbo.heap_a SET v = v + 1; UPDATE dbo.heap_b SET v = v + 1; "
+                "WAITFOR DELAY '00:%02d:%02d'; COMMIT TRANSACTION;" % (hold // 60, hold % 60), db)]
+            time.sleep(2)
+            both.append(_sqlcmd_popen(
+                server, password,
+                "SET LOCK_TIMEOUT %d; BEGIN TRANSACTION; "
+                "BEGIN TRY UPDATE dbo.heap_a SET v = v + 10; END TRY BEGIN CATCH PRINT ERROR_NUMBER(); END CATCH; "
+                "BEGIN TRY UPDATE dbo.heap_b SET v = v + 10; END TRY BEGIN CATCH PRINT ERROR_NUMBER(); END CATCH; "
+                "COMMIT TRANSACTION;" % (thr * 2600), db))
+            for p in both:
+                p.communicate(timeout=thr * 12 + 30)
+            _f1039_wait(lambda: sides()[0] == 2, 15, first[0])
+            time.sleep(6)
+            across = sides()
+            stop(first)
+            if across[0] == 2:
+                break
+            print("LoggingFixes: %d of 2 waits on one blocker were logged, attempt %d" % (across[0], attempt + 1))
+        R.check(G, "two waits on one blocker, several passes: a blocking row for each",
+                across == (2, 2, 2), "blocked, blocking, locks: %s" % (across,))
+        run("DROP TABLE dbo." + blk + ";", db)
+        first = start()
+        _f1039_wait(lambda: sides()[0] == 2, 60, first[0])
+        time.sleep(6)
+        R.check(G, "two waits on one blocker, one pass: a blocking row for each",
+                sides() == (2, 2, 2), "blocked, blocking, locks: %s" % (sides(),))
         stop(first)
     finally:
         reset()

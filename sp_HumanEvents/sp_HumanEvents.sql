@@ -159,7 +159,7 @@ BEGIN
                 WHEN N'@object_schema' THEN N'(inclusive) the schema of the object you want to filter to; only needed with blocking events'
                 WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected. a sample counts only the executions that asked for it. the logging views show the plans that asked for it, with the totals of all logged executions of those queries. has no effect when @skip_plans = 1, and a warning says so'
                 WHEN N'@seconds_sample' THEN N'the duration in seconds to run the event session for'
-                WHEN N'@gimme_danger' THEN N'keeps wait events with a duration of zero, which are dropped otherwise. it does not lower the @wait_duration_ms minimum, so also pass @wait_duration_ms = 0 to collect them. it can add a lot of observer overhead on your system, so only use it for testing or if you accept that overhead.'
+                WHEN N'@gimme_danger' THEN N'keeps wait events with a duration of zero, which are dropped otherwise. it does not lower the @wait_duration_ms minimum, so also pass @wait_duration_ms = 0 to collect them. for logging, pass both when you create the session. it can add a lot of observer overhead on your system, so only use it for testing or if you accept that overhead.'
                 WHEN N'@debug' THEN N'use to print out dynamic SQL'
                 WHEN N'@keep_alive' THEN N'creates a permanent session, either to watch live or log to a table from'
                 WHEN N'@custom_name' THEN N'if you want to custom name a permanent session'
@@ -577,6 +577,7 @@ DECLARE
     @object_name_filter nvarchar(max) = N'',
     @requested_memory_mb_filter nvarchar(max) = N'',
     @compile_events bit = 0,
+    @keep_zero_waits bit = 0,
     @parameterization_events bit = 0,
     @session_exists bit = 0,
     @session_created bit = 0, /*1 once this call's own CREATE EVENT SESSION has succeeded*/
@@ -1976,6 +1977,19 @@ END;
 IF @wait_duration_ms > 0
 BEGIN
     SET @wait_duration_filter += N'     AND duration >= ' + CONVERT(nvarchar(20), (@wait_duration_ms)) + @nc10;
+END;
+/*
+A permanent session keeps its @gimme_danger setting in its own definition,
+because the logging run that reads it is another call.
+*/
+ELSE IF @keep_alive = 1
+BEGIN
+    SET @wait_duration_filter +=
+        CASE
+            WHEN @gimme_danger = 1
+            THEN N'     AND duration >= 0' + @nc10
+            ELSE N'     AND duration > 0' + @nc10
+        END;
 END;
 
 IF @client_app_name <> N''
@@ -4633,6 +4647,7 @@ BEGIN
         database_id = pd.database_id,
         object_id = pd.object_id,
         transaction_id = pd.transaction_id,
+        process_transaction_id = pd.transaction_id,
         resource_owner_type = pd.resource_owner_type,
         monitor_loop = oa.c.value('(//@monitorLoop)[1]', 'integer'),
         blocking_spid = bg.value('(process/@spid)[1]', 'integer'),
@@ -4848,7 +4863,9 @@ BEGIN
             ),
         database_id = pd.database_id,
         object_id = pd.object_id,
+        /* the event has the transaction of the blocked process: a key here, not in the results */
         transaction_id = pd.transaction_id,
+        process_transaction_id = pa.transaction_id,
         resource_owner_type = pd.resource_owner_type,
         monitor_loop = oa.c.value('(//@monitorLoop)[1]', 'integer'),
         blocking_spid = pa.blocking_spid,
@@ -4954,7 +4971,8 @@ BEGIN
             clientoption1 = CONVERT(bigint, p.clientoption1),
             clientoption2 = CONVERT(bigint, p.clientoption2),
             currentdbname = CONVERT(sysname, p.currentdbname),
-            currentdbid = CONVERT(integer, p.currentdb)
+            currentdbid = CONVERT(integer, p.currentdb),
+            transaction_id = CONVERT(bigint, p.xactid)
         FROM
         (
             SELECT
@@ -4986,7 +5004,8 @@ BEGIN
                 clientoption1,
                 clientoption2,
                 currentdbname,
-                currentdb
+                currentdb,
+                xactid
             )
         ) AS p
     ) AS pa
@@ -5441,6 +5460,7 @@ BEGIN
         kheb.host_name,
         kheb.login_name,
         kheb.transaction_id,
+        kheb.process_transaction_id,
         kheb.database_id,
         kheb.currentdbname,
         kheb.currentdbid,
@@ -5527,7 +5547,7 @@ BEGIN
         b.client_app,
         b.host_name,
         b.login_name,
-        b.transaction_id,
+        transaction_id = b.process_transaction_id,
         blocked_process_report_xml =
             b.blocked_process_report
     FROM
@@ -6749,6 +6769,22 @@ END;';
                         @mark_sql;
                 END;
 
+                /* A table made on a build without sql_statement_post_compile gets the columns of that event */
+                IF  @compile_events = 1
+                AND
+                (
+                     @event_type_check LIKE N'keeper[_]HumanEvents[_]comp%'
+                  OR @event_type_check LIKE N'keeper[_]HumanEvents[_]recomp%'
+                )
+                AND COL_LENGTH(@object_name_check, N'compile_cpu_ms') IS NULL
+                BEGIN
+                    SET @mark_sql = N'ALTER TABLE ' + @object_name_check + N' ADD compile_cpu_ms bigint NULL, compile_duration_ms bigint NULL;';
+
+                    IF @debug = 1 BEGIN RAISERROR(N'%s', 0, 1, @mark_sql) WITH NOWAIT; END;
+                    EXECUTE sys.sp_executesql
+                        @mark_sql;
+                END;
+
                 /* Rows with no UTC time have their local time converted with the current offset */
                 SET @mark_sql = N'
 SELECT
@@ -7523,11 +7559,9 @@ END
         event_time_utc = c.value(''@timestamp'', ''datetime2'')
 FROM #human_events_xml_internal AS xet
 OUTER APPLY xet.human_events_xml.nodes(''//event'') AS oa(c)
-/* Match the live parser''s @gimme_danger semantic — without it, the
-   table-logging path silently dropped zero-duration waits even when
-   the user explicitly opted into capturing them via @gimme_danger = 1. */
+/* zero-duration waits only for a session that was made to keep them */
 WHERE (c.exist(''(data[@name="duration"]/value/text()[. > 0])'') = 1
-    OR @gimme_danger = 1)
+    OR @keep_zero_waits = 1)
 AND   c.exist(''@timestamp[. > sql:variable("@date_filter")]'') = 1;')
                              )
                         WHEN @event_type_check LIKE N'keeper[_]HumanEvents[_]block%'
@@ -7582,6 +7616,7 @@ FROM
         transactionname = pa.transactionname,
         lasttranstarted = pa.lasttranstarted,
         wait_resource = pa.wait_resource,
+        lock_resource = pa.wait_resource,
         lockmode = pa.lockmode,
         status = pa.status,
         priority = pa.priority,
@@ -7733,6 +7768,8 @@ FROM
         transactionname = NULL,
         lasttranstarted = NULL,
         wait_resource = NULL,
+        /* what the blocked process waits on: it tells two waits on one blocker apart */
+        lock_resource = oa.c.value(''(data[@name="blocked_process"]/value/blocked-process-report/blocked-process/process/@waitresource)[1]'', ''nvarchar(100)''),
         lockmode = NULL,
         status = pa.status,
         priority = pa.priority,
@@ -7833,6 +7870,43 @@ FROM
 ) AS x
 OPTION(MAXDOP 1);
 
+/*
+The logged blocking rows of the same transactions. A blocking row has no
+wait_resource, so the lock comes from its report. Only these few rows have
+their report parsed, not the whole table.
+*/
+SELECT
+    x2.database_id,
+    x2.object_id,
+    x2.transaction_id,
+    x2.spid,
+    x2.ecid,
+    x2.client_app,
+    x2.host_name,
+    x2.login_name,
+    x2.blocked_process_report,
+    lock_resource = CONVERT(nvarchar(100), NULL)
+INTO #blocking_logged
+FROM ') + @object_name_check + CONVERT(nvarchar(max), N' AS x2
+WHERE x2.activity = N''blocking''
+AND   EXISTS
+(
+    SELECT
+        1/0
+    FROM #blocking_staging AS x
+    WHERE x.transaction_id = x2.transaction_id
+    AND   x.spid = x2.spid
+    AND   x.ecid = x2.ecid
+    AND   x.activity = ''blocking''
+);
+
+UPDATE
+    bl
+SET
+    bl.lock_resource =
+        bl.blocked_process_report.value(''(/event/data[@name="blocked_process"]/value/blocked-process-report/blocked-process/process/@waitresource)[1]'', ''nvarchar(100)'')
+FROM #blocking_logged AS bl;
+
 ') +
                              N'INSERT INTO ' + @object_name_check + N' WITH(TABLOCK) ' + @nc10 +
                              N'( server_name, event_time, activity, database_name, database_id, object_id, ' + @nc10 +
@@ -7866,7 +7940,7 @@ FROM
                         x.ecid,
                         x.transaction_id,
                         x.activity,
-                        x.wait_resource
+                        x.lock_resource
                     ORDER BY
                         x.event_time,
                         x.report_id
@@ -7878,7 +7952,8 @@ WHERE NOT EXISTS
     SELECT
         1/0
     FROM ') + @object_name_check + N' AS x2
-    WHERE x.database_id = x2.database_id
+    WHERE x.activity = ''blocked''
+    AND   x.database_id = x2.database_id
     AND   x.object_id = x2.object_id
     AND   x.transaction_id = x2.transaction_id
     AND   x.spid = x2.spid
@@ -7896,6 +7971,22 @@ WHERE NOT EXISTS
     AND   (x.loginname COLLATE DATABASE_DEFAULT = x2.login_name OR (x.loginname IS NULL AND x2.login_name IS NULL))
     /* object_id is 0 for row and page waits: the resource tells them apart */
     AND   (x.wait_resource COLLATE DATABASE_DEFAULT = x2.wait_resource OR (x.wait_resource IS NULL AND x2.wait_resource IS NULL))
+)
+AND NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM #blocking_logged AS bl
+    WHERE x.activity = ''blocking''
+    AND   x.database_id = bl.database_id
+    AND   x.object_id = bl.object_id
+    AND   x.transaction_id = bl.transaction_id
+    AND   x.spid = bl.spid
+    AND   x.ecid = bl.ecid
+    AND   (x.clientapp COLLATE DATABASE_DEFAULT = bl.client_app OR (x.clientapp IS NULL AND bl.client_app IS NULL))
+    AND   (x.hostname COLLATE DATABASE_DEFAULT = bl.host_name OR (x.hostname IS NULL AND bl.host_name IS NULL))
+    AND   (x.loginname COLLATE DATABASE_DEFAULT = bl.login_name OR (x.loginname IS NULL AND bl.login_name IS NULL))
+    AND   (x.lock_resource = bl.lock_resource OR (x.lock_resource IS NULL AND bl.lock_resource IS NULL))
 )
 AND x.x = 1;
 
@@ -8099,10 +8190,13 @@ WHERE 1 = 1 '
       + CONVERT(nvarchar(max), CASE WHEN @compile_events = 1 /*Just like above*/
              THEN
 N'
-AND oa.c.exist(''(data[@name="is_recompile"]/value[. = "false"])'') = 1 '
-             ELSE N''
+AND oa.c.exist(''(data[@name="is_recompile"]/value[. = "false"])'') = 1
+AND oa.c.exist(''@name[.= "sql_statement_post_compile"]'') = 1 '
+             /* the two events of a session on a build without sql_statement_post_compile */
+             ELSE
+N'
+AND oa.c.exist(''@name[. = "uncached_sql_batch_statistics" or . = "sql_statement_recompile"]'') = 1 '
         END) + CONVERT(nvarchar(max), N'
-AND   oa.c.exist(''@name[.= "sql_statement_post_compile"]'') = 1
 AND   oa.c.exist(''@timestamp[. > sql:variable("@date_filter")]'') = 1;' + @nc10
         )))
                             + CASE WHEN @parameterization_events = 1 /*The query_parameterization_data XE is only 2017+*/
@@ -8168,7 +8262,8 @@ AND   oa.c.exist(''@timestamp[. > sql:variable("@param_date_filter")]'') = 1;'))
                 @session_target = NULL,
                 @session_defined = 0,
                 @xel_name = NULL,
-                @read_limit = NULL;
+                @read_limit = NULL,
+                @keep_zero_waits = @gimme_danger;
 
             IF @azure = 0
             BEGIN
@@ -8192,6 +8287,21 @@ AND   oa.c.exist(''@timestamp[. > sql:variable("@param_date_filter")]'') = 1;'))
                         ELSE 1
                     END,
                     t.name DESC;
+
+                /* a session with no filter on the duration is from an older version: the setting of this call decides */
+                IF EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM sys.server_event_sessions AS ses
+                    JOIN sys.server_event_session_events AS sese
+                      ON sese.event_session_id = ses.event_session_id
+                    WHERE ses.name = @event_type_check
+                    AND   sese.predicate LIKE N'%[[]duration]>=(0)%'
+                )
+                BEGIN
+                    SET @keep_zero_waits = 1;
+                END;
             END;
             ELSE
             BEGIN
@@ -8203,6 +8313,21 @@ AND   oa.c.exist(''@timestamp[. > sql:variable("@param_date_filter")]'') = 1;'))
                   ON  t.event_session_id = ses.event_session_id
                   AND t.name = N'ring_buffer'
                 WHERE ses.name = @event_type_check;
+
+                /* a session with no filter on the duration is from an older version: the setting of this call decides */
+                IF EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM sys.database_event_sessions AS ses
+                    JOIN sys.database_event_session_events AS sese
+                      ON sese.event_session_id = ses.event_session_id
+                    WHERE ses.name = @event_type_check
+                    AND   sese.predicate LIKE N'%[[]duration]>=(0)%'
+                )
+                BEGIN
+                    SET @keep_zero_waits = 1;
+                END;
             END;
 
             /*
@@ -8577,10 +8702,10 @@ AND   oa.c.exist(''@timestamp[. > sql:variable("@param_date_filter")]'') = 1;'))
             /* this executes the insert */
             EXECUTE sys.sp_executesql
                 @table_sql,
-              N'@date_filter datetime2(7), @param_date_filter datetime2(7), @gimme_danger bit',
+              N'@date_filter datetime2(7), @param_date_filter datetime2(7), @keep_zero_waits bit',
                 @date_filter,
                 @param_date_filter,
-                @gimme_danger;
+                @keep_zero_waits;
 
             /*Update the worker table's last checked, and conditionally, updated dates*/
             UPDATE
