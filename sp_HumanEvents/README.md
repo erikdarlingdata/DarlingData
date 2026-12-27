@@ -211,6 +211,10 @@ The system_health Extended Event works, but its blocked process report is much l
 
 Reading a session needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE is enough on SQL Server 2022 and later), or VIEW DATABASE STATE on Azure SQL Database. SQL Server returns about 4 MB of a ring buffer, oldest events first; the procedure warns when the newest events are missing, and an event_file target avoids that.
 
+A full ring buffer removes its oldest events. The procedure warns when the time window starts before the oldest event that is left, or, for a logging run, when events may have been removed before they were logged. It also warns when the ring buffer dropped events. An event that can't be converted to XML, such as a query plan with more than 128 levels, is skipped, and a message says how many were.
+
+If you leave @target_type NULL, the event_file target is read if the session has one, and the ring_buffer target if not. This is also true for system_health. Event files in Azure Blob Storage are found by the start of their name: a session with the file name `https://.../blocking.xel` reads every blob that starts with `https://.../blocking_0_`. The credential for the container has to exist.
+
 Reading a table with `@target_type = 'table'` needs only SELECT on it, and two parts of the results need more:
 
 * The execution plans need VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later). On Azure SQL Database they need VIEW DATABASE STATE, or the `##MS_ServerStateReader##` server role on Basic, S0, S1 and elastic pools. Without it, a message says that the plans were left out, and the findings are still returned.
