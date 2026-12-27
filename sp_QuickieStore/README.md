@@ -184,7 +184,10 @@ EXECUTE dbo.sp_QuickieStore
 
 -- Regressions in a wait. The change compares each query hash's total of the
 -- wait in the two periods, added up over its plans, and a period with none
--- counts as 0
+-- counts as 0. Query Store keeps one wait total per plan, interval and execution
+-- type, so when an interval spans the cutoff between the periods, all of those
+-- waits go to the period where the plan had more executions in that interval,
+-- or to the current period on a tie. This applies to every wait result in this mode
 EXECUTE dbo.sp_QuickieStore
     @sort_order = 'lock waits',
     @regression_baseline_start_date = '2025-01-01',

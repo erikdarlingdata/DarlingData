@@ -620,9 +620,11 @@ BEGIN
     SELECT 'plan_count_reasons: the counts below in words, one sentence for each rule that applies, joined by | .' UNION ALL
     SELECT '    NULL when no rule applies. The rules:' UNION ALL
     SELECT '    more than one query text, and at least half as many texts as query_ids, not counting Parameter' UNION ALL
-    SELECT '        Sensitive Plan variants: the texts differ only in literal values. When a text starts with a' UNION ALL
-    SELECT '        parameter list, the texts are parameterized already, and differ in the declared parameters' UNION ALL
-    SELECT '        (often the length of a string parameter) or in comments or white space' UNION ALL
+    SELECT '        Sensitive Plan variants. Texts that do not start with a parameter list differ in literal' UNION ALL
+    SELECT '        values, comments or white space, and forced parameterization helps only with literal values.' UNION ALL
+    SELECT '        Texts that all start with a parameter list are parameterized already, and differ in the' UNION ALL
+    SELECT '        declared parameters (often the length of a string parameter) or in comments or white space.' UNION ALL
+    SELECT '        A hash with both kinds is called a mix' UNION ALL
     SELECT '    more than one batch, and at least half as many batches as query_ids: the statement uses a temp' UNION ALL
     SELECT '        table or table variable and runs in batches whose text changes' UNION ALL
     SELECT '    more than one context setting: it compiled under different SET options, with the ones that differ' UNION ALL
@@ -1292,6 +1294,7 @@ CREATE TABLE
     context_settings_that_differ_for_query_hash nvarchar(256) NULL,
     variant_query_count_for_query_hash bigint NULL,
     has_parameterized_text bit NULL,
+    has_unparameterized_text bit NULL,
     PRIMARY KEY CLUSTERED (database_id, plan_id, query_hash)
 );
 
@@ -3273,7 +3276,7 @@ BEGIN
                 max_num_physical_io_reads float NULL,
                 total_num_physical_io_reads float NULL,
                 total_num_physical_io_reads_by_query_hash float NULL;
-            IF @debug = 1 BEGIN RAISERROR(''Added num_physical_io_reads columns to %s for runtime stats logging.'', 0, 1, ''' + REPLACE(@log_table_runtime_stats, N'''', N'''''') + N''') WITH NOWAIT; END;
+            IF @debug = 1 BEGIN RAISERROR(''Added num_physical_io_reads columns to %s for runtime stats logging.'', 0, 1, N''' + REPLACE(@log_table_runtime_stats, N'''', N'''''') + N''') WITH NOWAIT; END;
         END';
 
     EXECUTE sys.sp_executesql
@@ -3315,7 +3318,7 @@ BEGIN
                 context_settings_count_for_query_hash bigint NULL,
                 context_settings_that_differ_for_query_hash nvarchar(256) NULL,
                 variant_query_count_for_query_hash bigint NULL;
-            IF @debug = 1 BEGIN RAISERROR(''Added plan count by hashes columns to %s for runtime stats logging.'', 0, 1, ''' + REPLACE(@log_table_runtime_stats, N'''', N'''''') + N''') WITH NOWAIT; END;
+            IF @debug = 1 BEGIN RAISERROR(''Added plan count by hashes columns to %s for runtime stats logging.'', 0, 1, N''' + REPLACE(@log_table_runtime_stats, N'''', N'''''') + N''') WITH NOWAIT; END;
         END';
 
     EXECUTE sys.sp_executesql
@@ -3516,7 +3519,7 @@ BEGIN
         )
         BEGIN
             ALTER TABLE ' + @log_table_wait_stats_by_query + N' ADD from_regression_baseline_time_period varchar(3) NULL;
-            IF @debug = 1 BEGIN RAISERROR(''Added from_regression_baseline_time_period column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_wait_stats_by_query, N'''', N'''''') + N''') WITH NOWAIT; END;
+            IF @debug = 1 BEGIN RAISERROR(''Added from_regression_baseline_time_period column to %s for wait stats logging.'', 0, 1, N''' + REPLACE(@log_table_wait_stats_by_query, N'''', N'''''') + N''') WITH NOWAIT; END;
         END';
 
     EXECUTE sys.sp_executesql
@@ -3593,7 +3596,7 @@ BEGIN
         )
         BEGIN
             ALTER TABLE ' + @log_table_wait_stats_total + N' ADD from_regression_baseline_time_period varchar(3) NULL;
-            IF @debug = 1 BEGIN RAISERROR(''Added from_regression_baseline_time_period column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_wait_stats_total, N'''', N'''''') + N''') WITH NOWAIT; END;
+            IF @debug = 1 BEGIN RAISERROR(''Added from_regression_baseline_time_period column to %s for wait stats logging.'', 0, 1, N''' + REPLACE(@log_table_wait_stats_total, N'''', N'''''') + N''') WITH NOWAIT; END;
         END';
 
     EXECUTE sys.sp_executesql
@@ -3788,7 +3791,7 @@ BEGIN
         BEGIN
             ALTER TABLE ' + @log_table_query_store_options + N'
                 ALTER COLUMN readonly_reason nvarchar(1000) NULL;
-            IF @debug = 1 BEGIN RAISERROR(''Widened the readonly_reason column of %s for Query Store options logging.'', 0, 1, ''' + REPLACE(@log_table_query_store_options, N'''', N'''''') + N''') WITH NOWAIT; END;
+            IF @debug = 1 BEGIN RAISERROR(''Widened the readonly_reason column of %s for Query Store options logging.'', 0, 1, N''' + REPLACE(@log_table_query_store_options, N'''', N'''''') + N''') WITH NOWAIT; END;
         END';
 
     EXECUTE sys.sp_executesql
@@ -14536,7 +14539,8 @@ BEGIN
         hashes.context_settings_count_for_query_hash = counts.context_settings_count,
         hashes.context_settings_that_differ_for_query_hash = counts.context_settings_that_differ,
         hashes.variant_query_count_for_query_hash = counts.variant_query_count,
-        hashes.has_parameterized_text = counts.has_parameterized_text
+        hashes.has_parameterized_text = counts.has_parameterized_text,
+        hashes.has_unparameterized_text = counts.has_unparameterized_text
     FROM #plan_ids_with_query_hashes AS hashes
     JOIN
     (
@@ -14550,6 +14554,8 @@ BEGIN
                 COUNT_BIG(DISTINCT p.query_text_id),
             has_parameterized_text =
                 MAX(p.is_parameterized),
+            has_unparameterized_text =
+                MAX(p.is_unparameterized),
             /* Subtracting the flag takes the stand-in value back out, see below */
             batch_sql_handle_count =
                 COUNT_BIG(DISTINCT p.batch_sql_handle) -
@@ -14649,6 +14655,18 @@ BEGIN
                 is_parameterized =
                     CASE
                         WHEN parameterized.query_text_id IS NOT NULL' +
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN N'
+                        AND  qsqv.query_variant_query_id IS NULL'
+                ELSE N''
+            END + N'
+                        THEN 1
+                        ELSE 0
+                    END,
+                is_unparameterized =
+                    CASE
+                        WHEN parameterized.query_text_id IS NULL' +
             CASE
                 WHEN @sql_2022_views = 1
                 THEN N'
@@ -14789,7 +14807,7 @@ BEGIN
         hashes.plan_count_reasons =
             STUFF
             (
-                /* Parameter Sensitive Plan variants have texts of their own, so they do not count as literal values */
+                /* Parameter Sensitive Plan variants have texts of their own, so they do not count here */
                 CASE
                     WHEN hashes.query_text_id_count_for_query_hash - ISNULL(hashes.variant_query_count_for_query_hash, 0) > 1
                     AND  (hashes.query_text_id_count_for_query_hash - ISNULL(hashes.variant_query_count_for_query_hash, 0)) * 2 >=
@@ -14798,8 +14816,11 @@ BEGIN
                          FORMAT(hashes.query_text_id_count_for_query_hash - ISNULL(hashes.variant_query_count_for_query_hash, 0), 'N0') +
                          CASE
                              WHEN hashes.has_parameterized_text = 1
+                             AND  hashes.has_unparameterized_text = 1
+                             THEN N' query texts are a mix: some are parameterized and some are not. They differ in literal values, declared parameters, comments or white space. Forced parameterization helps only with literal values.'
+                             WHEN hashes.has_parameterized_text = 1
                              THEN N' query texts are parameterized already. They differ in the declared parameters (often the length of a string parameter) or in comments or white space.'
-                             ELSE N' query texts differ only in literal values. Parameterize them, or use forced parameterization.'
+                             ELSE N' query texts are not parameterized. They differ in literal values, comments or white space. Parameters or forced parameterization help only with literal values.'
                          END
                     ELSE N''
                 END +
@@ -14918,6 +14939,9 @@ BEGIN
     Query Store can hold two runtime stats rows for one plan, interval,
     and execution type, one from disk and one from memory. Testing them
     with EXISTS reads each wait stats row once, where a join repeats it.
+    In regression mode, those two rows can be on different sides of the
+    cutoff. The waits can't be split, so they go to the period with more
+    executions, or to the current one on a tie.
     */
     SELECT
         @sql += N'
@@ -14943,12 +14967,24 @@ BEGIN
         OR
         ( 1 = 1
         ' + @where_clause + N' ) )
-        AND   CASE
-                  WHEN qsrs.last_execution_time >= @start_date
-                  AND  qsrs.first_execution_time < @end_date
-                  THEN ''No''
-                  ELSE ''Yes''
-              END = periods.from_regression_baseline'
+        GROUP BY
+            qsrs.plan_id,
+            qsrs.runtime_stats_interval_id,
+            qsrs.execution_type
+        HAVING
+            CASE
+                WHEN SUM
+                     (
+                         CASE
+                             WHEN qsrs.last_execution_time >= @start_date
+                             AND  qsrs.first_execution_time < @end_date
+                             THEN qsrs.count_executions
+                             ELSE 0 - qsrs.count_executions
+                         END
+                     ) >= 0
+                THEN ''No''
+                ELSE ''Yes''
+            END = periods.from_regression_baseline'
                 ELSE @where_clause
             END;
 
@@ -15083,6 +15119,9 @@ BEGIN
     Query Store can hold two runtime stats rows for one plan, interval,
     and execution type, one from disk and one from memory. Testing them
     with EXISTS reads each wait stats row once, where a join repeats it.
+    In regression mode, those two rows can be on different sides of the
+    cutoff. The waits can't be split, so they go to the period with more
+    executions, or to the current one on a tie.
     */
     SELECT
         @sql += N'
@@ -15127,12 +15166,24 @@ BEGIN
         OR
         ( 1 = 1
         ' + @where_clause + N' ) )
-        AND   CASE
-                  WHEN qsrs.last_execution_time >= @start_date
-                  AND  qsrs.first_execution_time < @end_date
-                  THEN ''No''
-                  ELSE ''Yes''
-              END = periods.from_regression_baseline'
+        GROUP BY
+            qsrs.plan_id,
+            qsrs.runtime_stats_interval_id,
+            qsrs.execution_type
+        HAVING
+            CASE
+                WHEN SUM
+                     (
+                         CASE
+                             WHEN qsrs.last_execution_time >= @start_date
+                             AND  qsrs.first_execution_time < @end_date
+                             THEN qsrs.count_executions
+                             ELSE 0 - qsrs.count_executions
+                         END
+                     ) >= 0
+                THEN ''No''
+                ELSE ''Yes''
+            END = periods.from_regression_baseline'
                 ELSE @where_clause
             END;
 
@@ -16544,9 +16595,9 @@ SELECT
         CASE
             qsp.is_forced_plan
             WHEN 1
-            THEN ''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + '.sys.sp_query_store_unforce_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '';''
+            THEN N''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + N'.sys.sp_query_store_unforce_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  N'', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + N'';''
             WHEN 0
-            THEN ''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + '.sys.sp_query_store_force_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  '', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + '';''
+            THEN N''EXECUTE ' + REPLACE(CONVERT(nvarchar(max), @database_name_quoted), '''', '''''') + N'.sys.sp_query_store_force_plan @query_id = '' + CONVERT(nvarchar(20), qsp.query_id) +  N'', @plan_id = '' + CONVERT(nvarchar(20), qsp.plan_id) + N'';''
         END,
     qsp.is_natively_compiled,
     qsp.force_failure_count,
@@ -17862,7 +17913,9 @@ FROM
         execution types, and filters as every other metric, not just the
         latest interval that the plan ran in. In regression mode, each
         plan has one row per time period, and each row takes only its own
-        period''s waits. Waits with no time are skipped. Filtering on
+        period''s waits. When the runtime stats rows of an interval are in both
+        periods, its waits go to the one with more executions, or to the
+        current one on a tie. Waits with no time are skipped. Filtering on
         min_query_wait_time_ms > 0 here used to drop real waits: Query
         Store can report a minimum of 0 for a wait category that has wait
         time in the interval. A TOP (5)
@@ -17913,12 +17966,24 @@ FROM
                   OR
                   ( 1 = 1
                   ' + @where_clause + N' ) )
-                  AND   CASE
-                              WHEN qsrs.last_execution_time >= @start_date
-                              AND  qsrs.first_execution_time < @end_date
-                              THEN ''No''
-                              ELSE ''Yes''
-                          END = qsrs_plans.from_regression_baseline'
+                  GROUP BY
+                      qsrs.plan_id,
+                      qsrs.runtime_stats_interval_id,
+                      qsrs.execution_type
+                  HAVING
+                      CASE
+                          WHEN SUM
+                               (
+                                   CASE
+                                       WHEN qsrs.last_execution_time >= @start_date
+                                       AND  qsrs.first_execution_time < @end_date
+                                       THEN qsrs.count_executions
+                                       ELSE 0 - qsrs.count_executions
+                                   END
+                               ) >= 0
+                          THEN ''No''
+                          ELSE ''Yes''
+                      END = qsrs_plans.from_regression_baseline'
                 ELSE @where_clause
             END;
 

@@ -558,14 +558,17 @@ def plan_filter_tests(server, password, R):
         _, more = sql(PF_FORCED_RUN * 2)
         errs += more
 
-        # Literal texts, parameterized texts, and one hash with both kinds
+        # Literal texts, parameterized texts, one hash with both kinds, and
+        # texts that differ only in a comment
         literal = [PF_TOP + "x.c = 'pf_%s' ORDER BY x.id;" % n for n in ("alpha", "beta", "gamma")]
         param = ["EXECUTE sys.sp_executesql N'" + PF_TOP + "x.b = 1 AND x.c = @p ORDER BY x.id;', "
                  "N'@p varchar(%d)', @p = 'v1';" % n for n in (11, 12, 13)]
         mixed = ["EXECUTE sys.sp_executesql N'" + PF_TOP + "x.a = 1 AND x.c = @p AND x.b = @q "
                  "ORDER BY x.id;', N'@p varchar(9), @q integer', @p = 'v1', @q = 1;",
                  PF_TOP + "x.a = 1 AND x.c = 'v1' AND x.b = 1 ORDER BY x.id;"]
-        for statement in literal + param + mixed:
+        comments = [PF_TOP + "x.a = 2 AND x.b = 3 /* pf_note_%s */ ORDER BY x.id;" % n
+                    for n in ("one", "two", "three")]
+        for statement in literal + param + mixed + comments:
             _, more = sql(statement)
             errs += more
 
@@ -614,7 +617,7 @@ def plan_filter_tests(server, password, R):
 
         row = check_hash("plan count by hashes with a text search",
                          ", @query_text_search = 'pf_gamma'", "pf_", 3,
-                         "3 query texts differ only in literal values. Parameterize them")
+                         "3 query texts are not parameterized.")
         R.check(G, "the representative plan passes the filters",
                 "pf_gamma" in row.get("query_sql_text", ""), row.get("query_sql_text", "no row"))
         check_hash("texts that differ in a declared length",
@@ -628,7 +631,12 @@ def plan_filter_tests(server, password, R):
         R.check(G, "fixture: a text with and without a parameter list has one query hash",
                 mixed_hashes == ["1"], str(mixed_hashes))
         check_hash("one hash with both kinds of text", ", @query_text_search = 'x.a = 1 AND x.c = @p'",
-                   "x.a = 1", 2, "2 query texts are parameterized already.")
+                   "x.a = 1", 2, "2 query texts are a mix")
+        row = check_hash("texts that differ only in a comment", ", @query_text_search = 'pf_note'",
+                         "pf_note", 3, "comments")
+        R.check(G, "texts that differ only in a comment: not called literal values only",
+                "only in literal" not in row.get("plan_count_reasons", "only in literal"),
+                row.get("plan_count_reasons", "no row"))
 
         major = values("SELECT 'PF|' + CONVERT(varchar(10), SERVERPROPERTY('ProductMajorVersion'));")
         major = int((major + ["0"])[0])
@@ -1187,6 +1195,45 @@ def md_odd_cleanup(server, password):
             "ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
             "DROP DATABASE %s; END;"
             % (_esc(MD_ODD_DB), md_odd_quoted(), md_odd_quoted()))
+
+
+# Outside every Western code page, to check that generated commands keep it (1278)
+UN_DB = "quickiestore_\u8ca9\u58f2"
+
+
+def unicode_name_tests(server, password, R):
+    """The plan force command names a database outside the code page of the
+    database that the procedure runs from, and it runs."""
+    G = "UnicodeName"
+    drop = ("SET NOCOUNT ON; IF DB_ID(N'%s') IS NOT NULL BEGIN ALTER DATABASE [%s] SET SINGLE_USER "
+            "WITH ROLLBACK IMMEDIATE; DROP DATABASE [%s]; END;" % ((UN_DB,) * 3))
+    try:
+        out, err = _sqlcmd(server, password, drop + " CREATE DATABASE [%s]; ALTER DATABASE [%s] SET QUERY_STORE = ON "
+                           "(OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);" % (UN_DB, UN_DB))
+        errs = find_sql_errors(out + "\n" + err)
+        qs_warm_up(server, password, UN_DB)
+        for _ in range(3):
+            out, err = _sqlcmd(server, password, "SELECT /* un_marker */ c = COUNT_BIG(*) FROM sys.columns AS c;",
+                               database=UN_DB)
+            errs += find_sql_errors(out + "\n" + err)
+        _sqlcmd(server, password, "EXECUTE sys.sp_query_store_flush_db;", database=UN_DB)
+        for forced, verb in ((1, "force"), (0, "unforce")):
+            # @database_name with an N prefix: run_qs sends a varchar literal
+            out, err = _sqlcmd(server, password, "SET NOCOUNT ON; EXECUTE dbo.sp_QuickieStore @database_name = N'%s', "
+                               "@expert_mode = 1, @query_text_search = 'un_marker';" % UN_DB, width=8000)
+            script = re.search(r"EXECUTE [^\t\r\n]*?sp_query_store_%s_plan [^\t\r\n]*?;" % verb, out)
+            errs += find_sql_errors(out + "\n" + err)
+            more = ["no script"]
+            if script:
+                out, err = _sqlcmd(server, password, script.group(0))
+                more = re.findall(r"Msg \d+, Level 1[1-9][^\n]*", out + "\n" + err)
+            out, _ = _sqlcmd(server, password, "SET NOCOUNT ON; SELECT 'UN|' + CONVERT(varchar(20), COUNT_BIG(*)) "
+                             "FROM sys.query_store_plan AS qsp WHERE qsp.is_forced_plan = 1;", database=UN_DB)
+            R.check(G, "the %s command runs and changes the plan" % verb,
+                    not errs and not more and "UN|%d" % forced in out,
+                    "%s %s %s %s" % (script and script.group(0), more[:1], errs[:1], out[-20:]))
+    finally:
+        _sqlcmd(server, password, drop)
 
 
 def md_odd_name_tests(server, password, R):
@@ -8520,6 +8567,73 @@ def made_up_rows_checks(server, password, R, G):
             not errs and number(row.get("aborted_executions")) == 20000 and number(row.get("total_executions")) == 20600,
             "errors=%s row=%s" % (errs[:1], row))
 
+    if version >= 14:
+        mu_cutoff_checks(server, password, R, G)
+
+
+# Regression mode with an interval that spans the cutoff: query id ->
+# (executions before the cutoff, executions after it, the period of its waits).
+# None: on that side, the query only ran in another interval, without waits.
+MU_CUTOFF = {
+    201: (90, 10, "Yes"),
+    202: (10, 90, "No"),
+    203: (50, 50, "No"),
+    204: (50, None, "Yes"),
+    205: (None, 50, "No"),
+}
+MU_CUTOFF_WAIT = 1000
+
+
+def mu_cutoff_checks(server, password, R, G):
+    """1278: the waits of an interval count in one period only."""
+    # The row before the cutoff stands for the one on disk, the row after it
+    # for the one in memory. They share the interval and one wait stats row.
+    sql = ["SET NOCOUNT ON;",
+           "INSERT dbo.query_store_runtime_stats_interval (runtime_stats_interval_id, start_time, end_time) "
+           "VALUES (9000, '20200115 12:00:00 +00:00', '20200115 13:00:00 +00:00'), "
+           "(9001, '20200115 11:00:00 +00:00', '20200115 12:00:00 +00:00'), "
+           "(9002, '20200115 13:00:00 +00:00', '20200115 14:00:00 +00:00');"]
+    for q, (before, after, _) in MU_CUTOFF.items():
+        sql.append(
+            "INSERT dbo.query_store_query_text (query_text_id, query_sql_text) VALUES (%d, N'SELECT made_up_%d = 1');"
+            "INSERT dbo.query_store_query (query_id, query_text_id, query_hash) VALUES (%d, %d, %s);"
+            "INSERT dbo.query_store_plan (plan_id, query_id, query_plan_hash, compatibility_level, count_compiles) "
+            "VALUES (%d, %d, %s, 130, 1);" % (q, q, q, q, mu_hash(q), q, q, mu_hash(q)))
+        for k, count, hour, other in ((0, before, "12:05", "11:05"), (1, after, "12:55", "13:05")):
+            sql.append(
+                "INSERT dbo.query_store_runtime_stats (runtime_stats_id, plan_id, runtime_stats_interval_id, "
+                "execution_type_desc, first_execution_time, last_execution_time, count_executions, avg_duration) "
+                "VALUES (%d, %d, %d, N'Regular', '20200115 %s +00:00', '20200115 %s +00:00', %d, 1000);"
+                % (9000 + q * 2 + k, q, 9000 if count else 9001 + k, *((hour if count else other,) * 2), count or 5))
+        sql.append(
+            "INSERT dbo.query_store_wait_stats (wait_stats_id, plan_id, runtime_stats_interval_id, wait_category, "
+            "wait_category_desc, execution_type_desc, total_query_wait_time_ms, avg_query_wait_time_ms, max_query_wait_time_ms) "
+            "VALUES (%d, %d, 9000, 3, N'Lock', N'Regular', %d, 10, 20);" % (9000 + q, q, MU_CUTOFF_WAIT))
+    out, err = _sqlcmd(server, password, "\n".join(sql), database=MU_DB)
+    errs = re.findall(r"Msg \d+, Level 1[1-9][^\n]*\n?[^\n]*", out + "\n" + err)
+    R.check(G, "cutoff rows are built", not errs, str(errs[:2]))
+
+    period = "from_regression_baseline_time_period"
+    dates = (", @regression_baseline_start_date = '20200115 11:00 +00:01', @regression_baseline_end_date = '%s'"
+             ", @start_date = '%s', @end_date = '20200115 14:01 +00:01'" % (("20200115 12:31 +00:01",) * 2))
+    ids = ", @top = 50, @expert_mode = 1, @include_query_ids = '%s'" % ",".join(str(q) for q in MU_CUTOFF)
+    expected = {(q, p): MU_CUTOFF_WAIT for q, (_, _, p) in MU_CUTOFF.items()}
+    for sort_order in ("total waits", "lock waits"):
+        rows, errs = mu_run(server, password, dates + ids + ", @sort_order = '%s'" % sort_order)
+        got = {}
+        for r in rows:
+            if r.get("source") == "runtime_stats":
+                total = number(r.get("total_wait_time_from_sort_order_ms"))
+                if total:
+                    got[(int(r["query_id"]), r.get(period))] = total
+        R.check(G, "%s: an interval that spans the cutoff counts in one period" % sort_order,
+                not errs and got == expected, "errors=%s got=%s" % (errs[:1], got))
+        # The wait result has the plan id, and the plan id is the query id here
+        got = {(int(r["plan_id"]), r.get(period)): number(r.get("total_query_wait_time_ms"))
+               for r in rows if r.get("source") == "query_store_wait_stats_by_query"}
+        R.check(G, "%s: the wait results use the same period" % sort_order,
+                not errs and got == expected, "errors=%s got=%s" % (errs[:1], got))
+
 
 # Every group, in run order: (function, CI part, needs build_fixture to pass).
 # CI runs each part (--part k/PART_COUNT) on its own server, so balance the
@@ -8559,6 +8673,7 @@ GROUPS = (
     (special_modes_tests, 2, False),
     (waits_forcing_tests, 1, False),
     (made_up_rows_tests, 1, False),
+    (unicode_name_tests, 1, False),
     (window_tests, 2, False),
 )
 # Test functions that a group above calls.
