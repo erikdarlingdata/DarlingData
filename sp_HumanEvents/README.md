@@ -209,6 +209,8 @@ It will work on any Extended Event that captures the blocked process report. If 
 
 The system_health Extended Event works, but its blocked process report is much less comprehensive than the real thing. I do not allow logging to a table from system_health, because the set of columns and available data is too incomplete, and I don't want to juggle multiple table definitions. With system_health, only reports with another session as the blocker, or with no blocker and a lock wait, are returned, and a message says how many were left out.
 
+With other sources, the list of blocking has two rows, one for each side, from the newest report of each wait and blocker. A wait that has several blockers in turn has a pair of rows for each. On a blocking row, `transaction_id` is the blocker's own transaction, and NULL if the report does not have it.
+
 Reading a session needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE is enough on SQL Server 2022 and later), or VIEW DATABASE STATE on Azure SQL Database. SQL Server returns about 4 MB of a ring buffer, oldest events first; the procedure warns when the newest events are missing, and an event_file target avoids that.
 
 ## Setup

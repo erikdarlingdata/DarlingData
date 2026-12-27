@@ -2159,6 +2159,109 @@ def group_blockviewer_findings(server, password, R, caps):
         execute("SET NOCOUNT ON; " + drop_db, "master")
 
 
+def group_blockviewer_pairs(server, password, R, caps):
+    """sp_HumanEventsBlockViewer: the two rows of a report (#1266), read from
+    fixture XML in a table.
+
+    A blocking row has the transaction of the blocker, or none if the report has
+    none. A wait behind two blockers in turn keeps a pair of rows for each, from
+    the newest report of each, and a second logging run adds only new reports.
+    The select finding counts reads at read committed only."""
+    db = "sp_HumanEvents_test_bvp"
+    group = "BlockViewerPairs"
+    drop_db = ("IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+               "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+               "DROP DATABASE [" + db + "]; END;")
+    log_table = "dbo.HumanEventsBlockViewer_BlockedProcessReport"
+
+    def execute(sql, database=db):
+        o, e = _sqlcmd(server, password, sql, database=database, subprocess_timeout=120)
+        return o + "\n" + e
+
+    def run_viewer(table, extra):
+        o = execute("SET NOCOUNT ON; EXECUTE dbo.sp_HumanEventsBlockViewer "
+                    "@target_type = N'table', @target_database = N'" + db + "', "
+                    "@target_schema = N'dbo', @target_table = N'" + table + "', "
+                    "@target_column = N'x'" + extra + ";")
+        R.check(group, table + ": no errors", not find_sql_errors(o), str(find_sql_errors(o)))
+        return o
+
+    def logged(table, events):
+        """Log the events, and return the rows of the log table."""
+        execute(_bv_load_sql(table, events))
+        run_viewer(table, ", @log_to_table = 1, @log_database_name = N'" + db + "', "
+                          "@log_schema_name = N'dbo'")
+        o = execute("SET NOCOUNT ON; SELECT line = CONCAT('RESULT|', l.activity, '|', l.spid, '|', "
+                    "l.wait_time_ms, '|', ISNULL(CONVERT(varchar(20), l.transaction_id), 'none')) "
+                    "FROM " + log_table + " AS l;")
+        return sorted(tuple(m) for m in re.findall(r"RESULT\|(\w+)\|(\d+)\|(\d+)\|(\w+)", o))
+
+    def report(seconds_ago, wait_ms, loop, blocker, xactid):
+        """One wait of session 60, transaction 9001, that began 100 seconds ago."""
+        ev = _bv_event(seconds_ago / 60.0, wait_ms, loop, 9001, 60, "{t1}", "update 1;",
+                       blocker, "sleeping", "{t2}", "", "select 1;")
+        return ev.replace(' xactid="10001"', "" if xactid is None else ' xactid="%d"' % xactid)
+
+    o = execute("SET NOCOUNT ON; " + drop_db + " CREATE DATABASE [" + db + "];", "master")
+    R.check(group, "setup: scratch database created", not find_sql_errors(o), str(find_sql_errors(o)))
+    if find_sql_errors(o):
+        return
+    try:
+        install = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                               "sp_HumanEventsBlockViewer.sql")
+        r = subprocess.run(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", install],
+            capture_output=True, timeout=300)
+        R.check(group, "setup: procedure installed", r.returncode == 0,
+                r.stdout.decode("utf-8", errors="replace")[:300])
+        execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL);")
+
+        # --- three reports behind session 55, which starts new transactions,
+        # then two behind session 56
+        events = [report(90, 10000, 1, 55, 501), report(85, 15000, 2, 55, 502),
+                  report(80, 20000, 3, 55, 503), report(75, 25000, 4, 56, 601),
+                  report(70, 30000, 5, 56, 601)]
+        first = [("blocked", "60", "20000", "9001"), ("blocked", "60", "30000", "9001"),
+                 ("blocking", "55", "20000", "503"), ("blocking", "56", "30000", "601")]
+        got = logged("pairs", events)
+        # the wait time of a blocking row is the blocker's own, and the fixture gives it the victim's
+        R.check(group, "one pair for each blocker, the newest, with each session's own transaction",
+                got == first, "rows=%s" % got)
+        got = logged("pairs", events)
+        R.check(group, "a second run logs nothing twice", got == first, "rows=%s" % got)
+        got = logged("pairs", events + [report(65, 35000, 6, 56, 601)])
+        R.check(group, "a new report adds its own pair only",
+                got == sorted(first + [("blocked", "60", "35000", "9001"),
+                                       ("blocking", "56", "35000", "601")]), "rows=%s" % got)
+
+        execute("SET NOCOUNT ON; DROP TABLE " + log_table + ";")
+        got = logged("no_xactid", [report(90, 10000, 1, 55, None)])
+        R.check(group, "no transaction in the report: the blocking row has none",
+                got == [("blocked", "60", "10000", "9001"), ("blocking", "55", "10000", "none")],
+                "rows=%s" % got)
+
+        # --- the select finding and the isolation level of the readers
+        def reads(table, levels):
+            events = []
+            for i, level in enumerate(levels, 1):
+                ev = _bvf_event(i, i, dict(spid=60 + i), {})
+                new = "" if level is None else 'isolationlevel="%s"' % level
+                events.append(ev.replace('isolationlevel="read committed (2)"', new, 1))
+            execute(_bv_load_sql(table, events))
+            return re.findall(r"been (\d+) select queries", run_viewer(table, ", @skip_execution_plans = 1"))
+
+        rc, rr, ser = "read committed (2)", "repeatable read (3)", "serializable (4)"
+        got = reads("reads_rr", [rr, rr, ser])
+        R.check(group, "check 3: repeatable read and serializable reads do not count", got == [], str(got))
+        got = reads("reads_mixed", [rc, rc, rr, ser])
+        R.check(group, "check 3: only the read committed reads count", got == ["2"], str(got))
+        got = reads("reads_unknown", [None, None])
+        R.check(group, "check 3: reads with no isolation level count", got == ["2"], str(got))
+    finally:
+        execute("SET NOCOUNT ON; " + drop_db, "master")
+
+
 def group_blockviewer_results(server, password, R, caps):
     """sp_HumanEventsBlockViewer results (#1025), from fixture XML in a table,
     plus two event sessions for the file pattern.
@@ -5651,6 +5754,7 @@ GROUPS = (
     (group_blockviewer_chains, 2),
     (group_blockviewer_logging, 2),
     (group_blockviewer_findings, 2),
+    (group_blockviewer_pairs, 2),
     (group_blockviewer_results, 2),
     (group_blockviewer_objects, 2),
     (group_blockviewer_dst, 2),

@@ -3548,7 +3548,8 @@ SELECT
         ),
     database_id = pd.database_id,
     object_id = pd.object_id,
-    transaction_id = pd.transaction_id,
+    /* the blocker's own transaction: the event's transaction_id is the victim's */
+    transaction_id = pa.transaction_id,
     resource_owner_type = pd.resource_owner_type,
     /* ISNULL: a BPR with no monitorLoop attribute otherwise NULLs this,
        which fails the NOT NULL #chain_edges inserts and turns every
@@ -3607,7 +3608,6 @@ OUTER APPLY
         database_name = CONVERT(sysname, p.database_name),
         database_id = CONVERT(integer, p.database_id),
         object_id = CONVERT(integer, p.object_id),
-        transaction_id = CONVERT(bigint, p.transaction_id),
         resource_owner_type = CONVERT(nvarchar(256), p.resource_owner_type)
     FROM
     (
@@ -3629,7 +3629,6 @@ OUTER APPLY
             database_name,
             database_id,
             object_id,
-            transaction_id,
             resource_owner_type
         )
     ) AS p
@@ -3666,7 +3665,8 @@ OUTER APPLY
         clientoption1 = CONVERT(bigint, p.clientoption1),
         clientoption2 = CONVERT(bigint, p.clientoption2),
         currentdbname = CONVERT(sysname, p.currentdbname),
-        currentdbid = CONVERT(integer, p.currentdb)
+        currentdbid = CONVERT(integer, p.currentdb),
+        transaction_id = CONVERT(bigint, p.xactid)
     FROM
     (
         SELECT
@@ -3698,7 +3698,8 @@ OUTER APPLY
             clientoption1,
             clientoption2,
             currentdbname,
-            currentdb
+            currentdb,
+            xactid
         )
     ) AS p
 ) AS pa
@@ -4943,16 +4944,19 @@ FROM
         b.wait_id,
         b.contentious_object,
         b.event_time_utc,
+        /*
+        The newest report of each wait and blocker, with both of its rows.
+        wait_id has the victim and its transaction in it. The transaction of
+        the blocker is not a key: a session can hold a lock through several.
+        */
         n =
             ROW_NUMBER() OVER
             (
                 PARTITION BY
-                    b.transaction_id,
-                    b.spid,
-                    b.ecid,
+                    b.wait_id,
+                    b.blocking_desc,
                     b.activity,
-                    b.contentious_object,
-                    b.wait_id
+                    b.contentious_object
                 ORDER BY
                     b.event_time_utc DESC,
                     b.event_id DESC
@@ -5021,7 +5025,8 @@ ORDER BY
     bs.spid,
     bs.ecid,
     bs.transaction_id,
-    bs.wait_id /*with n = 1 above, unique per row*/
+    bs.wait_id,
+    bs.block_id /*unique per row*/
 OPTION(RECOMPILE, LOOP JOIN, FORCE ORDER);';
 
 /* Handle table logging */
@@ -5825,6 +5830,15 @@ BEGIN
     (
          ISNULL(b.status, N'') <> N'background'
       OR b.transaction_name = N'SELECT'
+    )
+    /*
+    RCSI changes only reads at read committed. Checks 4 and 5 count repeatable
+    read and serializable. A row with no isolation level still counts.
+    */
+    AND
+    (
+         ISNULL(b.isolation_level, N'') = N''
+      OR b.isolation_level LIKE N'read committed%'
     )
     AND   (b.contentious_object = @object_name
            OR @object_name IS NULL)
