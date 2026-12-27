@@ -213,6 +213,8 @@ With a full blocked process report, `last_transaction_started` is NULL on blocki
 
 A page or row (RID) lock has only a page number in the report, and the page can belong to another table by the time you run the procedure. The name of the table is used when the blocked statement has that name in it. If not, `contentious_object` looks like `Unresolved: page lock, owner at the time of the run: dbo.t, database: d`, and `@object_name` does not filter the row out. A message says so.
 
+With other sources, the list of blocking has two rows, one for each side, from the newest report of each wait and blocker. A wait that has several blockers in turn has a pair of rows for each. On a blocking row, `transaction_id` is the blocker's own transaction, and NULL if the report does not have it.
+
 Reading a session needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE is enough on SQL Server 2022 and later), or VIEW DATABASE STATE on Azure SQL Database. SQL Server returns about 4 MB of a ring buffer, oldest events first; the procedure warns when the newest events are missing, and an event_file target avoids that.
 
 ## Setup

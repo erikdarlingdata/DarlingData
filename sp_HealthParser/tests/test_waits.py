@@ -177,3 +177,73 @@ def logging_tests(T, R):
                 [(str(r["average_wait_time_ms"]).replace(",", ""),
                   str(r["max_wait_time_ms"]).replace(",", "")) for r in rows]
                 == [("1900", "3000")], rows)
+
+
+def adjacent_window_tests(T, R):
+    """A job whose windows touch, and that runs at the end of each window."""
+    G = "AdjacentWindows"
+    io = ('<ioSubsystem ioLatchTimeouts="0" intervalLongIos="12" totalLongIos="40">'
+          '<longestPendingRequests><pendingRequest duration="20000" filePath="D:\\a.mdf" '
+          'offset="1" handle="0x1"/></longestPendingRequests></ioSubsystem>')
+
+    def at(clock):
+        return "2026-11-10T%s:00" % clock
+
+    def waits(count):
+        return [("LCK_M_X", count, 1900, 3000)]
+
+    counts = {"10:05": 1, "10:55": 2, "11:30": 3, "12:30": 4}
+    T.events([snapshot(at(c), waits(n), waits(n)) for c, n in counts.items()]
+             + [diagnostics_event(at(c), "IO_SUBSYSTEM", "WARNING", io) for c in ("08:30", "10:30", "11:40")]
+             + [wait(at("10:40"), "LCK_M_U", 18000, session=61, text="SELECT 2;")])
+    definition = open(SOURCE, encoding="utf-8-sig").read()
+    definition = FILE_READ.sub("dbo.hp_events", definition)
+    definition, clocks = re.subn(r"DATEADD\(MINUTE, -2, SYSUTCDATETIME\(\)\)",
+                                 "(SELECT DATEADD(MINUTE, -2, n.utc) FROM dbo.hp_now AS n)", definition)
+    mode = "    IF @timestamp_utc_mode = 0\n    BEGIN\n        /* Pre-2017"
+    definition = definition.replace("\r\n", "\n")
+    R.check(G, "the copy has a made-up clock", clocks == 2 and mode in definition, clocks)
+    T.sql("CREATE TABLE dbo.hp_now (utc datetime2(7) NOT NULL);")
+    # The second copy reads all events in one pass, as on SQL Server 2016
+    for label, copy in (("one read for each event", definition),
+                        ("one pass", definition.replace(mode, "    SET @timestamp_utc_mode = 0;\n" + mode))):
+        errors = find_sql_errors(T.sql(copy.replace("dbo.sp_HealthParser", "dbo.sp_HealthParser_clock")))
+        T.sql("DROP TABLE IF EXISTS %s;" % ", ".join(
+            "dbo.HPA_" + t for t in ("SignificantWaits", "WaitsByCount", "WaitsByDuration", "IOIssues")))
+
+        def run(what, start, end):
+            errors.extend(find_sql_errors(T.sql(
+                "TRUNCATE TABLE dbo.hp_now; INSERT dbo.hp_now VALUES ('%s');\n"
+                "EXECUTE dbo.sp_HealthParser_clock @what_to_check = '%s', @start_date = '%s', "
+                "@end_date = '%s', @log_to_table = 1, @log_database_name = '%s', "
+                "@log_table_name_prefix = 'HPA', @log_retention_days = 0;"
+                % (at(end), what, T.local(at(start)), T.local(at(end)), DATABASE))))
+
+        def logged(table):
+            return [int(str(r["waits"]).replace(",", "")) for r in T.rows(
+                "SELECT w.waits FROM dbo.HPA_%s AS w ORDER BY w.event_time_utc "
+                "OFFSET 0 ROWS" % table)]
+
+        run("disk", "08:00", "09:00")
+        run("waits", "10:00", "11:00")
+        R.check(G, label + ": a bucket that just ended is put off", logged("WaitsByCount") == [],
+                logged("WaitsByCount"))
+        run("all", "11:00", "12:00")
+        run("all", "12:00", "13:00")
+        run("all", "13:00", "14:00")
+        R.check(G, label + ": no errors", not errors, errors[:2])
+        R.check(G, label + ": each bucket is logged once, by count", logged("WaitsByCount") == [2, 3, 4],
+                logged("WaitsByCount"))
+        rows = T.rows("SELECT w.event_time_utc FROM dbo.HPA_WaitsByDuration AS w")
+        R.check(G, label + ": each bucket is logged once, by duration",
+                sorted(r["event_time_utc"][11:16] for r in rows) == ["10:00", "11:00", "12:00"], rows)
+        rows = T.rows("SELECT w.event_time_utc FROM dbo.HPA_IOIssues AS w")
+        R.check(G, label + ": the other areas keep to the window",
+                sorted(r["event_time_utc"][11:16] for r in rows) == ["08:30", "11:40"], rows)
+        rows = T.rows("SELECT w.event_time_utc FROM dbo.HPA_SignificantWaits AS w")
+        R.check(G, label + ": a significant wait is logged once", len(rows) == 1, rows)
+
+    found, out = T.run("@what_to_check = 'waits', @start_date = '%s', @end_date = '%s'"
+                       % (T.local(at("11:00")), T.local(at("12:00"))))
+    R.check(G, "the result of a run without logging keeps to its dates",
+            [r[1] for r in numbers(found, "waits by count")] == [3], found.get("waits by count"))

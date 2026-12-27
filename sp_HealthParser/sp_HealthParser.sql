@@ -116,7 +116,7 @@ BEGIN
                     WHEN N'@skip_waits' THEN N'skip the wait stats section'
                     WHEN N'@use_ring_buffer' THEN N'use ring_buffer target instead of file target for faster collection'
                     WHEN N'@pending_task_threshold' THEN N'minimum number of pending tasks to display'
-                    WHEN N'@log_to_table' THEN N'enable logging to permanent tables instead of returning results; each logging table keeps the UTC time of every event in event_time_utc, and each run logs only events newer than the newest one stored there, so a daylight saving change cannot lose or repeat events'
+                    WHEN N'@log_to_table' THEN N'enable logging to permanent tables instead of returning results; each logging table keeps the UTC time of every event in event_time_utc, and each run logs only events newer than the newest one stored there, so a daylight saving change cannot lose or repeat events; a waits time bucket that one run found still open is logged by the next run, also when it is from before @start_date'
                     WHEN N'@log_database_name' THEN N'database to store logging tables'
                     WHEN N'@log_schema_name' THEN N'schema to store logging tables'
                     WHEN N'@log_table_name_prefix' THEN N'prefix for all logging tables'
@@ -307,6 +307,16 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @fallback_date_utc datetime2(7),
         @fallback_date_waits_utc datetime2(7),
         @complete_date_utc datetime2(7),
+        @waits_start_date datetimeoffset(7), /*Where the read of the waits snapshots starts*/
+        @waits_read_back bit = 0, /*1 when the waits start before @start_date, to log a bucket that the last run put off*/
+        @read_start_date datetimeoffset(7),
+        @oldest_file_sql nvarchar(max) = N'',
+        @oldest_file sysname, /*The name of the oldest system_health file*/
+        @oldest_file_ticks bigint, /*Its start in UTC, in units of 100ns since 1601, from its name*/
+        @oldest_file_date datetime2(0), /*UTC*/
+        @oldest_file_date_local nvarchar(19),
+        @event_file_count bigint,
+        @max_rollover_files bigint,
         @dsql nvarchar(max) = N'',
         @mdsql_template nvarchar(max) = N'',
         @mdsql_execute nvarchar(max) = N'',
@@ -650,6 +660,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     SELECT
         @start_date_debug = @start_date,
         @end_date_debug = @end_date,
+        @waits_start_date = @start_date,
         @fallback_date_utc =
             CONVERT
             (
@@ -858,6 +869,31 @@ AND   ca.utc_timestamp < @end_date';
         END;
 
         /*
+        A run puts off the waits buckets that ended less than 2 minutes ago
+        (see @complete_date_utc below). When the next run starts where that
+        one ended, those buckets start before its @start_date. So when the
+        waits tables are already there, the waits start 2 minutes earlier.
+        */
+        IF  @what_to_check IN ('all', 'waits')
+        AND @skip_waits = 0
+        AND @fallback_date_utc > '19000102'
+        AND OBJECT_ID
+            (
+                QUOTENAME(@log_database_name) +
+                N'.' +
+                QUOTENAME(@log_schema_name) +
+                N'.' +
+                QUOTENAME(@log_table_name_prefix + N'_WaitsByCount'),
+                N'U'
+            ) IS NOT NULL
+        BEGIN
+            SELECT
+                @waits_read_back = 1,
+                @fallback_date_waits_utc =
+                    DATEADD(MINUTE, -2, @fallback_date_utc);
+        END;
+
+        /*
         The two waits tables hold one row per time bucket, stamped with
         the bucket start. Round their start point down to the bucket
         size, in server local time like the buckets, so the bucket that
@@ -888,7 +924,7 @@ AND   ca.utc_timestamp < @end_date';
                                             GETUTCDATE(),
                                             SYSDATETIME()
                                         ),
-                                        @fallback_date_utc
+                                        ISNULL(@fallback_date_waits_utc, @fallback_date_utc)
                                     )
                                 ) / @wait_round_interval_minutes *
                                     @wait_round_interval_minutes,
@@ -914,7 +950,7 @@ AND   ca.utc_timestamp < @end_date';
                                             CONVERT
                                             (
                                                 datetime2(7),
-                                                @fallback_date_utc AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                                                ISNULL(@fallback_date_waits_utc, @fallback_date_utc) AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
                                             )
                                         ) / @wait_round_interval_minutes *
                                             @wait_round_interval_minutes,
@@ -942,6 +978,14 @@ AND   ca.utc_timestamp < @end_date';
                             ),
                         @fallback_date_waits_utc
                     );
+        END;
+
+        IF  @waits_read_back = 1
+        AND @fallback_date_waits_utc < CONVERT(datetime2(7), @start_date)
+        BEGIN
+            SELECT
+                @waits_start_date =
+                    TODATETIMEOFFSET(@fallback_date_waits_utc, '+00:00');
         END;
 
         /*
@@ -2378,7 +2422,7 @@ AND   ca.utc_timestamp < @end_date';
             EXECUTE sys.sp_executesql
                 @collection_sql,
                 @params,
-                @start_date,
+                @waits_start_date,
                 @end_date,
                 @file_pattern;
 
@@ -2396,9 +2440,24 @@ AND   ca.utc_timestamp < @end_date';
                 RETURN;
             END;
 
-            /* The loop below now copies from #xe_events instead of reading the files */
+            /*
+            The loop below now copies from #xe_events instead of reading the
+            files. Only the waits snapshots can be from before @start_date.
+            */
             SELECT
-                @sql_template = @copy_template,
+                @sql_template =
+                    CASE
+                        WHEN @waits_start_date < @start_date
+                        THEN
+                            REPLACE
+                            (
+                                @copy_template,
+                                N'OPTION(RECOMPILE)',
+                                N'AND   xe.event_data.exist(''/event/@timestamp[. >= sql:variable("@start_date")]'') = 1
+    OPTION(RECOMPILE)'
+                            )
+                        ELSE @copy_template
+                    END,
                 @one_pass = 1;
         END;
 
@@ -2455,10 +2514,18 @@ AND   ca.utc_timestamp < @end_date';
                 SET STATISTICS XML ON;
             END;
 
+            SELECT
+                @read_start_date =
+                    CASE
+                        WHEN @object_name = N'sp_server_diagnostics_component_result'
+                        THEN @waits_start_date
+                        ELSE @start_date
+                    END;
+
             EXECUTE sys.sp_executesql
                 @collection_sql,
                 @params,
-                @start_date,
+                @read_start_date,
                 @end_date,
                 @file_pattern;
 
@@ -2502,6 +2569,158 @@ AND   ca.utc_timestamp < @end_date';
         IF @debug = 1
         BEGIN
             RAISERROR('Data collection complete', 0, 0) WITH NOWAIT;
+        END;
+
+        /*
+        Say so when the window starts before the oldest file. The name of a
+        file has the time when it was started, so no events are read for this.
+        With fewer files than the session keeps, nothing was deleted yet, and
+        the history starts there: that is a new server, not missing events.
+        SQL Server 2016 has no view that lists files. There the oldest file is
+        the one of the first event, and the number of files is not known.
+        */
+        IF OBJECT_ID(N'sys.dm_os_enumerate_filesystem') IS NOT NULL
+        BEGIN
+            SELECT
+                @oldest_file_sql = N'
+        SET XACT_ABORT OFF;
+
+        BEGIN TRY
+            SELECT
+                @oldest_file = MIN(ef.file_or_directory_name),
+                @event_file_count = COUNT_BIG(*)
+            FROM sys.dm_os_enumerate_filesystem(@folder, @file_name) AS ef;
+        END TRY
+        BEGIN CATCH
+            SELECT
+                @oldest_file = NULL,
+                @event_file_count = NULL;
+        END CATCH;',
+                @errorlog_folder =
+                    CASE
+                        WHEN @file_pattern LIKE N'%[\/]%'
+                        THEN @file_pattern
+                        ELSE CONVERT(nvarchar(4000), SERVERPROPERTY('ErrorLogFileName'))
+                    END;
+
+            SELECT
+                @errorlog_folder =
+                    LEFT
+                    (
+                        @errorlog_folder,
+                        LEN(@errorlog_folder) - PATINDEX(N'%[\/]%', REVERSE(@errorlog_folder)) + 1
+                    ),
+                @target_file =
+                    RIGHT
+                    (
+                        @file_pattern,
+                        PATINDEX(N'%[\/]%', REVERSE(N'/' + @file_pattern)) - 1
+                    );
+
+            EXECUTE sys.sp_executesql
+                @oldest_file_sql,
+              N'@folder nvarchar(4000),
+                @file_name nvarchar(4000),
+                @oldest_file sysname OUTPUT,
+                @event_file_count bigint OUTPUT',
+                @errorlog_folder,
+                @target_file,
+                @oldest_file OUTPUT,
+                @event_file_count OUTPUT;
+
+            SELECT
+                @max_rollover_files =
+                    TRY_CONVERT(bigint, sesf.value)
+            FROM sys.server_event_sessions AS ses
+            JOIN sys.server_event_session_targets AS sest
+              ON sest.event_session_id = ses.event_session_id
+            JOIN sys.server_event_session_fields AS sesf
+              ON  sesf.event_session_id = sest.event_session_id
+              AND sesf.object_id = sest.target_id
+            WHERE ses.name = N'system_health'
+            AND   sest.name = N'event_file'
+            AND   sesf.name = N'max_rollover_files';
+        END;
+        ELSE
+        BEGIN
+            SELECT TOP (1)
+                @oldest_file =
+                    RIGHT
+                    (
+                        fx.file_name,
+                        PATINDEX(N'%[\/]%', REVERSE(N'/' + fx.file_name)) - 1
+                    )
+            FROM sys.fn_xe_file_target_read_file(@file_pattern, NULL, NULL, NULL) AS fx;
+        END;
+
+        SELECT
+            @oldest_file_ticks =
+                TRY_CONVERT
+                (
+                    bigint,
+                    SUBSTRING
+                    (
+                        @oldest_file,
+                        CHARINDEX(N'_0_', @oldest_file) + 3,
+                        18
+                    )
+                );
+
+        IF @oldest_file_ticks > 100000000000000000
+        BEGIN
+            SELECT
+                @oldest_file_date =
+                    DATEADD
+                    (
+                        SECOND,
+                        @oldest_file_ticks % 864000000000 / 10000000,
+                        DATEADD
+                        (
+                            DAY,
+                            @oldest_file_ticks / 864000000000,
+                            CONVERT(datetime2(0), '16010101')
+                        )
+                    );
+        END;
+
+        IF  @oldest_file_date > @start_date
+        AND
+        (
+             @event_file_count >= NULLIF(@max_rollover_files, 0)
+          OR @event_file_count IS NULL
+        )
+        AND @event_tables > 0
+        BEGIN
+            SELECT
+                @oldest_file_date_local =
+                    CONVERT
+                    (
+                        nvarchar(19),
+                        CASE
+                            WHEN @server_time_zone IS NULL
+                            THEN
+                                DATEADD
+                                (
+                                    MINUTE,
+                                    DATEDIFF
+                                    (
+                                        MINUTE,
+                                        GETUTCDATE(),
+                                        SYSDATETIME()
+                                    ),
+                                    @oldest_file_date
+                                )
+                            ELSE
+                                CONVERT
+                                (
+                                    datetime2(0),
+                                    @oldest_file_date AT TIME ZONE 'UTC' AT TIME ZONE @server_time_zone
+                                )
+                        END,
+                        121
+                    );
+
+            RAISERROR('Warning: the oldest system_health file that is left starts at %s (server local time), which is after the start of the window. Events from before that time are not included. To keep more of them, raise max_file_size or max_rollover_files of the session.', 0, 1, @oldest_file_date_local) WITH NOWAIT;
         END;
     END; /*End file target collection*/
 
@@ -2639,7 +2858,12 @@ AND   ca.utc_timestamp < @end_date';
         FROM #x AS x
         CROSS APPLY x.x.nodes('//event') AS e(x)
         WHERE 1 = 1
-        AND   e.x.exist('@timestamp[.>= sql:variable("@start_date") and .< sql:variable("@end_date")]') = 1
+        AND   e.x.exist('@timestamp[.>= sql:variable("@waits_start_date") and .< sql:variable("@end_date")]') = 1
+        AND
+        (
+             e.x.exist('@timestamp[.>= sql:variable("@start_date")]') = 1
+          OR e.x.exist('@name[.= "sp_server_diagnostics_component_result"]') = 1
+        )
         AND   e.x.exist('@name[.= "security_error_ring_buffer_recorded"]') = 0
         AND   e.x.exist('@name[.= "connectivity_ring_buffer_recorded"]') = 0
         OPTION(RECOMPILE);
@@ -4042,6 +4266,16 @@ AND   ca.utc_timestamp < @end_date';
                   N'@server_time_zone sysname',
                     @server_time_zone;
             END;
+        END;
+
+        /* The snapshots from before @start_date were for the waits tables only */
+        IF @waits_start_date < @start_date
+        BEGIN
+            DELETE
+                sdcr
+            FROM #sp_server_diagnostics_component_result AS sdcr
+            WHERE sdcr.sp_server_diagnostics_component_result.exist('/event/@timestamp[. < sql:variable("@start_date")]') = 1
+            OPTION(RECOMPILE);
         END;
     END; /*End wait stats*/
 
@@ -7223,6 +7457,15 @@ AND   ca.utc_timestamp < @end_date';
             statement_start_offset integer NOT NULL,
             statement_end_offset integer NOT NULL,
             plan_text nvarchar(max) NULL,
+            statement_text_pre nvarchar(max) NULL,
+            statement_text AS
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                    statement_text_pre COLLATE Latin1_General_BIN2,
+                NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+                NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+                NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'?'),
             query_plan xml NULL,
             is_read bit NULL
         );
@@ -7353,14 +7596,28 @@ AND   ca.utc_timestamp < @end_date';
         SELECT
             @read_plans =
                 REPLACE(REPLACE(REPLACE(@bounded_read,
-                N'{set}', N't.plan_text = qp.query_plan'),
+                N'{set}', N't.plan_text = qp.query_plan,
+                t.statement_text_pre =
+                    SUBSTRING
+                    (
+                        st.text COLLATE Latin1_General_BIN2,
+                        t.statement_start_offset / 2 + 1,
+                        (
+                            CASE t.statement_end_offset
+                                WHEN -1
+                                THEN DATALENGTH(st.text)
+                                ELSE t.statement_end_offset
+                            END - t.statement_start_offset
+                        ) / 2 + 1
+                    )'),
                 N'{from}', N'#cached_plans AS t
             OUTER APPLY sys.dm_exec_text_query_plan
             (
                 t.plan_handle,
                 t.statement_start_offset,
                 t.statement_end_offset
-            ) AS qp'),
+            ) AS qp
+            OUTER APPLY sys.dm_exec_sql_text(t.plan_handle) AS st'),
                 N'{table}', N'#cached_plans');
 
         /* The names of the procedures in the input buffers */
@@ -7756,6 +8013,10 @@ AND   ca.utc_timestamp < @end_date';
             RAISERROR('Inserting to #available_plans (blocking)', 0, 0) WITH NOWAIT;
         END;
 
+        /*
+        The input buffer is the text of the outermost frame, the last one. The
+        other frames get the text of their own statement below, from the cache.
+        */
         SELECT DISTINCT
             b.*
         INTO #available_plans
@@ -7767,7 +8028,10 @@ AND   ca.utc_timestamp < @end_date';
                 b.currentdbname,
                 b.currentdb,
                 query_text =
-                    b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
+                    CASE
+                        WHEN n.c.exist('.[. is (../frame[last()])[1]]') = 1
+                        THEN b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)')
+                    END,
                 sql_handle =
                     CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
                 stmtstart =
@@ -7785,7 +8049,10 @@ AND   ca.utc_timestamp < @end_date';
                 b.currentdbname,
                 b.currentdb,
                 query_text =
-                    b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)'),
+                    CASE
+                        WHEN n.c.exist('.[. is (../frame[last()])[1]]') = 1
+                        THEN b.query_text.value('(processing-instruction())[1]', 'nvarchar(max)')
+                    END,
                 sql_handle =
                     CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
                 stmtstart =
@@ -8250,7 +8517,12 @@ AND   ca.utc_timestamp < @end_date';
                 'available plans for deadlocks',
             dp.database_name,
             dp.database_id,
-            dp.query_text_resolved,
+            /* The input buffer is the text of the last frame only, as above */
+            query_text =
+                CASE
+                    WHEN e.x.exist('.[. is (../frame[last()])[1]]') = 1
+                    THEN dp.query_text_resolved
+                END,
             sql_handle =
                 CONVERT(varbinary(64), e.x.value('@sqlhandle', 'varchar(130)'), 1),
             /*
@@ -8441,7 +8713,7 @@ AND   ca.utc_timestamp < @end_date';
                 (
                     SELECT
                         [processing-instruction(query)] =
-                            REPLACE(ap.query_text COLLATE Latin1_General_BIN2, N'?>', N'? >')
+                            REPLACE(ISNULL(ap.query_text, ap.statement_text) COLLATE Latin1_General_BIN2, N'?>', N'? >')
                     FOR XML
                         PATH(N''),
                         TYPE
@@ -8499,6 +8771,7 @@ AND   ca.utc_timestamp < @end_date';
                 c.total_rows,
                 c.database_id,
                 c.query_plan,
+                c.statement_text,
                 c.is_read
             FROM #available_plans AS ap
             OUTER APPLY
@@ -8506,6 +8779,7 @@ AND   ca.utc_timestamp < @end_date';
                 SELECT
                     deqs.*,
                     cp.query_plan,
+                    cp.statement_text,
                     cp.is_read
                 FROM
                 (

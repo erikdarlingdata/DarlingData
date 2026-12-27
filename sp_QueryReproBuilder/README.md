@@ -26,12 +26,12 @@ You can filter queries by plan_id or query_id, and optionally specify a date ran
 | @include_query_ids     | nvarchar(4000)     | a list of query ids to search for                                     | a string; comma separated for multiple ids         | NULL                             |
 | @include_query_hashes  | nvarchar(4000)     | a list of query hashes to search for                                  | a string; comma separated for multiple hashes      | NULL                             |
 | @include_plan_hashes   | nvarchar(4000)     | a list of query plan hashes to search for                             | a string; comma separated for multiple hashes      | NULL                             |
-| @include_sql_handles   | nvarchar(4000)     | a list of sql handles to search for                                   | a string; comma separated for multiple handles     | NULL                             |
+| @include_sql_handles   | nvarchar(4000)     | a list of statement or batch sql handles to search for                                   | a string; comma separated for multiple handles     | NULL                             |
 | @ignore_plan_ids       | nvarchar(4000)     | a list of plan ids to ignore                                          | a string; comma separated for multiple ids         | NULL                             |
 | @ignore_query_ids      | nvarchar(4000)     | a list of query ids to ignore                                         | a string; comma separated for multiple ids         | NULL                             |
 | @ignore_query_hashes   | nvarchar(4000)     | a list of query hashes to ignore                                      | a string; comma separated for multiple hashes      | NULL                             |
 | @ignore_plan_hashes    | nvarchar(4000)     | a list of query plan hashes to ignore                                 | a string; comma separated for multiple hashes      | NULL                             |
-| @ignore_sql_handles    | nvarchar(4000)     | a list of sql handles to ignore                                       | a string; comma separated for multiple handles     | NULL                             |
+| @ignore_sql_handles    | nvarchar(4000)     | a list of statement or batch sql handles to ignore                                       | a string; comma separated for multiple handles     | NULL                             |
 | @procedure_schema      | sysname            | the schema of the procedure you're searching for                      | a valid schema in your database                    | NULL; dbo if NULL and procedure name is not NULL |
 | @procedure_name        | sysname            | the name of the programmable object you're searching for              | a valid programmable object in your database       | NULL                             |
 | @query_text_search     | nvarchar(4000)     | query text to search for; matched with LIKE, so % is always a wildcard, and _ [ ] are wildcards unless @escape_brackets = 1                            | a string; leading and trailing wildcards will be added if missing | NULL                             |
@@ -144,7 +144,7 @@ Warnings are displayed in the executable_query script header and indicate potent
 * **truncated parameter value**: A compiled parameter value is as long as a plan keeps, and its type can hold more. It was probably cut off
 * **parameter value not in plan**: The plan holds no usable value: one too long for the plan or encrypted, an image value, or a cut vector value. It is ? and must be typed in
 * **OPTIMIZE FOR value**: The query has OPTIMIZE FOR with a value for this parameter, so the repro has the hint's value. Query Store does not keep the one that the query ran with
-* **changed parameter value**: The procedure or other module assigns to this parameter, so the query may have run with another value than the one in the repro. For a plan passed in `@query_plan_xml`, a statement in the plan does. Modules over 1 MB of text (1,048,576 characters) are not checked
+* **changed parameter value**: The procedure or other module assigns to this parameter, so the query may have run with another value than the one in the repro. For a plan passed in `@query_plan_xml`, a statement in the plan does. Modules over 1 MB of text (1,048,576 characters) are not checked. Modules with a definition that your login can't see are not checked either: a message names each one, and VIEW DEFINITION on it, or in the database, fixes that. A module that was dropped is not checked and not named
 * **spatial parameter SRID**: A geography or geometry parameter value is in the plan as text with no SRID. The repro uses the type default (4326 for geography, 0 for geometry). If the original was different, set the SRID by hand
 * **sql_variant parameter**: A sql_variant parameter value is in the plan as text with no base type. The repro binds it as nvarchar. If the original was another type, such as int or datetime, change it by hand
 * **dispatcher plan**: The plan is a dispatcher plan for parameter sensitive plan optimization. No executable query can be made for it, so the warning lists the variant query ids to use
@@ -156,7 +156,7 @@ Warnings are displayed in the executable_query script header and indicate potent
 * **PSP variant**: The query is a parameter sensitive plan variant. The PLAN PER VALUE hint in the query text was removed from the repro
 * **control characters**: The query text has control characters or other characters that XML cannot show (U+FFFE, U+FFFF, half of a surrogate pair). They were replaced with ? in the repro
 * **end mark**: The query text or a parameter value has `?>`, which would end the clickable XML. It was written as `? >` in the repro
-* **default schema**: Names without a schema were read in a default schema other than `dbo`
+* **default schema**: Names of tables, views, synonyms, or table functions without a schema were read in a default schema other than `dbo`
 * **rowcount**: The query ran under `SET ROWCOUNT`. Query Store does not keep the number
 * **hints and plan guides**: The original had a Query Store hint, a plan guide, or a forced plan, which the repro gets only when SQL Server sees it as the same query with the same settings. Compare the plans, and add the hints by hand if they are missing
 * **internal query**: The query is an internal statistics update (StatMan), a full-text index population query, or a statement that SQL Server runs itself while it changes a table (its text starts with `(Dummy int)`). The repro fails, because only SQL Server can run it
@@ -170,6 +170,7 @@ Warnings are displayed in the executable_query script header and indicate potent
 
 ## Notes
 
+* `@include_sql_handles` and `@ignore_sql_handles` take a `statement_sql_handle`, or the `sql_handle` of a batch or module, as in `sys.dm_exec_query_stats`. A batch handle matches every statement of the batch or module. Query Store keeps only the batch handle of the last compile of a query. When the same statement was compiled later in another batch, or the module was changed, the older handle matches nothing: use the `statement_sql_handle`.
 * By default the procedure returns 10 plans (set @top to change that). When you name plans or queries with an @include_ list or @procedure_name, every match comes back. A message names the plan and query ids from your lists that are in Query Store but have no runtime stats in the time window. Index and statistics maintenance plans, and the procedure's own statements, are left out unless you name plans or queries or set @include_maintenance = 1.
 * The **executable_query** column is displayed as XML with a processing instruction wrapper (`<?_ ... ?>`). Click on it in SSMS to view the formatted, executable script.
 * For queries with parameters, the script generates `EXECUTE sys.sp_executesql` statements with proper parameter declarations and values.

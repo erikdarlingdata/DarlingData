@@ -18,7 +18,7 @@ It is **not** a general-purpose blocking killer; it watches exactly one session 
 | @abort_on_modification_block    | bit           | when blocked by a permanent-data modification, kill the protected session instead of the blocker | 0 or 1                       | 0                    |
 | @kill_modification_blockers     | bit           | kill permanent-data modification blockers too (rolls back their work)                    | 0 or 1                       | 0                    |
 | @abort_reason                   | nvarchar(2048)| free-text reason printed when the protected session is aborted                           | any string or NULL           | NULL                 |
-| @debug                          | bit           | print each cycle's `#blockers` contents                                                  | 0 or 1                       | 0                    |
+| @debug                          | bit           | watch only: print each cycle's `#blockers` contents and what it would kill, kill nothing | 0 or 1                       | 0                    |
 | @help                           | bit           | how you got here                                                                         | 0 or 1                       | 0                    |
 | @version                        | varchar(5)    | OUTPUT; for support                                                                      | none                         | none; OUTPUT         |
 | @version_date                   | datetime      | OUTPUT; for support                                                                      | none                         | none; OUTPUT         |
@@ -48,7 +48,8 @@ EXECUTE dbo.ProtectSession
     @abort_on_modification_block = 1,
     @abort_reason = N'reporting query yielding to nightly ETL';
 
--- Watch a cycle's classification without acting on anything
+-- Watch only: print which session it would kill, without killing anything.
+-- It keeps watching until the protected session ends.
 EXECUTE dbo.ProtectSession
     @protected_session_id = 73,
     @debug = 1;
@@ -56,7 +57,7 @@ EXECUTE dbo.ProtectSession
 
 ## How a blocker gets classified
 
-For each cycle, the proc snapshots the protected session's `LCK_M_*` wait into a `#blockers` table and decides whether the immediate blocker is a *permanent-data modification* by inspecting `sys.dm_tran_locks` -- **not** by looking at the blocker's current command.
+For each cycle, the proc snapshots the `LCK_M_*` waits of every task of the protected session (from `sys.dm_os_waiting_tasks`, so a parallel worker's lock wait counts too) into a `#blockers` table and decides whether the immediate blocker is a *permanent-data modification* by inspecting `sys.dm_tran_locks` -- **not** by looking at the blocker's current command.
 
 A blocker is classified `is_modification = 1` when it holds a modification or schema-change lock (`X` / `IX` / `U` / `SIX` / `BU` / `Sch-M`) on an `OBJECT` resource in a database other than tempdb (`resource_database_id <> 2`). The decision is held-lock-based for two reasons that the obvious "look at `command`" approach gets wrong:
 
@@ -74,6 +75,8 @@ So:
 | `SELECT WITH (UPDLOCK)` (holds `IX` on a permanent object)                     | 1                 | left alone (conservative)     |
 
 A blocker holding *only* tempdb locks (`#temp`, `##temp`, table variables, work tables) is treated like a `SELECT` blocker: killing it rolls back nothing durable.
+
+When several sessions hold the lock, each one is a blocker with its own row, and each is classified and acted on by itself in the same cycle. A blocker with several active requests (MARS) gets one row, and its command and text come from the request that is blocked or running.
 
 ## Chain diagnostics
 
@@ -97,15 +100,19 @@ The proc looks at `sys.dm_tran_locks` for the protected session's `WAIT`-status 
 
 For row-level locks the object name isn't directly available without crossing into the contended database; the resource type and database name are still reported.
 
+## Cleared-wait defense
+
+A lock wait can clear between the snapshot and the `KILL`. Immediately before any `KILL`, the proc checks that the protected session still waits on a lock behind that blocker (for an abort: behind a modification blocker), and that the wait is at least `@block_threshold_seconds` long. If not, it prints that it skips the `KILL` and goes on to the next cycle.
+
 ## Spid-reuse defense
 
 SQL Server recycles freed `session_id`s aggressively -- a connection that closes can have its spid handed to a brand-new connection within microseconds. Without protection, that creates a narrow but real race: ProtectSession could snapshot blocker N, N could die, a new unrelated session could acquire spid N, and the proc would `KILL N` against the innocent new session.
 
-The proc defends against this by capturing `login_time` along with `session_id` -- once at proc start for the protected session, and per blocker in the snapshot. Immediately before any `KILL`, it re-verifies `(session_id, login_time)` matches. On mismatch the kill is skipped and a `skipping KILL of session N -- login_time changed since snapshot` message is logged instead.
+The proc defends against this by capturing `login_time` along with `session_id` -- once at proc start for the protected session, and per blocker in the snapshot. Immediately before any `KILL`, it re-verifies `(session_id, login_time)` matches. On mismatch the kill is skipped and a `skipping KILL of session N` message is logged instead.
 
 ## Permissions
 
-* `VIEW SERVER STATE` -- to read `sys.dm_exec_sessions`, `sys.dm_exec_requests`, `sys.dm_tran_locks`, `sys.dm_exec_sql_text`.
+* `VIEW SERVER STATE` -- to read `sys.dm_exec_sessions`, `sys.dm_exec_requests`, `sys.dm_os_waiting_tasks`, `sys.dm_tran_locks`, `sys.dm_exec_sql_text`.
 * `ALTER ANY CONNECTION` (or `sysadmin`) -- to run `KILL`. Without this the proc still cycles and classifies correctly; the `KILL` attempts simply fail and are caught.
 
 The proc degrades gracefully without `KILL` permission -- it just logs the failures.
@@ -115,7 +122,8 @@ The proc degrades gracefully without `KILL` permission -- it just logs the failu
 * Run from a *separate* connection from the one you're protecting. The proc raises an error if you try to point it at its own `@@SPID`.
 * `SET XACT_ABORT ON` is **deliberately omitted**.
 * Error handling is narrow. Only the two `KILL` statements (the blocker `KILL` and the protected-session `KILL`) each have their own `BEGIN TRY/CATCH`. If a `KILL` fails (the session already ended, or you lack `ALTER ANY CONNECTION`), the proc prints the error and carries on to the next cycle. Any other error, such as one in the snapshot query, goes to the outer `CATCH`, which rolls back any open transaction and re-throws. That ends the proc, so the watchdog stops.
-* The proc loops until the protected session ends (commit, disconnect, or external kill). When it does, the outer `WHILE EXISTS` falls through and the proc returns.
+* The proc loops until the protected session ends (disconnect or external kill), or until the proc itself kills it. When the session ends, the outer `WHILE EXISTS` falls through and the proc returns.
+* `KILL` can't run inside a transaction. The proc turns `IMPLICIT_TRANSACTIONS` off for itself, but don't start it inside an open transaction: every `KILL` would fail.
 * `@check_interval_seconds = 1` is fine on idle systems but the per-cycle `dm_tran_locks` scan grows with lock-manager population; on very busy servers consider raising it.
 
 Copyright 2027 Darling Data, LLC
