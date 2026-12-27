@@ -60,6 +60,19 @@ BEGIN
     SET NUMERIC_ROUNDABORT OFF;
 
     /*
+    The tables, the views, and retention all use the database that this procedure is in.
+    A copy in master can be run from any other database, where the views would not find the tables.
+    */
+    IF ISNULL(OBJECT_ID(QUOTENAME(DB_NAME()) + N'.dbo.sp_WhoIsActiveLogging_Main'), 0) <> @@PROCID
+    BEGIN
+        DECLARE
+            @current_database sysname = DB_NAME();
+
+        RAISERROR('The copy of dbo.sp_WhoIsActiveLogging_Main in master was run from database %s. Nothing was logged. Run it from master. To log to another database instead, drop the copies of the sp_WhoIsActiveLogging procedures in master and install them in that database.', 16, 1, @current_database) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /*
     Variables we know and love.
 
     If you have weird date settings you might need to change the replace character below.
@@ -80,7 +93,7 @@ BEGIN
         @destination_schema sysname =
             N'dbo',
         @destination_database sysname =
-            N'master',
+            DB_NAME(),
         @parameters nvarchar(MAX)  =
             N'@destination_table sysname',
         @schema nvarchar(MAX) =

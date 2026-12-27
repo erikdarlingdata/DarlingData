@@ -23,6 +23,12 @@ Permissions: VIEW SERVER STATE (on SQL Server 2022 and later, VIEW SERVER PERFOR
 
 In the blocking chains, `used_memory` is a number of 8 KB pages: the memory granted to a running request, or the session's memory when it has no active request (a sleeping session).
 
+The two lists of running queries give up on a query text or plan that waits on a lock, for example when an open transaction altered the procedure that a request is running. The request is still listed or logged, with NULL there, and a message says how many. In a result window, an incomplete list can come before the full one. A request that runs an encrypted module is listed with no text.
+
+`used_threads` counts the tasks of user sessions. Availability groups take workers from the same `max worker threads` pool, but no view tells those apart from other system workers, so on a server with availability groups `available_threads` can be too high.
+
+In the `_CPUEvents` log table, `sample_time` is the server's local time and `sample_time_utc` is the same moment in UTC, which decides what was already logged. The column is added to an existing table on the next run. If that is not possible, a message says why.
+
 ## Install with sqlcmd
 
 You can install the procedure with sqlcmd instead of opening the .sql file. The target database must already exist. Run this from this folder:

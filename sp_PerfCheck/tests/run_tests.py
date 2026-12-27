@@ -1482,7 +1482,7 @@ def storage_tests(server, password, R):
         "CREATE TABLE dbo.settings (processors integer);" % db
     )
 
-    def run_io(files, args=""):
+    def run_io(files, args="", who=""):
         """files: (file_id, path, mount point, reads, read stall, writes, write stall)"""
         sql = "SET NOCOUNT ON; USE [%s]; TRUNCATE TABLE dbo.io; TRUNCATE TABLE dbo.files; TRUNCATE TABLE dbo.volumes; " % db
         for fid, path, mount, reads, rstall, writes, wstall in files:
@@ -1490,7 +1490,7 @@ def storage_tests(server, password, R):
                     "VALUES (DB_ID(), %d, %d, %d, %d, %d); " % (fid, reads, rstall, writes, wstall))
             sql += "INSERT dbo.files VALUES (DB_ID(), %d, N'n%d', N'ROWS', 1024, N'%s'); " % (fid, fid, path)
             sql += "INSERT dbo.volumes VALUES (DB_ID(), %d, N'%s'); " % (fid, mount)
-        out, err = _sqlcmd(server, password, sql + "EXECUTE master.dbo.%s %s;" % (name, args))
+        out, err = _sqlcmd(server, password, sql + who + "EXECUTE master.dbo.%s %s;" % (name, args))
         errors = any_sql_errors(out + chr(10) + err)
         if errors:
             R.check(grp, "no SQL error", False, str(errors))
@@ -1655,6 +1655,29 @@ def storage_tests(server, password, R):
                           "WHERE f.database_id = fs.database_id AND f.file_id = fs.file_id);", headers=False)
         R.check(grp, "VIEW SERVER STATE only: 9996 does not count files that nobody can see",
                 hidden is not None and int(hidden.group(1)) <= int(want), "%s, listed %s" % (got, want.strip()))
+
+        # The mount points are read with the documented permissions of SQL Server 2022 as well.
+        _sqlcmd(server, password, "USE [%s]; CREATE USER [%s] FOR LOGIN [%s]; GRANT SELECT TO [%s]; "
+                "USE master; GRANT EXECUTE ON dbo.%s TO [%s];" % (db, login, login, login, name, login))
+        version, _ = _sqlcmd(server, password,
+                             "SET NOCOUNT ON; SELECT CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));", headers=False)
+        grants = [("VIEW SERVER STATE", "")]
+        if int(version.split()[0]) >= 16:
+            grants.append(("the two SQL Server 2022 permissions",
+                           "REVOKE VIEW SERVER STATE TO [%s]; GRANT VIEW SERVER PERFORMANCE STATE TO [%s]; "
+                           "GRANT VIEW SERVER SECURITY STATE TO [%s]; " % (login, login, login)))
+        slow = (2000, 200000, 0, 0)
+        for label, grant in grants:
+            _sqlcmd(server, password, grant + "SELECT 1;")
+            for mounts, want in ((("E:\\m1\\", "E:\\m2\\"), 0), (("E:\\m1\\", "E:\\m1\\"), 1)):
+                out, rows = run_io([(1, "E:\\m1\\a.mdf", mounts[0]) + slow, (2, "E:\\m2\\b.ndf", mounts[1]) + slow],
+                                   who="EXECUTE AS LOGIN = N'%s'; " % login)
+                ids = [x[0] for x in rows]
+                R.check(grp, "%s: two slow files on %d mounted volume(s)" % (label, len(set(mounts))),
+                        ids.count("3001") == 2 and ids.count("3003") == want, str(ids))
+        if len(grants) > 1:
+            _sqlcmd(server, password, "REVOKE VIEW SERVER PERFORMANCE STATE TO [%s]; REVOKE VIEW SERVER SECURITY STATE TO [%s]; "
+                    "GRANT VIEW SERVER STATE TO [%s];" % (login, login, login))
 
         # CREATE DATABASE in master shows every row of sys.master_files.
         _sqlcmd(server, password, "GRANT CREATE DATABASE TO [%s];" % login)
@@ -2078,6 +2101,218 @@ def rdsadmin_tests(server, password, R):
             pass
 
 
+def create_scratch_proc(server, password, db, name, swaps):
+    """Create a copy of the proc in a database, with each (old, new) text swapped.
+    Returns the texts that were not found, and the output of a failed create."""
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_PerfCheck.sql")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("ALTER PROCEDURE"):].rstrip()
+    if body.endswith("GO"):
+        body = body[:-2]
+    body = re.sub(r"ALTER PROCEDURE\s+dbo\.sp_PerfCheck(?![A-Za-z_])",
+                  "CREATE OR ALTER PROCEDURE dbo.%s" % name, body, count=1)
+    missing = [old for old, _new in swaps if old not in body]
+    for old, new in swaps:
+        body = body.replace(old, new)
+    folder = tempfile.mkdtemp(prefix="pc_copy_")
+    tmp = os.path.join(folder, "scratch.sql")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("SET QUOTED_IDENTIFIER ON;\nGO\n" + body + "\nGO\n")
+    try:
+        cmd = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", tmp]
+        r = subprocess.run(cmd, capture_output=True, timeout=300)
+    finally:
+        os.remove(tmp)
+        os.rmdir(folder)
+    return missing, "" if r.returncode == 0 else (r.stdout + r.stderr).decode("utf-8", errors="replace")[:300]
+
+
+def token_cache_tests(server, password, R):
+    """4104 looks at the total of all memory nodes. A scratch copy of the proc reads made-up clerks."""
+    grp = "Token cache"
+    name = "perfcheck_test_token_" + uuid.uuid4().hex[:8]
+    clerks = "FROM sys.dm_os_memory_clerks AS domc\n    WHERE domc.type = N'USERSTORE_TOKENPERM'"
+    try:
+        for label, sizes_mb, priority in (
+                ("two nodes of 700 MB are Low", (700, 700), "40"),
+                ("two nodes of 1,500 MB are Medium", (1500, 1500), "30"),
+                ("two nodes of 3,000 MB are High", (3000, 3000), "20"),
+                ("one node of 1,100 MB is Low", (1100,), "40"),
+                ("two nodes of 400 MB raise nothing", (400, 400), None)):
+            made_up = clerks.replace("sys.dm_os_memory_clerks AS domc", "(VALUES %s) AS domc (type, name, pages_kb)" % ", ".join(
+                "(N'USERSTORE_TOKENPERM', N'TokenAndPermUserStore', CONVERT(bigint, %d))" % (mb * 1024) for mb in sizes_mb))
+            missing, failure = create_scratch_proc(server, password, "master", name, [(clerks, made_up)])
+            out, err = _sqlcmd(server, password, "EXECUTE dbo.%s;" % name)
+            rows = [r for r in parse_result_rows(out) if r[0] == "4104"]
+            R.check(grp, "%s: the copy runs" % label,
+                    not missing and not failure and not any_sql_errors(out + err) and SERVER_INFO_MARKER in out,
+                    str(missing) + failure + str(any_sql_errors(out + err)))
+            R.check(grp, label, [r[1] for r in rows] == ([priority] if priority else []), str(rows))
+            if priority:
+                R.check(grp, "%s: the size is the total" % label,
+                        len(rows) == 1 and "%.2f GB" % (sum(sizes_mb) / 1024.0) in rows[0][7], str(rows))
+    finally:
+        _sqlcmd(server, password, "DROP PROCEDURE IF EXISTS dbo.%s;" % name)
+
+
+def azure_tests(server, password, R):
+    """The Azure SQL Database branch, in a scratch copy of the proc that believes it runs there."""
+    grp = "Azure branch"
+    tag = uuid.uuid4().hex[:8]
+    db = "perfcheck_test_Azure_" + tag
+    login = "perfcheck_test_azure_login_" + tag
+    name = "perfcheck_test_azure_proc"
+    drop = ("IF SUSER_ID('%s') IS NOT NULL DROP LOGIN [%s]; IF DB_ID('%s') IS NOT NULL BEGIN "
+            "ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%s]; END;"
+            % (login, login, db, db, db))
+
+    def run(args="", who=""):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; USE [%s]; %s EXECUTE dbo.%s %s;" % (db, who, name, args))
+        return out, any_sql_errors(out + chr(10) + err), parse_result_rows(out)
+
+    try:
+        # The login's random password is never printed or written to a file.
+        out, err = _sqlcmd(
+            server, password,
+            "CREATE DATABASE [%s] COLLATE Latin1_General_100_CI_AS; ALTER DATABASE [%s] SET AUTO_SHRINK ON; "
+            "ALTER DATABASE [%s] SET QUERY_STORE = OFF; CREATE LOGIN [%s] WITH PASSWORD = N'%sAa!';"
+            % (db, db, db, login, uuid.uuid4()))
+        missing, failure = create_scratch_proc(server, password, db, name, [
+            ("SERVERPROPERTY(N'EngineEdition')", "5"),
+            # SQL Server lets every user read this view, so the copy reads one that the login may not.
+            (".sys.database_query_store_options AS qso", ".dbo.qs_options AS qso")])
+        out2, err2 = _sqlcmd(server, password, "USE [%s]; EXECUTE (N'CREATE VIEW dbo.qs_options AS SELECT * "
+                             "FROM sys.database_query_store_options;'); CREATE USER [%s] FOR LOGIN [%s]; GRANT EXECUTE ON dbo.%s TO [%s];"
+                             % (db, login, login, name, login))
+        errors = any_sql_errors(out + err + out2 + err2)
+        R.check(grp, "setup: scratch database, login and proc created", not missing and not failure and not errors,
+                str(missing) + failure + str(errors))
+
+        for label, args in (("no name", ""), ("NULL", "@database_name = NULL"),
+                            ("the current name", "@database_name = N'%s'" % db),
+                            ("the current name in capitals", "@database_name = N'%s'" % db.upper())):
+            out, errors, rows = run(args)
+            R.check(grp, "%s: the current database is checked" % label,
+                    not errors and SERVER_INFO_MARKER in out and {r[5] for r in rows if r[0] == "7001"} == {db}, str(errors))
+        R.check(grp, "a login that can read the Query Store options gets 7006 and no 9993",
+                "7006" in [r[0] for r in rows] and "9993" not in [r[0] for r in rows], str(rows))
+        for label, other in (("another database", "master"), ("a typo", db + "x")):
+            out, errors, rows = run("@database_name = N'%s'" % other)
+            R.check(grp, "%s: an error and no report" % label,
+                    bool(errors) and SERVER_INFO_MARKER not in out and not rows, out[:200])
+
+        out, errors, rows = run(who="EXECUTE AS LOGIN = N'%s';" % login)
+        ids = [r[0] for r in rows]
+        R.check(grp, "a denied Query Store read keeps both result sets, with 9993 rows and the checks that worked",
+                not errors and SERVER_INFO_MARKER in out and "9993" in ids and "9992" in ids and "7001" in ids
+                and "7006" not in ids, str(errors) + str(ids))
+    finally:
+        out, err = _sqlcmd(server, password, drop)
+        R.check(grp, "cleanup: scratch database and login dropped",
+                not any_sql_errors(out + err) and not DB_marker(server, password, db), out + err)
+
+
+def pending_lock_tests(server, password, R):
+    """An ALTER DATABASE that starts to wait for exclusive use while the proc runs, or
+    that a login with the narrow SQL Server 2022 permissions meets, does not hold up the run.
+    Scratch copies of the proc stop at a marker until the ALTER DATABASE waits."""
+    grp = "Pending lock"
+    tag = uuid.uuid4().hex[:8]
+    db = "perfcheck_test_pending_" + tag
+    login = "perfcheck_test_pending_login_" + tag
+    name = "perfcheck_test_pending_proc_" + tag
+    waiting = ("SELECT 1/0 FROM sys.dm_tran_locks AS l WHERE l.resource_type = 'DATABASE' AND l.request_mode = 'X' "
+               "AND l.request_status IN ('WAIT', 'CONVERT') AND l.resource_database_id = DB_ID('%s')" % db)
+    marker_set = ("SELECT 1/0 FROM sys.dm_tran_locks AS l WHERE l.resource_type = 'APPLICATION' "
+                  "AND l.resource_description LIKE '%%%s%%'" % tag)
+    pause = ("EXECUTE sys.sp_getapplock @Resource = N'%s', @LockMode = 'Exclusive', @LockOwner = 'Session'; DECLARE @tries integer = 0; WHILE @tries < 200 AND NOT EXISTS (%s) "
+             "BEGIN SET @tries += 1; WAITFOR DELAY '00:00:00.100'; END; " % (tag, waiting))
+    sessions = []
+
+    def start(sql):
+        # A session that stays open. Killing its sqlcmd ends it.
+        sessions.append(subprocess.Popen(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-Q", sql],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+    def wait_for(sql):
+        for _ in range(60):
+            if "YES" in _sqlcmd(server, password, "SET NOCOUNT ON; IF EXISTS (%s) SELECT 'YES';" % sql, headers=False)[0]:
+                return True
+            time.sleep(0.25)
+        return False
+
+    def stop():
+        # The waiting ALTER DATABASE goes first, so that it never gets its lock.
+        while sessions:
+            session = sessions.pop()
+            session.kill()
+            session.wait()
+            wait_for("SELECT 1 WHERE NOT EXISTS (%s)" % waiting)
+
+    def hold():
+        start("USE [%s]; WAITFOR DELAY '00:01:30';" % db)
+        return wait_for("SELECT 1/0 FROM sys.dm_tran_locks AS l WHERE l.resource_type = 'DATABASE' "
+                        "AND l.resource_database_id = DB_ID('%s')" % db)
+
+    alter = "ALTER DATABASE [%s] SET READ_COMMITTED_SNAPSHOT ON;" % db
+
+    def check(label, sql, ready):
+        began = time.monotonic()
+        out, err = _sqlcmd(server, password, sql)
+        took = time.monotonic() - began
+        errors = any_sql_errors(out + chr(10) + err)
+        rows = [r[0] for r in parse_result_rows(out) if r[5] == db]
+        R.check(grp, "%s: one 9994 row, 7001 is still there, and the run does not wait" % label,
+                ready and not errors and SERVER_INFO_MARKER in out and rows.count("9994") == 1
+                and rows.count("7001") == 1 and "7006" not in rows and took < 60,
+                "ready %s %s %s %.0f s" % (ready, errors, rows, took))
+
+    try:
+        # The login's random password is never printed or written to a file.
+        out, err = _sqlcmd(
+            server, password,
+            "CREATE DATABASE [%s]; ALTER DATABASE [%s] SET AUTO_SHRINK ON; ALTER DATABASE [%s] SET QUERY_STORE = OFF; "
+            "ALTER DATABASE [%s] SET READ_COMMITTED_SNAPSHOT OFF; "
+            "CREATE LOGIN [%s] WITH PASSWORD = N'%sAa!'; GRANT CONNECT ANY DATABASE TO [%s]; "
+            % (db, db, db, db, login, uuid.uuid4(), login))
+        R.check(grp, "setup: scratch database and login created", not any_sql_errors(out + err), out + err)
+
+        for label, marker in (("before the databases are opened", "        OPEN @db_cursor;"),
+                              ("between the two passes over the databases", "    OPEN @database_cursor;")):
+            missing, failure = create_scratch_proc(server, password, "master", name, [(marker, pause + marker)])
+            R.check(grp, "%s: the copy is created" % label, not missing and not failure, str(missing) + failure)
+            ready = hold()
+            start("SET NOCOUNT ON; WHILE NOT EXISTS (%s) WAITFOR DELAY '00:00:00.100'; %s" % (marker_set, alter))
+            check("an ALTER DATABASE that comes " + label, "EXECUTE dbo.%s @database_name = N'%s';" % (name, db), ready)
+            stop()
+
+        version, _ = _sqlcmd(server, password,
+                             "SET NOCOUNT ON; SELECT CONVERT(integer, SERVERPROPERTY('ProductMajorVersion'));", headers=False)
+        if int(version.split()[0]) >= 16:
+            missing, failure = create_scratch_proc(server, password, "master", name, [])
+            _sqlcmd(server, password, "GRANT VIEW SERVER PERFORMANCE STATE TO [%s]; CREATE USER [%s] FOR LOGIN [%s]; "
+                    "GRANT EXECUTE ON dbo.%s TO [%s];" % (login, login, login, name, login))
+            ready = hold()
+            start(alter)
+            ready = wait_for(waiting) and ready and not missing and not failure
+            check("a login with only VIEW SERVER PERFORMANCE STATE",
+                  "EXECUTE AS LOGIN = N'%s'; EXECUTE dbo.%s @database_name = N'%s';" % (login, name, db), ready)
+        else:
+            print("  [SKIP] %s: VIEW SERVER PERFORMANCE STATE needs SQL Server 2022" % grp)
+    finally:
+        stop()
+        out, err = _sqlcmd(
+            server, password,
+            "DROP PROCEDURE IF EXISTS dbo.%s; DROP USER IF EXISTS [%s]; "
+            "IF SUSER_ID('%s') IS NOT NULL DROP LOGIN [%s]; IF DB_ID('%s') IS NOT NULL BEGIN "
+            "ALTER DATABASE [%s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%s]; END;"
+            % (name, login, login, login, db, db, db))
+        R.check(grp, "cleanup: everything dropped",
+                not any_sql_errors(out + err) and not DB_marker(server, password, db), out + err)
+
+
 def preflight(server, password):
     """Confirm sp_PerfCheck is installed before running anything."""
     out, err = _sqlcmd(
@@ -2125,6 +2360,9 @@ def main():
     server_tests(args.server, args.password, R)
     trace_tests(args.server, args.password, R)
     rdsadmin_tests(args.server, args.password, R)
+    token_cache_tests(args.server, args.password, R)
+    azure_tests(args.server, args.password, R)
+    pending_lock_tests(args.server, args.password, R)
 
     for r in R.items:
         status = "PASS" if r["passed"] else "FAIL"

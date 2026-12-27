@@ -126,6 +126,14 @@ wait over 1 second, so only the 6001 total-wait floor decides the result.
 Amazon RDS, so do not create one on a shared instance. The `rdsadmin_tests` group
 runs a scratch copy of the procedure that looks for a scratch database instead.
 
+**The Azure SQL Database branch.** `azure_tests` runs a scratch copy of the proc that
+believes it is on engine edition 5. It covers `@database_name` and a denied Query Store
+read. It is not a test on Azure SQL Database.
+
+**A waiting ALTER DATABASE.** `pending_lock_tests` runs scratch copies that stop until an
+ALTER DATABASE waits for exclusive use of a scratch database. The run must skip that
+database with a 9994 row, and must not wait.
+
 ### Why the forced-condition assertions are trusted
 
 Every forced-condition assertion was watched fail-to-fire at the non-triggering
@@ -152,7 +160,8 @@ would flake run-to-run):**
   both depend on live resource semaphore counters
 - Memory Dumps Detected In Last 90 Days (`4102`) -- depends on dump history
 - High Number of Deadlocks (`5103`) -- depends on the deadlock counter
-- Large Security Token Cache (`4104`)
+- Large Security Token Cache (`4104`). The `token_cache_tests` group covers it, with a
+  scratch copy that reads made-up memory clerks
 - Slow Read Latency / Slow Write Latency (`3001`, `3002`) and the drive-level
   rollup (`3003`) -- from `sys.dm_io_virtual_file_stats`; latency cannot be
   dialed to a threshold on demand
