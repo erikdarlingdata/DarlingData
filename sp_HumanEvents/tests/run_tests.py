@@ -3070,6 +3070,10 @@ def group_blockviewer_sources(server, password, R, caps):
         R.check(group, "system_health plans: setup", all(frames.values()), str(frames))
 
         def sh_plans(database, marker):
+            # other work on the server can empty the plan cache: the handles stay the same
+            execute("EXECUTE " + db + ".dbo.shp;", "msdb")
+            for where in (db, "tempdb"):
+                execute(text, where)
             ev = _bv_sh_event(30, [(61, "KEY: 5:1:1 (a)", database, 55, database, "plan")])
             ev = ev.replace("<executionStack/>", "<executionStack>%s</executionStack>" % frames[marker], 1)
             ring([ev.replace('trancount="1"', 'trancount="1" lastbatchstarted="2026-12-01T09:09:09.000" '
