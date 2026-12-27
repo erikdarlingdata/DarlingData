@@ -157,7 +157,7 @@ BEGIN
                 WHEN N'@username' THEN N'(inclusive) filter to only a specific user'
                 WHEN N'@object_name' THEN N'(inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. Brackets are fine. A schema in the name is only used with blocking events. It does not apply to waits'
                 WHEN N'@object_schema' THEN N'(inclusive) the schema of the object you want to filter to; only needed with blocking events'
-                WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected. has no effect when @skip_plans = 1, and a warning says so'
+                WHEN N'@requested_memory_mb' THEN N'(>=) the memory grant a query must ask for to have data collected. a sample counts only the executions that asked for it. the logging views show the plans that asked for it, with the totals of all logged executions of those queries. has no effect when @skip_plans = 1, and a warning says so'
                 WHEN N'@seconds_sample' THEN N'the duration in seconds to run the event session for'
                 WHEN N'@gimme_danger' THEN N'keeps wait events with a duration of zero, which are dropped otherwise. it does not lower the @wait_duration_ms minimum, so also pass @wait_duration_ms = 0 to collect them. it can add a lot of observer overhead on your system, so only use it for testing or if you accept that overhead.'
                 WHEN N'@debug' THEN N'use to print out dynamic SQL'
@@ -375,7 +375,8 @@ BEGIN TRY
 CREATE TABLE
     #x
 (
-    x xml
+    x xml,
+    file_name nvarchar(260) NULL /*the .xel file that an event came from*/
 );
 
 CREATE TABLE
@@ -562,6 +563,11 @@ DECLARE
     @trial_sql nvarchar(max) = N'',
     @errorlog nvarchar(4000),
     @xel_pattern nvarchar(4000), /*the files of this call's one-shot event_file session*/
+    @first_event_file nvarchar(260) = N'', /*the .xel file that a one-shot event_file session starts with*/
+    @match_actions nvarchar(200) = N'',
+    @compile_actions nvarchar(200) = N'',
+    @wait_actions nvarchar(200) = N'',
+    @match_grants bit = 0, /*1 when a one-shot sample counts only the executions whose plan event met @requested_memory_mb*/
     @rds_log_folder nvarchar(4000) = N'', /*where event_file files go on Amazon RDS, empty elsewhere*/
     @rds_requested_memory_kb bigint, /*@max_memory_kb before the Amazon RDS cap, NULL when it was not lowered*/
     @rds_file_note nvarchar(200) = N'',
@@ -1505,6 +1511,19 @@ BEGIN
     RAISERROR(N'@object_name does not apply to waits, because wait events have no object name. sp_HumanEvents collects waits for every object.', 0, 1) WITH NOWAIT;
 END;
 
+/*
+The parameterization event has no object name. A one-shot sample finds the
+object through the compile events; a permanent session can't.
+*/
+IF  LOWER(@event_type) LIKE N'%comp%'
+AND LOWER(@event_type) NOT LIKE N'%re%'
+AND @object_name <> N''
+AND @parameterization_events = 1
+AND (@keep_alive = 1 OR @compile_events = 0)
+BEGIN
+    RAISERROR(N'@object_name does not apply to the parameterization data, because its event has no object name. sp_HumanEvents collects it for every object.', 0, 1) WITH NOWAIT;
+END;
+
 IF  @event_type NOT LIKE N'%lock%'
 AND @event_type NOT LIKE N'%wait%'
 BEGIN
@@ -1812,6 +1831,19 @@ BEGIN
         RAISERROR(N'Warning: @requested_memory_mb is ignored when @skip_plans = 1, because the memory grant is read from the actual execution plan event that @skip_plans = 1 turns off.', 10, 1) WITH NOWAIT;
     END;
 
+    IF  @skip_plans = 0
+    AND LOWER(@event_type) LIKE N'%quer%'
+    BEGIN
+        IF @keep_alive = 0
+        BEGIN
+            SET @match_grants = 1;
+        END;
+        ELSE
+        BEGIN
+            RAISERROR(N'@requested_memory_mb only limits the plans that this session logs. The counts and totals in the logging views include every logged execution of those queries. A sample (@keep_alive = 0) counts only the executions that asked for that much memory.', 0, 1) WITH NOWAIT;
+        END;
+    END;
+
     SET @requested_memory_kb = CONVERT(nvarchar(20), CONVERT(bigint, @requested_memory_mb) * 1024);
     SET @requested_memory_mb_filter += N'     AND requested_memory_kb >= ' + @requested_memory_kb + @nc10;
 END;
@@ -2093,6 +2125,32 @@ SET @session_filter_parameterization +=
     );
 
 
+/*
+Statement events have no memory grant, but the plan event of an execution
+comes right before its statement event. These put the two back together.
+*/
+IF @match_grants = 1
+BEGIN
+    SET @match_actions = N', sqlserver.session_id, sqlserver.request_id, package0.event_sequence';
+END;
+
+/* The same plan handle tells which object a parameterization event is from */
+IF  @object_name <> N''
+AND @keep_alive = 0
+AND @parameterization_events = 1
+BEGIN
+    SET @compile_actions = N', sqlserver.plan_handle';
+END;
+
+/*
+The frame has the offsets of the statement that waited. The logging tables
+don't store it, so a permanent session doesn't collect it.
+*/
+IF @keep_alive = 0
+BEGIN
+    SET @wait_actions = N', sqlserver.tsql_frame';
+END;
+
 /* This section sets up the event session definition */
 IF @debug = 1 BEGIN RAISERROR(N'Setting up the event session', 0, 1) WITH NOWAIT; END;
 SET @session_sql +=
@@ -2105,15 +2163,15 @@ SET @session_sql +=
             THEN N'
       ADD EVENT sqlserver.module_end
         (SET collect_statement = 1
-         ACTION (sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
+         ACTION (sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed' + @match_actions + N')
          WHERE ( ' + @session_filter + N' )),
       ADD EVENT sqlserver.rpc_completed
         (SET collect_statement = 1
-         ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
+         ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed' + @match_actions + N')
          WHERE ( ' + @session_filter + N' )),
       ADD EVENT sqlserver.sp_statement_completed
         (SET collect_object_name = 1, collect_statement = 1
-         ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
+         ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed' + @match_actions + N')
          WHERE ( ' + @session_filter + N' ))'
                    /*
                    sql_statement_completed has no object name to filter on. A
@@ -2124,7 +2182,7 @@ SET @session_sql +=
                          THEN N',
       ADD EVENT sqlserver.sql_statement_completed
         (SET collect_statement = 1
-         ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
+         ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed' + @match_actions + N')
          WHERE ( ' + @session_filter_statement_completed + N' ))'
                          ELSE N''
                      END
@@ -2133,7 +2191,7 @@ SET @session_sql +=
                          THEN N',
       ADD EVENT sqlserver.query_post_execution_showplan
         (
-         ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
+         ACTION(sqlserver.database_name, sqlserver.sql_text, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed' + @match_actions + N')
          WHERE ( ' + @session_filter_query_plans + N' ))'
                          ELSE N''
                      END
@@ -2142,14 +2200,14 @@ SET @session_sql +=
             THEN N'
       ADD EVENT sqlos.wait_completed
         (SET collect_wait_resource = 1
-         ACTION (sqlserver.database_name, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
+         ACTION (sqlserver.database_name, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed' + @wait_actions + N')
          WHERE ( ' + @session_filter_waits + N' ))'
             WHEN LOWER(@event_type) LIKE N'%wait%'
             AND  @v = 11
             THEN N'
       ADD EVENT sqlos.wait_info
         (
-         ACTION (sqlserver.database_name, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed)
+         ACTION (sqlserver.database_name, sqlserver.plan_handle, sqlserver.query_hash_signed, sqlserver.query_plan_hash_signed' + @wait_actions + N')
          WHERE ( ' + @session_filter_waits + N'            AND opcode = 1 ))'
             WHEN LOWER(@event_type) LIKE N'%recomp%'
             THEN CASE
@@ -2172,7 +2230,7 @@ SET @session_sql +=
                      THEN N'
       ADD EVENT sqlserver.sql_statement_post_compile
         (SET collect_object_name = 1, collect_statement = 1
-         ACTION(sqlserver.database_name)
+         ACTION(sqlserver.database_name' + @compile_actions + N')
          WHERE ( ' + @session_filter + N' ))'
                      ELSE
                      /* this event has no object_name, so @object_name leaves it out */
@@ -2384,6 +2442,25 @@ BEGIN
             THROW;
         END;
     END CATCH;
+
+    /* The first file is gone at the end if the session rolled over all of its files */
+    IF  @keep_alive = 0
+    AND @azure = 0
+    AND LOWER(@target_output) = N'event_file'
+    BEGIN
+        SELECT
+            @first_event_file =
+                CONVERT
+                (
+                    xml,
+                    t.target_data
+                ).value('(/EventFileTarget/File/@name)[1]', 'nvarchar(260)')
+        FROM sys.dm_xe_session_targets AS t
+        JOIN sys.dm_xe_sessions AS s
+          ON s.address = t.event_session_address
+        WHERE s.name = @session_name
+        AND   t.target_name = N'event_file';
+    END;
 END;
 
 /* bail out here if we want to keep the session and not log to tables*/
@@ -2568,7 +2645,8 @@ BEGIN
     INSERT
         #x WITH(TABLOCK)
     (
-        x
+        x,
+        file_name
     )
     SELECT
         x =
@@ -2576,7 +2654,8 @@ BEGIN
             (
                 xml,
                 f.event_data
-            )
+            ),
+        f.file_name
     FROM sys.fn_xe_file_target_read_file
     (
         @rds_log_folder + @session_name + N'_0_*.xel',
@@ -2584,6 +2663,25 @@ BEGIN
         NULL,
         NULL
     ) AS f;
+
+    /* A session has at most 5 files, and removes the oldest one to start another */
+    IF  @first_event_file <> N''
+    AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #x AS x
+    )
+    AND NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #x AS x
+        WHERE x.file_name = @first_event_file
+    )
+    BEGIN
+        RAISERROR(N'Warning: session %s filled its 5 event files, so SQL Server removed the oldest ones. The earliest events are missing, and counts and totals are not complete. Use a shorter @seconds_sample, tighter filters, or, for queries, @skip_plans = 1.', 10, 1, @session_name) WITH NOWAIT;
+    END;
 
     /* NULL is an event that xml can't hold, usually a deeply nested plan */
     DELETE
@@ -2662,14 +2760,21 @@ AND @dropped_too_big = 1
 AND @skip_plans = 0
 AND LOWER(@event_type) LIKE N'%quer%'
 BEGIN
-    SET @dropped_advice =
-        CASE
-            WHEN @rds = 1
-            THEN N'Use @skip_plans = 1 if you don''t need plans.'
-            ELSE N'Use a larger @max_memory_kb, or @skip_plans = 1 if you don''t need plans.'
-        END;
+    SELECT
+        @dropped_advice =
+            CASE
+                WHEN @rds = 1
+                THEN N'Use @skip_plans = 1 if you don''t need plans.'
+                ELSE N'Use a larger @max_memory_kb, or @skip_plans = 1 if you don''t need plans.'
+            END,
+        @dropped_incomplete =
+            CASE
+                WHEN @match_grants = 1
+                THEN N'plans and memory grants, and with @requested_memory_mb their executions too'
+                ELSE N'plans and memory grants, not executions'
+            END;
 
-    RAISERROR(N'Warning: session %s dropped %I64d events. The largest was %I64d bytes, too big for the session, so it was most likely an actual plan. Lost plan events leave out plans and memory grants, not executions. If other events were lost too, counts and totals are too low. %s', 10, 1, @session_name, @dropped_events, @largest_dropped_bytes, @dropped_advice) WITH NOWAIT;
+    RAISERROR(N'Warning: session %s dropped %I64d events. The largest was %I64d bytes, too big for the session, so it was most likely an actual plan. Lost plan events leave out %s. If other events were lost too, counts and totals are too low. %s', 10, 1, @session_name, @dropped_events, @largest_dropped_bytes, @dropped_incomplete, @dropped_advice) WITH NOWAIT;
 
     /* said already, so the next check is only about the ring buffer */
     SET @dropped_events = 0;
@@ -2836,7 +2941,10 @@ BEGIN
                     binary(8),
                     oa.c.value('(action[@name="query_hash_signed"]/value/text())[1]', 'bigint')
                 ),
-            plan_handle = oa.c.value('xs:hexBinary((action[@name="plan_handle"]/value/text())[1])', 'varbinary(64)')
+            plan_handle = oa.c.value('xs:hexBinary((action[@name="plan_handle"]/value/text())[1])', 'varbinary(64)'),
+            session_id = CASE WHEN @match_grants = 1 THEN oa.c.value('(action[@name="session_id"]/value/text())[1]', 'integer') END,
+            request_id = CASE WHEN @match_grants = 1 THEN oa.c.value('(action[@name="request_id"]/value/text())[1]', 'integer') END,
+            event_sequence = CASE WHEN @match_grants = 1 THEN oa.c.value('(action[@name="event_sequence"]/value/text())[1]', 'decimal(20,0)') END
         FROM #human_events_xml AS xet
         OUTER APPLY xet.human_events_xml.nodes('//event') AS oa(c)
         WHERE oa.c.exist('(action[@name="query_hash_signed"]/value[. != 0])') = 1
@@ -2862,6 +2970,38 @@ BEGIN
     FROM queries AS q;
 
     IF @debug = 1 BEGIN SELECT N'#queries' AS table_name, q.* FROM #queries AS q; END;
+
+    /*
+    The plan events are filtered on @requested_memory_mb, the statement events
+    can't be. Keep the executions that have their own plan event: the last event
+    of the same query in the same request, before the statement event.
+    */
+    IF @match_grants = 1
+    BEGIN
+        WITH
+            executions AS
+        (
+            SELECT
+                q.event_type,
+                previous_event_type =
+                    LAG(q.event_type) OVER
+                    (
+                        PARTITION BY
+                            q.session_id,
+                            q.request_id,
+                            q.query_hash_signed,
+                            q.query_plan_hash_signed
+                        ORDER BY
+                            q.event_sequence
+                    )
+            FROM #queries AS q
+        )
+        DELETE
+            e
+        FROM executions AS e
+        WHERE e.event_type <> N'query_post_execution_showplan'
+        AND   ISNULL(e.previous_event_type, N'') <> N'query_post_execution_showplan';
+    END;
 
     /*
     Events without a query hash can't be grouped, so say how many there were.
@@ -2900,7 +3040,12 @@ BEGIN
         RAISERROR(N'%I64d statements and RPC calls of 1 ms or longer had no query hash and are not in the results (%s ms in total). These can be cursor OPEN and FETCH, CREATE INDEX, WAITFOR, or RPC calls that timed out.', 10, 1, @no_hash_events, @no_hash_duration_ms) WITH NOWAIT;
     END;
 
-    /* Add attribute StatementId to query plan if it is missing (versions before 2019) */
+    /*
+    The text of a plan comes from an execution of that same plan handle. Another
+    handle of the hash pair can have other literals, so it is only a fallback.
+
+    Add attribute StatementId to query plan if it is missing (versions before 2019)
+    */
     IF @skip_plans = 0
     BEGIN
         WITH
@@ -2923,6 +3068,11 @@ BEGIN
             AND   q1.group_object_id = q2.group_object_id
             AND   q2.statement IS NOT NULL
             ORDER BY
+                CASE
+                    WHEN q2.plan_handle = q1.plan_handle
+                    THEN 0
+                    ELSE 1
+                END,
                 q2.event_time DESC
         ) AS q2
         WHERE q1.showplan_xml IS NOT NULL
@@ -2948,6 +3098,11 @@ BEGIN
             AND   q1.group_object_id = q2.group_object_id
             AND   q2.statement IS NOT NULL
             ORDER BY
+                CASE
+                    WHEN q2.plan_handle = q1.plan_handle
+                    THEN 0
+                    ELSE 1
+                END,
                 q2.event_time DESC
         ) AS q2
         WHERE q1.showplan_xml IS NOT NULL
@@ -3198,6 +3353,11 @@ BEGIN
             AND   q.group_object_id = q2.group_object_id
             AND   q2.statement IS NOT NULL
             ORDER BY
+                CASE
+                    WHEN q2.plan_handle = q.plan_handle
+                    THEN 0
+                    ELSE 1
+                END,
                 q2.event_time DESC
         ) AS q2
         /*
@@ -3583,6 +3743,32 @@ BEGIN
         ORDER BY
             event_time;
 
+        /*
+        This event has no object name. The compile events are filtered on it,
+        and a procedure's statements share its plan handle in both events.
+        */
+        IF  @object_name <> N''
+        AND @compile_events = 1
+        BEGIN
+            SELECT DISTINCT
+                plan_handle = oa.c.value('xs:hexBinary((action[@name="plan_handle"]/value/text())[1])', 'varbinary(64)')
+            INTO #compile_handles
+            FROM #human_events_xml AS xet
+            CROSS APPLY xet.human_events_xml.nodes('//event') AS oa(c)
+            WHERE oa.c.exist('@name[. = "sql_statement_post_compile"]') = 1;
+
+            DELETE
+                p
+            FROM #parameterization AS p
+            WHERE NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #compile_handles AS ch
+                WHERE ch.plan_handle = p.plan_handle
+            );
+        END;
+
         IF @debug = 1 BEGIN SELECT N'#parameterization' AS table_name, p.* FROM #parameterization AS p; END;
 
         WITH
@@ -3841,7 +4027,10 @@ BEGIN
                     binary(8),
                     oa.c.value('(action[@name="query_hash_signed"]/value/text())[1]', 'bigint')
                 ),
-            plan_handle = oa.c.value('xs:hexBinary((action[@name="plan_handle"]/value/text())[1])', 'varbinary(64)')
+            plan_handle = oa.c.value('xs:hexBinary((action[@name="plan_handle"]/value/text())[1])', 'varbinary(64)'),
+            line_number = oa.c.value('(action[@name="tsql_frame"]/value/frame/@line)[1]', 'integer'),
+            statement_start = oa.c.value('(action[@name="tsql_frame"]/value/frame/@offsetStart)[1]', 'integer'),
+            statement_end = oa.c.value('(action[@name="tsql_frame"]/value/frame/@offsetEnd)[1]', 'integer')
         FROM
         (
             SELECT TOP (2147483647)
@@ -4007,6 +4196,10 @@ END;';
             total_waits =
                 COUNT_BIG(*),
             wa.plan_handle,
+            wa.query_hash_signed,
+            wa.line_number,
+            wa.statement_start,
+            wa.statement_end,
             sum_duration_ms =
                 SUM(wa.duration_ms),
             sum_signal_duration_ms =
@@ -4018,7 +4211,12 @@ END;';
         GROUP BY
             wa.database_name,
             wa.wait_type,
-            wa.plan_handle
+            wa.plan_handle,
+            /* a plan handle covers a whole procedure or batch */
+            wa.query_hash_signed,
+            wa.line_number,
+            wa.statement_start,
+            wa.statement_end
     )
     SELECT
         pw.wait_pattern,
@@ -4037,7 +4235,7 @@ END;';
                         REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                         REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                         REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                            st.text COLLATE Latin1_General_BIN2,
+                            ISNULL(ws.statement_text, st.text) COLLATE Latin1_General_BIN2,
                         NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
                         NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
                         NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'?'), N'?>', N'? >')
@@ -4045,11 +4243,37 @@ END;';
                     PATH(N''),
                     TYPE
             ),
-           wp.query_plan
+        wp.query_plan,
+        pw.query_hash_signed,
+        pw.line_number
     FROM plan_waits AS pw
     LEFT JOIN #wait_plans AS wp
       ON wp.plan_handle = pw.plan_handle
     OUTER APPLY sys.dm_exec_sql_text(pw.plan_handle) AS st
+    OUTER APPLY
+    (
+        /*
+        Offsets are in bytes, and an end of -1 is the end of the text. A wait
+        with no statement yet, while compiling, has a start of -1.
+        */
+        SELECT
+            statement_text =
+                NULLIF
+                (
+                    SUBSTRING
+                    (
+                        st.text,
+                        pw.statement_start / 2 + 1,
+                        CASE
+                            WHEN pw.statement_end >= pw.statement_start
+                            THEN (pw.statement_end - pw.statement_start) / 2 + 1
+                            ELSE LEN(st.text)
+                        END
+                    ),
+                    N''
+                )
+        WHERE pw.statement_start >= 0
+    ) AS ws
     ORDER BY
         pw.sum_duration_ms DESC;
 END;
