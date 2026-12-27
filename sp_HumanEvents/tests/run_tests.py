@@ -1454,6 +1454,124 @@ def group_blocking_sample(server, password, R, caps):
         _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
 
 
+def group_lock_names(server, password, R, caps):
+    """Names of the tables in real key, heap row and page lock waits, in a
+    blocking sample and in sp_HumanEventsBlockViewer. On SQL Server 2025 the
+    database has optimized locking, so row waits are on the transaction."""
+    G = "LockNames"
+    db = "sp_HumanEvents_test_ln"
+    session = "he_test_lock_names"
+    xact = caps["v"] >= 17
+    pages = caps["v"] >= 15  # sys.dm_db_page_info
+    drop = (
+        "IF EXISTS (SELECT 1/0 FROM sys.server_event_sessions AS s WHERE s.name = N'" + session + "') "
+        "DROP EVENT SESSION " + session + " ON SERVER; "
+        "IF DB_ID(N'" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END; ")
+
+    def run(sql, database="master"):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        return out + "\n" + err
+
+    def start(call):
+        return subprocess.Popen(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", "master", "-W", "-s", "~", "-Q",
+                                "SET NOCOUNT ON; EXECUTE dbo." + call + ";"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def read(proc):
+        out = proc.communicate(timeout=120)[0].decode("utf-8", errors="replace").replace("\r\n", "\n")
+        rows, names = [], None
+        for chunk in re.split(r"(?m)^(?=blocked_process_report[~ ])", out):
+            if chunk.startswith("blocked_process_report~event_time~"):
+                names = chunk.split("\n", 1)[0].split("~")
+            elif names and chunk.startswith("blocked_process_report~"):
+                rows.append(dict(zip(names, chunk.split("~"))))
+        return out, rows
+
+    def names_of(rows, activity="blocked"):
+        return sorted(set(r["contentious_object"] for r in rows if r["activity"] == activity))
+
+    def is_named(names, table):
+        return any(n.split(".")[-1] == table for n in names)
+
+    try:
+        out = run(drop + "CREATE DATABASE [" + db + "];")
+        if xact:
+            out += run("ALTER DATABASE [" + db + "] SET ACCELERATED_DATABASE_RECOVERY = ON WITH ROLLBACK IMMEDIATE; "
+                       "ALTER DATABASE [" + db + "] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE; "
+                       "ALTER DATABASE [" + db + "] SET OPTIMIZED_LOCKING = ON WITH ROLLBACK IMMEDIATE;")
+        out += run("CREATE TABLE dbo.ln_key (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+                   "CREATE TABLE dbo.ln_heap (id integer NOT NULL, v integer NOT NULL); "
+                   "CREATE TABLE dbo.ln_page (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+                   "INSERT dbo.ln_key (id, v) VALUES (1, 0); INSERT dbo.ln_heap (id, v) VALUES (1, 0); "
+                   "INSERT dbo.ln_page (id, v) VALUES (1, 0);", db)
+        out += run("CREATE EVENT SESSION " + session + " ON SERVER ADD EVENT sqlserver.blocked_process_report "
+                   "(WHERE sqlserver.database_name = N'" + db + "' OR database_name = N'" + db + "') "
+                   "ADD TARGET package0.ring_buffer WITH (MAX_DISPATCH_LATENCY = 1 SECONDS); "
+                   "ALTER EVENT SESSION " + session + " ON SERVER STATE = START;")
+        R.check(G, "setup: database and event session", not find_sql_errors(out), out[-600:])
+
+        tables = (("ln_key", ""), ("ln_heap", ""), ("ln_page", " WITH (PAGLOCK, HOLDLOCK)"))
+        heap = "@object_name = N'dbo.ln_heap'"
+        # now and then SQL Server raises no report for a wait: try again
+        for _ in range(3):
+            call = ("sp_HumanEvents @event_type = N'blocking', @seconds_sample = 26, "
+                    "@database_name = N'" + db + "'")
+            samples = [start(call), start(call + ", " + heap)]
+            _f1039_wait(lambda: _f1039_objects(
+                server, password, "master",
+                "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_xe_sessions AS s "
+                "WHERE s.name LIKE N'HumanEvents[_]blocking%';") == "2", 60)
+            time.sleep(1)  # the session is listed before its events are on
+            work = [_sqlcmd_popen(
+                server, password,
+                "SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE t SET t.v += 1 FROM dbo." + t + " AS t" + hint + "; "
+                "WAITFOR DELAY '00:00:20'; ROLLBACK;", database=db) for t, hint in tables]
+            time.sleep(2)
+            work += [_sqlcmd_popen(
+                server, password, "SET NOCOUNT ON; UPDATE t SET t.v += 1 FROM dbo." + t + " AS t" + hint + ";",
+                database=db) for t, hint in tables]
+            (out, rows), (heap_out, heap_rows) = [read(p) for p in samples]
+            for p in work:
+                p.communicate(timeout=60)
+            if len(set(r["wait_resource"] for r in rows if r["activity"] == "blocked")) >= 3 and heap_rows:
+                break
+
+        waits = sorted((r["wait_resource"], r["lock_mode"], r["contentious_object"])
+                       for r in rows if r["activity"] == "blocked")
+        R.check(G, "samples: no SQL error", not find_sql_errors(out + heap_out), str(find_sql_errors(out + heap_out)))
+        for kind in ("KEY: ", "RID: "):
+            R.check(G, "setup: a %swait%s" % (kind, " on the transaction" if xact else ""),
+                    any(kind in w[0] and w[0].startswith("XACT: ") == xact for w in waits), str(waits))
+        R.check(G, "setup: a PAGE: wait", any("PAGE: " in w[0] for w in waits), str(waits))
+
+        want = ["ln_heap", "ln_key", "ln_page"] if pages else ["ln_key"]
+        for activity in ("blocked", "blocking"):
+            got = names_of(rows, activity)
+            R.check(G, "sample: the %s rows have the names of the tables" % activity,
+                    [n for n in got if not n.startswith("Unresolved")] == want
+                    and any(n.startswith("Unresolved") for n in got) != pages, "%s %s" % (got, waits))
+        got = names_of(heap_rows)
+        if pages:
+            R.check(G, "sample with @object_name: the waits on the heap, and no other", got == ["ln_heap"], str(got))
+        else:
+            R.check(G, "sample with @object_name: row and page waits stay, marked, with a message",
+                    len(got) == 1 and got[0].startswith("Unresolved")
+                    and "key, page, or row lock(s)" in heap_out, "%s %s" % (got, heap_out[:600]))
+
+        out, rows = read(start("sp_HumanEventsBlockViewer @session_name = N'" + session + "', "
+                               "@target_type = N'ring_buffer', @database_name = N'" + db + "'"))
+        got = names_of(rows)
+        R.check(G, "BlockViewer: no SQL error", not find_sql_errors(out), str(find_sql_errors(out)))
+        R.check(G, "BlockViewer: the names of the tables",
+                [t for t, _ in tables if is_named(got, t)] == (["ln_key", "ln_heap", "ln_page"] if pages else ["ln_key"]),
+                str(got))
+    finally:
+        run(drop)
+
+
 def group_sample_names(server, password, R, caps):
     """Cases for issue #1264: names in the one-shot samples.
 
@@ -7051,6 +7169,7 @@ GROUPS = (
     (group_samples_and_logging, 3),
     (group_logging_views, 3),
     (group_blocking_sample, 2),
+    (group_lock_names, 1),
     (group_sample_names, 2),
     (group_query_samples, 2),
     (group_query_sample_messages, 1),

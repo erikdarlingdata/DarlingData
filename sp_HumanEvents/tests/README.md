@@ -267,3 +267,7 @@ Cases for issue #1061: runs that start at the same moment or from another caller
 ## SampleNames group
 
 Cases for issue #1264: a blocking sample with an RPC to a procedure that an open transaction altered, `@object_name` when the table of a key lock can't be looked up, and compiles and recompiles of two procedures with one name in different schemas. It creates and drops a database and a login, needs `blocked process threshold` at 5 seconds, and takes about a minute.
+
+## LockNames group
+
+Real key, heap row and page lock waits show the name of their table, in a blocking sample and in `sp_HumanEventsBlockViewer`. On SQL Server 2025 the database has optimized locking, so the row waits are on the transaction (`XACT:`). Before SQL Server 2019, page and heap row waits stay "Unresolved". The group creates and drops a database and an event session. It needs `blocked process threshold` at 5 seconds, and takes about 35 seconds.
