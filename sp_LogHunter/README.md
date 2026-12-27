@@ -10,7 +10,7 @@ It's another notoriously bad Microsoft GUI, just like Query Store and Extended E
 
 I created sp_LogHunter to search through your error logs for the important stuff, with some configurability for you, and return everything ordered by log entry time, newest first. When SQL Server writes an error on two lines (`Error: n, Severity: s, State: t.` and its text), the two lines stay together, with the text on top. If `@custom_message` finds one of them, you get both. The exception is `@custom_message_only = 1`, which returns only the lines with your text in them.
 
-On Linux, a line with an emoji in it can end a read of the log early. sp_LogHunter then reads the log from the other end too. If lines can still be missing, the `#errors` result says between which times.
+On Linux, a line with an emoji in it can end a read of the log early. sp_LogHunter then reads the log from the other end too. If the two reads do not meet, lines can be missing, and the `#errors` result says between which times. One case is not reported: the read from the other end finds no line at all.
 
 It helps you give you a fuller, better picture of any bad stuff happening.
 

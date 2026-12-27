@@ -879,7 +879,8 @@ BEGIN
 
                 /*
                 The second read starts at the time of the last line of the first
-                one, so it finds that line again, unless it ended early too
+                one, so it finds that line again, unless it ended early too. If
+                only the second read found lines, the first one ended before them.
                 */
                 INSERT
                     #errors
@@ -896,13 +897,17 @@ BEGIN
                     N'. On Linux, a line with an emoji can end a read of the log early.'
                 FROM #tail AS t
                 HAVING
-                    MIN(t.log_date) >
+                    COUNT_BIG(*) > 0
+                AND NOT EXISTS
                     (
                         SELECT
-                            MAX(r.log_date)
+                            1/0
                         FROM #raw AS r
-                        WHERE r.id > @last_id
-                        AND   r.id <= @first_read_id
+                        JOIN #tail AS t2
+                          ON  t2.log_date = r.log_date
+                          AND t2.process_info = r.process_info
+                          AND REPLACE(t2.text, NCHAR(10), N'') = REPLACE(r.text, NCHAR(10), N'')
+                        WHERE r.id = @first_read_id
                     )
                 OPTION(RECOMPILE);
             END;
