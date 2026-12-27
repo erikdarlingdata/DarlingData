@@ -102,7 +102,7 @@ ALTER PROCEDURE
     @include_query_hash_totals bit = 0, /*will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides*/
     @include_maintenance bit = 0, /*Set this bit to 1 to add maintenance operations such as index creation to the result set*/
     @find_high_impact bit = 0, /*finds the vital few queries consuming disproportionate resources across cpu, duration, reads, writes, memory, and executions*/
-    @primary_window nvarchar(20) = NULL, /*with @find_high_impact, restricts results to queries whose majority activity is in this window: business, off-hours, or weekend*/
+    @primary_window nvarchar(20) = NULL, /*with @find_high_impact, restricts results to queries whose majority activity is in this window: business, off-hours, or weekend. It filters before the @top picks*/
     @find_parameter_sensitive bit = 0, /*finds plan shapes whose runtime metrics swing wildly across executions of the same plan: classic parameter sensitivity*/
     @plan_parsing bit = 0, /*shreds each plan once and returns an extra result set of plan findings (eager index spools, missing indexes, non-SARGable predicates, etc.)*/
     @help bit = 0, /*return available parameter details, etc.*/
@@ -166,7 +166,7 @@ BEGIN
                 WHEN N'@start_date' THEN 'the begin date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
                 WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; an end date at or before @start_date is replaced with one seven days after it, with a message. The numbers are those of whole Query Store intervals: an interval that overlaps the dates counts in full'
                 WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results; without it they are in server local time, with the offset of each date on SQL Server 2022 and later and Azure, and with today''s offset on older versions'
-                WHEN N'@execution_count' THEN 'the minimum number of executions a query must have. All of its plans in the time period count (after @execution_type_desc and @workdays), not only the plans that pass the other filters'
+                WHEN N'@execution_count' THEN 'the minimum number of executions a query must have. All of its plans in the time period count (after @execution_type_desc and @workdays), not only the plans that pass the other filters. On 2022+ the variants of a parameter sensitive plan count together under their parent query'
                 WHEN N'@duration_ms' THEN 'a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period'
                 WHEN N'@execution_type_desc' THEN 'the type of execution you want to filter by (regular, aborted, exception, failed); failed bundles aborted and exception'
                 WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for; without @procedure_name, all procedures in that schema'
@@ -195,7 +195,7 @@ BEGIN
                 WHEN N'@expert_mode' THEN 'returns additional columns and results. Memory grants and threads come from this database''s plan cache entries and need VIEW SERVER PERFORMANCE STATE (VIEW SERVER STATE before 2022); queries with the same text and query_hash share the totals'
                 WHEN N'@hide_help_table' THEN 'hides the "bottom table" that shows help and support information'
                 WHEN N'@format_output' THEN 'returns numbers formatted with commas and most decimals rounded away'
-                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped. The last result set names the skipped databases that have Query Store on'
+                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped. The last result set names the skipped databases that have Query Store on. With @log_to_table = 1, messages name them. Azure SQL Database can only read the current database, so run it in each database there'
                 WHEN N'@include_databases' THEN 'comma-separated (or one per line) list of databases to include (only when @get_all_databases = 1)'
                 WHEN N'@exclude_databases' THEN 'comma-separated (or one per line) list of databases to exclude (only when @get_all_databases = 1)'
                 WHEN N'@workdays' THEN 'use this to filter out weekends and after-hours queries'
@@ -208,7 +208,7 @@ BEGIN
                 WHEN N'@include_query_hash_totals' THEN N'will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides'
                 WHEN N'@include_maintenance' THEN N'Set this bit to 1 to add maintenance operations such as index creation to the result set. The procedure''s own statements are left out with them at 0'
                 WHEN N'@find_high_impact' THEN N'finds the vital few queries consuming disproportionate resources across cpu, duration, reads, writes, memory, and executions'
-                WHEN N'@primary_window' THEN N'with @find_high_impact, restricts results to queries whose majority activity is in this window (business, off-hours, or weekend)'
+                WHEN N'@primary_window' THEN N'with @find_high_impact, restricts results to queries whose majority activity is in this window (business, off-hours, or weekend). It filters before the @top picks'
                 WHEN N'@find_parameter_sensitive' THEN N'finds plan shapes whose runtime metrics swing wildly across executions of the same plan: classic parameter sensitivity'
                 WHEN N'@plan_parsing' THEN N'shreds each plan once and returns an extra result set of plan findings (eager index spools, missing indexes, non-SARGable predicates, etc.)'
                 WHEN N'@help' THEN 'how you got here'
@@ -454,9 +454,12 @@ BEGIN
     SELECT '    Off-hours (weekday nights), Weekend, or Spread (no single window > 50%). Percentage shown.' UNION ALL
     SELECT '    The hours are in server local time, and @timezone does not move them. A NULL hour is 8 hours' UNION ALL
     SELECT '    from the other one, or 09:00 to 17:00 when both are NULL. Equal hours mean all day.' UNION ALL
-    SELECT '    Unknown: a Query Store interval longer than 60 minutes (the 1440 minute setting) can cross a' UNION ALL
-    SELECT '    window boundary, so the window cannot be told. @primary_window leaves these queries out.' UNION ALL
+    SELECT '    Query Store only has totals for an interval, so all of its executions go to the window that holds most' UNION ALL
+    SELECT '    of its minutes. A tie goes to the window that it starts in.' UNION ALL
+    SELECT '    Unknown: a Query Store interval longer than 60 minutes (the 1440 minute setting) with less than 75%' UNION ALL
+    SELECT '    of its time in one window, so the window cannot be told. @primary_window leaves these queries out.' UNION ALL
     SELECT '    Use @primary_window = ''business'' / ''off-hours'' / ''weekend'' to filter to queries whose majority activity falls in that window.' UNION ALL
+    SELECT '    It filters before the top-N picks. Shares and percentiles are still computed over the full workload.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'object_name: the stored procedure, function, or trigger that query_sql_text belongs to, or "Adhoc" for ad hoc SQL.' UNION ALL
     SELECT '    When other modules ran this query_hash in the window too, diagnostics says "also in other modules (N)".' UNION ALL
@@ -534,7 +537,8 @@ BEGIN
     SELECT '    Only regular executions feed the statistics; aborted and exception executions are counted separately.' UNION ALL
     SELECT '    This mode honors @top, @sort_order, @execution_count, @duration_ms, and the hash-based' UNION ALL
     SELECT '    include/ignore lists (@include_query_hashes, @ignore_query_hashes, @include_plan_hashes,' UNION ALL
-    SELECT '    @ignore_plan_hashes), which filter shapes before the top-N cut. The other filter parameters' UNION ALL
+    SELECT '    @ignore_plan_hashes), which filter shapes before the top-N cut. With both include lists, a shape that' UNION ALL
+    SELECT '    is in either one is returned, and the ignore lists still win. The other filter parameters' UNION ALL
     SELECT '    (@procedure_name, @query_text_search, the id-based lists, etc.) do not apply here.' UNION ALL
     SELECT '    Maintenance queries are left out unless @include_maintenance = 1.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
@@ -4182,6 +4186,30 @@ BEGIN
 END;
 
 /*
+Azure SQL Database cannot read another database by a three-part name, so
+@get_all_databases = 1 can only read the current one there. sys.databases
+has its own database_id values in Azure, so the check is by name.
+*/
+DECLARE
+    @current_database_only bit =
+        CASE
+            WHEN CONVERT(integer, SERVERPROPERTY('EngineEdition')) = 5
+            THEN 1
+            ELSE 0
+        END,
+    @current_database_name sysname = DB_NAME(),
+    @skipped_message nvarchar(2000) = N'',
+    @skipped_name sysname = N'',
+    @skipped_reason varchar(100) = '',
+    @skipped_is_expected bit = 0;
+
+IF  @get_all_databases = 1
+AND @current_database_only = 1
+BEGIN
+    RAISERROR('Azure SQL Database cannot read other databases from this one, so @get_all_databases = 1 only covers the current database, %s. Run sp_QuickieStore in each database that you want results from.', 10, 1, @current_database_name) WITH NOWAIT;
+END;
+
+/*
 Build up the databases to process
 */
 IF
@@ -4213,6 +4241,10 @@ BEGIN
             d.name
     FROM sys.databases AS d
     WHERE @get_all_databases = 1
+    AND   (
+            @current_database_only = 0
+         OR d.name = @current_database_name
+          )
     AND   d.is_query_store_on = 1
     AND   d.database_id > 4
     AND   d.state = 0
@@ -4258,6 +4290,9 @@ BEGIN
             r.database_name,
             reason =
                 CASE
+                    WHEN @current_database_only = 1
+                    AND  r.database_name <> @current_database_name
+                    THEN 'Azure SQL Database can only read the current database'
                     WHEN d.name IS NULL
                     THEN 'Database does not exist'
                     WHEN d.state <> 0
@@ -4432,6 +4467,109 @@ BEGIN
                   WHERE db.database_name = r.database_name
               )
         OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
+    END;
+END;
+
+/*
+A secondary replica that this session cannot open reads as no access, and that
+is not a missing permission. The function that knows the role needs a server
+permission. Dynamic SQL, because not every platform has these objects.
+*/
+IF  CONVERT(integer, SERVERPROPERTY('IsHadrEnabled')) = 1
+AND @current_database_only = 0
+AND EXISTS
+(
+    SELECT
+        1/0
+    FROM #requested_but_skipped_databases AS rbs
+    WHERE rbs.reason = 'No database access'
+)
+AND ISNULL
+    (
+        HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER PERFORMANCE STATE'),
+        ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE'), 0)
+    ) = 1
+BEGIN
+    EXECUTE sys.sp_executesql
+        N'
+        UPDATE
+            rbs
+        SET
+            rbs.reason = ''Secondary replica that cannot be read''
+        FROM #requested_but_skipped_databases AS rbs
+        JOIN sys.databases AS d
+          ON d.name = rbs.database_name
+        JOIN sys.availability_replicas AS ar
+          ON ar.replica_id = d.replica_id
+        WHERE rbs.reason = ''No database access''
+        AND   ar.secondary_role_allow_connections IN (0, 1)
+        AND   sys.fn_hadr_is_primary_replica(d.name) = 0
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
+        ';
+END;
+
+/*
+A logging run returns no footer, so its skipped databases go in messages.
+Databases that are normally left out share one. Any other database gets a
+warning of its own. Databases skipped later, in the loop, have a message there.
+*/
+IF  @get_all_databases = 1
+AND @log_to_table = 1
+BEGIN
+    WHILE 1 = 1
+    BEGIN
+        SELECT TOP (1)
+            @skipped_name = rbs.database_name,
+            @skipped_reason = rbs.reason,
+            @skipped_is_expected =
+                CASE
+                    WHEN rbs.reason IN
+                         (
+                             'Query Store not enabled',
+                             'Database is in standby',
+                             'Database is read-only',
+                             'System database',
+                             'Secondary replica that cannot be read'
+                         )
+                    THEN 1
+                    /* RESTORING: a mirror or a log shipping secondary */
+                    WHEN rbs.reason = 'Database not online'
+                    AND  d.state = 1
+                    THEN 1
+                    ELSE 0
+                END
+        FROM #requested_but_skipped_databases AS rbs
+        LEFT JOIN sys.databases AS d
+          ON d.name = rbs.database_name
+        WHERE rbs.database_name > @skipped_name
+        ORDER BY
+            rbs.database_name
+        OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
+
+        IF ROWCOUNT_BIG() = 0
+        BEGIN
+            BREAK;
+        END;
+
+        IF @skipped_is_expected = 1
+        BEGIN
+            SELECT
+                @skipped_message +=
+                    CASE WHEN @skipped_message = N'' THEN N'' ELSE N', ' END +
+                    @skipped_name +
+                    N' (' +
+                    @skipped_reason +
+                    N')';
+        END;
+        ELSE
+        BEGIN
+            RAISERROR('Warning: nothing was logged for database %s. Reason: %s. Fix that, or leave the database out with @exclude_databases.', 10, 1, @skipped_name, @skipped_reason) WITH NOWAIT;
+        END;
+    END;
+
+    IF @skipped_message <> N''
+    BEGIN
+        RAISERROR('Skipped, nothing logged: %s', 10, 1, @skipped_message) WITH NOWAIT;
     END;
 END;
 
@@ -6747,9 +6885,10 @@ BEGIN
             @sort_order_is_a_wait = 0,
             @wait_filter = NULL;
 
+        /* The columns of the old sort order come from tables that sorting by cpu does not join */
         DELETE
         FROM @ColumnDefinitions
-        WHERE metric_type IN (N'wait_time');
+        WHERE metric_group = 'sort_order';
 
         UPDATE
             @ColumnDefinitions
@@ -7760,7 +7899,517 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     );
 
     /*
-    Step 2: Top N per metric (static SQL, temp tables only).
+    Step 3: Score with PERCENT_RANK (static SQL, SELECT INTO)
+    A metric with a total of 0 (tempdb before SQL Server 2017, for one)
+    gets a NULL percentile, so it does not count in the score.
+    */
+    SELECT
+        qs.*,
+        cpu_pctl =
+            CASE WHEN qs.total_cpu_ms >=
+                      NULLIF(SUM(qs.total_cpu_ms) OVER (), 0) * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_cpu_ms)
+            END,
+        duration_pctl =
+            CASE WHEN qs.total_duration_ms >=
+                      NULLIF(SUM(qs.total_duration_ms) OVER (), 0) * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_duration_ms)
+            END,
+        reads_pctl =
+            CASE WHEN qs.total_physical_reads_mb >=
+                      NULLIF(SUM(qs.total_physical_reads_mb) OVER (), 0) * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_physical_reads_mb)
+            END,
+        writes_pctl =
+            CASE WHEN qs.total_writes_mb >=
+                      NULLIF(SUM(qs.total_writes_mb) OVER (), 0) * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_writes_mb)
+            END,
+        memory_pctl =
+            CASE WHEN qs.total_memory_mb >=
+                      NULLIF(SUM(qs.total_memory_mb) OVER (), 0) * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_memory_mb)
+            END,
+        executions_pctl =
+            CASE WHEN qs.total_executions >=
+                      NULLIF(SUM(CONVERT(float, qs.total_executions)) OVER (), 0) * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_executions)
+            END,
+        tempdb_pctl =
+            CASE WHEN qs.total_tempdb_mb >=
+                      NULLIF(SUM(qs.total_tempdb_mb) OVER (), 0) * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_tempdb_mb)
+            END,
+        rows_pctl =
+            CASE WHEN qs.total_rows >=
+                      NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0) * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_rows)
+            END,
+        cpu_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_cpu_ms /
+            NULLIF(SUM(qs.total_cpu_ms) OVER (), 0)),
+        duration_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_duration_ms /
+            NULLIF(SUM(qs.total_duration_ms) OVER (), 0)),
+        reads_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_physical_reads_mb /
+            NULLIF(SUM(qs.total_physical_reads_mb) OVER (), 0)),
+        writes_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_writes_mb /
+            NULLIF(SUM(qs.total_writes_mb) OVER (), 0)),
+        memory_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_memory_mb /
+            NULLIF(SUM(qs.total_memory_mb) OVER (), 0)),
+        executions_share =
+            CONVERT
+            (
+                decimal(5, 1),
+                100.0 * qs.total_executions /
+                NULLIF(SUM(CONVERT(float, qs.total_executions)) OVER (), 0)
+            ),
+        tempdb_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_tempdb_mb /
+            NULLIF(SUM(qs.total_tempdb_mb) OVER (), 0)),
+        rows_share =
+            CONVERT
+            (
+                decimal(5, 1),
+                100.0 * qs.total_rows /
+                NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0)
+            ),
+        /*10% of a total counts only when the query's own total is worth a look*/
+        has_large_share =
+            CASE
+                WHEN (qs.total_cpu_ms >= 1000 AND qs.total_cpu_ms >= NULLIF(SUM(qs.total_cpu_ms) OVER (), 0) * 0.10)
+                  OR (qs.total_duration_ms >= 1000 AND qs.total_duration_ms >= NULLIF(SUM(qs.total_duration_ms) OVER (), 0) * 0.10)
+                  OR (qs.total_physical_reads_mb >= 100 AND qs.total_physical_reads_mb >= NULLIF(SUM(qs.total_physical_reads_mb) OVER (), 0) * 0.10)
+                  OR (qs.total_writes_mb >= 100 AND qs.total_writes_mb >= NULLIF(SUM(qs.total_writes_mb) OVER (), 0) * 0.10)
+                  OR (qs.total_memory_mb >= 100 AND qs.total_memory_mb >= NULLIF(SUM(qs.total_memory_mb) OVER (), 0) * 0.10)
+                  OR (qs.total_executions >= 1000 AND qs.total_executions >= NULLIF(SUM(CONVERT(float, qs.total_executions)) OVER (), 0) * 0.10)
+                  OR (qs.total_tempdb_mb >= 100 AND qs.total_tempdb_mb >= NULLIF(SUM(qs.total_tempdb_mb) OVER (), 0) * 0.10)
+                  OR (qs.total_rows >= 100000 AND qs.total_rows >= NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0) * 0.10)
+                THEN 1
+                ELSE 0
+            END
+    INTO #hi_scored
+    FROM #hi_query_stats AS qs;
+
+    /*
+    Step 3b: Stage query_ids for every eligible hash, for the time bucketing.
+    Step 4c cuts them down to the picked hashes, for the text and the identifiers.
+    */
+    SELECT
+        @current_table = 'inserting #hi_id_staging_queries',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT DISTINCT
+    qsq.query_hash,
+    qsq.query_id,
+    qsq.query_text_id
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+JOIN #hi_eligible AS e
+    ON qsq.query_hash = e.query_hash
+OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_id_staging_queries WITH (TABLOCK)
+    (
+        query_hash,
+        query_id,
+        query_text_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Step 4: Time bucketing (starts from staged query_ids, skips query_store_query)*/
+    DECLARE
+        @hi_utc_to_local smallint = -@utc_minutes_difference,
+        /*A NULL hour is 8 hours from the other one, or 09:00 to 17:00 for both*/
+        @hi_work_start time(0) =
+            ISNULL(@work_start, ISNULL(DATEADD(HOUR, -8, @work_end), '09:00')),
+        @hi_work_end time(0) =
+            ISNULL(@work_end, ISNULL(DATEADD(HOUR, 8, @work_start), '17:00'));
+
+    DECLARE
+        @hi_work_start_second integer = DATEDIFF(SECOND, '00:00', @hi_work_start),
+        @hi_work_end_second integer = DATEDIFF(SECOND, '00:00', @hi_work_end);
+
+    DECLARE
+        @hi_work_wraps bit =
+            CASE WHEN @hi_work_start_second >= @hi_work_end_second THEN 1 ELSE 0 END,
+        @hi_work_low integer =
+            CASE WHEN @hi_work_start_second >= @hi_work_end_second THEN @hi_work_end_second ELSE @hi_work_start_second END,
+        @hi_work_high integer =
+            CASE WHEN @hi_work_start_second >= @hi_work_end_second THEN @hi_work_start_second ELSE @hi_work_end_second END;
+
+    SELECT
+        @current_table = 'inserting #hi_time_buckets',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    /*
+    Weekend detection uses DATEDIFF(DAY, 0, local) % 7 IN (5, 6), which is
+    independent of @@DATEFIRST and language: SQL Server's day 0 (1900-01-01)
+    is a Monday, so the modulo is 0=Mon..5=Sat..6=Sun everywhere. The old
+    DATEPART(WEEKDAY, ...) IN (1, 7) only meant Sat+Sun under @@DATEFIRST = 7;
+    on a DATEFIRST = 1 server it mislabeled Monday as Weekend and Saturday as
+    a weekday.
+
+    Query Store has only totals for an interval, so its executions all go to
+    the window that holds most of its minutes, and a tie goes to the window
+    that it starts in. An interval longer than 60 minutes (the 1440 minute
+    setting) is Unknown when under 75% of it is in one window. The end is the
+    local start plus the length, so an interval touches two days at most.
+
+    Times are in seconds from local midnight. @work_low and @work_high are the
+    work hours in order, and @work_wraps = 1 means that the time between them
+    is off-hours: hours that cross midnight, or equal hours.
+
+    Equal work hours mean all day.
+
+    The hash join reads sys.query_store_plan once. With a small @top or
+    a short window, nested loops read its in-memory part again for every
+    staged query, about 14 ms each.
+    */
+    SELECT
+        @sql += N'
+SELECT
+    sq.query_hash,
+    iv.time_bucket,
+    executions =
+        SUM(qsrs.count_executions)
+FROM #hi_id_staging_queries AS sq
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+    ON qsp.query_id = sq.query_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    ON qsrs.plan_id = qsp.plan_id
+JOIN
+(
+    SELECT
+        qsrsi.runtime_stats_interval_id,
+        time_bucket =
+            CASE
+                WHEN l.seconds > 3600
+                AND  m.most_seconds < l.seconds * 0.75
+                THEN N''Unknown''
+                WHEN m.most_seconds =
+                     CASE m.start_bucket
+                         WHEN N''Business'' THEN w.business_seconds
+                         WHEN N''Weekend'' THEN w.weekend_seconds
+                         ELSE m.off_hours_seconds
+                     END
+                THEN m.start_bucket
+                WHEN m.most_seconds = w.business_seconds
+                THEN N''Business''
+                WHEN m.most_seconds = m.off_hours_seconds
+                THEN N''Off-hours''
+                ELSE N''Weekend''
+            END';
+
+    /*More appends: pieces under 4000 characters would truncate as one.*/
+    SELECT
+        @sql += N'
+    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
+    CROSS APPLY
+    (
+        SELECT
+            local_start =
+                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time)),
+            seconds =
+                DATEDIFF(SECOND, qsrsi.start_time, qsrsi.end_time)
+    ) AS l
+    CROSS APPLY
+    (
+        SELECT
+            day_number =
+                DATEDIFF(DAY, 0, l.local_start),
+            start_second =
+                DATEDIFF(SECOND, CONVERT(date, l.local_start), l.local_start)
+    ) AS d
+    /*day 1 is from start_second to day_1_end, day 2 is from midnight to day_2_end*/
+    CROSS APPLY
+    (
+        SELECT
+            day_1_weekend =
+                CASE WHEN d.day_number % 7 IN (5, 6) THEN 1 ELSE 0 END,
+            day_2_weekend =
+                CASE WHEN (d.day_number + 1) % 7 IN (5, 6) THEN 1 ELSE 0 END,
+            day_1_end =
+                CASE WHEN d.start_second + l.seconds > 86400 THEN 86400 ELSE d.start_second + l.seconds END,
+            day_2_end =
+                CASE WHEN d.start_second + l.seconds > 86400 THEN d.start_second + l.seconds - 86400 ELSE 0 END
+    ) AS e';
+
+    SELECT
+        @sql += N'
+    /*The seconds between @work_low and @work_high on each day*/
+    CROSS APPLY
+    (
+        SELECT
+            day_1_between =
+                CASE WHEN e.day_1_end < @work_low THEN @work_low WHEN e.day_1_end > @work_high THEN @work_high ELSE e.day_1_end END -
+                CASE WHEN d.start_second < @work_low THEN @work_low WHEN d.start_second > @work_high THEN @work_high ELSE d.start_second END,
+            day_2_between =
+                CASE WHEN e.day_2_end < @work_low THEN @work_low WHEN e.day_2_end > @work_high THEN @work_high ELSE e.day_2_end END -
+                @work_low
+    ) AS b
+    CROSS APPLY
+    (
+        SELECT
+            business_seconds =
+                CASE
+                    WHEN e.day_1_weekend = 1 THEN 0
+                    WHEN @work_wraps = 1 THEN e.day_1_end - d.start_second - b.day_1_between
+                    ELSE b.day_1_between
+                END +
+                CASE
+                    WHEN e.day_2_weekend = 1 THEN 0
+                    WHEN @work_wraps = 1 THEN e.day_2_end - b.day_2_between
+                    ELSE b.day_2_between
+                END,
+            weekend_seconds =
+                CASE WHEN e.day_1_weekend = 1 THEN e.day_1_end - d.start_second ELSE 0 END +
+                CASE WHEN e.day_2_weekend = 1 THEN e.day_2_end ELSE 0 END
+    ) AS w
+    CROSS APPLY
+    (
+        SELECT
+            off_hours_seconds =
+                l.seconds - w.business_seconds - w.weekend_seconds,
+            most_seconds =
+                CASE
+                    WHEN w.business_seconds >= w.weekend_seconds
+                    AND  w.business_seconds >= l.seconds - w.business_seconds - w.weekend_seconds
+                    THEN w.business_seconds
+                    WHEN w.weekend_seconds >= l.seconds - w.business_seconds - w.weekend_seconds
+                    THEN w.weekend_seconds
+                    ELSE l.seconds - w.business_seconds - w.weekend_seconds
+                END,
+            start_bucket =
+                CASE
+                    WHEN e.day_1_weekend = 1
+                    THEN N''Weekend''
+                    WHEN @work_wraps = 0
+                    AND  d.start_second >= @work_low
+                    AND  d.start_second <  @work_high
+                    THEN N''Business''
+                    WHEN @work_wraps = 1
+                    AND  (d.start_second < @work_low OR d.start_second >= @work_high)
+                    THEN N''Business''
+                    ELSE N''Off-hours''
+                END
+    ) AS m
+    WHERE qsrsi.end_time   >  @start_date
+    AND   qsrsi.start_time <  @end_date
+) AS iv
+    ON iv.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+GROUP BY
+    sq.query_hash,
+    iv.time_bucket
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
+
+    /*
+    With the time zone known, the offset is the one in effect at each interval's
+    start time, not today's (#1003). It is a number, or a CASE over the daylight
+    saving change times in the time period, so it is written in place of the
+    parameter.
+    */
+    IF @utc_offset_case IS NOT NULL
+    BEGIN
+        SELECT
+            @sql =
+                REPLACE
+                (
+                    @sql,
+                    N'@utc_minutes_original',
+                    REPLACE(@utc_offset_case, N'{ts}', N'qsrsi.start_time')
+                );
+    END;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_time_buckets WITH (TABLOCK)
+    (
+        query_hash,
+        time_bucket,
+        executions
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@start_date datetimeoffset(7),
+        @end_date datetimeoffset(7),
+        @utc_minutes_original smallint,
+        @work_low integer,
+        @work_high integer,
+        @work_wraps bit',
+        @start_date,
+        @end_date,
+        @hi_utc_to_local,
+        @hi_work_low,
+        @hi_work_high,
+        @hi_work_wraps;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Derive primary execution window per query_hash (static SQL)*/
+    INSERT
+        #hi_primary_window WITH (TABLOCK)
+    (
+        query_hash,
+        primary_window
+    )
+    SELECT
+        pcts.query_hash,
+        primary_window =
+            CASE
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Business'  THEN pcts.pct ELSE 0 END) > 50
+                    THEN N'Business ('  +
+                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Business' THEN pcts.pct ELSE 0 END)) +
+                         N'%)'
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct ELSE 0 END) > 50
+                    THEN N'Off-hours (' +
+                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct ELSE 0 END)) +
+                         N'%)'
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Weekend'   THEN pcts.pct ELSE 0 END) > 50
+                    THEN N'Weekend ('   +
+                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Weekend' THEN pcts.pct ELSE 0 END)) +
+                         N'%)'
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Unknown' THEN 1 ELSE 0 END) = 1
+                    THEN N'Unknown'
+                ELSE N'Spread'
+            END
+    FROM
+    (
+        SELECT
+            tb.query_hash,
+            tb.time_bucket,
+            pct =
+                /* decimal, not integer: CONVERT(integer, 50.99) = 50, so a genuine 50.1-50.99% majority was truncated to exactly 50 and failed the '> 50' test below, mislabeling the query 'Spread' */
+                CONVERT
+                (
+                    decimal(5, 1),
+                    100.0 * tb.executions /
+                    SUM(tb.executions) OVER (PARTITION BY tb.query_hash)
+                )
+        FROM #hi_time_buckets AS tb
+    ) AS pcts
+    GROUP BY
+        pcts.query_hash;
+
+    IF  @primary_window IS NOT NULL
+    AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #hi_primary_window AS pw
+        WHERE pw.primary_window = N'Unknown'
+    )
+    BEGIN
+        RAISERROR('Warning: some Query Store intervals longer than 60 minutes are split between windows, so primary_window is Unknown for some queries. @primary_window leaves those queries out.', 10, 1) WITH NOWAIT;
+    END;
+
+    /*
+    Step 4b: @primary_window narrows the eligible hashes before the
+    top-N picks, so a query outside the window does not take a slot.
+    */
+    DECLARE
+        @hi_window_removed bit = 0;
+
+    IF @primary_window IS NOT NULL
+    BEGIN
+        DELETE
+            e
+        FROM #hi_eligible AS e
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_primary_window AS pw
+            WHERE pw.query_hash = e.query_hash
+            AND   pw.primary_window LIKE
+                CASE
+                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'b%'
+                    THEN N'Business%'
+                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'o%'
+                    THEN N'Off-hours%'
+                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'w%'
+                    THEN N'Weekend%'
+                END
+        );
+
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            SELECT
+                @hi_window_removed = 1;
+        END;
+    END;
+
+    /*
+    Step 4c: Top N per metric (static SQL, temp tables only).
     query_hash breaks ties, so a rerun picks the same hashes at the cut.
     */
     INSERT
@@ -7886,163 +8535,20 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
         ORDER BY qs.total_rows DESC, qs.query_hash
     ) AS qs;
 
-    /*
-    Step 3: Score with PERCENT_RANK (static SQL, SELECT INTO)
-    A metric with a total of 0 (tempdb before SQL Server 2017, for one)
-    gets a NULL percentile, so it does not count in the score.
-    */
-    SELECT
-        qs.*,
-        cpu_pctl =
-            CASE WHEN qs.total_cpu_ms >=
-                      NULLIF(SUM(qs.total_cpu_ms) OVER (), 0) * 0.001
-                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_cpu_ms)
-            END,
-        duration_pctl =
-            CASE WHEN qs.total_duration_ms >=
-                      NULLIF(SUM(qs.total_duration_ms) OVER (), 0) * 0.001
-                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_duration_ms)
-            END,
-        reads_pctl =
-            CASE WHEN qs.total_physical_reads_mb >=
-                      NULLIF(SUM(qs.total_physical_reads_mb) OVER (), 0) * 0.001
-                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_physical_reads_mb)
-            END,
-        writes_pctl =
-            CASE WHEN qs.total_writes_mb >=
-                      NULLIF(SUM(qs.total_writes_mb) OVER (), 0) * 0.001
-                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_writes_mb)
-            END,
-        memory_pctl =
-            CASE WHEN qs.total_memory_mb >=
-                      NULLIF(SUM(qs.total_memory_mb) OVER (), 0) * 0.001
-                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_memory_mb)
-            END,
-        executions_pctl =
-            CASE WHEN qs.total_executions >=
-                      NULLIF(SUM(CONVERT(float, qs.total_executions)) OVER (), 0) * 0.001
-                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_executions)
-            END,
-        tempdb_pctl =
-            CASE WHEN qs.total_tempdb_mb >=
-                      NULLIF(SUM(qs.total_tempdb_mb) OVER (), 0) * 0.001
-                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_tempdb_mb)
-            END,
-        rows_pctl =
-            CASE WHEN qs.total_rows >=
-                      NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0) * 0.001
-                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_rows)
-            END,
-        cpu_share =
-            CONVERT(decimal(5, 1), 100.0 * qs.total_cpu_ms /
-            NULLIF(SUM(qs.total_cpu_ms) OVER (), 0)),
-        duration_share =
-            CONVERT(decimal(5, 1), 100.0 * qs.total_duration_ms /
-            NULLIF(SUM(qs.total_duration_ms) OVER (), 0)),
-        reads_share =
-            CONVERT(decimal(5, 1), 100.0 * qs.total_physical_reads_mb /
-            NULLIF(SUM(qs.total_physical_reads_mb) OVER (), 0)),
-        writes_share =
-            CONVERT(decimal(5, 1), 100.0 * qs.total_writes_mb /
-            NULLIF(SUM(qs.total_writes_mb) OVER (), 0)),
-        memory_share =
-            CONVERT(decimal(5, 1), 100.0 * qs.total_memory_mb /
-            NULLIF(SUM(qs.total_memory_mb) OVER (), 0)),
-        executions_share =
-            CONVERT
-            (
-                decimal(5, 1),
-                100.0 * qs.total_executions /
-                NULLIF(SUM(CONVERT(float, qs.total_executions)) OVER (), 0)
-            ),
-        tempdb_share =
-            CONVERT(decimal(5, 1), 100.0 * qs.total_tempdb_mb /
-            NULLIF(SUM(qs.total_tempdb_mb) OVER (), 0)),
-        rows_share =
-            CONVERT
-            (
-                decimal(5, 1),
-                100.0 * qs.total_rows /
-                NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0)
-            ),
-        /*10% of a total counts only when the query's own total is worth a look*/
-        has_large_share =
-            CASE
-                WHEN (qs.total_cpu_ms >= 1000 AND qs.total_cpu_ms >= NULLIF(SUM(qs.total_cpu_ms) OVER (), 0) * 0.10)
-                  OR (qs.total_duration_ms >= 1000 AND qs.total_duration_ms >= NULLIF(SUM(qs.total_duration_ms) OVER (), 0) * 0.10)
-                  OR (qs.total_physical_reads_mb >= 100 AND qs.total_physical_reads_mb >= NULLIF(SUM(qs.total_physical_reads_mb) OVER (), 0) * 0.10)
-                  OR (qs.total_writes_mb >= 100 AND qs.total_writes_mb >= NULLIF(SUM(qs.total_writes_mb) OVER (), 0) * 0.10)
-                  OR (qs.total_memory_mb >= 100 AND qs.total_memory_mb >= NULLIF(SUM(qs.total_memory_mb) OVER (), 0) * 0.10)
-                  OR (qs.total_executions >= 1000 AND qs.total_executions >= NULLIF(SUM(CONVERT(float, qs.total_executions)) OVER (), 0) * 0.10)
-                  OR (qs.total_tempdb_mb >= 100 AND qs.total_tempdb_mb >= NULLIF(SUM(qs.total_tempdb_mb) OVER (), 0) * 0.10)
-                  OR (qs.total_rows >= 100000 AND qs.total_rows >= NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0) * 0.10)
-                THEN 1
-                ELSE 0
-            END
-    INTO #hi_scored
-    FROM #hi_query_stats AS qs;
-
-    /*Step 3b: Stage query_ids for interesting hashes (reused by text, time bucketing, and identifiers)*/
-    SELECT
-        @current_table = 'inserting #hi_id_staging_queries',
-        @sql = @isolation_level;
-
-    IF @troubleshoot_performance = 1
-    BEGIN
-        EXECUTE sys.sp_executesql
-            @troubleshoot_insert,
-          N'@current_table nvarchar(100)',
-            @current_table;
-
-        SET STATISTICS XML ON;
-    END;
-
-    SELECT
-        @sql += N'
-SELECT DISTINCT
-    qsq.query_hash,
-    qsq.query_id,
-    qsq.query_text_id
-FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-JOIN #hi_interesting AS i
-    ON qsq.query_hash = i.query_hash
-OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
-
-    IF @debug = 1
-    BEGIN
-        PRINT LEN(@sql);
-        PRINT @sql;
-    END;
-
-    INSERT
-        #hi_id_staging_queries WITH (TABLOCK)
+    /*Keep the staged query_ids of the picked hashes only*/
+    DELETE
+        sq
+    FROM #hi_id_staging_queries AS sq
+    WHERE NOT EXISTS
     (
-        query_hash,
-        query_id,
-        query_text_id
-    )
-    EXECUTE sys.sp_executesql
-        @sql;
-
-    IF @troubleshoot_performance = 1
-    BEGIN
-        SET STATISTICS XML OFF;
-
-        EXECUTE sys.sp_executesql
-            @troubleshoot_update,
-          N'@current_table nvarchar(100)',
-            @current_table;
-
-        EXECUTE sys.sp_executesql
-            @troubleshoot_info,
-          N'@sql nvarchar(max),
-            @current_table nvarchar(100)',
-            @sql,
-            @current_table;
-    END;
+        SELECT
+            1/0
+        FROM #hi_interesting AS i
+        WHERE i.query_hash = sq.query_hash
+    );
 
     /*
-    Step 3c: The queries that ran in the window, ranked by executions per
+    Step 4d: The queries that ran in the window, ranked by executions per
     query_hash. The first one gives the query text and the object name,
     so only that row has the text.
     query_text_id comes from the staging table, so this does not read
@@ -8158,312 +8664,6 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
             @current_table nvarchar(100)',
             @sql,
             @current_table;
-    END;
-
-    /*Step 4: Time bucketing (starts from staged query_ids, skips query_store_query)*/
-    DECLARE
-        @hi_utc_to_local smallint = -@utc_minutes_difference,
-        /*A NULL hour is 8 hours from the other one, or 09:00 to 17:00 for both*/
-        @hi_work_start time(0) =
-            ISNULL(@work_start, ISNULL(DATEADD(HOUR, -8, @work_end), '09:00')),
-        @hi_work_end time(0) =
-            ISNULL(@work_end, ISNULL(DATEADD(HOUR, 8, @work_start), '17:00'));
-
-    SELECT
-        @current_table = 'inserting #hi_time_buckets',
-        @sql = @isolation_level;
-
-    IF @troubleshoot_performance = 1
-    BEGIN
-        EXECUTE sys.sp_executesql
-            @troubleshoot_insert,
-          N'@current_table nvarchar(100)',
-            @current_table;
-
-        SET STATISTICS XML ON;
-    END;
-
-    /*
-    Weekend detection uses DATEDIFF(DAY, 0, local) % 7 IN (5, 6), which is
-    independent of @@DATEFIRST and language: SQL Server's day 0 (1900-01-01)
-    is a Monday, so the modulo is 0=Mon..5=Sat..6=Sun everywhere. The old
-    DATEPART(WEEKDAY, ...) IN (1, 7) only meant Sat+Sun under @@DATEFIRST = 7;
-    on a DATEFIRST = 1 server it mislabeled Monday as Weekend and Saturday as
-    a weekday. The SELECT and GROUP BY expressions below must stay identical.
-
-    An interval longer than 60 minutes (the 1440 minute setting) can cross
-    a window boundary, so its bucket is Unknown unless it starts and ends
-    on a weekend. Shorter intervals are bucketed by their start time.
-
-    Equal work hours mean all day.
-
-    The hash join reads sys.query_store_plan once. With a small @top or
-    a short window, nested loops read its in-memory part again for every
-    staged query, about 14 ms each.
-    */
-    SELECT
-        @sql += N'
-SELECT
-    sq.query_hash,
-    time_bucket =
-        CASE
-            WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) > 60
-            AND
-            (
-                DATEDIFF
-                (
-                    DAY,
-                    0,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) % 7 NOT IN (5, 6)
-             OR DATEDIFF
-                (
-                    DAY,
-                    0,
-                    DATEADD(MINUTE, @utc_minutes_original - 1, CONVERT(datetime, qsrsi.end_time))
-                ) % 7 NOT IN (5, 6)
-            )
-                THEN N''Unknown''
-            WHEN DATEDIFF
-                 (
-                     DAY,
-                     0,
-                     DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                 ) % 7 IN (5, 6)
-                THEN N''Weekend''
-            WHEN
-            (
-                @work_start < @work_end
-            AND
-                CONVERT
-                (
-                    time,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) >= @work_start
-            AND
-                CONVERT
-                (
-                    time,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) < @work_end
-            )
-            OR
-            (
-                @work_start >= @work_end
-            AND
-                (
-                    CONVERT
-                    (
-                        time,
-                        DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                    ) >= @work_start
-                 OR
-                    CONVERT
-                    (
-                        time,
-                        DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                    ) < @work_end
-                )
-            )
-                THEN N''Business''
-            ELSE N''Off-hours''
-        END,
-    executions =
-        SUM(qsrs.count_executions)
-FROM #hi_id_staging_queries AS sq
-JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-    ON qsp.query_id = sq.query_id
-JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-    ON qsrs.plan_id = qsp.plan_id
-JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
-    ON qsrsi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
-WHERE qsrsi.end_time   >  @start_date
-AND   qsrsi.start_time <  @end_date' + @nc10;
-
-    /*A second append: pieces under 4000 characters would truncate as one.*/
-    SELECT
-        @sql += N'GROUP BY
-    sq.query_hash,
-    CASE
-        WHEN DATEDIFF(MINUTE, qsrsi.start_time, qsrsi.end_time) > 60
-        AND
-        (
-            DATEDIFF
-            (
-                DAY,
-                0,
-                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-            ) % 7 NOT IN (5, 6)
-         OR DATEDIFF
-            (
-                DAY,
-                0,
-                DATEADD(MINUTE, @utc_minutes_original - 1, CONVERT(datetime, qsrsi.end_time))
-            ) % 7 NOT IN (5, 6)
-        )
-            THEN N''Unknown''
-        WHEN DATEDIFF
-             (
-                 DAY,
-                 0,
-                 DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-             ) % 7 IN (5, 6)
-            THEN N''Weekend''
-        WHEN
-        (
-            @work_start < @work_end
-        AND
-            CONVERT
-            (
-                time,
-                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-            ) >= @work_start
-        AND
-            CONVERT
-            (
-                time,
-                DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-            ) < @work_end
-        )
-        OR
-        (
-            @work_start >= @work_end
-        AND
-            (
-                CONVERT
-                (
-                    time,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) >= @work_start
-             OR
-                CONVERT
-                (
-                    time,
-                    DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
-                ) < @work_end
-            )
-        )
-            THEN N''Business''
-        ELSE N''Off-hours''
-    END
-OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
-
-    /*
-    With the time zone known, the offset is the one in effect at each interval's
-    start time, not today's (#1003). It is a number, or a CASE over the daylight
-    saving change times in the time period, so it is written into every place the
-    parameter was used, the SELECT and the GROUP BY alike.
-    */
-    IF @utc_offset_case IS NOT NULL
-    BEGIN
-        SELECT
-            @sql =
-                REPLACE
-                (
-                    @sql,
-                    N'@utc_minutes_original',
-                    REPLACE(@utc_offset_case, N'{ts}', N'qsrsi.start_time')
-                );
-    END;
-
-    IF @debug = 1
-    BEGIN
-        PRINT LEN(@sql);
-        PRINT @sql;
-    END;
-
-    INSERT
-        #hi_time_buckets WITH (TABLOCK)
-    (
-        query_hash,
-        time_bucket,
-        executions
-    )
-    EXECUTE sys.sp_executesql
-        @sql,
-      N'@start_date datetimeoffset(7),
-        @end_date datetimeoffset(7),
-        @utc_minutes_original smallint,
-        @work_start time(0),
-        @work_end time(0)',
-        @start_date,
-        @end_date,
-        @hi_utc_to_local,
-        @hi_work_start,
-        @hi_work_end;
-
-    IF @troubleshoot_performance = 1
-    BEGIN
-        SET STATISTICS XML OFF;
-
-        EXECUTE sys.sp_executesql
-            @troubleshoot_update,
-          N'@current_table nvarchar(100)',
-            @current_table;
-
-        EXECUTE sys.sp_executesql
-            @troubleshoot_info,
-          N'@sql nvarchar(max),
-            @current_table nvarchar(100)',
-            @sql,
-            @current_table;
-    END;
-
-    /*Derive primary execution window per query_hash (static SQL)*/
-    INSERT
-        #hi_primary_window WITH (TABLOCK)
-    (
-        query_hash,
-        primary_window
-    )
-    SELECT
-        pcts.query_hash,
-        primary_window =
-            CASE
-                WHEN MAX(CASE WHEN pcts.time_bucket = N'Business'  THEN pcts.pct ELSE 0 END) > 50
-                    THEN N'Business ('  +
-                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Business' THEN pcts.pct ELSE 0 END)) +
-                         N'%)'
-                WHEN MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct ELSE 0 END) > 50
-                    THEN N'Off-hours (' +
-                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct ELSE 0 END)) +
-                         N'%)'
-                WHEN MAX(CASE WHEN pcts.time_bucket = N'Weekend'   THEN pcts.pct ELSE 0 END) > 50
-                    THEN N'Weekend ('   +
-                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Weekend' THEN pcts.pct ELSE 0 END)) +
-                         N'%)'
-                WHEN MAX(CASE WHEN pcts.time_bucket = N'Unknown' THEN 1 ELSE 0 END) = 1
-                    THEN N'Unknown'
-                ELSE N'Spread'
-            END
-    FROM
-    (
-        SELECT
-            tb.query_hash,
-            tb.time_bucket,
-            pct =
-                /* decimal, not integer: CONVERT(integer, 50.99) = 50, so a genuine 50.1-50.99% majority was truncated to exactly 50 and failed the '> 50' test below, mislabeling the query 'Spread' */
-                CONVERT
-                (
-                    decimal(5, 1),
-                    100.0 * tb.executions /
-                    SUM(tb.executions) OVER (PARTITION BY tb.query_hash)
-                )
-        FROM #hi_time_buckets AS tb
-    ) AS pcts
-    GROUP BY
-        pcts.query_hash;
-
-    IF  @primary_window IS NOT NULL
-    AND EXISTS
-    (
-        SELECT
-            1/0
-        FROM #hi_primary_window AS pw
-        WHERE pw.primary_window = N'Unknown'
-    )
-    BEGIN
-        RAISERROR('Warning: a Query Store interval longer than 60 minutes can cross a window boundary, so primary_window is Unknown for some queries. @primary_window leaves those queries out.', 10, 1) WITH NOWAIT;
     END;
 
     /*Step 5: Wait stats (SQL 2017+ only, two-stage approach)*/
@@ -9377,37 +9577,6 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
      OR s.has_large_share = 1
     );
 
-    /*@primary_window: remove the rows outside it, and note whether there were any*/
-    DECLARE
-        @hi_window_removed bit = 0;
-
-    IF @primary_window IS NOT NULL
-    BEGIN
-        DELETE
-            o
-        FROM #hi_output AS o
-        WHERE NOT EXISTS
-        (
-            SELECT
-                1/0
-            WHERE o.primary_window LIKE
-                CASE
-                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'b%'
-                    THEN N'Business%'
-                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'o%'
-                    THEN N'Off-hours%'
-                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'w%'
-                    THEN N'Weekend%'
-                END
-        );
-
-        IF ROWCOUNT_BIG() > 0
-        BEGIN
-            SELECT
-                @hi_window_removed = 1;
-        END;
-    END;
-
     IF @troubleshoot_performance = 1
     BEGIN
         SET STATISTICS XML OFF;
@@ -9579,9 +9748,9 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
                 THEN N'No Query Store runtime stats in the time window.'
                 WHEN @hi_surfaced = 0
                  AND @hi_window_removed = 1
-                THEN N'No detail rows: no query_hash with an impact score of 0.50 or more, or a large share of a total, is in the requested @primary_window. Run without @primary_window to see the others.'
+                THEN N'No detail rows: of the query hashes in the requested @primary_window, none of the top ones per metric (@top) has an impact score of 0.50 or more, or a large share of a total. Run without @primary_window to see the others.'
                 WHEN @hi_surfaced = 0
-                THEN N'No detail rows: no eligible query_hash has an impact score of 0.50 or more, or a large share of a total.'
+                THEN N'No detail rows: none of the top query hashes per metric (@top) has an impact score of 0.50 or more, or a large share of a total.'
                 WHEN @hi_max_pct >= 50
                 THEN N'Tune the surfaced queries for the most impact.' + @hi_basis
                 WHEN @hi_max_pct >= 25
@@ -10798,13 +10967,22 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
             )
         )
     )
+    /*A shape that is in either include list is returned*/
     AND
     (
-        NOT EXISTS
         (
-            SELECT
-                1/0
-            FROM #include_query_hashes AS iqh
+            NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #include_query_hashes AS iqh
+            )
+        AND NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #include_plan_hashes AS iph
+            )
         )
      OR EXISTS
         (
@@ -10812,15 +10990,6 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
                 1/0
             FROM #include_query_hashes AS iqh
             WHERE iqh.query_hash = ps.query_hash
-        )
-    )
-    AND
-    (
-        NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #include_plan_hashes AS iph
         )
      OR EXISTS
         (
@@ -12472,12 +12641,16 @@ SELECT
 
 /*
 @duration_ms filters plans, not intervals.
-A plan qualifies when any one of its runtime stats intervals in the
+A plan qualifies when the average of any one of its intervals in the
 time period meets @duration_ms. Every interval of a qualifying plan
 then counts, so its executions, totals and averages cover all of its
 runs. Filtering the intervals themselves dropped the fast runs of a
 plan before they were added up, which understated executions and
 totals and overstated averages.
+
+Query Store can hold two rows for one plan, interval, and execution
+type, one from disk and one from memory, so the test is on their
+total duration divided by their total executions.
 
 The interval filters built so far (time period, execution type, work
 hours) apply to the intervals that are looked at here. Plan level
@@ -12509,11 +12682,14 @@ BEGIN
 
     SELECT
         @sql += N'
+    SELECT DISTINCT
+        interval_averages.plan_id
+    FROM
+    (
     SELECT
         qsrs.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-    WHERE qsrs.avg_duration >= (@duration_ms * 1000.)
-    AND
+    WHERE
     (
         (
             1 = 1
@@ -12542,7 +12718,13 @@ BEGIN
     + N'
     )
     GROUP BY
-        qsrs.plan_id
+        qsrs.plan_id,
+        qsrs.runtime_stats_interval_id,
+        qsrs.execution_type
+    HAVING
+        SUM(qsrs.avg_duration * qsrs.count_executions) >=
+        CONVERT(float, @duration_ms) * 1000 * SUM(qsrs.count_executions)
+    ) AS interval_averages
     OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
@@ -14268,7 +14450,9 @@ We just need to know that these plans have enough executions.
 
 The rows are summed per query, and query_id comes from
 sys.query_store_plan, which has it, instead of a join to
-sys.query_store_query.
+sys.query_store_query. On SQL Server 2022 and later, the variants of
+a parameter sensitive plan have their own query_ids, so they are
+summed under their parent query_id.
 
 The executions are counted in the current time period only, over
 every plan of the query: the execution type and work hours filters
@@ -14281,6 +14465,36 @@ filtered out of the comparison it belongs in.
 */
 IF @execution_count > 0
 BEGIN
+    /*Every plan with its query_id, or the parent query_id for a variant*/
+    DECLARE
+        @plans_by_parent nvarchar(max);
+
+    SELECT
+        @plans_by_parent =
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN N'
+    (
+        SELECT
+            qsp.plan_id,
+            query_id =
+                ISNULL(qsqv.parent_query_id, qsp.query_id)
+        FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+        LEFT JOIN
+        (
+            SELECT
+                qsqv.query_variant_query_id,
+                parent_query_id =
+                    MAX(qsqv.parent_query_id)
+            FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+            GROUP BY
+                qsqv.query_variant_query_id
+        ) AS qsqv
+          ON qsqv.query_variant_query_id = qsp.query_id
+    )'
+                ELSE @database_name_quoted + N'.sys.query_store_plan'
+            END;
+
     SELECT
         @current_table = 'inserting #plan_ids_having_enough_executions',
         @sql = @isolation_level;
@@ -14303,7 +14517,7 @@ BEGIN
     (
        SELECT
            qsp.query_id
-       FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+       FROM ' + @plans_by_parent + N' AS qsp
        JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
          ON qsp.plan_id = qsrs.plan_id
        WHERE 1 = 1
@@ -14314,7 +14528,7 @@ BEGIN
        HAVING
            SUM(qsrs.count_executions) >= @execution_count
     ) AS qualifying_queries
-    JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp_all
+    JOIN ' + @plans_by_parent + N' AS qsp_all
       ON qsp_all.query_id = qualifying_queries.query_id
     OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
