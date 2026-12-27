@@ -159,7 +159,7 @@ When logging blocking to a table, each blocking episode gets one row per process
 
 When logging waits, the keeper session decides about waits with a duration of zero, not the logging call. A session made with `@wait_duration_ms = 0` and `@gimme_danger = 1` has them logged. One made with `@gimme_danger = 0` does not collect them. A session made with `@wait_duration_ms = 0` by an older version does not have this setting, so there `@gimme_danger` of the logging call decides. Create the session again to change that.
 
-A log table of compiles or recompiles that was made on a build without the `sql_statement_post_compile` event gets the columns `compile_cpu_ms` and `compile_duration_ms` when logging runs on a build that has the event. Its older rows have NULL in them.
+A log table of compiles or recompiles that was made on a build without the `sql_statement_post_compile` event gets the columns `compile_cpu_ms` and `compile_duration_ms` when logging runs on a build that has the event. Its older rows have NULL in them. Create a compiles session that was made on the old build again: it collects the old events, which are not logged on the new build.
 
 Each logged row also has an event_time_utc column. The next logging run starts after the newest event_time_utc already in the table. This keeps the start point right when the clocks change for daylight saving time. A log table made by an older version gets the column on the next run. Rows logged before that have NULL in it, and the run starts after their newest event_time, converted to UTC with the current offset. A run never starts before the @delete_retention_days cutoff, so deleted rows are not logged again.
 
