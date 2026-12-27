@@ -404,6 +404,18 @@ DECLARE
     @is_system_health bit = 0,
     @is_system_health_msg nchar(1),
     @ring_buffer_truncated bit = 0,
+    @ring_buffer_data nvarchar(max),
+    @ring_event xml,
+    @ring_event_start bigint,
+    @ring_event_next bigint,
+    @ring_event_count bigint = 0,
+    @ring_events_removed bigint = 0,
+    @ring_events_dropped bigint = 0,
+    @ring_oldest_event datetime2(7),
+    @ring_oldest_event_msg nvarchar(30),
+    @ring_events_missing bit = 0,
+    @events_skipped integer = 0,
+    @reports_skipped integer = 0,
     @target_found bit = 0,
     @reports_left_out integer,
     @missing_permission nvarchar(60),
@@ -803,14 +815,6 @@ Either pick a different session or change both
 @target_type to be ''event_file'' or ''ring_buffer''
 and @log_to_table to be 0.', 11, 0) WITH NOWAIT;
     RETURN;
-END
-
-IF  @is_system_health = 1
-AND @target_type IS NULL
-BEGIN
-    RAISERROR('No @target_type specified, using the ''event_file'' for system_health.', 0, 1) WITH NOWAIT;
-    SELECT
-        @target_type = 'event_file';
 END
 
 /*
@@ -1526,8 +1530,7 @@ handles, so the run read nothing and said nothing. Those targets are
 left out of the pick, so a session with ring_buffer and a counter
 reads the ring_buffer.
 */
-IF  @target_type IS NULL
-AND @is_system_health = 0
+IF @target_type IS NULL
 BEGIN
     IF @azure = 0
     BEGIN
@@ -1557,6 +1560,12 @@ BEGIN
         ORDER BY
             t.target_name
         OPTION(RECOMPILE);
+    END;
+
+    IF  @is_system_health = 1
+    AND @target_type IS NOT NULL
+    BEGIN
+        RAISERROR('No @target_type specified, using the %s target for system_health.', 0, 1, @target_type) WITH NOWAIT;
     END;
 END;
 
@@ -1629,13 +1638,8 @@ BEGIN
             RAISERROR('Inserting to #x for target type: %s and system health: %s', 0, 1, @target_type, @is_system_health_msg) WITH NOWAIT;
         END;
 
-        INSERT
-            #x WITH(TABLOCKX)
-        (
-            x
-        )
         SELECT
-            x = TRY_CAST(t.target_data AS xml)
+            @ring_buffer_data = t.target_data
         FROM sys.dm_xe_session_targets AS t
         JOIN sys.dm_xe_sessions AS s
           ON s.address = t.event_session_address
@@ -1652,13 +1656,8 @@ BEGIN
             RAISERROR('Inserting to #x for target type: %s and system health: %s', 0, 1, @target_type, @is_system_health_msg) WITH NOWAIT;
         END;
 
-        INSERT
-            #x WITH(TABLOCKX)
-        (
-            x
-        )
         SELECT
-            x = TRY_CAST(t.target_data AS xml)
+            @ring_buffer_data = t.target_data
         FROM sys.dm_xe_database_session_targets AS t
         JOIN sys.dm_xe_database_sessions AS s
           ON s.address = t.event_session_address
@@ -1666,6 +1665,112 @@ BEGIN
         AND   t.target_name = N'ring_buffer'
         OPTION(RECOMPILE);
     END;
+
+    /*No RECOMPILE hint: it converts the XML once more to compile the plan*/
+    INSERT
+        #x WITH(TABLOCKX)
+    (
+        x
+    )
+    SELECT
+        x = TRY_CAST(@ring_buffer_data AS xml);
+
+    /*
+    One event that is not valid XML for SQL Server, like a plan with more than
+    128 levels, makes the whole buffer NULL. Then convert the events one by one.
+    Each gets its own RingBufferTarget element, so the reads below work on
+    both forms. The first row holds the attributes of the target.
+    */
+    IF  @ring_buffer_data IS NOT NULL
+    AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #x AS x
+        WHERE x.x IS NULL
+    )
+    BEGIN
+        TRUNCATE TABLE #x;
+
+        INSERT
+            #x WITH(TABLOCKX)
+        (
+            x
+        )
+        SELECT
+            x =
+                TRY_CAST
+                (
+                    LEFT(@ring_buffer_data, CHARINDEX(N'>', @ring_buffer_data)) +
+                    N'</RingBufferTarget>'
+                    AS xml
+                );
+
+        SELECT
+            @ring_event_start =
+                CHARINDEX(N'<event name="', @ring_buffer_data COLLATE Latin1_General_BIN2);
+
+        WHILE @ring_event_start > 0
+        BEGIN
+            SELECT
+                @ring_event_next =
+                    CHARINDEX(N'<event name="', @ring_buffer_data COLLATE Latin1_General_BIN2, @ring_event_start + 1);
+
+            SELECT
+                @ring_event =
+                    TRY_CAST
+                    (
+                        N'<RingBufferTarget>' +
+                        SUBSTRING
+                        (
+                            @ring_buffer_data,
+                            @ring_event_start,
+                            CASE
+                                WHEN @ring_event_next > 0
+                                THEN @ring_event_next
+                                ELSE CHARINDEX(N'</RingBufferTarget>', @ring_buffer_data COLLATE Latin1_General_BIN2, @ring_event_start)
+                            END - @ring_event_start
+                        ) +
+                        N'</RingBufferTarget>'
+                        AS xml
+                    );
+
+            IF @ring_event IS NOT NULL
+            BEGIN
+                INSERT
+                    #x
+                (
+                    x
+                )
+                VALUES
+                (
+                    @ring_event
+                );
+            END;
+            ELSE
+            BEGIN
+                SELECT
+                    @events_skipped += 1,
+                    @reports_skipped +=
+                        CASE
+                            WHEN SUBSTRING(@ring_buffer_data, @ring_event_start, 100) LIKE
+                                 CASE
+                                     WHEN @is_system_health = 1
+                                     THEN N'<event name="sp[_]server[_]diagnostics[_]component[_]result"%'
+                                     ELSE N'<event name="blocked[_]process[_]report"%'
+                                 END
+                            THEN 1
+                            ELSE 0
+                        END;
+            END;
+
+            SELECT
+                @ring_event_start = @ring_event_next;
+        END;
+    END;
+
+    SELECT
+        @ring_buffer_data = NULL;
 END;
 
 /*
@@ -1685,6 +1790,55 @@ BEGIN
         @ring_buffer_truncated = 1;
 
     RAISERROR(N'Warning: the ring buffer XML for session %s was truncated, so the newest events are missing and counts and totals are not complete. Use an event_file target.', 10, 1, @session_name) WITH NOWAIT;
+END;
+
+/*
+A full ring buffer removes its oldest events to make room, and does not count
+them as dropped. That only matters when the window starts before the oldest
+event that is left. A logging run compares with the newest logged report
+instead, once that is known.
+*/
+IF LOWER(@target_type) = N'ring_buffer'
+BEGIN
+    SELECT
+        @ring_event_count =
+            x.x.value('(/RingBufferTarget/@eventCount)[1]', 'bigint'),
+        @ring_events_dropped =
+            ISNULL(x.x.value('(/RingBufferTarget/@droppedCount)[1]', 'bigint'), 0),
+        @ring_events_removed =
+            x.x.value('(/RingBufferTarget/@totalEventsProcessed)[1]', 'bigint')
+    FROM #x AS x
+    WHERE x.x.exist('/RingBufferTarget/@eventCount') = 1
+    OPTION(RECOMPILE);
+
+    /*The events are in order, so the first one in each row is enough*/
+    SELECT
+        @ring_oldest_event =
+            MIN(x.x.value('(/RingBufferTarget/event/@timestamp)[1]', 'datetime2(7)'))
+    FROM #x AS x
+    WHERE x.x.exist('/RingBufferTarget/event/@timestamp') = 1
+    OPTION(RECOMPILE);
+
+    SELECT
+        @ring_events_removed =
+            @ring_events_removed - @ring_event_count - @ring_events_dropped,
+        @ring_oldest_event_msg =
+            CONVERT(nvarchar(30), CONVERT(datetime2(0), @ring_oldest_event), 126);
+
+    IF  @ring_events_removed > 0
+    AND @ring_oldest_event > @start_date
+    AND @log_to_table = 0
+    BEGIN
+        SELECT
+            @ring_events_missing = 1;
+
+        RAISERROR(N'Warning: the ring buffer of session %s was full and removed %I64d older events. Any blocking from before %s UTC is missing. Use a larger ring buffer or an event_file target.', 10, 1, @session_name, @ring_events_removed, @ring_oldest_event_msg) WITH NOWAIT;
+    END;
+
+    IF @ring_events_dropped > 0
+    BEGIN
+        RAISERROR(N'Warning: the ring buffer of session %s dropped %I64d events since it started, so blocking may be missing. Use a larger ring buffer or an event_file target.', 10, 1, @session_name, @ring_events_dropped) WITH NOWAIT;
+    END;
 END;
 
 /*
@@ -1813,7 +1967,8 @@ BEGIN
     definition. Matching on that keeps a session from reading the files
     of one whose name merely starts the same. The NOT LIKE on the read
     below drops a name that itself starts with _0_, which the wildcard
-    would still match.
+    would still match. Azure Blob Storage takes no wildcard: there the
+    path is a prefix, and every blob that starts with it is read.
     */
     SELECT
         @file_name_like =
@@ -1823,7 +1978,12 @@ BEGIN
                 CHARINDEX(N'\', REVERSE(REPLACE(@file_name, N'/', N'\')) + N'\') - 1
             ),
         @file_name =
-            @file_name + N'_0_*.xel';
+            @file_name +
+            CASE
+                WHEN LOWER(@file_name) LIKE N'https://%'
+                THEN N'_0_'
+                ELSE N'_0_*.xel'
+            END;
 
     SELECT
         @file_name_like =
@@ -1869,8 +2029,20 @@ BEGIN
         @file_name_like,
         @start_date,
         @end_date;
+
+    /*Only blocked process reports are read here*/
+    SELECT
+        @events_skipped = COUNT_BIG(*),
+        @reports_skipped = COUNT_BIG(*)
+    FROM #x AS x
+    WHERE x.x IS NULL
+    OPTION(RECOMPILE);
 END;
 
+IF @events_skipped > 0
+BEGIN
+    RAISERROR(N'Warning: %d events of session %s could not be converted to XML and were skipped. Blocked process reports among them, missing from the results: %d. Read the target of the session to see them.', 10, 1, @events_skipped, @session_name, @reports_skipped) WITH NOWAIT;
+END;
 
 IF  LOWER(@target_type) = N'ring_buffer'
 AND @is_system_health = 0
@@ -5007,6 +5179,13 @@ BEGIN
         @max_event_time OUTPUT,
         @fallback_date = @start_date_fallback;
 
+    /*Events that were logged before the ring buffer removed them are not missing*/
+    IF  @ring_events_removed > 0
+    AND @ring_oldest_event > @max_event_time
+    BEGIN
+        RAISERROR(N'Warning: the ring buffer of session %s was full and removed %I64d older events, so reports from before %s UTC may not be logged. Run this more often, or use a larger ring buffer or an event_file target.', 10, 1, @session_name, @ring_events_removed, @ring_oldest_event_msg) WITH NOWAIT;
+    END;
+
     SET @dsql += N'
 AND   bs.event_time_utc > @max_event_time';
 END;
@@ -5649,6 +5828,29 @@ BEGIN
             CASE
                 WHEN @ring_buffer_truncated = 1
                 THEN N' The ring buffer XML was truncated, so the newest events are missing. Use an event_file target.'
+                ELSE N''
+            END +
+            CASE
+                WHEN @ring_events_missing = 1
+                THEN N' The ring buffer was full and removed ' +
+                     CONVERT(nvarchar(30), @ring_events_removed) +
+                     N' older events, so any blocking from before ' +
+                     @ring_oldest_event_msg +
+                     N' UTC is missing.'
+                ELSE N''
+            END +
+            CASE
+                WHEN @ring_events_dropped > 0
+                THEN N' The ring buffer dropped ' +
+                     CONVERT(nvarchar(30), @ring_events_dropped) +
+                     N' events since it started, so blocking may be missing.'
+                ELSE N''
+            END +
+            CASE
+                WHEN @reports_skipped > 0
+                THEN N' ' +
+                     CONVERT(nvarchar(30), @reports_skipped) +
+                     N' blocked process reports could not be converted to XML and are missing.'
                 ELSE N''
             END,
         1;
