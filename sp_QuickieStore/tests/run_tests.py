@@ -4172,8 +4172,8 @@ SELECT /*pp_r8rn*/ @i = d.id FROM (SELECT s.id, rn = ROW_NUMBER() OVER (PARTITIO
    keeps the Filter above the scan */
 SELECT /*pp_r8cs*/ @s = d.u FROM (SELECT TOP (1000) s.id, u = UPPER(s.c) + CONVERT(varchar(10), s.b * 2) FROM dbo.pp_small AS s ORDER BY s.id) AS d WHERE d.u LIKE 'X%';
 
-/* 8, positive: a mixed predicate, a table column and a window aggregate. The column part could
-   filter earlier, so it counts; the finding says the other part reads a window result */
+/* 8, negative: a mixed predicate, a window aggregate and a column that is not in its PARTITION BY.
+   The column part cannot filter earlier, as the window counts the rows it would drop */
 SELECT /*pp_r8mix*/ @i = d.id FROM (SELECT s.id, s.b, cnt = COUNT_BIG(*) OVER (PARTITION BY s.a) FROM dbo.pp_small AS s) AS d WHERE d.b = 3 AND d.cnt > 2;
 
 /* 8, negative: a wide (per index) UPDATE. The optimizer adds a Filter over the Split (and over a Table Spool that
@@ -4702,8 +4702,7 @@ def plan_parsing_tests(server, password, R):
         # range seek that also outputs a computed column (r1b). The harness
         # cuts wide columns at 200 characters, so read these at full width.
         out, combined, found_full = pp_run(server, password,
-                                           [ids["r1"], ids["r1b"], ids["r4b"], ids["r4self"], ids["r1tv"], ids["r1tvmax"], ids["r2c"], ids["r8mix"], ids["r11"]]
-                                           + ([ids["r8bat2"]] if "r8bat2" in ids else []),
+                                           [ids["r1"], ids["r1b"], ids["r4b"], ids["r4self"], ids["r1tv"], ids["r1tvmax"], ids["r2c"], ids["r11"]],
                                            width=8000)
         found_full = found_full or []
 
@@ -4880,11 +4879,7 @@ def plan_parsing_tests(server, password, R):
         R.check(G, "rule 8 fires for a late filter that compares a column with a VALUES list value",
                 pp_has(found, ids["r8val"], 8),
                 "no row" + pp_operators(server, password, ids["r8val"]))
-        mix_text = full_text("r8mix", 8)
-        R.check(G, "rule 8 fires for a mixed predicate and says part of it reads a window result",
-                pp_has(found, ids["r8mix"], 8) and "[b]=(3)" in mix_text
-                and "part of the predicate reads an aggregate" in mix_text,
-                mix_text[:200])
+        quiet("r8mix", 8, "rule 8 stays quiet for a column that is not in the PARTITION BY of a window below")
 
         # A batch mode Window Aggregate has empty DefinedValues. Batch mode on rowstore is SQL Server 2019+
         # (compatibility level 150), so this is skipped on SQL Server 2017 and earlier.
@@ -4903,11 +4898,7 @@ def plan_parsing_tests(server, password, R):
                 R.check(G, "batch mode window fixture has a Window Aggregate with no DefinedValue",
                         "BATCHWIN:1" in out, out[:200])
                 quiet("r8bat", 8, "rule 8 stays quiet when the other part of an OR reads a batch mode COUNT(*) OVER result")
-                bat_text = full_text("r8bat2", 8)
-                R.check(G, "rule 8 fires for the AND form and says part of it reads a window result",
-                        pp_has(found, ids["r8bat2"], 8) and "[k]=(3)" in bat_text
-                        and "part of the predicate reads an aggregate" in bat_text,
-                        bat_text[:200])
+                quiet("r8bat2", 8, "rule 8 stays quiet for a column that is not in the PARTITION BY of a batch mode window")
 
         # Rule 0: a plan that is only an IF condition is checked or skipped
         quiet("cond", 0, "rule 0 does not fire for a plan that is only an IF condition")
@@ -6604,6 +6595,20 @@ def plan_rules_tests(server, password, R):
                 (ids["pr_r7"], 7) in found,
                 "rule 7 did not fire for the query that ran 1,500 times in the last day")
 
+        # Today up to a week ahead with @workdays = 1 is one work day so far, not
+        # five. On a weekend the workday filter leaves no runtime stats to check.
+        out, _ = _sqlcmd(server, password,
+                         "SET NOCOUNT ON; SELECT 'DAY:' + CONVERT(varchar(1), DATEDIFF(DAY, 0, SYSDATETIME()) % 7) "
+                         "+ '|' + CONVERT(varchar(10), SYSDATETIME(), 120) "
+                         "+ '|' + CONVERT(varchar(10), DATEADD(DAY, 7, SYSDATETIME()), 120);")
+        w = re.search(r"DAY:(\d)\|(\S+)\|(\S+)", out)
+        if int(w.group(1)) < 5:
+            out, combined, found = run_rules(
+                ", @workdays = 1, @work_start = '00:00', @work_end = '00:00', @start_date = '%s', @end_date = '%s'"
+                % (w.group(2), w.group(3)))
+            R.check(G, "rule 7 does not count work days that have not happened yet",
+                    (ids["pr_r7"], 7) in found, str(pp_sql_errors(combined)[:2]))
+
         # Rule 2, MaxDOPSetToOne from a query level MAXDOP 1. With a server MAXDOP
         # of 1 and a database MAXDOP of 4 the effective MAXDOP is 4, so the 1
         # came from the query. It used to be skipped, because the server setting
@@ -6648,7 +6653,16 @@ def plan_rules_tests(server, password, R):
 PS_DB = "fix_dd_1095_qs_" + "x" * 50
 # set offline before the procedure runs: a plan names a table in it
 PS_OFF_DB = "fix_dd_1095_off"
+# online: its column types can be read
+PS_ON_DB = "fix_dd_1279_on"
 PS_LONG = "L" * 124
+
+# one row that says it is 1,000,000, for the size gate of rule 9
+PS_OTHER_SQL = """
+CREATE TABLE dbo.o (i integer NOT NULL, code varchar(20) NOT NULL);
+INSERT dbo.o (i, code) VALUES (5, '5');
+UPDATE STATISTICS dbo.o WITH ROWCOUNT = 1000000, PAGECOUNT = 5000;
+"""
 
 PS_FIXTURE_SQL = """
 SET NOCOUNT ON;
@@ -6684,6 +6698,10 @@ CREATE TABLE dbo.h (a integer NOT NULL, st integer NOT NULL);
 INSERT dbo.h WITH (TABLOCK) (a, st) SELECT t.id, t.id % 5 FROM dbo.t AS t;
 CREATE TABLE dbo.{long} (a integer NOT NULL, st integer NOT NULL);
 INSERT dbo.{long} WITH (TABLOCK) (a, st) SELECT h.a, h.st FROM dbo.h AS h;
+/* a nullable indexed key and enough outer rows, for a NOT IN that seeks for both of its tests */
+CREATE TABLE dbo.fk (id integer NOT NULL PRIMARY KEY CLUSTERED, k integer NULL, z integer NOT NULL);
+INSERT dbo.fk WITH (TABLOCK) (id, k, z) SELECT b.id, b.id % 5000 + 100, b.id FROM dbo.[Brand Sales] AS b WHERE b.id <= 100000;
+CREATE INDEX x_k ON dbo.fk (k);
 CREATE TABLE dbo.nt (nv nvarchar(20) NOT NULL);
 INSERT dbo.nt WITH (TABLOCK) (nv) SELECT t.sd FROM dbo.t AS t;
 """.replace("{long}", PS_LONG)
@@ -6722,7 +6740,23 @@ PS_QUERIES = {
     "neall": ("SELECT zq_neall = COUNT_BIG(*) FROM dbo.h AS f WHERE f.a <>ALL (SELECT t.n FROM dbo.t AS t WHERE t.i > 8);", (5,), ()),
     "longname": ("SELECT zq_longname = SUM(x.m) FROM dbo.h AS o CROSS APPLY (SELECT m = MAX(l.st) FROM dbo." + PS_LONG
                  + " AS l WHERE l.a = o.a) AS x OPTION (LOOP JOIN, MAXDOP 1);", (1,), ()),
-    "otherdb": ("SELECT zq_otherdb = COUNT_BIG(*) FROM " + PS_OFF_DB + ".dbo.o AS s WHERE CAST(s.i AS varchar(10)) = '5';", (10,), ()),
+    "otherdb": ("SELECT zq_otherdb = COUNT_BIG(*) FROM " + PS_OFF_DB + ".dbo.o AS s WHERE CAST(s.i AS varchar(10)) = '5';", (9,), (10,)),
+    "ondb": ("SELECT zq_ondb = COUNT_BIG(*) FROM " + PS_ON_DB + ".dbo.o AS s WHERE CAST(s.code AS integer) = 500;", (9, 10), ()),
+    "ondbseeks": ("SELECT zq_ondbseeks = COUNT_BIG(*) FROM " + PS_ON_DB + ".dbo.o AS s WHERE CAST(s.i AS bigint) = 500;", (9,), (10,)),
+    "samerow": ("SELECT zq_samerow = COUNT_BIG(*) FROM dbo.[Brand Sales] AS s WHERE s.k < s.b;", (), (9,)),
+    "samerowor": ("SELECT zq_samerowor = COUNT_BIG(*) FROM dbo.[Brand Sales] AS s WHERE s.k < s.b OR s.k = 5;", (), (9,)),
+    "samerowand": ("SELECT zq_samerowand = COUNT_BIG(*) FROM dbo.[Brand Sales] AS s WHERE s.id < s.b AND s.k = 5;", (9,), ()),
+    "inlist": ("SELECT zq_inlist = COUNT_BIG(*) FROM dbo.[Brand Sales] AS s WHERE s.k IN (5, 6, 7);", (9,), ()),
+    "notinseek": ("SELECT zq_notinseek = COUNT_BIG(*) FROM dbo.t AS p WHERE p.id NOT IN (SELECT f.k FROM dbo.fk AS f WHERE f.z > 5) OPTION (LOOP JOIN, MAXDOP 1);", (5,), ()),
+    "notinother": ("SELECT zq_notinother = COUNT_BIG(*) FROM dbo.t AS p WHERE p.i NOT IN (SELECT f.z FROM dbo.fk AS f WHERE f.k IS NULL) "
+                   "AND EXISTS (SELECT 1/0 FROM dbo.fk AS g WITH (FORCESEEK) WHERE g.k = p.id AND g.z > 5) OPTION (LOOP JOIN, MAXDOP 1);", (), (5,)),
+    "winbase": ("SELECT zq_winbase = SUM(d.c) FROM (SELECT s.i, s.n, c = COUNT_BIG(*) OVER (PARTITION BY s.i) FROM dbo.t AS s) AS d WHERE d.n = 3;", (), (8,)),
+    "winall": ("SELECT zq_winall = SUM(d.c) FROM (SELECT s.i, c = COUNT_BIG(*) OVER () FROM dbo.t AS s) AS d WHERE d.i = 3;", (), (8,)),
+    # SQL Server 2019 and earlier keep this part above the window, later versions push it below
+    "winpart": ("DECLARE @a integer = 3; SELECT zq_winpart = COUNT_BIG(*) FROM (SELECT s.i, rn = ROW_NUMBER() OVER (PARTITION BY s.i ORDER BY s.id) "
+                "FROM dbo.t AS s) AS d WHERE (d.i = @a OR d.i = CHECKSUM(NEWID()) % 5) AND d.rn = 1;", (8,), ()),
+    "wintwo": ("SELECT zq_wintwo = COUNT_BIG(*) FROM (SELECT s.i, rn = ROW_NUMBER() OVER (PARTITION BY s.i ORDER BY s.id), "
+               "q = ROW_NUMBER() OVER (PARTITION BY s.n ORDER BY s.id) FROM dbo.t AS s) AS d WHERE d.i = CHECKSUM(NEWID()) % 5 AND d.rn = 1 AND d.q > 0;", (), (8,)),
     "topfirst": ("SELECT zq_topfirst = SUM(x.id) FROM dbo.few AS f OUTER APPLY (SELECT TOP (1) b.id FROM dbo.[Brand Sales] AS b) AS x " + _PS_APPLY, (), (18,)),
     "topwhere": ("SELECT zq_topwhere = SUM(x.id) FROM dbo.few AS f CROSS APPLY (SELECT TOP (1) b.id FROM dbo.[Brand Sales] AS b WHERE b.b = f.a) AS x " + _PS_APPLY, (18,), ()),
     "valueside": ("SELECT zq_valueside = COUNT_BIG(*) FROM dbo.t AS s WHERE CONVERT(nvarchar(8), GETDATE(), 112) = s.vs;", (6,), ()),
@@ -6758,6 +6792,11 @@ PS_TEXT = (
     ("implicit", 10, "a Windows collation can still seek", "NULL"),
     ("floatside", 9, "a Windows collation can still seek", "would let it seek"),
     ("isnull", 9, "has to be rewritten", "Windows collation"),
+    ("ondb", 9, "has to be rewritten", "would let it seek"),
+    ("ondbseeks", 9, "would let it seek", "could not be read"),
+    ("otherdb", 9, "could not be read", "would let it seek"),
+    ("samerowand", 9, "An index on [k] would", "[id],"),
+    ("notinseek", 5, "NOT EXISTS", "[z] IS NULL"),
 )
 
 
@@ -6844,7 +6883,9 @@ def plan_shapes_tests(server, password, R):
         for text, database in (
                 (PS_FIXTURE_SQL, "master"), (PS_OBJECTS_SQL, PS_DB),
                 ("IF DB_ID(N'{0}') IS NULL CREATE DATABASE {0};".format(PS_OFF_DB), "master"),
-                ("CREATE TABLE dbo.o (i integer NOT NULL); INSERT dbo.o (i) VALUES (5);", PS_OFF_DB)):
+                (PS_OTHER_SQL, PS_OFF_DB),
+                ("IF DB_ID(N'{0}') IS NULL CREATE DATABASE {0};".format(PS_ON_DB), "master"),
+                (PS_OTHER_SQL, PS_ON_DB)):
             _, errs = sql(text, database=database)
             if errs:
                 R.check(G, "scratch database built", False, str(errs[:2]))
@@ -6904,6 +6945,8 @@ def plan_shapes_tests(server, password, R):
         _, errs = sql("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET ONLINE; "
                       "DROP DATABASE {0}; END;".format(PS_OFF_DB), database="master")
         R.check(G, "other database dropped", not errs, str(errs))
+        _, errs = sql("DROP DATABASE IF EXISTS %s;" % PS_ON_DB, database="master")
+        R.check(G, "online other database dropped", not errs, str(errs))
 
 
 # Parameter, date and Query Store state checks (#1026)
