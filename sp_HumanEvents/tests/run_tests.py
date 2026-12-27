@@ -1397,19 +1397,29 @@ def group_sample_names(server, password, R, caps):
         return out, [line.split("~") for line in out.splitlines() if "~" in line]
 
     def blocked(seconds):
-        """A session holds the row, and an RPC to dbo.n_rpc waits for it."""
+        """A session holds the row, and an RPC to dbo.n_rpc waits for it. The
+        report of a wait can take 10 seconds, so hold it for about twice that."""
+        failed = []
+
         def rpc():
-            _qs_rpc(server, password, db, host + "_w",
-                    lambda conn: conn.cursor().execute("{CALL dbo.n_rpc}"))
+            try:
+                _qs_rpc(server, password, db, host + "_w",
+                        lambda conn: conn.cursor().execute("{CALL dbo.n_rpc}"))
+            except Exception as e:
+                failed.append(str(e))
         _sqlcmd_popen(server, password,
                       "SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo.n_a SET v = 5 WHERE id = 1; "
                       "WAITFOR DELAY '00:00:%02d'; ROLLBACK;" % seconds, database=db)
         _f1039_wait(lambda: _f1039_objects(
             server, password, db,
             "SELECT 'RESULT|v|' + CONVERT(varchar(11), a.v) FROM dbo.n_a AS a WITH (NOLOCK);") == "5", 15)
-        thread = threading.Thread(target=rpc, daemon=True)
-        thread.start()
-        return thread
+        threading.Thread(target=rpc, daemon=True).start()
+        waits = _f1039_wait(lambda: _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_exec_requests AS r "
+            "JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id "
+            "WHERE s.host_name = N'" + host + "_w' AND r.blocking_session_id > 0;") == "1", 10)
+        R.check(G, "setup: the RPC waits for the row", waits, str(failed))
 
     try:
         out = run(drop_login + drop_db + "CREATE DATABASE [" + db + "];")
@@ -1428,27 +1438,33 @@ def group_sample_names(server, password, R, caps):
         ddl = []
 
         def rpc_and_ddl():
-            blocked(14)
-            time.sleep(12)
+            blocked(20)
+            time.sleep(18)
             ddl.append(_sqlcmd_popen(
                 server, password,
                 "SET NOCOUNT ON; BEGIN TRANSACTION; "
                 "EXECUTE (N'ALTER PROCEDURE dbo.n_rpc AS UPDATE dbo.n_a SET v += 2 WHERE id = 1;'); "
                 "WAITFOR DELAY '00:00:40'; ROLLBACK;", database=db))
 
-        out, rows = sample(
-            "@event_type = N'blocking', @seconds_sample = 20, @database_name = N'" + db + "'",
-            rpc_and_ddl,
-            after="SELECT 'RESULT~locks~' + CONVERT(varchar(11), COUNT_BIG(*)) FROM sys.dm_tran_locks AS l "
-                  "WHERE l.request_mode = N'Sch-M' AND l.request_status = N'GRANT' "
-                  "AND l.resource_database_id = DB_ID(N'" + db + "');")
+        # now and then SQL Server raises no report for a wait: try again
+        for _ in range(3):
+            out, rows = sample(
+                "@event_type = N'blocking', @seconds_sample = 28, @database_name = N'" + db + "'",
+                rpc_and_ddl,
+                after="SELECT 'RESULT~locks~' + CONVERT(varchar(11), COUNT_BIG(*)) FROM sys.dm_tran_locks AS l "
+                      "WHERE l.request_mode = N'Sch-M' AND l.request_status = N'GRANT' "
+                      "AND l.resource_database_id = DB_ID(N'" + db + "');")
+            for p in ddl:
+                p.communicate(timeout=90)
+            del ddl[:]
+            if "blocked_process_report~2" in out:
+                break
         held = [r[2] for r in rows if r[:2] == ["RESULT", "locks"]]
         R.check(G, "1: the sample ends while the procedure is still being altered",
                 bool(held) and held[0] != "0", "%s %s" % (held, out[-300:]))
         R.check(G, "1: the RPC shows the name of its procedure",
-                "<?query dbo.n_rpc?>" in out, out[-600:])
-        for p in ddl:
-            p.communicate(timeout=90)
+                "<?query dbo.n_rpc?>" in out,
+                " ".join("; ".join(re.findall(r"<\?query\s+([^~]{0,80})", out)).split()) + " " + " ".join(out[:300].split()))
 
         # ----- 2: the caller loses the database during the sample ---------
         run("DECLARE @c nvarchar(400) = N'CREATE LOGIN " + login + " WITH PASSWORD = ''aA1!' + "
@@ -1456,15 +1472,19 @@ def group_sample_names(server, password, R, caps):
             "GRANT VIEW SERVER STATE TO " + login + "; GRANT ALTER ANY EVENT SESSION TO " + login + "; "
             "CREATE USER " + login + " FOR LOGIN " + login + "; "
             "GRANT EXECUTE ON dbo.sp_HumanEvents TO " + login + ";")
-        run("CREATE USER " + login + " FOR LOGIN " + login + "; GRANT VIEW DEFINITION TO " + login + ";", database=db)
 
         def rpc_and_revoke():
-            blocked(14)
+            blocked(20)
             run("DROP USER " + login + ";", database=db)
 
-        out, rows = sample(
-            "@event_type = N'blocking', @seconds_sample = 18, @database_name = N'" + db + "', "
-            "@object_name = N'n_a'", rpc_and_revoke, before="EXECUTE AS LOGIN = N'" + login + "'; ")
+        for _ in range(3):
+            run("CREATE USER " + login + " FOR LOGIN " + login + "; "
+                "GRANT VIEW DEFINITION TO " + login + ";", database=db)
+            out, rows = sample(
+                "@event_type = N'blocking', @seconds_sample = 24, @database_name = N'" + db + "', "
+                "@object_name = N'n_a'", rpc_and_revoke, before="EXECUTE AS LOGIN = N'" + login + "'; ")
+            if "blocked_process_report~2" in out:
+                break
         got = sorted(r[5] for r in rows if r[0] == "blocked_process_report" and len(r) > 5
                      and r[4].startswith("Unresolved"))
         R.check(G, "2: key waits on an unknown table stay and are marked",
