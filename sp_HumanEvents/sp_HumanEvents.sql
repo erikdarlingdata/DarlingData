@@ -250,7 +250,8 @@ BEGIN
     JOIN sys.types AS t
       ON  ap.system_type_id = t.system_type_id
       AND ap.user_type_id = t.user_type_id
-    WHERE o.name = N'sp_HumanEvents'
+    /* this procedure, not one with the same name in another schema */
+    WHERE o.object_id = @@PROCID
     ORDER BY
         ap.parameter_id
     OPTION(RECOMPILE);
@@ -468,6 +469,13 @@ ON #human_events_worker
 WITH
     (IGNORE_DUP_KEY = ON);
 
+/*The keeper sessions that exist, running or stopped, when the retention delete runs*/
+CREATE TABLE
+    #existing_keepers
+(
+    session_name sysname NOT NULL
+);
+
 CREATE TABLE
     #view_check
 (
@@ -592,6 +600,9 @@ DECLARE
     @object_id sysname = N'',
     @requested_memory_kb nvarchar(20) = N'',
     @the_sleeper_must_awaken nvarchar(max) = N'',
+    @start_template nvarchar(max) = N'', /*starts one stopped keeper session*/
+    @start_warned nvarchar(max) = N'', /*the stopped sessions this run has warned about*/
+    @table_warned nvarchar(max) = N'', /*the log tables replaced by another object that this run has warned about*/
     @min_id integer,
     @max_id integer,
     @event_type_check sysname,
@@ -1721,6 +1732,31 @@ BEGIN
     BEGIN
         RAISERROR(N'It looks like you''re looking for a database (%s) that doesn''t wanna be looked for; check that spelling!', 11, 1, @output_database_name) WITH NOWAIT;
         RETURN;
+    END;
+
+    /*
+    Logging has to be able to write there. Find out now, before a keeper
+    session with the same name is dropped and made again.
+    */
+    IF @cleanup = 0
+    BEGIN
+        IF CONVERT(sysname, DATABASEPROPERTYEX(@output_database_name, N'Status')) <> N'ONLINE'
+        BEGIN
+            RAISERROR(N'The output database %s is not online, so nothing can be logged there. Bring it online or use another @output_database_name. No session was changed.', 11, 1, @output_database_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        IF ISNULL(HAS_DBACCESS(@output_database_name), 0) = 0
+        BEGIN
+            RAISERROR(N'This login can''t get into the output database %s, so nothing can be logged there. Give the login a user in it, check that the database is not in single user mode, or use another @output_database_name. No session was changed.', 11, 1, @output_database_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        IF CONVERT(sysname, DATABASEPROPERTYEX(@output_database_name, N'Updateability')) = N'READ_ONLY'
+        BEGIN
+            RAISERROR(N'The output database %s is read-only, so nothing can be logged there. Make it writable or use another @output_database_name. No session was changed.', 11, 1, @output_database_name) WITH NOWAIT;
+            RETURN;
+        END;
     END;
 END;
 
@@ -5773,6 +5809,58 @@ END;
 
 SET @applock_held = 1;
 
+/*
+Starts one stopped keeper session. Another call may have started it (25705)
+or dropped it (15151) since the check, and the next pass looks again. 15151
+is also the error for a missing permission: then the session is still there.
+*/
+SET @start_template = N'
+BEGIN TRY
+    ALTER EVENT SESSION {name} ON SERVER STATE = START;
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() NOT IN (15151, 25705)
+    BEGIN
+        THROW;
+    END;
+
+    IF  ERROR_NUMBER() = 15151
+    AND CHARINDEX({literal}, @start_warned) = 0
+    AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.server_event_sessions AS ses
+        WHERE QUOTENAME(ses.name) = {literal}
+    )
+    BEGIN
+        SET @start_warned += {literal};
+        RAISERROR(N''Warning: session %s is stopped and this login is not allowed to start it, so nothing is logged from it. The login needs the ALTER ANY EVENT SESSION permission. On SQL Server 2022 and later, ALTER ANY EVENT SESSION ENABLE is enough.'', 10, 1, {literal}) WITH NOWAIT;
+    END;
+END CATCH;
+';
+
+IF @azure = 1
+BEGIN
+    SET @start_template =
+        REPLACE
+        (
+            REPLACE
+            (
+                REPLACE
+                (
+                    @start_template,
+                    N'ON SERVER',
+                    N'ON DATABASE'
+                ),
+                N'sys.server_event_sessions',
+                N'sys.database_event_sessions'
+            ),
+            N'The login needs the ALTER ANY EVENT SESSION permission. On SQL Server 2022 and later, ALTER ANY EVENT SESSION ENABLE is enough.',
+            N'The login needs the ALTER ANY DATABASE EVENT SESSION or ALTER ANY DATABASE EVENT SESSION ENABLE permission.'
+        );
+END;
+
 WHILE 1 = 1
 BEGIN
     SET @the_sleeper_must_awaken = N'';
@@ -5796,10 +5884,17 @@ BEGIN
         /*If we find any stopped sessions, turn them back on*/
         SELECT
             @the_sleeper_must_awaken +=
-                N'ALTER EVENT SESSION ' +
-                QUOTENAME(ses.name) +
-                N' ON SERVER STATE = START;' +
-                @nc10
+                REPLACE
+                (
+                    REPLACE
+                    (
+                        @start_template,
+                        N'{literal}',
+                        N'N''' + REPLACE(QUOTENAME(ses.name), N'''', N'''''') + N''''
+                    ),
+                    N'{name}',
+                    QUOTENAME(ses.name)
+                )
         FROM sys.server_event_sessions AS ses
         LEFT JOIN sys.dm_xe_sessions AS dxs
           ON dxs.name = ses.name
@@ -5825,10 +5920,17 @@ BEGIN
         /*If we find any stopped sessions, turn them back on*/
         SELECT
             @the_sleeper_must_awaken +=
-                N'ALTER EVENT SESSION ' +
-                QUOTENAME(ses.name) +
-                N' ON DATABASE STATE = START;' +
-                @nc10
+                REPLACE
+                (
+                    REPLACE
+                    (
+                        @start_template,
+                        N'{literal}',
+                        N'N''' + REPLACE(QUOTENAME(ses.name), N'''', N'''''') + N''''
+                    ),
+                    N'{name}',
+                    QUOTENAME(ses.name)
+                )
         FROM sys.database_event_sessions AS ses
         LEFT JOIN sys.dm_xe_database_sessions AS dxs
           ON dxs.name = ses.name
@@ -5844,20 +5946,10 @@ BEGIN
            RAISERROR(N'Starting keeper_HumanEvents... inactive sessions', 0, 1) WITH NOWAIT;
         END;
 
-        BEGIN TRY
-            EXECUTE sys.sp_executesql
-                @the_sleeper_must_awaken;
-        END TRY
-        BEGIN CATCH
-            /*
-            Another call started (25705) or dropped (15151) the session after
-            the check above. The next pass looks again.
-            */
-            IF ERROR_NUMBER() NOT IN (15151, 25705)
-            BEGIN
-                THROW;
-            END;
-        END CATCH;
+        EXECUTE sys.sp_executesql
+            @the_sleeper_must_awaken,
+          N'@start_warned nvarchar(max) OUTPUT',
+            @start_warned OUTPUT;
     END;
 
     /*
@@ -6081,6 +6173,122 @@ BEGIN
     WHERE hew.event_type_short = N'';
 
     IF @debug = 1 BEGIN SELECT N'#human_events_worker' AS table_name, hew.* FROM #human_events_worker AS hew; END;
+
+    /*
+    A log table dropped by hand while its session is still there is made again
+    below, as a new run would do. A compiles session has two tables, and its
+    _parameterization row is not a session of its own. The tables are looked at
+    before the session: @cleanup = 1 drops the session first.
+    */
+    SET @min_id = 0;
+
+    WHILE 1 = 1
+    BEGIN
+        SELECT
+            @object_name_check = NULL,
+            @param_table_check = NULL,
+            @event_type_check = NULL,
+            @session_defined = 0;
+
+        SELECT TOP (1)
+            @min_id = hew.id,
+            @event_type_check = hew.event_type,
+            @object_name_check = ca.table_name,
+            @param_table_check = ca.param_table_name
+        FROM #human_events_worker AS hew
+        CROSS APPLY
+        (
+            SELECT
+                table_name =
+                    QUOTENAME(hew.output_database) +
+                    N'.' +
+                    QUOTENAME(hew.output_schema) +
+                    N'.' +
+                    QUOTENAME(hew.output_table),
+                param_table_name =
+                    CASE
+                        WHEN @parameterization_events = 1
+                        AND  hew.event_type_short = N'[_]Compiles'
+                        THEN QUOTENAME(hew.output_database) +
+                             N'.' +
+                             QUOTENAME(hew.output_schema) +
+                             N'.' +
+                             QUOTENAME(hew.output_table + N'_parameterization')
+                    END
+        ) AS ca
+        WHERE hew.id > @min_id
+        AND   hew.is_table_created = 1
+        AND   hew.event_type_short <> N'?'
+        AND   NOT
+        (
+              hew.event_type_short = N'[_]Compiles'
+          AND hew.output_table LIKE N'%[_]parameterization'
+        )
+        AND
+        (
+             OBJECT_ID(ca.table_name, N'U') IS NULL
+          OR
+          (
+                ca.param_table_name IS NOT NULL
+            AND OBJECT_ID(ca.param_table_name, N'U') IS NULL
+          )
+        )
+        ORDER BY
+            hew.id;
+
+        IF @event_type_check IS NULL BREAK;
+
+        IF @azure = 0
+        BEGIN
+            SELECT
+                @session_defined = 1
+            FROM sys.server_event_sessions AS ses
+            WHERE ses.name = @event_type_check;
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                @session_defined = 1
+            FROM sys.database_event_sessions AS ses
+            WHERE ses.name = @event_type_check;
+        END;
+
+        IF @session_defined = 0 CONTINUE;
+
+        /* name the table that is missing, or the object that took its name */
+        IF OBJECT_ID(@object_name_check, N'U') IS NOT NULL
+        OR
+        (
+              OBJECT_ID(@object_name_check) IS NULL
+          AND OBJECT_ID(@param_table_check) IS NOT NULL
+          AND OBJECT_ID(@param_table_check, N'U') IS NULL
+        )
+        BEGIN
+            SET @object_name_check = @param_table_check;
+        END;
+
+        /* something else took the name: never make a table over it */
+        IF OBJECT_ID(@object_name_check) IS NOT NULL
+        BEGIN
+            IF CHARINDEX(@object_name_check, @table_warned) = 0
+            BEGIN
+                SET @table_warned += @object_name_check;
+                RAISERROR(N'Warning: %s is not a table any more, so nothing is logged for session %s. Drop or rename that object, and the log table is made again.', 10, 1, @object_name_check, @event_type_check) WITH NOWAIT;
+            END;
+
+            CONTINUE;
+        END;
+
+        RAISERROR(N'The log table %s is gone, but session %s is still there, so the table is made again. The rows that it held are lost, except for events that the session still has. To stop logging a session, drop the session too.', 10, 1, @object_name_check, @event_type_check) WITH NOWAIT;
+
+        UPDATE
+            hew
+        SET
+            hew.is_table_created = 0,
+            hew.is_view_created = 0
+        FROM #human_events_worker AS hew
+        WHERE hew.id = @min_id;
+    END;
 
     /*This section is where tables that need tables get created*/
     IF EXISTS
@@ -6600,8 +6808,8 @@ OR
     SELECT
         o.modify_date
     FROM sys.all_objects AS o
-    WHERE o.type = N'P'
-    AND   o.name = N'sp_HumanEvents'
+    /* this procedure, not one with the same name in another schema */
+    WHERE o.object_id = @@PROCID
 ) > DATEADD(HOUR, -1, SYSDATETIME())
 BEGIN
     IF @debug = 1 BEGIN RAISERROR(N'Found views to create, beginning!', 0, 1) WITH NOWAIT; END;
@@ -7130,8 +7338,21 @@ END;
             WHERE hew.id = @min_id
             AND   hew.is_table_created = 1;
 
-            /* Typed check: a view or synonym with this name is not a logging table */
-            IF OBJECT_ID(@object_name_check, N'U') IS NOT NULL
+            /*
+            Typed check: a view or synonym with this name is not a logging table.
+            The insert for compiles writes to two tables, so it needs both.
+            */
+            IF  OBJECT_ID(@object_name_check, N'U') IS NOT NULL
+            AND
+            (
+                 @parameterization_events = 0
+              OR @event_type_check NOT LIKE N'keeper[_]HumanEvents[_]comp%'
+              OR
+              (
+                    OBJECT_ID(REPLACE(@object_name_check, N'_parameterization', N''), N'U') IS NOT NULL
+                AND OBJECT_ID(@param_table_check, N'U') IS NOT NULL
+              )
+            )
             BEGIN
                 IF @debug = 1 BEGIN RAISERROR(N'Generating insert table statement for %s', 0, 1, @event_type_check) WITH NOWAIT; END;
                 SELECT
@@ -8340,6 +8561,34 @@ BEGIN
         OR @delete_tracker <> DATEPART(HOUR, @Time)
     )
     BEGIN
+        /* The table of a dropped session keeps its rows, so look which sessions exist now */
+        TRUNCATE TABLE #existing_keepers;
+
+        IF @azure = 0
+        BEGIN
+            INSERT
+                #existing_keepers
+            (
+                session_name
+            )
+            SELECT
+                ses.name
+            FROM sys.server_event_sessions AS ses
+            WHERE ses.name LIKE N'keeper[_]HumanEvents[_]%';
+        END;
+        ELSE
+        BEGIN
+            INSERT
+                #existing_keepers
+            (
+                session_name
+            )
+            SELECT
+                ses.name
+            FROM sys.database_event_sessions AS ses
+            WHERE ses.name LIKE N'keeper[_]HumanEvents[_]%';
+        END;
+
         SET @the_deleter_must_awaken = N'';
         SELECT
             @the_deleter_must_awaken +=
@@ -8367,7 +8616,19 @@ BEGIN
                   N'U'
               ) IS NOT NULL
         /* Nothing is logged for a session of an unknown type, so its table is not ours */
-        AND   hew.event_type_short <> N'?';
+        AND   hew.event_type_short <> N'?'
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM #existing_keepers AS ek
+            WHERE ek.session_name = hew.event_type
+            OR
+            (
+                  hew.event_type_short = N'[_]Compiles'
+              AND ek.session_name + N'_parameterization' = hew.event_type
+            )
+        );
 
         IF @debug = 1 BEGIN RAISERROR(N'%s', 0, 1, @the_deleter_must_awaken) WITH NOWAIT; END;
 
