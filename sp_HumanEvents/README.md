@@ -137,6 +137,12 @@ One logging run per output database and schema is enough: it logs every `keeper_
 
 A logging run never ends, so it refuses to start inside a transaction.
 
+A call that names an output database stops with an error, before it changes any session, when that database is not online, when it is read-only, or when the login can't get into it. `@cleanup = 1` does not check this.
+
+A logging run starts keeper sessions that are stopped, for example after a restart of SQL Server. That needs `ALTER ANY EVENT SESSION`, or `ALTER ANY EVENT SESSION ENABLE` on SQL Server 2022 and later (in Azure SQL Database, `ALTER ANY DATABASE EVENT SESSION`). Without it, the run says once for each stopped session that nothing is logged from it.
+
+If you drop a log table while its session is still there, a logging run says so and makes the table again. To stop logging a session, drop the session first. If you drop the table at the moment that the run writes to it, the run ends with error 208. If a view or another object takes the name of the table, the run says so once, leaves that object alone and logs the other sessions.
+
 `sp_HumanEvents` only drops sessions, tables and views whose names have a form that it makes: `HumanEvents_<event type>_<guid>_<session id>`, `keeper_HumanEvents_<event type>` with or without `_<custom name>`, and the fixed names of its views. A session of yours such as `HumanEvents_Audit` stays, also with `@cleanup = 1`. A logging run stops with an error, and leaves the table alone, if a table with the name of a log table does not have the columns of one.
 
 `@delete_retention_days` only reaches the tables of sessions that exist. The table of a dropped session keeps its rows. `@cleanup = 1` leaves the .xel files of `event_file` sessions on disk, and a new session with the same name logs their events again. If a run is writing to a table at the moment that `@cleanup = 1` drops it, the run ends with error 208. Start it again. `@custom_name` can't be `parameterization`.

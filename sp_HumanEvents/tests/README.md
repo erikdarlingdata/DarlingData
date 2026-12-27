@@ -232,6 +232,10 @@ instance that you own.
 
 Cases for issue #1039: one-shot samples (event limit, lost-event warning, event_file flush, plan handles) and logging to tables (compiles tables, decimal compile times, a session added to a running collector, waits view rates, the keeper lost-event message). It runs collectors in the background, waits for a state with a limit, and ends them with KILL. It takes a few minutes.
 
+## CollectorFixes group
+
+Its first part has the cases for issue #1263: an output database that can't be written to, the retention delete and dropped sessions, a log table dropped by hand, a stopped session that the login may not start, and a second procedure named `sp_HumanEvents` in another schema. That part uses copies of the installed procedure in the database `fix_dd_1263_test`, a second database `fix_dd_1263_out` and a login `he_low_1263`, and drops them all. One copy runs the retention delete on every pass. It takes about 3 minutes.
+
 ## LoggingFixes group
 
 Cases for issue #1062: a second logging run, the lock after a stopped or failed run, sessions made again while a run goes on, implicit and open transactions, a ring buffer that overflowed before the first pass, `@custom_name` and `@delete_retention_days` limits, the name of a session left behind, and two row waits of one blocked transaction. It uses the database `fix_dd_1062_test`.

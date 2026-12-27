@@ -3583,15 +3583,16 @@ def group_collector_fixes(server, password, R, caps):
             return (int(m.group(1)), int(m.group(2))) if m else None
 
         time.sleep(3)
+        # The collector makes the table and its views again, so it does real work here. A spin is near 100 percent.
         s1 = sample()
         time.sleep(7)
         s2 = sample()
         if s1 and s2 and s2[1] > s1[1]:
             ratio = (s2[0] - s1[0]) / float(s2[1] - s1[1])
-            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 20 percent of elapsed)",
-                    ratio < 0.2, "cpu %d ms over %d ms" % (s2[0] - s1[0], s2[1] - s1[1]))
+            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 50 percent of elapsed)",
+                    ratio < 0.5, "cpu %d ms over %d ms" % (s2[0] - s1[0], s2[1] - s1[1]))
         else:
-            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 20 percent of elapsed)",
+            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 50 percent of elapsed)",
                     False, "collector request not found: %s %s" % (s1, s2))
         o, _ = _sqlcmd(server, password, obj_chk, database=db)
         d = parse_results(o)
