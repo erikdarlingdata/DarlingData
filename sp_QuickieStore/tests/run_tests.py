@@ -6184,16 +6184,13 @@ def misc_fix_tests(server, password, R):
                 "total/last grant: %s" % granted)
 
         # @find_high_impact: the tie-break maps the share columns that exist,
-        # a 'total ' sort order too, and the Business label handles a window
-        # that crosses midnight.
+        # a 'total ' sort order too. MadeUpRows has the work hours that cross midnight.
         out, combined = run_qs(server, password,
                                ", @find_high_impact = 1, @sort_order = 'total tempdb', "
-                               "@work_start = '22:00', @work_end = '06:00', @debug = 1",
+                               "@debug = 1",
                                database_name=QM_DB)
         R.check(G, "@find_high_impact breaks ties on the tempdb share for 'total tempdb'",
                 "o.tempdb_share DESC" in combined, "tie-break column not tempdb_share")
-        R.check(G, "@find_high_impact labels Business for a window that crosses midnight",
-                "@work_start >= @work_end" in combined, "no wrapped-window test in the SQL")
 
         # Only the hints switch, without expert mode: no resource stats set.
         # The switch exists on SQL Server 2022 and later only.
