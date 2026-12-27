@@ -71,7 +71,8 @@ SELECT TOP (9223372036854775807)
             (ps.row_overflow_reserved_page_count * 8. / 1024.)
         ),
     ps.in_row_used_page_count,
-    ps.row_count
+    ps.row_count,
+    ps.partition_number
 FROM sys.dm_db_partition_stats AS ps
 JOIN sys.objects AS so
   ON  ps.object_id = so.object_id

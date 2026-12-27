@@ -29,6 +29,21 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 */
 
+/*
+A logging table from an older version does not have
+the columns that identify the request, so add them.
+*/
+IF  OBJECT_ID(N'dbo.dynamic_sql_logger', N'U') IS NOT NULL
+AND COL_LENGTH(N'dbo.dynamic_sql_logger', N'request_id') IS NULL
+BEGIN
+    ALTER TABLE
+        dbo.dynamic_sql_logger
+    ADD
+        request_id integer NULL,
+        start_time datetime NULL;
+END;
+GO
+
 CREATE OR ALTER PROCEDURE
     dbo.logging
 (
@@ -74,6 +89,8 @@ BEGIN
         execution_text nvarchar(MAX),
         query_plan xml,
         is_final bit DEFAULT 0,
+        request_id integer NULL,
+        start_time datetime NULL,
       CONSTRAINT loggerino
       PRIMARY KEY (run_hash)
     );
@@ -94,9 +111,11 @@ BEGIN
         logical_reads_mb,
         writes_mb,
         statement_text,
-        execution_text
+        execution_text,
+        request_id,
+        start_time
     )
-    SELECT
+    SELECT TOP (1)
         @run_hash,
         SYSDATETIME(),
         SUSER_NAME(),
@@ -113,17 +132,31 @@ BEGIN
             (
                 SELECT
                     deib.event_info
-                FROM sys.dm_exec_input_buffer(@spid, 0) AS deib
-            )
+                FROM sys.dm_exec_input_buffer(@spid, r.request_id) AS deib
+            ),
+        r.request_id,
+        r.start_time
     FROM sys.dm_exec_requests AS r
     WHERE r.session_id = @spid
+    /*a session can have several requests, so take the calling one if it is there*/
+    ORDER BY
+        CASE
+            WHEN r.session_id = @@SPID
+            AND  r.request_id = CURRENT_REQUEST_ID()
+            THEN 0
+            ELSE 1
+        END,
+        r.start_time
     OPTION(RECOMPILE);
 
     SET @guid_out = @run_hash;
     RETURN;
 END;
 
-/*second pass to update metrics with final values*/
+/*
+Second pass to update metrics with final values.
+The counters are per request, so both calls must see the same request.
+*/
 IF @guid_in IS NOT NULL
 BEGIN
     UPDATE l
@@ -143,10 +176,18 @@ BEGIN
             l.is_final =
                 CONVERT(bit, 1)
     FROM dbo.dynamic_sql_logger AS l
-    CROSS JOIN sys.dm_exec_requests AS r
+    JOIN sys.dm_exec_requests AS r
+      ON  r.request_id = l.request_id
+      AND r.start_time = l.start_time
     WHERE l.run_hash = @guid_in
     AND   r.session_id = @spid
     OPTION(RECOMPILE);
+
+    IF ROWCOUNT_BIG() = 0
+    BEGIN
+        RAISERROR('The request that the first call measured was not found, so no final values were logged. The row keeps its first values and is_final = 0. Make both calls to dbo.logging in the same batch.', 0, 1) WITH NOWAIT;
+    END;
+
     RETURN;
 END;
 END;
