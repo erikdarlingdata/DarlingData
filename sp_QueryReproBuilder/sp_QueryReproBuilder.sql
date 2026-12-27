@@ -810,8 +810,9 @@ window across a daylight saving change had the wrong length (#1003).
 
 CURRENT_TIMEZONE_ID() exists only on SQL Server 2022 and later and in
 Azure, so it is called in dynamic SQL: in static code the procedure would
-not compile on older versions. On older versions @server_time_zone stays
-NULL and local dates use the current UTC difference, as before.
+not compile on older versions. Older versions read the name from the
+registry. When there is no name, @server_time_zone stays NULL and local
+dates use the current UTC difference.
 */
 IF
 (
@@ -841,6 +842,104 @@ BEGIN
         SELECT
             @server_time_zone = NULL;
     END;
+END;
+ELSE
+BEGIN
+    /*
+    Before SQL Server 2022 the name comes from the Windows registry. The read
+    finds nothing on Linux, and fails for a login that may not run xp_regread.
+    Both are fine: @server_time_zone then stays NULL.
+    */
+    DECLARE
+        @registry_time_zone nvarchar(256);
+
+    BEGIN TRY
+        EXECUTE sys.sp_executesql
+            N'
+        EXECUTE master.dbo.xp_regread
+            N''HKEY_LOCAL_MACHINE'',
+            N''SYSTEM\CurrentControlSet\Control\TimeZoneInformation'',
+            N''TimeZoneKeyName'',
+            @registry_time_zone OUTPUT,
+            N''no_output'';
+            ',
+            N'@registry_time_zone nvarchar(256) OUTPUT',
+            @registry_time_zone OUTPUT;
+    END TRY
+    BEGIN CATCH
+        SELECT
+            @registry_time_zone = NULL;
+    END CATCH;
+
+    /*
+    The value can end with NCHAR(0), so the name is what comes before it. It is
+    used only when AT TIME ZONE accepts it and its UTC offset now is the server's
+    */
+    SELECT
+        @server_time_zone = tzi.name
+    FROM sys.time_zone_info AS tzi
+    WHERE tzi.name =
+          LEFT
+          (
+              @registry_time_zone,
+              CHARINDEX
+              (
+                  NCHAR(0) COLLATE Latin1_General_BIN2,
+                  @registry_time_zone + NCHAR(0) COLLATE Latin1_General_BIN2
+              ) - 1
+          )
+    AND   DATEPART(TZOFFSET, SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE tzi.name) =
+          DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+    OPTION(RECOMPILE/*sp_QueryReproBuilder own statement*/);
+END;
+
+/*
+Without the time zone, a date the caller gave can be an hour off. Say so once,
+and only when it can matter: the date is in the past, Query Store existed, and a time zone with the server's offset now
+has another offset on that date.
+*/
+IF  @server_time_zone IS NULL
+AND EXISTS
+(
+    SELECT
+        1/0
+    FROM
+    (
+        SELECT
+            local_date =
+                CASE
+                    WHEN @start_date IS NOT NULL
+                    AND  DATEPART(TZOFFSET, @start_date_original) = 0
+                    THEN CONVERT(datetime2(7), @start_date_original)
+                    ELSE NULL
+                END
+
+        UNION ALL
+
+        SELECT
+            local_date =
+                CASE
+                    WHEN @end_date IS NOT NULL
+                    AND  DATEPART(TZOFFSET, @end_date_original) = 0
+                    THEN CONVERT(datetime2(7), @end_date_original)
+                    ELSE NULL
+                END
+    ) AS gd
+    CROSS JOIN sys.time_zone_info AS tzi
+    WHERE tzi.current_utc_offset = DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
+    AND   DATEPART
+          (
+              TZOFFSET,
+              CASE
+                  WHEN gd.local_date >= '20150101'
+                  AND  gd.local_date < SYSDATETIME()
+                  THEN gd.local_date
+                  ELSE NULL
+              END AT TIME ZONE tzi.name
+          ) <> DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+)
+BEGIN
+    RAISERROR('The time zone of the server is not known, so today''s UTC offset is used for local dates. A date on the other side of a daylight saving change can be an hour off. To avoid that, give the date with its UTC offset, like 2026-07-01 09:00 -07:00.', 10, 1) WITH NOWAIT;
 END;
 
 /*

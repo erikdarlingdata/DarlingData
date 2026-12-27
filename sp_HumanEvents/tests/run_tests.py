@@ -54,6 +54,7 @@ Exits 1 if any assertion fails.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import datetime
 import os
 import re
 import shlex
@@ -2682,6 +2683,114 @@ def group_blockviewer_objects(server, password, R, caps):
         execute("SET NOCOUNT ON; " + drop_db, "master")
 
 
+# A time zone with the server's UTC offset now and another offset on a date, that
+# date read with the zone and with today's offset, and a zone with another offset
+# now. A server in UTC has one all year: UK time in winter, the Azores in summer.
+TZ_PICK_SQL = """
+SET NOCOUNT ON;
+DECLARE @now integer = DATEPART(TZOFFSET, SYSDATETIMEOFFSET());
+SELECT TOP (1)
+    'TZ!' + tzi.name + '!' + CONVERT(varchar(19), d.d, 120) + '!' +
+    CONVERT(varchar(19), CONVERT(datetime2(0), d.d AT TIME ZONE tzi.name AT TIME ZONE 'UTC'), 120) + '!' +
+    CONVERT(varchar(19), DATEADD(MINUTE, -@now, d.d), 120) + '!' +
+    (SELECT MIN(o.name) FROM sys.time_zone_info AS o WHERE o.current_utc_offset <> tzi.current_utc_offset) + '!'
+FROM sys.time_zone_info AS tzi
+CROSS JOIN (VALUES (CONVERT(datetime2(0), '20250115 09:00')), (CONVERT(datetime2(0), '20250715 09:00'))) AS d (d)
+WHERE tzi.current_utc_offset = DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
+AND   DATEPART(TZOFFSET, d.d AT TIME ZONE tzi.name) <> @now
+ORDER BY tzi.name;
+"""
+TZ_MESSAGE = "The time zone of the server is not known"
+
+
+def tz_patch(source, zone):
+    """The procedure as it runs before SQL Server 2022, on any version, with zone
+    as the time zone name in the registry (None: the registry has none)."""
+    at = source.index("CURRENT_TIMEZONE_ID() exists only")
+    gate = source.index(">= 16", at)
+    assert gate - at < 1500
+    source = source[:gate] + ">= 99" + source[gate + 5:]
+    assert source.count("N''TimeZoneKeyName''") == 1
+    source = source.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
+    marker = "    /*\n    The value can end with NCHAR(0)"
+    assert source.count(marker) == 1
+    if zone:
+        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x';\n\n%s"
+                                % (zone, marker))
+    return source
+
+
+def group_blockviewer_time_zone(server, password, R, caps):
+    """Local dates of sp_HumanEventsBlockViewer before SQL Server 2022 (#1275).
+    A report half an hour after the exact start of the window and one half an
+    hour after the start with today's offset say which start was used."""
+    db = "sp_HumanEvents_test_bvtz"
+    group = "BlockViewerTimeZone"
+    drop_db = ("IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+               "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+               "DROP DATABASE [" + db + "]; END; ")
+
+    def execute(sql, database=db):
+        o, e = _sqlcmd(server, password, sql, database=database, subprocess_timeout=120)
+        return o + "\n" + e
+
+    def shifted(text, minutes):
+        moment = datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+        return (moment + datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+
+    out = execute("SET NOCOUNT ON; " + drop_db + "CREATE DATABASE [" + db + "];", "master")
+    pick = re.search(r"TZ!(.+?)!(.+?)!(.+?)!(.+?)!(.+?)!", execute(TZ_PICK_SQL, "master"))
+    R.check(group, "setup: a database and a time zone", not find_sql_errors(out) and bool(pick), out[:300])
+    if find_sql_errors(out) or not pick:
+        return
+    zone, local, exact, today, wrong = pick.groups()
+    try:
+        execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL);")
+        events = []
+        for wait, start, xid in ((7000, exact, 9001), (67000, today, 9002)):
+            ev = _bv_event(0, wait, xid, xid, 60 + xid % 10, "{t1}", "select 1;", 55, "sleeping",
+                           "", "", "select 0;")
+            events.append(re.sub(r'timestamp="[^"]+"',
+                                 'timestamp="%s.000Z"' % shifted(start, 30).replace(" ", "T"), ev))
+        execute(_bv_load_sql("reports", events))
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_HumanEventsBlockViewer.sql")
+        with open(path, encoding="utf-8-sig") as f:
+            source = f.read()
+
+        def run(name, extra):
+            return execute("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION; EXECUTE dbo." + name +
+                           " @target_type = N'table', @target_database = N'" + db + "', @target_schema = N'dbo', "
+                           "@target_table = N'reports', @target_column = N'x', @skip_execution_plans = 1" + extra +
+                           "; SELECT 'XS!' + CONVERT(varchar(2), XACT_STATE()) + '!'; ROLLBACK;")
+
+        window = ", @start_date = '%s', @end_date = '%s'" % (local, shifted(local, 60))
+        for name, registry, wait, said in (("tz_known", zone, "7000", 0), ("tz_wrong", wrong, "67000", 1),
+                                           ("tz_none", None, "67000", 1)):
+            fd, copy = tempfile.mkstemp(suffix=".sql")
+            os.close(fd)
+            try:
+                with open(copy, "w", encoding="utf-8-sig") as f:
+                    f.write(tz_patch(source, registry).replace("dbo.sp_HumanEventsBlockViewer", "dbo." + name))
+                r = subprocess.run(
+                    _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", copy],
+                    capture_output=True, timeout=300)
+            finally:
+                os.remove(copy)
+            R.check(group, name + ": the copy is installed", r.returncode == 0,
+                    r.stdout.decode("utf-8", errors="replace")[:300])
+            o = run(name, window)
+            found = set(re.findall(r"\s(7000|67000)\s", o))
+            R.check(group, name + ": the window starts at the right time", found == {wait},
+                    "waits=%s errors=%s" % (found, find_sql_errors(o)))
+            R.check(group, name + ": %d messages about the time zone" % said, o.count(TZ_MESSAGE) == said, o[:400])
+            R.check(group, name + ": the caller's transaction is not doomed", "XS!1!" in o, o[-300:])
+        o = run("tz_none", "")
+        R.check(group, "no message without dates", TZ_MESSAGE not in o and "XS!" in o, o[:400])
+    finally:
+        execute("SET NOCOUNT ON; " + drop_db, "master")
+
+
 def group_blockviewer_dst(server, password, R, caps):
     """sp_HumanEventsBlockViewer in the repeated autumn hour (#1057). The
     installed copy is made to use US Eastern time, so the local times repeat
@@ -2745,8 +2854,11 @@ def group_blockviewer_dst(server, password, R, caps):
         text, n1 = re.subn(r"@server_time_zone sysname = NULL,",
                            "@server_time_zone sysname = " + zone + ",", text)
         text, n2 = re.subn(r"CURRENT_TIMEZONE_ID\(\);", zone.replace("'", "''") + ";", text)
+        # before 2022 the name comes from the registry, which must not replace it
+        n3 = text.count("N''TimeZoneKeyName''")
+        text = text.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
         R.check(group, "setup: the time zone can be fixed in the installed copy",
-                (n1, n2) == (1, 1), "replaced %d and %d" % (n1, n2))
+                (n1, n2, n3) == (1, 1, 1), "replaced %d, %d and %d" % (n1, n2, n3))
         with open(patched, "w", encoding="utf-8-sig") as f:
             f.write(text)
         r = subprocess.run(
@@ -5654,6 +5766,7 @@ GROUPS = (
     (group_blockviewer_results, 2),
     (group_blockviewer_objects, 2),
     (group_blockviewer_dst, 2),
+    (group_blockviewer_time_zone, 2),
     (group_blockviewer_sources, 2),
 )
 

@@ -4420,6 +4420,77 @@ def run_small_cases(server, password, only=None, verbose=False):
     return results, None
 
 
+# A time zone with the server's UTC offset now and another offset on a date, that
+# date read with the zone and with today's offset, and a zone with another offset
+# now. A server in UTC has one all year: UK time in winter, the Azores in summer.
+TZ_PICK_SQL = """
+SET NOCOUNT ON;
+DECLARE @now integer = DATEPART(TZOFFSET, SYSDATETIMEOFFSET());
+SELECT TOP (1)
+    'TZ!' + tzi.name + '!' + CONVERT(varchar(19), d.d, 120) + '!' +
+    CONVERT(varchar(19), CONVERT(datetime2(0), d.d AT TIME ZONE tzi.name AT TIME ZONE 'UTC'), 120) + '!' +
+    CONVERT(varchar(19), DATEADD(MINUTE, -@now, d.d), 120) + '!' +
+    (SELECT MIN(o.name) FROM sys.time_zone_info AS o WHERE o.current_utc_offset <> tzi.current_utc_offset) + '!'
+FROM sys.time_zone_info AS tzi
+CROSS JOIN (VALUES (CONVERT(datetime2(0), '20250115 09:00')), (CONVERT(datetime2(0), '20250715 09:00'))) AS d (d)
+WHERE tzi.current_utc_offset = DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
+AND   DATEPART(TZOFFSET, d.d AT TIME ZONE tzi.name) <> @now
+ORDER BY tzi.name;
+"""
+TZ_MESSAGE = "The time zone of the server is not known"
+
+
+def tz_patch(source, zone):
+    """The procedure as it runs before SQL Server 2022, on any version, with zone
+    as the time zone name in the registry (None: the registry has none)."""
+    at = source.index("CURRENT_TIMEZONE_ID() exists only")
+    gate = source.index(">= 16", at)
+    assert gate - at < 1500
+    source = source[:gate] + ">= 99" + source[gate + 5:]
+    assert source.count("N''TimeZoneKeyName''") == 1
+    source = source.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
+    marker = "    /*\n    The value can end with NCHAR(0)"
+    assert source.count(marker) == 1
+    if zone:
+        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x';\n\n%s"
+                                % (zone, marker))
+    return source
+
+
+def time_zone_checks(server, password, check):
+    """Local dates before SQL Server 2022 (#1275), in qrb_window_db."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_QueryReproBuilder.sql")
+    with open(path, encoding="utf-8-sig") as f:
+        source = f.read()
+    out = _run_pipe(server, password, TZ_PICK_SQL, "tz_pick")
+    pick = re.search(r"TZ!(.+?)!(.+?)!(.+?)!(.+?)!(.+?)!", out)
+    if not pick:
+        check(False, "a time zone for the date checks", out[:300])
+        return
+    zone, local, exact, today, wrong = pick.groups()
+
+    def run(name, extra, tag):
+        return _run_pipe(server, password, "SET NOCOUNT ON;\nUSE qrb_window_db;\nSET XACT_ABORT ON;\nBEGIN TRANSACTION;\n"
+                         "EXECUTE dbo.%s @database_name = N'qrb_window_db'%s;\n"
+                         "SELECT 'XS!' + CONVERT(varchar(2), XACT_STATE()) + '!';\nROLLBACK;\n" % (name, extra), tag)
+
+    same = ", @start_date = '%s', @end_date = '%s'" % (local, local)
+    for name, registry, utc, said in (("tz_known", zone, exact, 0), ("tz_wrong", wrong, today, 1),
+                                      ("tz_none", None, today, 1)):
+        body = tz_patch(source, registry).replace("dbo.sp_QueryReproBuilder", "dbo." + name)
+        out = _run_pipe(server, password, "USE qrb_window_db;\nGO\n" + body, name)
+        check(not find_sql_errors(out), "%s: the copy is installed" % name, out[:300])
+        out = run(name, same, name + "_run")
+        check("@start_date (%s UTC)" % utc in out, "%s: a local date gets the right offset" % name,
+              "wanted %s: %s" % (utc, out[:400]))
+        check(out.count(TZ_MESSAGE) == said, "%s: %d messages about the time zone" % (name, said), out[:400])
+        check("XS!1!" in out, "%s: the caller's transaction is not doomed" % name, out[-300:])
+    for label, extra in (("the default dates", ""),
+                         ("dates with an offset", ", @start_date = '2025-01-15 09:00 +05:00', @end_date = '2025-07-15 09:00 +05:00'")):
+        out = run("tz_none", extra, "tz_quiet")
+        check(TZ_MESSAGE not in out and "XS!" in out, "no time zone message with %s" % label, out[:400])
+
+
 def run_window_cases(server, password, only=None, verbose=False):
     """Which plans a run returns, and what it shows for them.
     Returns (results, setup error or None)."""
@@ -4515,6 +4586,7 @@ def run_window_cases(server, password, only=None, verbose=False):
         check(message not in out, "no date message with @query_plan_xml, which uses no date", out[:300])
         out, errs = run("%s, @start_date = '2025-01-10', @end_date = '2025-01-20'" % db, "win_ordered")
         check(not errs and message not in out, "a correct window says nothing", out[:300])
+        time_zone_checks(server, password, check)
 
         # The procedure's own statements, run from inside the database. A
         # monitoring tool can fill the default top 10 with its own queries.
