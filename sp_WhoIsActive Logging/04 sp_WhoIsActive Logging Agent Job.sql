@@ -41,13 +41,28 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 */
 
-USE msdb;
-GO
+/*
+Run this in the database that you ran scripts 01 to 03 in.
+The job runs the logging procedure there.
+*/
+IF NOT EXISTS
+(
+    SELECT
+        1/0
+    FROM sys.procedures AS p
+    WHERE p.name = N'sp_WhoIsActiveLogging_Main'
+    AND   p.schema_id = SCHEMA_ID(N'dbo')
+)
+BEGIN
+    RAISERROR('dbo.sp_WhoIsActiveLogging_Main is not in this database, so the job was not created. Switch to the database that you ran scripts 01 to 03 in, and run this script again.', 16, 1) WITH NOWAIT;
+    RETURN;
+END;
 
 BEGIN TRANSACTION;
 
 DECLARE
     @ReturnCode int = 0,
+    @database_name sysname = DB_NAME(),
     @jobId binary(16),
     @active_start_date int = (SELECT CONVERT(int, CONVERT(varchar(35), GETDATE(), 112))),
     @schedule_uid nvarchar(36) = NEWID(),
@@ -122,7 +137,7 @@ EXECUTE @ReturnCode = msdb.dbo.sp_add_jobstep
     @os_run_priority = 0,
     @subsystem = N'TSQL',
     @command = @command,
-    @database_name = N'master',
+    @database_name = @database_name,
     @flags = 0;
 
 IF (@@ERROR <> 0 OR @ReturnCode <> 0)

@@ -44,6 +44,21 @@ BEGIN
     SET XACT_ABORT OFF;
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
+    /*
+    The views need at least one logging table to read from.
+    */
+    IF NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.tables AS t
+        WHERE t.name LIKE N'WhoIsActive[_][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]%'
+    )
+    BEGIN
+        RAISERROR('There are no logging tables in this database, so the views were not created or refreshed. Run dbo.sp_WhoIsActiveLogging_Main to create a table and the views.', 0, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
     DECLARE
         @vsql nvarchar(MAX) = N'
     CREATE OR ALTER VIEW
@@ -88,13 +103,20 @@ BEGIN
     EXECUTE sys.sp_executesql
         @vsql;
 
+    /*
+    Create the blocking view if it is missing, or if it is
+    the older version that does not indent by blocking depth.
+    */
     IF NOT EXISTS
     (
         SELECT
             1/0
         FROM sys.views AS v
+        JOIN sys.sql_modules AS sm
+          ON sm.object_id = v.object_id
         WHERE v.name = N'WhoIsActive_blocking'
         AND   v.schema_id = SCHEMA_ID(N'dbo')
+        AND   ISNULL(sm.definition, N'') NOT LIKE N'%LEN(b.l) / 4 - 1%'
     )
     BEGIN
         DECLARE
@@ -105,29 +127,8 @@ BEGIN
         WITH b AS
         (
             SELECT
-                l =
-                    CONVERT
-                    (
-                        varchar(1000),
-                        REPLICATE
-                        (
-                            '' '',
-                            4 -
-                            LEN
-                            (
-                                CONVERT
-                                (
-                                    varchar(1000),
-                                    wia.session_id
-                                )
-                            )
-                        ) +
-                          CONVERT
-                          (
-                              varchar(1000),
-                              wia.session_id
-                          )
-                    ),
+                depth =
+                    CONVERT(integer, 0),
                 wia.collection_time,
                 wia.[dd hh:mm:ss.mss],
                 wia.sql_text,
@@ -158,27 +159,8 @@ BEGIN
             UNION ALL
 
             SELECT
-                l =
-                    CONVERT
-                    (
-                        varchar(1000),
-                        REPLICATE
-                        (
-                            '' '',
-                            4 -
-                              LEN
-                              (
-                                  CONVERT(varchar(1000),
-                                  wia.session_id
-                              )
-                        )
-                    ) +
-                      CONVERT
-                      (
-                          varchar(1000),
-                          wia.session_id
-                      )
-                    ),
+                depth =
+                    b.depth + 1,
                 wia.collection_time,
                 wia.[dd hh:mm:ss.mss],
                 wia.sql_text,
@@ -207,7 +189,7 @@ BEGIN
                 REPLICATE
                 (
                     '' |---> '',
-                    LEN(b.l) / 4 - 1
+                    b.depth
                 ) +
                 CASE
                     WHEN b.blocking_session_id IS NULL
