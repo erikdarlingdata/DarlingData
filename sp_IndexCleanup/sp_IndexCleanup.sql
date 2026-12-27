@@ -300,6 +300,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         @permission_sql nvarchar(max) = N'',
         @permission_proc nvarchar(400) = N'',
         @foreign_keys_may_be_hidden bit = 0, /* Set per database */
+        @restore_history_unreadable bit = 0,
         @uptime_warning bit = 0, /* Will set after @uptime_days is calculated */
         /*print variables*/
         @online bit =
@@ -2141,7 +2142,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
     The restore lookup is dynamic SQL in a TRY/CATCH: msdb.dbo.restorehistory
     does not exist on Azure SQL DB, and a login that cannot read it falls back
-    to create_date instead of failing the run.
+    to create_date and gets a warning instead of failing the run.
     */
     IF @is_azure_sql_db = 0
     BEGIN
@@ -2176,12 +2177,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 @sql;
         END TRY
         BEGIN CATCH
-            IF @debug = 1
-            BEGIN
-                SET @error_msg = ERROR_MESSAGE();
+            SELECT
+                @restore_history_unreadable = 1,
+                @error_msg = ERROR_MESSAGE();
 
-                RAISERROR('Restore history lookup failed: %s', 0, 0, @error_msg) WITH NOWAIT;
-            END;
+            RAISERROR('Restore history could not be read, so a recent restore can make the usage data younger than it looks. Check unused index suggestions before you run them. SELECT on msdb.dbo.restorehistory lets this login see restores. The error was: %s', 10, 1, @error_msg) WITH NOWAIT;
         END CATCH;
     END;
 
@@ -3052,7 +3052,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                          AND   dp.type IN (''SL'', ''VW'')
                          AND   dp.minor_id = 0
                          AND   dp.class IN (0, 1, 3)
-                         AND   IS_MEMBER(USER_NAME(dp.grantee_principal_id)) = 1
+                         /* IS_MEMBER knows roles and groups only, not the user itself */
+                         AND
+                         (
+                              IS_MEMBER(USER_NAME(dp.grantee_principal_id)) = 1
+                           OR dp.grantee_principal_id = DATABASE_PRINCIPAL_ID()
+                         )
                      )
                 THEN 1
                 WHEN HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N''DATABASE'', N''VIEW DEFINITION'') = 1
@@ -9351,6 +9356,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     script undid the DISABLE. Now a column counts as present when the index
     has it or takes it over from a loser it absorbs - the same losers the
     include merges read - and an index the run disables gets no finding.
+    The key columns of a clustered rowstore index are in every nonclustered
+    index on the table, so they count as present too.
 
     CONVERT to nvarchar(max) first, so the concatenation below cannot be cut
     off at 4,000 characters.
@@ -9400,6 +9407,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                 WHERE id.object_id = ia.object_id
                                 AND   id.index_id = ia.index_id
                                 AND   id.column_id = c.column_id
+                            )
+                            AND   NOT EXISTS
+                            (
+                                /* Clustering key columns are always carried */
+                                SELECT
+                                    1/0
+                                FROM ' + QUOTENAME(@current_database_name) + N'.sys.indexes AS ci
+                                JOIN ' + QUOTENAME(@current_database_name) + N'.sys.index_columns AS cic
+                                  ON  cic.object_id = ci.object_id
+                                  AND cic.index_id = ci.index_id
+                                WHERE ci.object_id = ia.object_id
+                                AND   ci.type = 1
+                                AND   cic.key_ordinal > 0
+                                AND   cic.column_id = c.column_id
                             )
                             AND   NOT EXISTS
                             (
@@ -9454,6 +9475,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         WHERE id.object_id = ia.object_id
                         AND   id.index_id = ia.index_id
                         AND   id.column_id = c.column_id
+                    )
+                    AND   NOT EXISTS
+                    (
+                        /* Clustering key columns are always carried */
+                        SELECT
+                            1/0
+                        FROM ' + QUOTENAME(@current_database_name) + N'.sys.indexes AS ci
+                        JOIN ' + QUOTENAME(@current_database_name) + N'.sys.index_columns AS cic
+                          ON  cic.object_id = ci.object_id
+                          AND cic.index_id = ci.index_id
+                        WHERE ci.object_id = ia.object_id
+                        AND   ci.type = 1
+                        AND   cic.key_ordinal > 0
+                        AND   cic.column_id = c.column_id
                     )
                     AND   NOT EXISTS
                     (
@@ -10070,6 +10105,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             CASE
                 WHEN @foreign_keys_may_be_hidden = 1
                 THEN N'. Foreign keys may be hidden from this login: check them before you run a DISABLE script'
+                ELSE N''
+            END +
+            CASE
+                WHEN @restore_history_unreadable = 1
+                THEN N'. Restore history could not be read: a recent restore can make the usage data younger than it looks'
                 ELSE N''
             END
     FROM #index_reporting_stats AS irs
