@@ -824,6 +824,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         is_descending_key bit NOT NULL,
         is_included_column bit NULL,
         filter_definition nvarchar(max) NULL,
+        filter_is_hidden bit NOT NULL, /* Filtered, but the login cannot see the filter */
         is_max_length integer NOT NULL,
         optimize_for_sequential_key bit NOT NULL,
         /*
@@ -1228,6 +1229,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     CREATE TABLE
         #disabled_index
     (
+        index_hash varbinary(32) NOT NULL,
         schema_name sysname NOT NULL,
         table_name sysname NOT NULL,
         index_name sysname NOT NULL
@@ -1236,9 +1238,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     CREATE TABLE
         #index_hint
     (
-        schema_name sysname NOT NULL,
-        table_name sysname NOT NULL,
-        index_name sysname NOT NULL,
+        index_hash varbinary(32) NOT NULL,
         source_name nvarchar(600) NOT NULL
     );
 
@@ -1262,7 +1262,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_reads bigint NULL, /* Total reads (seeks + scans + lookups) */
         index_writes bigint NULL, /* Total writes */
         partition_number integer NULL, /* Set only on per-partition compression rows, which share everything else */
-        script nvarchar(max) NULL /* Script to execute the action */
+        script nvarchar(max) NULL, /* Script to execute the action */
+        /* The index the row is about, NULL on the summary row. Names can differ by case only. */
+        index_hash varbinary(32) NULL
     );
 
     /* Create a new temp table for detailed reporting statistics */
@@ -3674,6 +3676,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ic.is_descending_key,
         ic.is_included_column,
         i.filter_definition,
+        filter_is_hidden =
+            CASE
+                WHEN i.has_filter = 1
+                AND  i.filter_definition IS NULL
+                THEN 1
+                ELSE 0
+            END,
         is_max_length =
             CASE
                 WHEN EXISTS
@@ -3865,6 +3874,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         is_descending_key,
         is_included_column,
         filter_definition,
+        filter_is_hidden,
         is_max_length,
         optimize_for_sequential_key,
         ignore_dup_key,
@@ -4533,9 +4543,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 AND   id2.index_id = id1.index_id
                 AND   id2.is_included_column = 1
                 GROUP BY
+                    id2.column_id,
                     id2.column_name
                 ORDER BY
-                    id2.column_name
+                    id2.column_name,
+                    id2.column_id
                 FOR
                     XML
                     PATH(''),
@@ -4666,6 +4678,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             CASE
                 WHEN id1.filter_definition IS NOT NULL
                 THEN N' WHERE ' + id1.filter_definition
+                /* Not valid T-SQL on purpose: without its filter this would be another index */
+                WHEN id1.filter_is_hidden = 1
+                THEN N' WHERE <filter not visible to this login, needs VIEW DEFINITION>'
                 ELSE N''
             END +
             /* The index's own options: compression, fill factor, pad_index */
@@ -4720,6 +4735,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         id1.object_id,
         id1.index_id,
         id1.filter_definition,
+        id1.filter_is_hidden,
         id1.is_unique_constraint,
         psfg.built_on,
         psfg.partition_function_name,
@@ -4887,6 +4903,23 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM #partition_stats AS ps
         WHERE ps.index_hash = ia.index_hash
         AND   ps.on_read_only_filegroup = 1
+    )
+    AND   ia.database_id = @current_database_id
+    OPTION(RECOMPILE);
+
+    /* Neither does a filtered index whose filter the login cannot see */
+    UPDATE
+        ia
+    SET
+        ia.meets_usage_floor = 0
+    FROM #index_analysis AS ia
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #index_details AS id
+        WHERE id.index_hash = ia.index_hash
+        AND   id.filter_is_hidden = 1
     )
     AND   ia.database_id = @current_database_id
     OPTION(RECOMPILE);
@@ -5117,7 +5150,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             AND   id.is_eligible_for_dedupe = 1 /* Only eligible indexes */
         )
         AND #index_analysis.index_id <> 1 /* Don't disable clustered indexes */
-        AND #index_analysis.meets_usage_floor = 1 /* Read-only filegroup */
+        AND #index_analysis.meets_usage_floor = 1 /* Read-only filegroup or hidden filter */
         AND #index_analysis.database_id = @current_database_id
         AND NOT EXISTS
         (
@@ -5438,7 +5471,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             di.is_unique DESC,
                             di.index_priority DESC,
                             LEN(ISNULL(di.included_columns, N'')) DESC,
-                            di.index_name
+                            di.index_name,
+                            di.index_hash
                         ROWS UNBOUNDED PRECEDING
                     )
         FROM #dedupe_index AS di
@@ -5544,7 +5578,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     1/0
                 FROM #index_details AS theirs
                 WHERE theirs.index_hash = w.index_hash
-                AND   theirs.column_name = mine.column_name
+                AND   theirs.column_id = mine.column_id
             )
         ) AS m
         WHERE head.stays = 0
@@ -5555,7 +5589,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ORDER BY
             w.key_count,
             m.missing_includes,
-            w.index_name
+            w.index_name,
+            w.index_hash
     ) AS wider
     OPTION(RECOMPILE);
 
@@ -5592,7 +5627,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ORDER BY
             k.is_foreign_key_backing DESC,
             k.index_priority DESC,
-            k.index_name
+            k.index_name,
+            k.index_hash /* Every row has to pick the same keeper */
     ) AS keeper
     WHERE uc.is_unique_constraint = 1
     AND   uc.is_foreign_key_backing = 0
@@ -5784,7 +5820,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
         ORDER BY
             c.key_count,
-            c.index_name
+            c.index_name,
+            c.index_hash
     ) AS wider
     WHERE head.stays = 1
     AND   head.is_unique = 0
@@ -6057,7 +6094,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                          1/0
                      FROM #index_analysis AS loser
                      WHERE loser.scope_hash = ia.scope_hash
-                     AND   loser.target_index_name = ia.index_name
+                     AND   loser.target_index_name COLLATE Latin1_General_BIN2 = ia.index_name
                      AND   loser.action = N'DISABLE'
                      AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
                      AND   loser.index_hash = id.index_hash
@@ -6100,7 +6137,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         JOIN #index_details AS id_loser
           ON id_loser.index_hash = loser.index_hash
         WHERE loser.scope_hash = ia.scope_hash
-        AND   loser.target_index_name = ia.index_name
+        AND   loser.target_index_name COLLATE Latin1_General_BIN2 = ia.index_name
         AND   loser.action = N'DISABLE'
         AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
         AND   NOT EXISTS
@@ -6125,7 +6162,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       ON ia.index_hash = ce.index_hash
     JOIN #wide_merges AS wm
       ON  wm.scope_hash = ia.scope_hash
-      AND wm.index_name = ia.index_name
+      AND wm.index_name COLLATE Latin1_General_BIN2 = ia.index_name
     WHERE wm.row_too_wide = 0
     AND   ce.can_compress = 1
     OPTION(RECOMPILE);
@@ -6144,10 +6181,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     FROM #index_analysis AS loser
     JOIN #wide_merges AS wm
       ON  wm.scope_hash = loser.scope_hash
-      AND wm.index_name = loser.target_index_name
+      AND wm.index_name COLLATE Latin1_General_BIN2 = loser.target_index_name
     JOIN #index_analysis AS ia
       ON  ia.scope_hash = wm.scope_hash
-      AND ia.index_name = wm.index_name
+      AND ia.index_name COLLATE Latin1_General_BIN2 = wm.index_name
     WHERE wm.row_too_wide = 1
     AND   loser.action = N'DISABLE'
     AND   loser.consolidation_rule IN (N'Key Subset', N'Key Duplicate')
@@ -6209,8 +6246,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       ON id_keep.index_hash = ia_keep.index_hash
     JOIN #index_analysis AS ia_loser
       ON  ia_loser.scope_hash = ia_keep.scope_hash
-      AND ia_loser.target_index_name = ia_keep.index_name
-      AND ia_loser.index_name <> ia_keep.index_name
+      AND ia_loser.target_index_name COLLATE Latin1_General_BIN2 = ia_keep.index_name
+      AND ia_loser.index_hash <> ia_keep.index_hash
     JOIN #index_details AS id_loser
       ON id_loser.index_hash = ia_loser.index_hash
     WHERE ia_keep.database_id = @current_database_id
@@ -6238,7 +6275,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     The include list reads #index_details, one row per column, instead of
     splitting included_columns on ', ': a column name may hold a comma and a
     space. A column in the winner's own key is left out (Msg 1909). The list is
-    QUOTENAME(column_name), joined with ', ', in column_name order, and the
+    QUOTENAME(column_name), joined with ', ', in column_name order and then
+    column_id order (names can differ by case only), and the
     no-change check before the MERGE SCRIPT builds it the same way.
     */
     UPDATE
@@ -6266,7 +6304,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                FROM #index_analysis AS ia_loser
                                WHERE ia_loser.scope_hash = ia.scope_hash
                                AND   ia_loser.action = N'DISABLE'
-                               AND   ia_loser.target_index_name = ia.index_name
+                               AND   ia_loser.target_index_name COLLATE Latin1_General_BIN2 = ia.index_name
                                AND   ia_loser.index_hash = idc.index_hash
                                AND   NOT EXISTS
                                (
@@ -6285,12 +6323,14 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_details AS idk
                         WHERE idk.index_hash = ia.index_hash
                         AND   idk.is_included_column = 0
-                        AND   idk.column_name COLLATE Latin1_General_BIN2 = idc.column_name
+                        AND   idk.column_id = idc.column_id
                     )
                     GROUP BY
+                        idc.column_id,
                         idc.column_name
                     ORDER BY
-                        idc.column_name
+                        idc.column_name,
+                        idc.column_id
                     FOR
                         XML
                         PATH(''),
@@ -6334,7 +6374,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_analysis AS ia_loser
                         WHERE ia_loser.scope_hash = ia.scope_hash
                         AND   ia_loser.action = N'DISABLE'
-                        AND   ia_loser.target_index_name = ia.index_name
+                        AND   ia_loser.target_index_name COLLATE Latin1_General_BIN2 = ia.index_name
                         AND   ia_loser.consolidation_rule <> N'Unique Constraint Replacement'
                         ORDER BY
                             ia_loser.index_name
@@ -6358,7 +6398,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_analysis AS ia_uc
                         WHERE ia_uc.scope_hash = ia.scope_hash
                         AND   ia_uc.action = N'DISABLE'
-                        AND   ia_uc.target_index_name = ia.index_name
+                        AND   ia_uc.target_index_name COLLATE Latin1_General_BIN2 = ia.index_name
                         AND   ia_uc.consolidation_rule = N'Unique Constraint Replacement'
                         ORDER BY
                             ia_uc.index_name
@@ -6403,7 +6443,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     FROM #index_analysis AS ia1
     JOIN #index_analysis AS ia2
       ON  ia1.scope_hash = ia2.scope_hash  /* Same database and object */
-      AND ia1.index_name < ia2.index_name  /* Only process each pair once */
+      /* Only process each pair once */
+      AND
+      (
+           ia1.index_name < ia2.index_name
+        OR (ia1.index_name = ia2.index_name AND ia1.index_id < ia2.index_id)
+      )
       AND ia1.consolidation_rule IS NULL  /* Not already processed */
       AND ia2.consolidation_rule IS NULL  /* Not already processed */
       /* Both sides must have cleared @min_reads / @min_writes on their own */
@@ -6627,7 +6672,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
     The merged list is compared with the index's own includes, rebuilt from
     #index_details in the same order the list was built in: QUOTENAME(column_name),
-    joined with ', ', in column_name order. Keep the two in step, or an index
+    joined with ', ', in column_name and column_id order. Keep the two in step, or an index
     gets a MERGE SCRIPT that changes nothing.
     */
     UPDATE
@@ -6645,7 +6690,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       OR ia.is_unique = 1
     )
     /* The merged include list is the index's own include list */
-    AND   ISNULL(ia.included_columns, N'') =
+    AND   ISNULL(ia.included_columns, N'') COLLATE Latin1_General_BIN2 =
           ISNULL
           (
               STUFF
@@ -6658,9 +6703,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                       WHERE idc.index_hash = ia.index_hash
                       AND   idc.is_included_column = 1
                       GROUP BY
+                          idc.column_id,
                           idc.column_name
                       ORDER BY
-                          idc.column_name
+                          idc.column_name,
+                          idc.column_id
                       FOR
                           XML
                           PATH(''),
@@ -6707,7 +6754,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_size_gb,
         index_rows,
         index_reads,
-        index_writes
+        index_writes,
+        index_hash
     )
     SELECT DISTINCT
         result_type = 'MERGE',
@@ -6925,7 +6973,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ps_roll.total_rows,
         index_reads =
             (id.user_seeks + id.user_scans + id.user_lookups),
-        id.user_updates
+        id.user_updates,
+        ia.index_hash
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps_roll
       ON ps_roll.index_hash = ia.index_hash
@@ -7065,7 +7114,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         consolidation_rule,
         target_index_name,
         script,
-        additional_info
+        additional_info,
+        index_hash
     )
     SELECT
         result_type = 'IGNORE_DUP_KEY',
@@ -7090,7 +7140,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         additional_info =
             N'Takes over IGNORE_DUP_KEY from ' +
             idkc.loser_index_name +
-            N', which the scripts remove. Without it, an insert of a duplicate key starts failing with error 2601 instead of skipping the row. Run this before the DISABLE script.'
+            N', which the scripts remove. Without it, an insert of a duplicate key starts failing with error 2601 instead of skipping the row. Run this before the DISABLE script.',
+        ia.index_hash
     FROM #index_analysis AS ia
     JOIN #ignore_dup_key_carried AS idkc
       ON idkc.index_hash = ia.index_hash
@@ -7105,7 +7156,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             1/0
         FROM #index_analysis AS ia_loser
         WHERE ia_loser.scope_hash = ia.scope_hash
-        AND   ia_loser.target_index_name = ia.index_name
+        AND   ia_loser.target_index_name COLLATE Latin1_General_BIN2 = ia.index_name
         AND   ia_loser.action = N'DISABLE'
     )
     OPTION(RECOMPILE);
@@ -7146,7 +7197,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         FROM #index_analysis AS ia_make
                         WHERE ia_make.scope_hash = ia.scope_hash
                         AND   ia_make.action = N'MAKE UNIQUE'
-                        AND   ia_make.target_index_name = ia.index_name
+                        AND   ia_make.target_index_name COLLATE Latin1_General_BIN2 = ia.index_name
                     )
                     THEN 'YES'
                     ELSE 'NO'
@@ -7204,7 +7255,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_size_gb,
         index_rows,
         index_reads,
-        index_writes
+        index_writes,
+        index_hash
     )
     SELECT DISTINCT
         result_type = 'DISABLE',
@@ -7256,7 +7308,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ps.total_rows,
         index_reads =
             (id.user_seeks + id.user_scans + id.user_lookups),
-        id.user_updates
+        id.user_updates,
+        ia.index_hash
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps
       ON ps.index_hash = ia.index_hash
@@ -7295,8 +7348,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         SELECT
             1/0
         FROM #index_analysis AS ia_unique
-        WHERE ia_unique.scope_hash = ia.scope_hash
-        AND   ia_unique.index_name = ia.index_name
+        WHERE ia_unique.index_hash = ia.index_hash
         AND   ia_unique.action = N'MAKE UNIQUE'
     )
     AND   ia.database_id = @current_database_id
@@ -7709,7 +7761,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_size_gb,
         index_rows,
         index_reads,
-        index_writes
+        index_writes,
+        index_hash
     )
     SELECT DISTINCT
         result_type = 'COMPRESS',
@@ -7778,7 +7831,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ps_full.total_rows,
         index_reads =
             (id.user_seeks + id.user_scans + id.user_lookups),
-        id.user_updates
+        id.user_updates,
+        ia.index_hash
     FROM #index_analysis AS ia
     LEFT JOIN
     (
@@ -7853,7 +7907,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_size_gb,
         index_rows,
         index_reads,
-        index_writes
+        index_writes,
+        index_hash
     )
     SELECT DISTINCT
         result_type = 'CONSTRAINT',
@@ -7884,7 +7939,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ps.total_rows,
         index_reads =
             (id2.user_seeks + id2.user_scans + id2.user_lookups),
-        id2.user_updates
+        id2.user_updates,
+        ia_uc.index_hash
     FROM #index_analysis AS ia_uc
     JOIN #index_details AS id
       ON  id.index_hash = ia_uc.index_hash
@@ -7928,11 +7984,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     INSERT INTO
         #disabled_index
     (
+        index_hash,
         schema_name,
         table_name,
         index_name
     )
     SELECT DISTINCT
+        ir.index_hash,
         ir.schema_name,
         ir.table_name,
         ir.index_name
@@ -8461,15 +8519,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WITH
             (TABLOCK)
         (
-            schema_name,
-            table_name,
-            index_name,
+            index_hash,
             source_name
         )
         SELECT
-            d.schema_name,
-            d.table_name,
-            d.index_name,
+            d.index_hash,
             ht.source_name
         FROM #disabled_index AS d
         CROSS APPLY
@@ -8495,15 +8549,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         INSERT INTO
             #index_hint
         (
-            schema_name,
-            table_name,
-            index_name,
+            index_hash,
             source_name
         )
         SELECT
-            d.schema_name,
-            d.table_name,
-            d.index_name,
+            d.index_hash,
             h.source_name
         FROM #disabled_index AS d
         CROSS APPLY
@@ -8596,15 +8646,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         WITH
             (TABLOCK)
         (
-            schema_name,
-            table_name,
-            index_name,
+            index_hash,
             source_name
         )
         SELECT
-            d.schema_name,
-            d.table_name,
-            d.index_name,
+            d.index_hash,
             source_name =
                 N'forced plan of Query Store query id ' +
                 CONVERT(nvarchar(20), fpo.query_id)
@@ -8642,9 +8688,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         SELECT TOP (3)
                             N', ' + ih.source_name
                         FROM #index_hint AS ih
-                        WHERE ih.schema_name = ir.schema_name
-                        AND   ih.table_name = ir.table_name
-                        AND   ih.index_name = ir.index_name
+                        WHERE ih.index_hash = ir.index_hash
                         GROUP BY
                             ih.source_name
                         ORDER BY
@@ -8670,9 +8714,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             SELECT
                 sources = COUNT_BIG(DISTINCT ih.source_name)
             FROM #index_hint AS ih
-            WHERE ih.schema_name = ir.schema_name
-            AND   ih.table_name = ir.table_name
-            AND   ih.index_name = ir.index_name
+            WHERE ih.index_hash = ir.index_hash
         ) AS x
         WHERE ir.database_name = @current_database_name
         AND   ir.script_type IN (N'DISABLE SCRIPT', N'DISABLE CONSTRAINT SCRIPT')
@@ -8707,7 +8749,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_rows,
         index_reads,
         index_writes,
-        partition_number
+        partition_number,
+        index_hash
     )
     SELECT DISTINCT
         result_type = 'COMPRESS_PARTITION',
@@ -8787,7 +8830,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_reads =
             (id.user_seeks + id.user_scans + id.user_lookups),
         id.user_updates,
-        ps.partition_number
+        ps.partition_number,
+        ia.index_hash
     FROM #index_analysis AS ia
     JOIN #partition_stats AS ps
       ON ia.index_hash = ps.index_hash
@@ -8833,7 +8877,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_size_gb,
         index_rows,
         index_reads,
-        index_writes
+        index_writes,
+        index_hash
     )
     SELECT DISTINCT
         result_type = 'INELIGIBLE',
@@ -8858,7 +8903,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ps.total_rows,
         index_reads =
             (id.user_seeks + id.user_scans + id.user_lookups),
-        id.user_updates
+        id.user_updates,
+        ce.index_hash
     FROM #compression_eligibility AS ce
     LEFT JOIN #partition_rollup AS ps
       ON  ps.database_id = ce.database_id
@@ -8900,7 +8946,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_size_gb,
         index_rows,
         index_reads,
-        index_writes
+        index_writes,
+        index_hash
     )
     SELECT DISTINCT
         result_type = 'REVIEW',
@@ -8926,7 +8973,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ps.total_rows,
         index_reads =
             (id.user_seeks + id.user_scans + id.user_lookups),
-        id.user_updates
+        id.user_updates,
+        ia.index_hash
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps
       ON ps.index_hash = ia.index_hash
@@ -8986,7 +9034,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_size_gb,
         index_rows,
         index_reads,
-        index_writes
+        index_writes,
+        index_hash
     )
     SELECT DISTINCT
         result_type = 'KEPT',
@@ -9010,7 +9059,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         ps.total_rows,
         index_reads =
             (id.user_seeks + id.user_scans + id.user_lookups),
-        id.user_updates
+        id.user_updates,
+        ia.index_hash
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps
       ON ps.index_hash = ia.index_hash
@@ -9026,6 +9076,61 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM #foreign_key_kept AS fkk
         WHERE fkk.index_hash = ia.index_hash
     )
+    OPTION(RECOMPILE);
+
+    /* Say why an index with a hidden filter was left alone */
+    IF @debug = 1
+    BEGIN
+        RAISERROR('Generating #index_cleanup_results insert, FILTER NOT VISIBLE', 0, 0) WITH NOWAIT;
+    END;
+
+    INSERT INTO
+        #index_cleanup_results
+    WITH
+        (TABLOCK)
+    (
+        result_type,
+        sort_order,
+        database_name,
+        schema_name,
+        table_name,
+        index_name,
+        script_type,
+        additional_info,
+        original_index_definition,
+        index_size_gb,
+        index_rows,
+        index_reads,
+        index_writes,
+        index_hash
+    )
+    SELECT
+        result_type = 'KEPT',
+        sort_order = 94, /* Between NEEDS REVIEW and the other kept indexes */
+        ia.database_name,
+        ia.schema_name,
+        ia.table_name,
+        ia.index_name,
+        script_type = 'KEPT - FILTER NOT VISIBLE',
+        additional_info =
+            N'This index has a filter that this login cannot see, so it was not compared with other indexes or checked for use. ' +
+            N'Grant VIEW DEFINITION on the table or the database to this login and run sp_IndexCleanup again.',
+        /* Original index definition for validation */
+        ia.original_index_definition,
+        ps.total_space_gb,
+        ps.total_rows,
+        index_reads =
+            (id.user_seeks + id.user_scans + id.user_lookups),
+        id.user_updates,
+        ia.index_hash
+    FROM #index_analysis AS ia
+    JOIN #index_details AS id
+      ON  id.index_hash = ia.index_hash
+      AND id.key_ordinal = 1 /* Only need one row per index */
+    LEFT JOIN #partition_rollup AS ps
+      ON ps.index_hash = ia.index_hash
+    WHERE id.filter_is_hidden = 1
+    AND   ia.database_id = @current_database_id
     OPTION(RECOMPILE);
 
     /* Insert kept indexes into results - Consolidated all kept indexes logic in one place */
@@ -9054,7 +9159,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         index_rows,
         index_reads,
         index_writes,
-        script
+        script,
+        index_hash
     )
     SELECT DISTINCT
         result_type = 'KEPT',
@@ -9139,7 +9245,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     END +
                     N');'
                 ELSE NULL
-            END
+            END,
+        ia.index_hash
     FROM #index_analysis AS ia
     LEFT JOIN #partition_rollup AS ps
       ON ps.index_hash = ia.index_hash
@@ -9175,10 +9282,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         SELECT
             1/0
         FROM #index_cleanup_results AS ir
-        WHERE ir.database_name = ia.database_name
-        AND   ir.schema_name = ia.schema_name
-        AND   ir.table_name = ia.table_name
-        AND   ir.index_name = ia.index_name
+        WHERE ir.index_hash = ia.index_hash
         /* Exclude if already has a non-compression entry OR already has a compression script */
         AND   (ir.script_type NOT LIKE N'COMPRESSION%' OR ir.result_type IN (N'COMPRESS', N'COMPRESS_PARTITION'))
     )
@@ -9250,8 +9354,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
     CONVERT to nvarchar(max) first, so the concatenation below cannot be cut
     off at 4,000 characters.
+
+    A filter keeps the case that it was typed in, so this runs in the target
+    database: DATABASE_DEFAULT is then the collation of its column names.
     */
     SELECT
+        @target_executesql =
+            QUOTENAME(@current_database_name) + N'.sys.sp_executesql',
         @sql = CONVERT(nvarchar(max), N'') + N'
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
@@ -9300,7 +9409,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                 JOIN #index_details AS id_loser
                                   ON id_loser.index_hash = ia_loser.index_hash
                                 WHERE ia_loser.scope_hash = ia.scope_hash
-                                AND   ia_loser.target_index_name = ia.index_name
+                                AND   ia_loser.target_index_name COLLATE Latin1_General_BIN2 = ia.index_name
                                 AND   ia_loser.action = N''DISABLE''
                                 AND   ia_loser.consolidation_rule IN
                                       (
@@ -9354,7 +9463,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                         JOIN #index_details AS id_loser
                           ON id_loser.index_hash = ia_loser.index_hash
                         WHERE ia_loser.scope_hash = ia.scope_hash
-                        AND   ia_loser.target_index_name = ia.index_name
+                        AND   ia_loser.target_index_name COLLATE Latin1_General_BIN2 = ia.index_name
                         AND   ia_loser.action = N''DISABLE''
                         AND   ia_loser.consolidation_rule IN
                               (
@@ -9399,7 +9508,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         missing_included_columns,
         should_include_filter_columns
     )
-    EXECUTE sys.sp_executesql
+    EXECUTE @target_executesql
         @sql,
       N'@current_database_id integer',
         @current_database_id;
@@ -10144,10 +10253,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             ROW_NUMBER() OVER
             (
                 PARTITION BY
-                    irs.database_name,
-                    irs.schema_name,
-                    irs.table_name,
-                    irs.index_name,
+                    irs.index_hash,
                     irs.script_type,
                     /* NULL on every row but the per-partition ones, which would otherwise collapse to one partition */
                     irs.partition_number
@@ -10157,10 +10263,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         FROM #index_cleanup_results AS irs
     ) AS ir
     LEFT JOIN #index_analysis AS ia
-      ON  ir.database_name = ia.database_name
-      AND ir.schema_name = ia.schema_name
-      AND ir.table_name = ia.table_name
-      AND ir.index_name = ia.index_name
+      ON ia.index_hash = ir.index_hash
     WHERE ir.rn = 1 /* Take only the first row for each index */
     ORDER BY
         /* The summary row is first, whatever the database names sort like */
@@ -10653,8 +10756,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                     COUNT_BIG(*)
                                 FROM #computed_columns_analysis AS cca
                                 WHERE cca.database_name = irs.database_name
-                                AND   cca.schema_name = irs.schema_name
-                                AND   cca.table_name = irs.table_name
+                                AND   cca.schema_name COLLATE Latin1_General_BIN2 = irs.schema_name
+                                AND   cca.table_name COLLATE Latin1_General_BIN2 = irs.table_name
                                 AND   cca.contains_udf = 1
                             )
                         )
@@ -10678,8 +10781,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                                     COUNT_BIG(*)
                                 FROM #check_constraints_analysis AS cca
                                 WHERE cca.database_name = irs.database_name
-                                AND   cca.schema_name = irs.schema_name
-                                AND   cca.table_name = irs.table_name
+                                AND   cca.schema_name COLLATE Latin1_General_BIN2 = irs.schema_name
+                                AND   cca.table_name COLLATE Latin1_General_BIN2 = irs.table_name
                                 AND   cca.contains_udf = 1
                             )
                         )
@@ -10693,8 +10796,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                             COUNT_BIG(*)
                         FROM #filtered_index_columns_analysis AS fica
                         WHERE fica.database_name = irs.database_name
-                        AND   fica.schema_name = irs.schema_name
-                        AND   fica.table_name = irs.table_name
+                        AND   fica.schema_name COLLATE Latin1_General_BIN2 = irs.schema_name
+                        AND   fica.table_name COLLATE Latin1_General_BIN2 = irs.table_name
                         AND   fica.should_include_filter_columns = 1
                     )
                 ),

@@ -98,6 +98,8 @@ EXECUTE dbo.sp_IndexCleanup
 
 - You cannot use `INSERT ... EXECUTE` with this procedure. The procedure uses `INSERT ... EXECUTE` itself, and SQL Server does not allow it to be nested (Msg 8164).
 - Some logins cannot see every foreign key. If so, the procedure prints a message and adds a note to `usage_since_reason`. Check the foreign keys before you run a DISABLE script.
+- A login without `VIEW DEFINITION` cannot see the filter of a filtered index. Such an index is never merged, disabled or made unique, and no other index gives way to it. It gets a `KEPT - FILTER NOT VISIBLE` row, and its `original_index_definition` has a placeholder in the `WHERE` clause, so that script does not run. Grant `VIEW DEFINITION` and run the procedure again.
+- In a case-sensitive database, names that differ by case only are different columns, indexes and tables, whatever the collation of the server is.
 - Index usage statistics start over when SQL Server restarts. They also start over when a database is restored or created.
 - The `DATABASE` row in the summary shows `usage_since` and `usage_since_reason`. `usage_since` is the latest of the server start, the last restore of the database in `msdb.dbo.restorehistory`, and the `create_date` of the database. `usage_since_reason` says which of those it was.
 - Uptime and usage windows are counted in whole 24-hour days, rounded down.
