@@ -232,6 +232,10 @@ instance that you own.
 
 Cases for issue #1039: one-shot samples (event limit, lost-event warning, event_file flush, plan handles) and logging to tables (compiles tables, decimal compile times, a session added to a running collector, waits view rates, the keeper lost-event message). It runs collectors in the background, waits for a state with a limit, and ends them with KILL. It takes a few minutes.
 
+## CollectorFixes group
+
+Its first part has the cases for issue #1263: an output database that can't be written to, the retention delete and dropped sessions, a log table dropped by hand, a stopped session that the login may not start, and a second procedure named `sp_HumanEvents` in another schema. That part uses copies of the installed procedure in the database `fix_dd_1263_test`, a second database `fix_dd_1263_out` and a login `he_low_1263`, and drops them all. One copy runs the retention delete on every pass. It takes about 3 minutes.
+
 ## LoggingFixes group
 
 Cases for issue #1062: a second logging run, the lock after a stopped or failed run, sessions made again while a run goes on, implicit and open transactions, a ring buffer that overflowed before the first pass, `@custom_name` and `@delete_retention_days` limits, the name of a session left behind, and two row waits of one blocked transaction. It uses the database `fix_dd_1062_test`.
@@ -252,6 +256,14 @@ Cases for issue #1058: one-shot query samples and logging with a plan too deep f
 
 Cases for issues #1201 and #1202: a query sample keeps the actual plan apart from the rest of its event, an unknown `@query_sort_order` sorts by cpu, no NULL aggregate warning, and what the dropped events warnings say for a plan or a statement that is too big for a 4 MB session. It takes about two minutes.
 
+## SampleAttribution group
+
+Cases for issue #1264: `@requested_memory_mb` limits executions and totals, `@object_name` limits the parameterization rows of a compiles sample, an event_file sample that lost its first file warns, the text of a query row belongs to its plan, and waits of two statements in one procedure stay apart. It uses a copy of the procedure with event files of 3 MB. It takes about two minutes.
+
 ## Startup group
 
 Cases for issue #1061: runs that start at the same moment or from another caller, sessions left by an earlier request, a keeper definition that SQL Server refuses, NULL settings, SET ROWCOUNT, .xel files, and the installer. It creates and drops a login and a database, and takes about a minute.
+
+## SampleNames group
+
+Cases for issue #1264: a blocking sample with an RPC to a procedure that an open transaction altered, `@object_name` when the table of a key lock can't be looked up, and compiles and recompiles of two procedures with one name in different schemas. It creates and drops a database and a login, needs `blocked process threshold` at 5 seconds, and takes about a minute.

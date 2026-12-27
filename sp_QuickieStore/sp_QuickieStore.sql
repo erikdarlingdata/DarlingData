@@ -166,7 +166,7 @@ BEGIN
                 WHEN N'@top' THEN 'the number of queries you want to pull back'
                 WHEN N'@start_date' THEN 'the begin date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
                 WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; an end date at or before @start_date is replaced with one seven days after it, with a message. The numbers are those of whole Query Store intervals: an interval that overlaps the dates counts in full'
-                WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results; without it they are in server local time, with the offset of each date on SQL Server 2022 and later and Azure, and with today''s offset on older versions'
+                WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results; without it they are in server local time, with the offset of each date, or with today''s offset when the time zone of the server cannot be read (before SQL Server 2022: on Linux, or without permission for xp_regread)'
                 WHEN N'@execution_count' THEN 'the minimum number of executions a query must have. All of its plans in the time period count (after @execution_type_desc and @workdays), not only the plans that pass the other filters. On 2022+ the variants of a parameter sensitive plan count together under their parent query'
                 WHEN N'@duration_ms' THEN 'a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period'
                 WHEN N'@execution_type_desc' THEN 'the type of execution you want to filter by (regular, aborted, exception, failed); failed bundles aborted and exception'
@@ -4774,9 +4774,9 @@ window across a daylight saving change had the wrong length (#1003).
 CURRENT_TIMEZONE_ID() exists only on SQL Server 2022 and later and in
 Azure, so it is called in dynamic SQL: in static code the procedure would
 not compile on older versions. @product_version and @azure are not set
-yet here, so SERVERPROPERTY is read directly. On older versions
-@server_time_zone stays NULL and local dates use the current UTC
-difference, as before.
+yet here, so SERVERPROPERTY is read directly. Older versions read the name
+from the registry. When there is no name, @server_time_zone stays NULL and
+local dates use the current UTC difference.
 */
 IF
 (
@@ -4821,6 +4821,139 @@ BEGIN
         SELECT
             @server_time_zone = NULL;
     END;
+END;
+ELSE
+BEGIN
+    /*
+    Before SQL Server 2022 the name comes from the Windows registry. The read
+    finds nothing on Linux, and fails for a login that may not run xp_regread.
+    Both are fine: @server_time_zone then stays NULL.
+    */
+    DECLARE
+        @registry_time_zone nvarchar(256),
+        @no_daylight_saving integer;
+
+    BEGIN TRY
+        EXECUTE sys.sp_executesql
+            N'
+        EXECUTE master.dbo.xp_regread
+            N''HKEY_LOCAL_MACHINE'',
+            N''SYSTEM\CurrentControlSet\Control\TimeZoneInformation'',
+            N''TimeZoneKeyName'',
+            @registry_time_zone OUTPUT,
+            N''no_output'';
+
+        EXECUTE master.dbo.xp_regread
+            N''HKEY_LOCAL_MACHINE'',
+            N''SYSTEM\CurrentControlSet\Control\TimeZoneInformation'',
+            N''DynamicDaylightTimeDisabled'',
+            @no_daylight_saving OUTPUT,
+            N''no_output'';
+            ',
+            N'@registry_time_zone nvarchar(256) OUTPUT,
+              @no_daylight_saving integer OUTPUT',
+            @registry_time_zone OUTPUT,
+            @no_daylight_saving OUTPUT;
+    END TRY
+    BEGIN CATCH
+        SELECT
+            @registry_time_zone = NULL;
+    END CATCH;
+
+    /*
+    The value can end with NCHAR(0), so the name is what comes before it. It is
+    used only when AT TIME ZONE accepts it and its UTC offset now is the server's.
+    With daylight saving off in Windows, today's offset is right for every date.
+    */
+    SELECT
+        @server_time_zone = tzi.name
+    FROM sys.time_zone_info AS tzi
+    WHERE tzi.name =
+          LEFT
+          (
+              @registry_time_zone,
+              CHARINDEX
+              (
+                  NCHAR(0) COLLATE Latin1_General_BIN2,
+                  @registry_time_zone + NCHAR(0) COLLATE Latin1_General_BIN2
+              ) - 1
+          )
+    AND   DATEPART(TZOFFSET, SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE tzi.name) =
+          DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+    AND   ISNULL(@no_daylight_saving, 0) = 0
+    OPTION(RECOMPILE/*sp_QuickieStore own statement*/);
+END;
+
+/*
+Without the time zone, a date the caller gave can be an hour off. Say so once,
+and only when it can matter: the date is in the past, Query Store existed, and a time zone with the server's offset now
+has another offset on that date.
+*/
+IF  @server_time_zone IS NULL
+AND ISNULL(@no_daylight_saving, 0) = 0
+AND EXISTS
+(
+    SELECT
+        1/0
+    FROM
+    (
+        SELECT
+            local_date =
+                CASE
+                    WHEN @start_date IS NOT NULL
+                    AND  DATEPART(TZOFFSET, @start_date_original) = 0
+                    THEN CONVERT(datetime2(7), @start_date_original)
+                    ELSE NULL
+                END
+
+        UNION ALL
+
+        SELECT
+            local_date =
+                CASE
+                    WHEN @end_date IS NOT NULL
+                    AND  DATEPART(TZOFFSET, @end_date_original) = 0
+                    THEN CONVERT(datetime2(7), @end_date_original)
+                    ELSE NULL
+                END
+
+        UNION ALL
+
+        SELECT
+            local_date =
+                CASE
+                    WHEN @regression_mode = 1
+                    AND  DATEPART(TZOFFSET, @regression_baseline_start_date_original) = 0
+                    THEN CONVERT(datetime2(7), @regression_baseline_start_date_original)
+                    ELSE NULL
+                END
+
+        UNION ALL
+
+        SELECT
+            local_date =
+                CASE
+                    WHEN @regression_mode = 1
+                    AND  DATEPART(TZOFFSET, @regression_baseline_end_date_original) = 0
+                    THEN CONVERT(datetime2(7), @regression_baseline_end_date_original)
+                    ELSE NULL
+                END
+    ) AS gd
+    CROSS JOIN sys.time_zone_info AS tzi
+    WHERE tzi.current_utc_offset = DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
+    AND   DATEPART
+          (
+              TZOFFSET,
+              CASE
+                  WHEN gd.local_date >= '20150101'
+                  AND  gd.local_date < SYSDATETIME()
+                  THEN gd.local_date
+                  ELSE NULL
+              END AT TIME ZONE tzi.name
+          ) <> DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+)
+BEGIN
+    RAISERROR('The time zone of the server is not known, so today''s UTC offset is used for local dates. A date on the other side of a daylight saving change can be an hour off. To avoid that, give the date with its UTC offset, like 2026-07-01 09:00 -07:00.', 10, 1) WITH NOWAIT;
 END;
 
 /*
@@ -26133,6 +26266,62 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);';
         )
      OR fc.flag_parts > 0
     )
+    OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
+
+    /*
+    A Filter above a TOP of the query cannot move below it: the TOP would then pick other rows.
+    The Top (or TopN Sort) has to be in the same branch, with no join or other operator with two
+    inputs between it and the Filter. Left out, as they pick no rows: the Top for SET ROWCOUNT in a
+    DML plan, the Top over a Segment that the optimizer adds, and a TOP of the highest integer
+    or bigint without an OFFSET.
+    */
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    DELETE
+        pf
+    FROM #plan_findings AS pf
+    JOIN #plan_statements AS ps
+      ON  ps.database_id = pf.database_id
+      AND ps.plan_id = pf.plan_id
+      AND ps.stmt_id = pf.stmt_id
+      AND ps.qp_id = pf.qp_id
+    WHERE pf.rule_id = 8
+    AND   EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #plan_operators AS tp
+              WHERE tp.database_id = pf.database_id
+              AND   tp.plan_id = pf.plan_id
+              AND   tp.stmt_id = pf.stmt_id
+              AND   tp.qp_id = pf.qp_id
+              AND   (
+                        tp.physical_op = N'Top'
+                     OR tp.logical_op = N'TopN Sort'
+                    )
+          )
+    AND   ps.qp_xml.exist
+          (
+              N'for $f in .//RelOp[@PhysicalOp = "Filter"][@NodeId = sql:column("pf.node_id")]
+                for $t in $f//RelOp
+                    [
+                        @LogicalOp = "TopN Sort"
+                     or (
+                            @PhysicalOp = "Top"
+                        and not(Top/@RowCount = "true" or Top/@RowCount = "1")
+                        and not(Top/RelOp/@PhysicalOp = "Segment")
+                        and not
+                            (
+                                Top/TopExpression/ScalarOperator/Const[@ConstValue = "(9223372036854775807)" or @ConstValue = "(2147483647)"]
+                            and not(Top/OffsetExpression/ScalarOperator[not(Const/@ConstValue = "(0)")])
+                            )
+                        )
+                    ]
+                where not($f//RelOp[count(*/RelOp) > 1][.//RelOp/@NodeId = $t/@NodeId])
+                return $t'
+          ) = 1
     OPTION(RECOMPILE, MAXDOP 1/*sp_QuickieStore own statement*/);
 
     /*

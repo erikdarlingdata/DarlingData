@@ -54,6 +54,7 @@ Exits 1 if any assertion fails.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import datetime
 import os
 import re
 import shlex
@@ -916,8 +917,8 @@ def group_collector(server, password, R, caps):
 
 
 def group_collector_views(server, password, R, caps):
-    """The logged views a collector run creates. Three checks on each of the
-    two Queries views:
+    """The logged views a collector run creates. Checks on each of the
+    two Queries views (the last three are for issue #1264):
 
       * which Queries view exists follows the keeper session (does it carry
         query_post_execution_showplan?), not the collector call's @skip_plans.
@@ -926,6 +927,10 @@ def group_collector_views(server, password, R, caps):
       * statement text with < or & comes back (the view used TRY_CAST to xml,
         which turned any such text into NULL).
       * the output table name is bracketed inside the stored view definition.
+      * text with the end mark of a processing instruction in it can be read.
+      * a statement without a plan has a row, unless the session was made with
+        @requested_memory_mb: nothing tells its grant.
+      * a view that is already there gets the new definition (case B).
 
     The log table is filled by hand after the collector is cancelled, so
     nothing depends on what the server happened to run."""
@@ -961,6 +966,8 @@ def group_collector_views(server, password, R, caps):
          "HumanEvents_Queries_np", "HumanEvents_Queries"),
         ("B (session with plans, collector @skip_plans = 1)", "", ", @skip_plans = 1",
          "HumanEvents_Queries", "HumanEvents_Queries_np"),
+        ("C (session @requested_memory_mb = 10)", ", @requested_memory_mb = 10", "",
+         "HumanEvents_Queries", "HumanEvents_Queries_np"),
     ]
     try:
         for label, session_args, collector_args, want_view, other_view in cases:
@@ -969,6 +976,9 @@ def group_collector_views(server, password, R, caps):
                                "@event_type = N'query', @keep_alive = 1" + session_args + ";")
             R.check("CollectorViews", "%s: keeper session created" % label,
                     not find_sql_errors(out + "\n" + err), str(find_sql_errors(out + "\n" + err)))
+
+            if label.startswith("B"):
+                _sqlcmd(server, password, "CREATE VIEW dbo.HumanEvents_Queries AS SELECT x = 1;", database=db)
 
             # -t 15: the collector loop never returns on its own; the views and
             # the table are created in the first pass.
@@ -1004,7 +1014,16 @@ def group_collector_views(server, password, R, caps):
                 "(SYSDATETIME(), N'sql_statement_completed', N'test', N'test',\n"
                 " N'SELECT a FROM t WHERE x < 5 AND y = ''a&b''',\n"
                 " N'SELECT a FROM t WHERE x < 5 AND y = ''a&b''',\n"
-                " CONVERT(xml, N'<p />'), 1, 0x01, 0x01, 0x01);\n"
+                " CONVERT(xml, N'<p />'), 1, 0x01, 0x01, 0x01),\n"
+                "(SYSDATETIME(), N'sql_statement_completed', N'noplan', N'test',\n"
+                " N'SELECT /*mark ?> end*/ 1', N'SELECT /*mark ?> end*/ 1',\n"
+                " NULL, 7, 0x02, 0x02, 0x02);\n"
+                "SELECT line = 'RESULT|noplan|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
+                "FROM dbo." + want_view + " AS v WHERE v.database_name = N'noplan'\n"
+                "AND v.executions = 1 AND v.total_cpu_ms = 7\n"
+                + ("" if want_view.endswith("_np") else "AND v.showplan_xml IS NULL\n") +
+                "AND CONVERT(nvarchar(max), v.statement_text) LIKE N'%mark ? > end%'\n"
+                "AND CONVERT(nvarchar(max), v.sql_text) LIKE N'%mark ? > end%';\n"
                 "SELECT line = 'RESULT|rows|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
                 "FROM dbo." + want_view + " AS v WHERE v.database_name = N'test';\n"
                 "SELECT line = 'RESULT|nulltext|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
@@ -1016,6 +1035,10 @@ def group_collector_views(server, password, R, caps):
                 "CHARINDEX(N'[dbo]." + sname + "', OBJECT_DEFINITION(OBJECT_ID(N'dbo." + want_view + "'))));\n"
             )
             out, err = _sqlcmd(server, password, fill, database=db)
+            wanted = 0 if label.startswith("C") else 1
+            R.check("CollectorViews", "%s: %s, a statement without a plan and with ?> in its text: %d row(s)"
+                    % (label, want_view, wanted),
+                    kv(out, "noplan") == wanted, "rows=%s %s" % (kv(out, "noplan"), out[-300:]))
             R.check("CollectorViews", "%s: %s returns the logged row" % (label, want_view),
                     kv(out, "rows") == 1, "rows=%s %s" % (kv(out, "rows"), find_sql_errors(out + "\n" + err)))
             R.check("CollectorViews", "%s: %s keeps statement and sql text that contain < and &" % (label, want_view),
@@ -1393,6 +1416,12 @@ def group_blocking_sample(server, password, R, caps):
                                 and str(r.get("last_batch_started")).startswith("20") for r in t),
                 "rows=%s" % [(r.get("last_transaction_started"), r.get("last_batch_started")) for r in t])
 
+        # each middle session of the chain is a blocked row and a blocking row
+        own = [(set(r["transaction_id"] for r in of("c%d" % i, "blocked")),
+                set(r["transaction_id"] for r in of("c%d" % i, "blocking"))) for i in range(1, chain)]
+        R.check(group, "blocking row: the transaction of the blocking process",
+                bool(own) and all(len(a) == 1 and a == b for a, b in own), "blocked, blocking=%s" % own)
+
         chain_spids = set(spids["c%d" % i] for i in range(0, chain + 1))
         levels = [r["blocking_tree"].count(" > ") - (1 if r["activity"] == "blocked" else 0)
                   for r in rows if r["spid"] in chain_spids]
@@ -1410,6 +1439,176 @@ def group_blocking_sample(server, password, R, caps):
                 got == [("blocked", "bs_a"), ("blocking", "bs_a")], "rows=%s" % got)
     finally:
         _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+
+
+def group_sample_names(server, password, R, caps):
+    """Cases for issue #1264: names in the one-shot samples.
+
+    1. A transaction that altered a procedure does not hold up a blocking
+       sample with an RPC to that procedure, and the name is still read.
+    2. With @object_name, key waits stay when their table can't be looked up.
+    3. Compiles and recompiles of procedures with one name in two schemas
+       stay apart, with the schema in the name."""
+    G = "SampleNames"
+    db = "sp_HumanEvents_test_1264"
+    host = "he_1264_test"
+    login = "he_low_1264"
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END; ")
+    drop_login = (
+        "IF USER_ID(N'" + login + "') IS NOT NULL DROP USER " + login + "; "
+        "IF SUSER_ID(N'" + login + "') IS NOT NULL DROP LOGIN " + login + "; ")
+
+    def run(sql, database="master"):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        return out + "\n" + err
+
+    def session_up():
+        return _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_xe_sessions AS s "
+            "WHERE EXISTS (SELECT 1 FROM sys.dm_exec_sessions AS es WHERE es.host_name = N'" + host + "' "
+            "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id))"
+            + _F1039_EVENTS_ON + ";") not in (None, "0")
+
+    def sample(params, work, before="", after=""):
+        """Start a sample, run the work once its session is there, and give the
+        output and its rows split into columns."""
+        cmd = _sqlcmd_prefix() + [
+            "-S", server, "-U", "sa", "-P", password, "-d", "master",
+            "-W", "-s", "~", "-y", "0", "-H", host, "-t", "120", "-Q",
+            "SET NOCOUNT ON; " + before + "EXECUTE dbo.sp_HumanEvents " + params + "; " + after]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        up = _f1039_wait(session_up, 60, proc)
+        if up:
+            work()
+        try:
+            out = proc.communicate(timeout=150)[0]
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out = proc.communicate()[0]
+        out = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        R.check(G, "sample ran: " + params[:40], up and not find_sql_errors(out),
+                "%s %s" % (up, find_sql_errors(out)))
+        return out, [line.split("~") for line in out.splitlines() if "~" in line]
+
+    def blocked(seconds):
+        """A session holds the row, and an RPC to dbo.n_rpc waits for it. The
+        report of a wait can take 10 seconds, so hold it for about twice that."""
+        _sqlcmd_popen(server, password,
+                      "SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo.n_a SET v = 5 WHERE id = 1; "
+                      "WAITFOR DELAY '00:00:%02d'; ROLLBACK;" % seconds, database=db)
+        _f1039_wait(lambda: _f1039_objects(
+            server, password, db,
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), a.v) FROM dbo.n_a AS a WITH (NOLOCK);") == "5", 15)
+        # the go-based sqlcmd sends a procedure name without spaces as an RPC
+        rpc = subprocess.Popen(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db,
+                                "-H", host + "_w", "-Q", "dbo.n_rpc"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        waits = _f1039_wait(lambda: _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_exec_requests AS r "
+            "JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id "
+            "WHERE s.host_name = N'" + host + "_w' AND r.blocking_session_id > 0;") == "1", 10)
+        is_rpc = _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_exec_sessions AS s "
+            "CROSS APPLY sys.dm_exec_input_buffer(s.session_id, NULL) AS ib "
+            "WHERE s.host_name = N'" + host + "_w' AND ib.event_type = N'RPC Event';")
+        R.check(G, "setup: the RPC waits for the row", waits and is_rpc == "1",
+                "%s %s %s" % (waits, is_rpc, rpc.poll()))
+
+    try:
+        out = run(drop_login + drop_db + "CREATE DATABASE [" + db + "];")
+        out += run("CREATE TABLE dbo.n_a (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+                   "INSERT dbo.n_a (id, v) VALUES (1, 0); "
+                   "EXECUTE (N'CREATE SCHEMA stage;'); "
+                   "EXECUTE (N'CREATE PROCEDURE dbo.n_rpc AS UPDATE dbo.n_a SET v += 1 WHERE id = 1;'); "
+                   "EXECUTE (N'CREATE PROCEDURE dbo.n_same AS SELECT c = COUNT_BIG(*) FROM dbo.n_a AS a WHERE a.v = 1;'); "
+                   "EXECUTE (N'CREATE PROCEDURE stage.n_same AS SELECT c = COUNT_BIG(*) FROM dbo.n_a AS a WHERE a.v = 1;'); "
+                   "EXECUTE (N'CREATE PROCEDURE dbo.n_again AS SELECT c = COUNT_BIG(*) FROM dbo.n_a AS a WHERE a.v = 2 OPTION (RECOMPILE);'); "
+                   "EXECUTE (N'CREATE PROCEDURE stage.n_again AS SELECT c = COUNT_BIG(*) FROM dbo.n_a AS a WHERE a.v = 2 OPTION (RECOMPILE);');",
+                   database=db)
+        R.check(G, "setup: scratch database", not find_sql_errors(out), out[-400:])
+
+        # ----- 1: the procedure of an RPC is being altered ----------------
+        ddl = []
+
+        def rpc_and_ddl():
+            blocked(20)
+            time.sleep(18)
+            ddl.append(_sqlcmd_popen(
+                server, password,
+                "SET NOCOUNT ON; BEGIN TRANSACTION; "
+                "EXECUTE (N'ALTER PROCEDURE dbo.n_rpc AS UPDATE dbo.n_a SET v += 2 WHERE id = 1;'); "
+                "WAITFOR DELAY '00:00:40'; ROLLBACK;", database=db))
+
+        # now and then SQL Server raises no report for a wait: try again
+        for _ in range(3):
+            out, rows = sample(
+                "@event_type = N'blocking', @seconds_sample = 28, @database_name = N'" + db + "'",
+                rpc_and_ddl,
+                after="SELECT 'RESULT~locks~' + CONVERT(varchar(11), COUNT_BIG(*)) FROM sys.dm_tran_locks AS l "
+                      "WHERE l.request_mode = N'Sch-M' AND l.request_status = N'GRANT' "
+                      "AND l.resource_database_id = DB_ID(N'" + db + "');")
+            for p in ddl:
+                p.communicate(timeout=90)
+            del ddl[:]
+            if "blocked_process_report~2" in out:
+                break
+        held = [r[2] for r in rows if r[:2] == ["RESULT", "locks"]]
+        R.check(G, "1: the sample ends while the procedure is still being altered",
+                bool(held) and held[0] != "0", "%s %s" % (held, out[-300:]))
+        R.check(G, "1: the RPC shows the name of its procedure",
+                "<?query dbo.n_rpc?>" in out,
+                " ".join("; ".join(re.findall(r"<\?query\s+([^~]{0,80})", out)).split()) + " " + " ".join(out[:300].split()))
+
+        # ----- 2: the caller loses the database during the sample ---------
+        run("DECLARE @c nvarchar(400) = N'CREATE LOGIN " + login + " WITH PASSWORD = ''aA1!' + "
+            "CONVERT(nvarchar(36), NEWID()) + N''';'; EXECUTE (@c); "
+            "GRANT VIEW SERVER STATE TO " + login + "; GRANT ALTER ANY EVENT SESSION TO " + login + "; "
+            "CREATE USER " + login + " FOR LOGIN " + login + "; "
+            "GRANT EXECUTE ON dbo.sp_HumanEvents TO " + login + ";")
+
+        def rpc_and_revoke():
+            blocked(20)
+            run("DROP USER " + login + ";", database=db)
+
+        for _ in range(3):
+            run("CREATE USER " + login + " FOR LOGIN " + login + "; "
+                "GRANT VIEW DEFINITION TO " + login + ";", database=db)
+            out, rows = sample(
+                "@event_type = N'blocking', @seconds_sample = 24, @database_name = N'" + db + "', "
+                "@object_name = N'n_a'", rpc_and_revoke, before="EXECUTE AS LOGIN = N'" + login + "'; ")
+            if "blocked_process_report~2" in out:
+                break
+        got = sorted(r[5] for r in rows if r[0] == "blocked_process_report" and len(r) > 5
+                     and r[4].startswith("Unresolved"))
+        R.check(G, "2: key waits on an unknown table stay and are marked",
+                got == ["blocked", "blocking"], "%s %s" % (got, out[-600:]))
+
+        # ----- 3: one name in two schemas ---------------------------------
+        if caps["compile_events"]:
+            def calls(name, tail=""):
+                return lambda: run(("EXECUTE dbo." + name + tail + "; ") * 4
+                                   + ("EXECUTE stage." + name + tail + "; ") * 7, database=db)
+            for event_type, work, column, count in (
+                    ("compiles", calls("n_same", " WITH RECOMPILE"), 2, 4),
+                    ("recompiles", calls("n_again"), 3, 5)):
+                out, rows = sample("@event_type = N'" + event_type + "', @seconds_sample = 6, "
+                                   "@database_name = N'" + db + "'", work)
+                got = sorted((r[column], r[count]) for r in rows
+                             if r[0] == "total " + event_type and "dbo.n_a" in r[count - 1])
+                name = "n_same" if event_type == "compiles" else "n_again"
+                want = ["dbo." + name, "stage." + name]
+                R.check(G, "3: %s of two procedures with one name have their own row" % event_type,
+                        [g[0] for g in got] == want and int(got[1][1]) - int(got[0][1]) == 3, str(got))
+    finally:
+        run(drop_db)
+        run(drop_login)
 
 
 def _bv_event(minutes_ago, wait_ms, loop, xid, vspid, vres, vtext,
@@ -2929,6 +3128,116 @@ def group_blockviewer_objects(server, password, R, caps):
         execute("SET NOCOUNT ON; " + drop_db, "master")
 
 
+# A time zone with the server's UTC offset now and another offset on a date, that
+# date read with the zone and with today's offset, and a zone with another offset
+# now. A server in UTC has one all year: UK time in winter, the Azores in summer.
+TZ_PICK_SQL = """
+SET NOCOUNT ON;
+DECLARE @now integer = DATEPART(TZOFFSET, SYSDATETIMEOFFSET());
+SELECT TOP (1)
+    'TZ!' + tzi.name + '!' + CONVERT(varchar(19), d.d, 120) + '!' +
+    CONVERT(varchar(19), CONVERT(datetime2(0), d.d AT TIME ZONE tzi.name AT TIME ZONE 'UTC'), 120) + '!' +
+    CONVERT(varchar(19), DATEADD(MINUTE, -@now, d.d), 120) + '!' +
+    (SELECT MIN(o.name) FROM sys.time_zone_info AS o WHERE o.current_utc_offset <> tzi.current_utc_offset) + '!'
+FROM sys.time_zone_info AS tzi
+CROSS JOIN (VALUES (CONVERT(datetime2(0), '20250115 09:00')), (CONVERT(datetime2(0), '20250715 09:00'))) AS d (d)
+WHERE tzi.current_utc_offset = DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
+AND   DATEPART(TZOFFSET, d.d AT TIME ZONE tzi.name) <> @now
+ORDER BY tzi.name;
+"""
+TZ_MESSAGE = "The time zone of the server is not known"
+
+
+def tz_patch(source, zone, off=False):
+    """The procedure as it runs before SQL Server 2022, on any version, with zone
+    as the time zone name in the registry (None: the registry has none). off is
+    for daylight saving turned off in Windows."""
+    at = source.index("CURRENT_TIMEZONE_ID() exists only")
+    gate = source.index(">= 16", at)
+    assert gate - at < 1500
+    source = source[:gate] + ">= 99" + source[gate + 5:]
+    assert source.count("N''TimeZoneKeyName''") == 1
+    source = source.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
+    source = source.replace("N''DynamicDaylightTimeDisabled''", "N''NoSuchValue''")
+    marker = "    /*\n    The value can end with NCHAR(0)"
+    assert source.count(marker) == 1
+    if zone:
+        source = source.replace(marker, "    SELECT @registry_time_zone = N'%s' + NCHAR(0) + N'x', @no_daylight_saving = %d;\n\n%s"
+                                % (zone, off, marker))
+    return source
+
+
+def group_blockviewer_time_zone(server, password, R, caps):
+    """Local dates of sp_HumanEventsBlockViewer before SQL Server 2022 (#1275).
+    A report half an hour after the exact start of the window and one half an
+    hour after the start with today's offset say which start was used."""
+    db = "sp_HumanEvents_test_bvtz"
+    group = "BlockViewerTimeZone"
+    drop_db = ("IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+               "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+               "DROP DATABASE [" + db + "]; END; ")
+
+    def execute(sql, database=db):
+        o, e = _sqlcmd(server, password, sql, database=database, subprocess_timeout=120)
+        return o + "\n" + e
+
+    def shifted(text, minutes):
+        moment = datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+        return (moment + datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+
+    out = execute("SET NOCOUNT ON; " + drop_db + "CREATE DATABASE [" + db + "];", "master")
+    pick = re.search(r"TZ!(.+?)!(.+?)!(.+?)!(.+?)!(.+?)!", execute(TZ_PICK_SQL, "master"))
+    R.check(group, "setup: a database and a time zone", not find_sql_errors(out) and bool(pick), out[:300])
+    if find_sql_errors(out) or not pick:
+        return
+    zone, local, exact, today, wrong = pick.groups()
+    try:
+        execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
+                "CREATE TABLE dbo.t2 (id integer NOT NULL);")
+        events = []
+        for wait, start, xid in ((7000, exact, 9001), (67000, today, 9002)):
+            ev = _bv_event(0, wait, xid, xid, 60 + xid % 10, "{t1}", "select 1;", 55, "sleeping",
+                           "", "", "select 0;")
+            events.append(re.sub(r'timestamp="[^"]+"',
+                                 'timestamp="%s.000Z"' % shifted(start, 30).replace(" ", "T"), ev))
+        execute(_bv_load_sql("reports", events))
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sp_HumanEventsBlockViewer.sql")
+        with open(path, encoding="utf-8-sig") as f:
+            source = f.read()
+
+        def run(name, extra):
+            return execute("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION; EXECUTE dbo." + name +
+                           " @target_type = N'table', @target_database = N'" + db + "', @target_schema = N'dbo', "
+                           "@target_table = N'reports', @target_column = N'x', @skip_execution_plans = 1" + extra +
+                           "; SELECT 'XS!' + CONVERT(varchar(2), XACT_STATE()) + '!'; ROLLBACK;")
+
+        window = ", @start_date = '%s', @end_date = '%s'" % (local, shifted(local, 60))
+        for name, registry, wait, said in (("tz_known", zone, "7000", 0), ("tz_wrong", wrong, "67000", 1),
+                                           ("tz_none", None, "67000", 1), ("tz_off", zone, "67000", 0)):
+            fd, copy = tempfile.mkstemp(suffix=".sql")
+            os.close(fd)
+            try:
+                with open(copy, "w", encoding="utf-8-sig") as f:
+                    f.write(tz_patch(source, registry, name == "tz_off").replace("dbo.sp_HumanEventsBlockViewer", "dbo." + name))
+                r = subprocess.run(
+                    _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", copy],
+                    capture_output=True, timeout=300)
+            finally:
+                os.remove(copy)
+            R.check(group, name + ": the copy is installed", r.returncode == 0,
+                    r.stdout.decode("utf-8", errors="replace")[:300])
+            o = run(name, window)
+            found = set(re.findall(r"\s(7000|67000)\s", o))
+            R.check(group, name + ": the window starts at the right time", found == {wait},
+                    "waits=%s errors=%s" % (found, find_sql_errors(o)))
+            R.check(group, name + ": %d messages about the time zone" % said, o.count(TZ_MESSAGE) == said, o[:400])
+            R.check(group, name + ": the caller's transaction is not doomed", "XS!1!" in o, o[-300:])
+        o = run("tz_none", "")
+        R.check(group, "no message without dates", TZ_MESSAGE not in o and "XS!" in o, o[:400])
+    finally:
+        execute("SET NOCOUNT ON; " + drop_db, "master")
+
+
 def group_blockviewer_dst(server, password, R, caps):
     """sp_HumanEventsBlockViewer in the repeated autumn hour (#1057). The
     installed copy is made to use US Eastern time, so the local times repeat
@@ -2992,8 +3301,11 @@ def group_blockviewer_dst(server, password, R, caps):
         text, n1 = re.subn(r"@server_time_zone sysname = NULL,",
                            "@server_time_zone sysname = " + zone + ",", text)
         text, n2 = re.subn(r"CURRENT_TIMEZONE_ID\(\);", zone.replace("'", "''") + ";", text)
+        # before 2022 the name comes from the registry, which must not replace it
+        n3 = text.count("N''TimeZoneKeyName''")
+        text = text.replace("N''TimeZoneKeyName''", "N''NoSuchValue''")
         R.check(group, "setup: the time zone can be fixed in the installed copy",
-                (n1, n2) == (1, 1), "replaced %d and %d" % (n1, n2))
+                (n1, n2, n3) == (1, 1, 1), "replaced %d, %d and %d" % (n1, n2, n3))
         with open(patched, "w", encoding="utf-8-sig") as f:
             f.write(text)
         r = subprocess.run(
@@ -3082,19 +3394,25 @@ def _bv_sh_event(minutes_ago, reports):
 def group_blockviewer_sources(server, password, R, caps):
     """sp_HumanEventsBlockViewer sources and parameters (#1118). The installed
     copy reads its ring buffer XML from dbo.bv_ring and does not ask for a
-    blocked process threshold. The event file part needs real reports, so it
+    blocked process threshold. A second copy reads blob files from a stand-in
+    function that matches by prefix, because there is no blob storage here. The event file part needs real reports, so it
     sets the threshold for a moment on a server that has none."""
     db = "sp_HumanEvents_test_bvs"
     group = "BlockViewerSources"
     ring_only = db + "_ring"
     counter_only = db + "_counter"
     file_session = db + "_file"
+    # Any name like system%health takes the system_health path.
+    health_ring = "system_bvs_ring_health"
+    health_both = "system_bvs_both_health"
     threshold = "blocked process threshold (s)"
     old_advanced = None
     holder = None
     login = db + "_login"
     login_password = "Bv1!" + uuid.uuid4().hex
-    cleanup = (
+    cleanup = "".join(
+        "IF EXISTS (SELECT 1/0 FROM sys.server_event_sessions WHERE name = N'" + s + "') "
+        "DROP EVENT SESSION [" + s + "] ON SERVER; " for s in (health_ring, health_both)) + (
         "IF EXISTS (SELECT 1/0 FROM sys.server_event_sessions WHERE name = N'" + ring_only + "') "
         "DROP EVENT SESSION [" + ring_only + "] ON SERVER; "
         "IF EXISTS (SELECT 1/0 FROM sys.server_event_sessions WHERE name = N'" + counter_only + "') "
@@ -3128,8 +3446,8 @@ def group_blockviewer_sources(server, password, R, caps):
     try:
         with open(install, encoding="utf-8-sig") as f:
             text = f.read()
-        text, n1 = re.subn(r"x = TRY_CAST\(t\.target_data AS xml\)",
-                           "x = (SELECT TOP (1) r.x FROM dbo.bv_ring AS r)", text)
+        text, n1 = re.subn(r"@ring_buffer_data = t\.target_data",
+                           "@ring_buffer_data = (SELECT TOP (1) r.x FROM dbo.bv_ring AS r)", text)
         text, n2 = re.subn(r"AND   CONVERT\(integer, c\.value_in_use\) = 0", "AND   1 = 0", text)
         R.check(group, "setup: the installed copy can be given ring buffer XML", n1 == 2 and n2 == 1,
                 "replaced %d and %d" % (n1, n2))
@@ -3141,7 +3459,7 @@ def group_blockviewer_sources(server, password, R, caps):
         R.check(group, "setup: procedure installed", r.returncode == 0,
                 r.stdout.decode("utf-8", errors="replace")[:300])
         execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL); "
-                "CREATE TABLE dbo.t2 (id integer NOT NULL); CREATE TABLE dbo.bv_ring (x xml NOT NULL);")
+                "CREATE TABLE dbo.t2 (id integer NOT NULL); CREATE TABLE dbo.bv_ring (x nvarchar(max) NOT NULL);")
         execute(_bv_load_sql("bv_two", [
             _bv_event(30, 7000, 1, 9001, 61, "{t1}", "select 1;", 55, "sleeping", "", "", "select 0;"),
             _bv_event(20, 8000, 2, 9002, 62, "{t2}", "select 2;", 56, "sleeping", "", "", "select 0;")]))
@@ -3214,10 +3532,13 @@ def group_blockviewer_sources(server, password, R, caps):
         event = _bv_event(10, 7000, 1, 9001, 61, "OBJECT: 1:1:0 ", "select 1;", 55, "sleeping",
                           "", "", "select 0;").replace("{dbid}", "1").replace("{dbname}", "master")
 
-        def ring(events, truncated):
-            execute("SET NOCOUNT ON; DELETE dbo.bv_ring; INSERT dbo.bv_ring (x) SELECT CONVERT(xml, N'" +
-                    _esc('<RingBufferTarget truncated="%d">%s</RingBufferTarget>'
-                         % (truncated, "".join(events))) + "');")
+        other = _bv_event(8, 8000, 2, 9002, 62, "OBJECT: 1:2:0 ", "select 2;", 56, "sleeping",
+                          "", "", "select 0;").replace("{dbid}", "1").replace("{dbname}", "master")
+
+        def ring(events, truncated, counts=""):
+            execute("SET NOCOUNT ON; DELETE dbo.bv_ring; INSERT dbo.bv_ring (x) SELECT N'" +
+                    _esc('<RingBufferTarget truncated="%d"%s>%s</RingBufferTarget>'
+                         % (truncated, counts, "".join(events))) + "';")
 
         ring_args = "@session_name = N'" + ring_only + "', @skip_execution_plans = 1"
         ring([event], 1)
@@ -3229,6 +3550,63 @@ def group_blockviewer_sources(server, password, R, caps):
         o = viewer(ring_args)
         R.check(group, "complete ring buffer: no truncation warning",
                 "(1 total events" in o and "truncated" not in o, o[-400:])
+
+        # --- a full ring buffer: totalEventsProcessed counts the events that it removed
+        def counts(total, held, dropped=0):
+            return ' totalEventsProcessed="%d" eventCount="%d" droppedCount="%d"' % (total, held, dropped)
+
+        def at(minutes_ago):
+            return "'" + time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - minutes_ago * 60)) + "'"
+
+        for name, ring_counts, start, warned in (
+                ("removed events in the window", counts(50, 1), "NULL", True),
+                ("a window that starts after the oldest event", counts(50, 1), at(5), False),
+                ("nothing removed", counts(1, 1), "NULL", False),
+                ("dropped events", counts(5, 1, 4), "NULL", True)):
+            ring([event], 0, ring_counts)
+            o = viewer(ring_args + ", @start_date = " + start)
+            said = len(re.findall(r"Warning: the ring buffer of session", o))
+            finding = len(re.findall(r"total events\)\. The ring buffer ", o))
+            R.check(group, "full ring buffer: %s: %s" % (name, "said once in a message and a finding"
+                                                         if warned else "no warning"),
+                    (said, finding) == ((1, 1) if warned else (0, 0)) and not find_sql_errors(o),
+                    "messages=%d findings=%d %s" % (said, finding, o[-300:]))
+
+        # --- a logging run: only events that were not logged yet are missing
+        ring_log = (ring_args + ", @log_to_table = 1, @log_database_name = N'" + db + "', @log_schema_name = N'dbo'"
+                    ", @log_table_name_prefix = N'bv_ring_log', @log_retention_days = 0")
+        ring([event], 0, counts(1, 1))
+        o = viewer(ring_log)
+        ring([event], 0, counts(50, 1))
+        o2 = viewer(ring_log)
+        R.check(group, "full ring buffer: no warning when the removed events were logged",
+                "removed" not in o + o2 and not find_sql_errors(o + o2), (o + o2)[-400:])
+        ring([event.replace(re.search(r'timestamp="([^"]+)"', event).group(1),
+                            time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 120)))], 0,
+             counts(90, 1))
+        o = viewer(ring_log)
+        R.check(group, "full ring buffer: a logging run warns about a gap",
+                "removed 89 older events" in o and not find_sql_errors(o), o[-400:])
+
+        # --- one event that can't be converted
+        deep = ('<event name="query_post_execution_showplan" package="sqlserver" timestamp="2026-01-01T00:00:00.000Z">'
+                + "<b>" * 140 + "</b>" * 140 + "</event>")
+        for name, events in (("first", [deep, event, other]), ("in the middle", [event, deep, other]),
+                             ("last", [event, other, deep])):
+            ring(events, 0, counts(3, 3))
+            o = viewer(ring_args)
+            R.check(group, "an event that can't be converted, %s: the others are read" % name,
+                    "(2 total events" in o and "Warning: 1 events of" in o and not find_sql_errors(o), o[-400:])
+        deep_report = deep.replace("query_post_execution_showplan", "blocked_process_report")
+        ring([event, deep_report], 1, counts(2, 2))
+        o = viewer(ring_args)
+        R.check(group, "a report that can't be converted is counted, and a truncated buffer still says so",
+                "1 blocked process reports could not be converted" in o and "was truncated" in o
+                and "(1 total events" in o, o[-600:])
+        ring([event, other], 0, counts(2, 2))
+        o = viewer(ring_args)
+        R.check(group, "all events can be converted: no warning",
+                "(2 total events" in o and "Warning" not in o, o[-400:])
 
         # --- a login that cannot see the session
         execute("SET NOCOUNT ON; CREATE LOGIN [" + login + "] WITH PASSWORD = N'" + login_password +
@@ -3269,9 +3647,9 @@ def group_blockviewer_sources(server, password, R, caps):
         execute("CREATE TABLE dbo.sh1 (id integer NOT NULL);")
         execute("CREATE PROCEDURE dbo.shp AS SELECT /*bvs_module*/ n = COUNT_BIG(*) FROM dbo.sh1 AS s;")
         execute("EXECUTE " + db + ".dbo.shp;", "msdb")
-        text = "SELECT /*bvs_twin*/ COUNT_BIG(*) FROM " + db + ".dbo.sh1 AS s;"
+        twin = "SELECT /*bvs_twin*/ COUNT_BIG(*) FROM " + db + ".dbo.sh1 AS s;"
         for where in (db, "tempdb"):
-            execute(text, where)
+            execute(twin, where)
         frames = {}
         for marker in ("bvs_twin", "bvs_module"):
             m = re.search(r"H\|(\w+)\|(\d+)\|(-?\d+)\|", execute(
@@ -3286,7 +3664,7 @@ def group_blockviewer_sources(server, password, R, caps):
             # other work on the server can empty the plan cache: the handles stay the same
             execute("EXECUTE " + db + ".dbo.shp;", "msdb")
             for where in (db, "tempdb"):
-                execute(text, where)
+                execute(twin, where)
             ev = _bv_sh_event(30, [(61, "KEY: 5:1:1 (a)", database, 55, database, "plan")])
             ev = ev.replace("<executionStack/>", "<executionStack>%s</executionStack>" % frames[marker], 1)
             ring([ev.replace('trancount="1"', 'trancount="1" lastbatchstarted="2026-12-01T09:09:09.000" '
@@ -3317,6 +3695,22 @@ def group_blockviewer_sources(server, password, R, caps):
             o = viewer(sh_args + ", @database_name = N'" + name + "'")
             R.check(group, "system_health: @database_name = " + name + " keeps both sides of the pair",
                     rows(o) == [("blocked", 61), ("blocking", 55)], "rows=%s" % rows(o))
+
+        # --- system_health without @target_type: the event file if there is one, else the ring buffer
+        o = execute("SET NOCOUNT ON; " + "".join(
+            "CREATE EVENT SESSION [" + s + "] ON SERVER ADD EVENT sqlserver.blocked_process_report "
+            "ADD TARGET package0.ring_buffer" + files + "; "
+            "ALTER EVENT SESSION [" + s + "] ON SERVER STATE = START; "
+            for s, files in ((health_ring, ""), (health_both, ", ADD TARGET package0.event_file "
+                                                 "(SET filename = N'" + db + "_health.xel')"))))
+        R.check(group, "system_health targets: sessions started", not find_sql_errors(o), o[:300])
+        ring([_bv_sh_event(30, [(61, "KEY: 5:1:1 (a)", "dba", 55, "dba", "auto")])], 0)
+        o = viewer("@session_name = N'" + health_ring + "', @skip_execution_plans = 1")
+        R.check(group, "system_health with only a ring buffer: it is read",
+                rows(o) == [("blocked", 61), ("blocking", 55)] and not find_sql_errors(o), o[-400:])
+        o = viewer("@session_name = N'" + health_both + "', @skip_execution_plans = 1, @debug = 1")
+        R.check(group, "system_health with both targets: the event file is read",
+                "target type: event_file" in o and "target type: ring_buffer" not in o, o[-400:])
 
         # --- event files: other events in the same files, and both edges of the window
         if not get_config(server, password, threshold):
@@ -3394,6 +3788,31 @@ def group_blockviewer_sources(server, password, R, caps):
                         "in the file=%s read=%s" % (want, got))
             got = in_viewer("2020-01-01", "'2020-01-02'")
             R.check(group, "event file: a window without reports is empty", got == 0, "read=%s" % got)
+
+        # --- blob files: the path is a prefix, and only the files of the session are read
+        blob = "https://bvs.blob.invalid/box/bv_blob"
+        text, n1 = re.subn(r"FROM sys\.fn_xe_file_target_read_file\n", "FROM dbo.bv_files\n", text)
+        text, n2 = re.subn(r"nvarchar\(4000\),\n( +)f\.value\n",
+                           lambda m: "nvarchar(4000),\n" + m.group(1) + "N'" + blob + ".xel'\n", text)
+        text = text.replace("dbo.sp_HumanEventsBlockViewer", "dbo.bv_blob_viewer")
+        R.check(group, "setup: a copy can be given blob files", n1 == 1 and n2 == 2, "replaced %d and %d" % (n1, n2))
+        with open(patched, "w", encoding="utf-8-sig") as f:
+            f.write(text)
+        execute("CREATE FUNCTION dbo.bv_files (@path nvarchar(260), @m nvarchar(260), @f nvarchar(260), @o bigint) "
+                "RETURNS table AS RETURN SELECT object_name = N'blocked_process_report', event_data = CONVERT(nvarchar(max), "
+                "CASE WHEN v.file_name LIKE N'%1.xel' THEN N'" + _esc(event) + "' "
+                "WHEN v.file_name LIKE N'%2.xel' THEN N'" + _esc(other) + "' ELSE N'" +
+                _esc(other.replace("select 2;", "select 3;").replace("9002", "9003")) + "' END), v.file_name, timestamp_utc = CONVERT(datetime2(7), DATEADD(MINUTE, -10, SYSUTCDATETIME())) "
+                "FROM (VALUES (N'" + blob + "_0_1.xel'), (N'" + blob + "_0_2.xel'), (N'" + blob + "2_0_3.xel'), "
+                "(N'" + blob + "_0_other_0_4.xel')) AS v (file_name) "
+                "WHERE LEFT(v.file_name, LEN(@path)) = @path;")
+        r = subprocess.run(
+            _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", patched],
+            capture_output=True, timeout=300)
+        o = execute("SET NOCOUNT ON; EXECUTE dbo.bv_blob_viewer @session_name = N'" + file_session +
+                    "', @skip_execution_plans = 1;")
+        R.check(group, "blob files: both files of the session are read, others are not",
+                r.returncode == 0 and "(2 total events" in o and "select 3;" not in o, o[-400:])
     finally:
         if holder is not None and holder.poll() is None:
             holder.kill()
@@ -3406,6 +3825,400 @@ def group_blockviewer_sources(server, password, R, caps):
 
 
 # ---------------------------------------------------------------- main
+def _collector_fixes_1263(server, password, R, caps):
+    """Collector cases for issue #1263. They use copies of the procedure in a
+    scratch database.
+
+    1. An output database that can't be written to is refused before the
+       running keeper session of the same name is dropped.
+    2. The retention delete leaves the table of a dropped session alone. It
+       runs in the first minutes of an hour, so its copy runs it on every pass.
+    3. A log table dropped by hand is made again and logged to, and never over
+       an object of another type.
+    4. A stopped session that the login may not start gets one warning.
+    5. A second procedure named sp_HumanEvents in another schema is ignored."""
+    G = "CollectorFixes"
+    db = "fix_dd_1263_test"
+    out_db = "fix_dd_1263_out"
+    host = "he_1263_test"
+    login = "he_low_1263"
+    q = "keeper_HumanEvents_query_fixdd1263"
+    w = "keeper_HumanEvents_waits_fixdd1263"
+    c = "keeper_HumanEvents_compiles_fixdd1263"
+    cp = c + "_parameterization"
+    target = "@output_database_name = N'" + db + "', @output_schema_name = N'dbo'"
+    drop_db = " ".join(
+        "IF DB_ID('" + d + "') IS NOT NULL BEGIN "
+        "IF DATABASEPROPERTYEX('" + d + "', 'Status') = 'ONLINE' "
+        "ALTER DATABASE [" + d + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "ELSE ALTER DATABASE [" + d + "] SET ONLINE; "
+        "DROP DATABASE [" + d + "]; END;" for d in (db, out_db))
+    drop_login = "IF SUSER_ID(N'" + login + "') IS NOT NULL DROP LOGIN " + login + ";"
+    procs = []
+
+    def run(sql, database="master"):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        return out + "\n" + err
+
+    def value(sql):
+        return _f1039_objects(server, password, db, sql)
+
+    def number(sql):
+        v = value("SELECT 'RESULT|v|' + CONVERT(varchar(20), (" + sql + "));")
+        return int(v) if v and v.isdigit() else -1
+
+    def rows(table, where="1 = 1"):
+        if not is_table(table):
+            return 0
+        return number("SELECT COUNT_BIG(*) FROM dbo." + table + " AS t WITH (NOLOCK) WHERE " + where)
+
+    def is_table(name):
+        return number("SELECT COUNT_BIG(*) FROM sys.tables AS t WHERE t.name = N'" + name + "'") == 1
+
+    def is_view(name):
+        return number("SELECT COUNT_BIG(*) FROM sys.views AS v WHERE v.name = N'" + name + "'") == 1
+
+    def copy(proc_name, *changes):
+        """Put a copy of the installed procedure in the scratch database."""
+        return run(
+            "SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; "
+            "DECLARE @d nvarchar(max) = (SELECT m.definition FROM " + QS_PROC_DB + ".sys.sql_modules AS m "
+            "WHERE m.object_id = OBJECT_ID(N'" + QS_PROC_DB + ".dbo.sp_HumanEvents')); " +
+            "".join("IF CHARINDEX(N'" + _esc(old) + "', @d) = 0 RAISERROR(N'marker not found', 16, 1); "
+                    "SET @d = REPLACE(@d, N'" + _esc(old) + "', N'" + _esc(new) + "'); "
+                    for old, new in changes) +
+            "SET @d = STUFF(@d, CHARINDEX(N'dbo.sp_HumanEvents', @d), LEN(N'dbo.sp_HumanEvents'), "
+            "N'dbo." + proc_name + "'); "
+            "EXECUTE [" + db + "].sys.sp_executesql @d;")
+
+    def session(name, extra):
+        parts = name.split("_")
+        return run("EXECUTE dbo.he_copy @event_type = N'" + parts[2] + "', @keep_alive = 1, "
+                   "@custom_name = N'" + parts[3] + "', @database_name = N'" + db + "'" + extra + ";", db)
+
+    def drop(*names):
+        run(" ".join(
+            "IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'" + n + "') "
+            "DROP EVENT SESSION " + n + " ON SERVER;" for n in names))
+
+    def running(name):
+        """The id of a running session: a session that is made again gets a new one."""
+        return value("SELECT 'RESULT|v|' + CONVERT(varchar(11), MAX(ses.event_session_id)) "
+                     "FROM sys.server_event_sessions AS ses JOIN sys.dm_xe_sessions AS s "
+                     "ON s.name = ses.name WHERE ses.name = N'" + name + "';")
+
+    def between_passes(p):
+        """A table dropped while a pass writes to it ends the run, so wait for its WAITFOR."""
+        return _f1039_wait(lambda: number(
+            "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests AS r "
+            "JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id "
+            "WHERE s.host_name = N'" + host + "' AND r.wait_type = N'WAITFOR' "
+            "AND r.wait_time < 2500") == 1, 30, p)
+
+    def start(proc_name, prefix=""):
+        p = _f1039_start(server, password,
+                         "SET NOCOUNT ON; " + prefix + "EXECUTE dbo." + proc_name +
+                         " @event_type = N'waits', " + target + ";", host, db)
+        procs.append(p)
+        return p
+
+    def stop(p):
+        return _f1039_stop(server, password, p, host)
+
+    def work():
+        run("SELECT x = COUNT_BIG(*) FROM dbo.marker_1263 AS m;", db)
+
+    old_row = "INSERT dbo.%s (event_time, event_type) VALUES ('20200101', N'old_1263');"
+    is_old = "t.event_type = N'old_1263'"
+
+    try:
+        drop(q, w, c)
+        o = run(drop_db + " CREATE DATABASE [" + db + "]; CREATE DATABASE [" + out_db + "];")
+        o += run("CREATE TABLE dbo.marker_1263 (i integer);", db)
+        o += copy("he_copy")
+        o += copy("he_purge", (") <= 5", ") <= 59"),
+                  ("SET @delete_tracker = DATEPART(HOUR, SYSDATETIME());", "SET @delete_tracker = NULL;"))
+        o += run(drop_login + " DECLARE @c nvarchar(400) = N'CREATE LOGIN " + login + " WITH PASSWORD = ''aA1!' + "
+                 "CONVERT(nvarchar(36), NEWID()) + N''';'; EXECUTE (@c); "
+                 "GRANT VIEW SERVER STATE TO " + login + "; GRANT ALTER ANY EVENT SESSION TO " + login + ";")
+        o += run("CREATE USER " + login + " FOR LOGIN " + login + "; "
+                 "ALTER ROLE db_owner ADD MEMBER " + login + ";", db)
+        R.check(G, "1263 setup", not find_sql_errors(o), o[-400:])
+
+        # ----- an output database that can't be written to -------------
+        o = session(q, ", @query_duration_ms = 0, @skip_plans = 1")
+        R.check(G, "1263 setup: query session", running(q) is not None, o[-400:])
+        for label, change, prefix in (
+                ("a database without a user for the login", "", "EXECUTE AS LOGIN = N'" + login + "'; "),
+                ("a read-only database", "SET READ_ONLY WITH ROLLBACK IMMEDIATE", ""),
+                ("an offline database", "SET OFFLINE WITH ROLLBACK IMMEDIATE", "")):
+            if change:
+                run("ALTER DATABASE [" + out_db + "] " + change + ";")
+            before = running(q)
+            o, e = _sqlcmd(server, password,
+                           "SET NOCOUNT ON; " + prefix + "EXECUTE dbo.he_copy @event_type = N'query', "
+                           "@keep_alive = 1, @custom_name = N'fixdd1263', @output_database_name = N'" + out_db +
+                           "', @output_schema_name = N'dbo';", database=db, query_timeout=20, subprocess_timeout=60)
+            R.check(G, label + " for output: the call fails and the running session stays",
+                    before is not None and running(q) == before and "Level 11" in o + e and out_db in o + e,
+                    "%s, then %s: %s" % (before, running(q), (o + e)[-400:]))
+
+        # ----- the retention delete and a dropped session --------------
+        tables = [w]
+        session(w, ", @wait_duration_ms = 60000")
+        if caps["compile_events"] and caps["param_events"]:
+            session(c, "")
+            tables += [c, cp]
+        p = start("he_purge")
+        _f1039_wait(lambda: is_view("HumanEvents_WaitsTotal"), 60, p)
+        run(" ".join(old_row % name for name in tables), db)
+        R.check(G, "old rows of sessions that exist are deleted",
+                _f1039_wait(lambda: all(is_table(n) and rows(n, is_old) == 0 for n in tables), 40, p),
+                "%s" % [(n, rows(n, is_old)) for n in tables])
+        drop(w, c)
+        run(" ".join(old_row % name for name in tables), db)
+        time.sleep(13)
+        kept = [(n, rows(n, is_old)) for n in tables]
+        o = stop(p)
+        R.check(G, "old rows of dropped sessions stay",
+                all(n == 1 for _, n in kept) and not find_sql_errors(o.split("Msg 596")[0]), "%s %s" % (kept, o[-300:]))
+
+        # ----- a log table dropped by hand -----------------------------
+        run(" ".join("DROP TABLE IF EXISTS dbo." + n + ";" for n in tables), db)
+        session(w, ", @wait_duration_ms = 60000")
+        if len(tables) > 1:
+            session(c, "")
+        p = start("he_copy")
+
+        def logs():
+            before = rows(q)
+            work()
+            return _f1039_wait(lambda: rows(q) > before, 40, p)
+
+        R.check(G, "setup: the collector logs", logs(), "no row in " + q)
+        _f1039_wait(lambda: is_view("HumanEvents_WaitsTotal") and all(is_table(n) for n in tables), 40, p)
+        between_passes(p)
+        run("DROP TABLE dbo." + q + ";", db)
+        R.check(G, "a dropped log table is made again",
+                _f1039_wait(lambda: is_table(q), 40, p), "no table")
+        R.check(G, "events are logged to the table that was made again", logs(), "no new row")
+        if len(tables) > 1:
+            for name in (cp, c):
+                between_passes(p)
+                run("DROP TABLE dbo." + name + ";", db)
+                R.check(G, "a dropped table of a compiles session is made again: " + name,
+                        _f1039_wait(lambda: is_table(name), 40, p), "ended: %s" % p.poll())
+        # a dropped session does not get its table back
+        between_passes(p)
+        drop(c)
+        run("DROP TABLE IF EXISTS dbo." + c + ", dbo." + cp + ";", db)
+        run("DROP TABLE dbo." + w + "; EXECUTE (N'CREATE VIEW dbo." + w + " AS SELECT x = 1;');", db)
+        time.sleep(13)
+        R.check(G, "a view with the name of a dropped log table stays, and other sessions are logged",
+                is_view(w) and not is_table(w) and logs(), "view %s, ended: %s" % (is_view(w), p.poll()))
+        R.check(G, "the table of a dropped session is not made again", not is_table(c), "made again")
+        between_passes(p)
+        run("DROP VIEW dbo." + w + ";", db)
+        R.check(G, "the table is made again when the view is gone",
+                _f1039_wait(lambda: is_table(w), 40, p), "no table")
+        o = stop(p)
+        R.check(G, "the run names the tables that were gone",
+                q in o and w in o, o[-600:])
+
+        # ----- a stopped session that can't be started -----------------
+        run("REVOKE ALTER ANY EVENT SESSION TO " + login + ";")
+        run("ALTER EVENT SESSION " + q + " ON SERVER STATE = STOP; "
+            "ALTER EVENT SESSION " + w + " ON SERVER STATE = STOP;")
+        p = start("he_copy", "EXECUTE AS LOGIN = N'" + login + "'; ")
+        time.sleep(17)
+        alive = p.poll() is None
+        o = stop(p)
+        R.check(G, "a login that can't start a stopped session is told once for each session",
+                alive and running(q) is None
+                and all(sum(1 for line in o.splitlines() if n in line) == 1 for n in (q, w)), o[-600:])
+        # a session dropped between the check and the start
+        o = copy("he_gone", ("    ALTER EVENT SESSION {name} ON SERVER STATE = START;",
+                             "    DROP EVENT SESSION {name} ON SERVER; ALTER EVENT SESSION {name} ON SERVER STATE = START;"))
+        p = start("he_gone")
+        time.sleep(8)
+        alive = p.poll() is None
+        o += stop(p)
+        R.check(G, "a session dropped before it could be started gets no warning",
+                alive and "marker not found" not in o and q not in o and w not in o
+                and number("SELECT COUNT_BIG(*) FROM sys.server_event_sessions AS s "
+                           "WHERE s.name IN (N'" + q + "', N'" + w + "')") == 0, o[-600:])
+
+        # ----- two procedures with the same name -----------------------
+        o = copy("sp_HumanEvents")
+        proc = "EXECUTE [" + db + "].dbo.sp_HumanEvents "
+        alone = run(proc + "@help = 1;", db)
+        o += run("EXECUTE (N'CREATE SCHEMA he1263;'); EXECUTE (N'CREATE PROCEDURE he1263.sp_HumanEvents "
+                 "@sample_divisor integer AS SELECT x = 1;');", db)
+        R.check(G, "@help = 1 lists only the parameters of the procedure that runs",
+                "@sample_divisor" in alone and run(proc + "@help = 1;", db) == alone, o[-300:])
+        run("EXECUTE (N'DROP VIEW IF EXISTS dbo.HumanEvents_WaitsTotal;');", db)
+        session(w, ", @wait_duration_ms = 60000")
+        p = start("sp_HumanEvents")
+        ok = _f1039_wait(lambda: is_view("HumanEvents_WaitsTotal"), 40, p)
+        time.sleep(7)
+        ok = ok and p.poll() is None
+        o = stop(p)
+        R.check(G, "a second sp_HumanEvents in another schema does not stop the collector", ok, o[-400:])
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                stop(p)
+        drop(q, w, c)
+        run(drop_db + " " + drop_login)
+        left = run("SELECT line = 'RESULT|left|' + CONVERT(varchar(11), "
+                   "(SELECT COUNT_BIG(*) FROM sys.databases WHERE name IN (N'" + db + "', N'" + out_db + "')) + "
+                   "(SELECT COUNT_BIG(*) FROM sys.server_event_sessions WHERE name LIKE N'%fixdd1263%') + "
+                   "(SELECT COUNT_BIG(*) FROM sys.server_principals WHERE name = N'" + login + "') + "
+                   "(SELECT COUNT_BIG(*) FROM sys.dm_exec_sessions WHERE host_name = N'" + host + "'));")
+        R.check(G, "1263 cleanup: nothing is left", "RESULT|left|0" in left, left)
+
+
+def group_blockviewer_access(server, password, R, caps):
+    """sp_HumanEventsBlockViewer without something it would like to have (#1265):
+    a blocked process threshold, metadata access, the plan cache. The installed
+    copy reads its ring buffer XML from dbo.bv_ring, and the second copy, _off,
+    takes any threshold for 0. No server setting is changed."""
+    db = "sp_HumanEvents_test_bva"
+    group = "BlockViewerAccess"
+    session = db + "_ring"
+    login = db + "_login"
+    login_password = "Bv1!" + uuid.uuid4().hex
+    cleanup = (
+        "IF EXISTS (SELECT 1/0 FROM sys.server_event_sessions WHERE name = N'" + session + "') "
+        "DROP EVENT SESSION [" + session + "] ON SERVER; "
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END; "
+        "IF SUSER_ID(N'" + login + "') IS NOT NULL DROP LOGIN [" + login + "];")
+
+    def execute(sql, database=db):
+        o, e = _sqlcmd(server, password, sql, database=database, subprocess_timeout=120)
+        return o + "\n" + e
+
+    def reports(o):
+        m = re.search(r"\((\d+) total events", o)
+        return int(m.group(1)) if m else None
+
+    def left_out(o):
+        """The number of rows in the line that names this database, or None."""
+        m = re.search(r"(?m)^Warning: (\d+) rows .*" + db + r"\s*$", o)
+        return int(m.group(1)) if m else None
+
+    out = execute("SET NOCOUNT ON; " + cleanup + " CREATE DATABASE [" + db + "];", "master")
+    R.check(group, "setup: scratch database created", not find_sql_errors(out), out[:300])
+    if find_sql_errors(out):
+        return
+    install = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                           "sp_HumanEventsBlockViewer.sql")
+    fd, patched = tempfile.mkstemp(suffix=".sql")
+    os.close(fd)
+    try:
+        with open(install, encoding="utf-8-sig") as f:
+            text = f.read()
+        text, n1 = re.subn(r"@ring_buffer_data = t\.target_data",
+                           "@ring_buffer_data = (SELECT TOP (1) r.x FROM dbo.bv_ring AS r)", text)
+        off, n2 = re.subn(r"AND   CONVERT\(integer, c\.value_in_use\) = 0", "AND   1 = 1", text)
+        R.check(group, "setup: the copies can be made", n1 == 2 and n2 == 1, "replaced %d and %d" % (n1, n2))
+        for copy in (text, off.replace("sp_HumanEventsBlockViewer", "sp_HumanEventsBlockViewer_off")):
+            with open(patched, "w", encoding="utf-8-sig") as f:
+                f.write(copy)
+            r = subprocess.run(
+                _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password, "-d", db, "-b", "-i", patched],
+                capture_output=True, timeout=300)
+            R.check(group, "setup: procedure installed", r.returncode == 0,
+                    r.stdout.decode("utf-8", errors="replace")[:300])
+
+        frame = ('<frame line="1" stmtstart="0" stmtend="-1" '
+                 'sqlhandle="0x02000000' + "ab" * 40 + '"/>')
+        out = execute("SET NOCOUNT ON; CREATE TABLE dbo.t1 (id integer NOT NULL PRIMARY KEY); "
+                      "CREATE TABLE dbo.t2 (id integer NOT NULL); CREATE TABLE dbo.bv_ring (x nvarchar(max) NOT NULL);")
+        out += execute(_bv_load_sql("bv_src", [
+            _bv_event(30, 7000, 1, 9001, 61, "{t1}", "select 1;", 55, "sleeping", "", frame, "select 0;"),
+            _bv_event(25, 7000, 2, 9002, 62, "KEY: {dbid}:HOBT (a1)", "select 2;", 56, "sleeping", "",
+                      frame, "select 0;"),
+            _bv_event(20, 8000, 3, 9003, 63, "DATABASE: {dbid}:0 ", "select 3;", 57, "sleeping", "",
+                      "", "select 0;")]) +
+            "\nUPDATE dbo.bv_src SET x = CONVERT(xml, REPLACE(CONVERT(nvarchar(max), x), N'HOBT', "
+            "(SELECT CONVERT(nvarchar(20), p.hobt_id) FROM sys.partitions AS p "
+            "WHERE p.object_id = OBJECT_ID(N'dbo.t1'))));")
+        out += execute(
+            "SET NOCOUNT ON; CREATE EVENT SESSION [" + session + "] ON SERVER "
+            "ADD EVENT sqlserver.blocked_process_report ADD TARGET package0.ring_buffer; "
+            "ALTER EVENT SESSION [" + session + "] ON SERVER STATE = START;")
+        out += execute(
+            "SET NOCOUNT ON; CREATE LOGIN [" + login + "] WITH PASSWORD = N'" + login_password +
+            "', CHECK_POLICY = OFF; CREATE USER [" + login + "] FOR LOGIN [" + login + "]; "
+            "GRANT EXECUTE ON dbo.sp_HumanEventsBlockViewer TO [" + login + "]; "
+            "GRANT SELECT ON dbo.bv_src TO [" + login + "];")
+        R.check(group, "setup: reports, session and login", not find_sql_errors(out), str(find_sql_errors(out)))
+
+        # --- the threshold is 0 and a session is read
+        def ring(content, args=""):
+            execute("SET NOCOUNT ON; SET QUOTED_IDENTIFIER ON; TRUNCATE TABLE dbo.bv_ring; "
+                    "INSERT dbo.bv_ring (x) SELECT " + content + ";")
+            return execute("SET NOCOUNT ON; SET QUOTED_IDENTIFIER ON; "
+                           "EXECUTE dbo.sp_HumanEventsBlockViewer_off @session_name = N'" + session + "', "
+                           "@skip_execution_plans = 1" + args + ";")
+
+        full = ("N'<RingBufferTarget>' + (SELECT CONVERT(nvarchar(max), s.x) "
+                "FROM dbo.bv_src AS s FOR XML PATH(N''), TYPE).value('.', 'nvarchar(max)') "
+                "+ N'</RingBufferTarget>'")
+        o = ring(full)
+        R.check(group, "threshold 0: the reports of the session are shown",
+                reports(o) == 3 and not find_sql_errors(o), "reports=%s %s" % (reports(o), find_sql_errors(o)))
+        o = ring("N'<RingBufferTarget/>'")
+        R.check(group, "threshold 0, no reports: an error with the setup command",
+                "Level 11" in o and "sp_configure 'blocked process threshold'" in o and reports(o) is None,
+                o[-400:])
+        o = ring(full, ", @log_to_table = 1, @log_database_name = N'" + db + "'")
+        made = execute("SET NOCOUNT ON; SELECT line = 'RESULT|n|' + CONVERT(varchar(11), COUNT_BIG(*)) "
+                       "FROM sys.tables AS t WHERE t.name LIKE N'HumanEventsBlockViewer%';")
+        R.check(group, "threshold 0: a logging run is refused and makes no table",
+                "Level 11" in o and "RESULT|n|0" in made, o[-400:])
+
+        # --- a login with SELECT on the table source, and nothing else
+        def as_login(args):
+            return execute(
+                "SET NOCOUNT ON; SET QUOTED_IDENTIFIER ON; EXECUTE AS LOGIN = N'" + login + "'; "
+                "EXECUTE dbo.sp_HumanEventsBlockViewer @target_type = N'table', @target_database = N'" + db +
+                "', @target_schema = N'dbo', @target_table = N'bv_src', @target_column = N'x'" + args + ";")
+
+        o = as_login("")
+        R.check(group, "no plan cache permission: the run reaches the findings",
+                reports(o) == 3 and not find_sql_errors(o), "reports=%s %s" % (reports(o), find_sql_errors(o)))
+        R.check(group, "no plan cache permission: the message names it and the parameter",
+                len(re.findall(r"VIEW SERVER (?:PERFORMANCE )?STATE.*@skip_execution_plans = 1", o)) == 1, o[-400:])
+        o = as_login(", @skip_execution_plans = 1")
+        R.check(group, "@skip_execution_plans = 1: nothing about a permission",
+                "VIEW SERVER" not in o and left_out(o) is None, o[-400:])
+        filtered = ", @skip_execution_plans = 1, @object_name = N'dbo.t1'"
+        o = as_login(filtered)
+        R.check(group, "@object_name without metadata access: rows are counted, not shown",
+                reports(o) == 0 and left_out(o) == 4, "reports=%s left out=%s" % (reports(o), left_out(o)))
+        for grant in ("VIEW DEFINITION", "SELECT"):
+            execute("GRANT " + grant + " TO [" + login + "];")
+            o = as_login(filtered)
+            R.check(group, "@object_name with " + grant + " on the database: rows are shown",
+                    reports(o) == 2 and left_out(o) is None,
+                    "reports=%s left out=%s" % (reports(o), left_out(o)))
+            if grant == "SELECT":
+                execute("DROP TABLE dbo.t1;")
+                o = as_login(filtered)
+                R.check(group, "@object_name of a dropped table: no word about metadata access",
+                        reports(o) == 0 and left_out(o) is None,
+                        "reports=%s left out=%s" % (reports(o), left_out(o)))
+            execute("REVOKE " + grant + " TO [" + login + "];")
+    finally:
+        os.remove(patched)
+        out = execute("SET NOCOUNT ON; " + cleanup, "master")
+        R.check(group, "cleanup: database, session and login dropped", not find_sql_errors(out), out[:300])
+
+
 def group_collector_fixes(server, password, R, caps):
     """Collector cases from the December 2026 review.
 
@@ -3421,7 +4234,9 @@ def group_collector_fixes(server, password, R, caps):
        leave it spinning (the insert loop never moved past a worker row
        whose table was missing, and had no wait), and a keeper session
        created after the collector started has to get its table and view
-       (the worker table was only filled while empty)."""
+       (the worker table was only filled while empty).
+    The cases of issue #1263 come first, in _collector_fixes_1263."""
+    _collector_fixes_1263(server, password, R, caps)
     db = "sp_HumanEvents_test_fix"
     drop_db = (
         "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
@@ -3514,15 +4329,16 @@ def group_collector_fixes(server, password, R, caps):
             return (int(m.group(1)), int(m.group(2))) if m else None
 
         time.sleep(3)
+        # The collector makes the table and its views again, so it does real work here. A spin is near 100 percent.
         s1 = sample()
         time.sleep(7)
         s2 = sample()
         if s1 and s2 and s2[1] > s1[1]:
             ratio = (s2[0] - s1[0]) / float(s2[1] - s1[1])
-            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 20 percent of elapsed)",
-                    ratio < 0.2, "cpu %d ms over %d ms" % (s2[0] - s1[0], s2[1] - s1[1]))
+            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 50 percent of elapsed)",
+                    ratio < 0.5, "cpu %d ms over %d ms" % (s2[0] - s1[0], s2[1] - s1[1]))
         else:
-            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 20 percent of elapsed)",
+            R.check("CollectorFixes", "dropped logging table: the collector does not spin (cpu under 50 percent of elapsed)",
                     False, "collector request not found: %s %s" % (s1, s2))
         o, _ = _sqlcmd(server, password, obj_chk, database=db)
         d = parse_results(o)
@@ -4628,7 +5444,7 @@ def group_startup(server, password, R, caps):
     sweep_he_sessions(server, password)
 
 
-# the database that holds the sp_HumanEvents the QuerySamples group runs
+# the database that holds the sp_HumanEvents the QuerySamples and SampleAttribution groups run
 QS_PROC_DB = "master"
 
 
@@ -5038,7 +5854,10 @@ def group_compiles_and_waits(server, password, R, caps):
     9. @wait_type = NULL is the default list.
     10. @object_name takes brackets, a schema and a database (issue #1211).
     11. A schema change does not hold up the plans of a waits sample (issue #1239).
-    4 and 8 use a copy of the procedure with only the version probe forced."""
+    12. A logging run logs compiles without sql_statement_post_compile (issue #1263).
+    13. Its tables take the rows of a build that has the event.
+    14. The session, not the logging run, decides about zero-duration waits.
+    4, 8 and 12 use a copy of the procedure with only the version probe forced."""
     G = "CompilesAndWaits"
     db = "sp_HumanEvents_test_1059"
     db2 = db + "b"
@@ -5217,7 +6036,7 @@ def group_compiles_and_waits(server, password, R, caps):
         if caps["compile_events"]:
             by_object = dict((r[3], int(r[5])) for r in recompiled)
             R.check(G, "1: the same statement in two procedures stays apart",
-                    sorted(by_object) == ["p1", "p2"] and by_object["p2"] - by_object["p1"] == 10,
+                    sorted(by_object) == ["dbo.p1", "dbo.p2"] and by_object["dbo.p2"] - by_object["dbo.p1"] == 10,
                     str(by_object) + out[-300:])
             R.check(G, "2: average recompile times keep decimals",
                     bool(recompiled) and all(decimals(r, 6) for r in recompiled),
@@ -5442,6 +6261,78 @@ def group_compiles_and_waits(server, password, R, caps):
                     "FOR XML PATH(N''));", log)
                 R.check(G, "3: view Parameterization shows each database's own text",
                         got == "d1:first,-:nobody,d2:second,", str(got))
+
+        # ----- 12 and 13: logging without the event, then with it ----------
+        def count(table, where="1 = 1"):
+            if value("SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.tables AS t "
+                     "WHERE t.schema_id = SCHEMA_ID(N'old') AND t.name = N'" + table + "';", log) != "1":
+                return -1
+            got = value("SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM old." + table +
+                        " AS t WITH (NOLOCK) WHERE " + where + ";", log)
+            return int(got) if got and got.isdigit() else -1
+
+        def filled(tables, where, proc):
+            def check():
+                run("EXECUTE dbo.p1; EXECUTE dbo.p1; EXECUTE dbo.p2;", database=db)
+                return all(count(t, where) > 0 for t in tables)
+            return _f1039_wait(check, 60, proc)
+
+        def log_run(procedure):
+            return start("EXECUTE " + procedure + " @output_database_name = N'" + log + "', "
+                         "@output_schema_name = N'old';")
+
+        def make(procedure, event_type, suffix="", params=""):
+            return run("EXECUTE " + procedure + " @event_type = N'" + event_type + "', @keep_alive = 1, "
+                       "@database_name = N'" + db + "', @custom_name = N'" + name + suffix + "'" + params + ";")
+
+        run("EXECUTE (N'CREATE SCHEMA old;');", database=log)
+        run(drop_ses)
+        made = make(nopost, "compiles") + make(nopost, "recompiles")
+        collector = log_run(nopost)
+        done = filled((ses_c, ses_r), "t.statement_text LIKE N'%he1059%'", collector)
+        out = _f1039_stop(server, password, collector, host)
+        R.check(G, "12: compiles are logged without sql_statement_post_compile", done,
+                "%d %d %s" % (count(ses_c), count(ses_r), (made + out)[-500:]))
+        R.check(G, "12: only the two compile events are in the log table",
+                count(ses_c, "t.event_type NOT IN (N'uncached_sql_batch_statistics', N'sql_statement_recompile')") == 0,
+                "other events")
+        got = value("SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) "
+                    "FROM old.HumanEvents_Compiles_Legacy AS v;", log)
+        R.check(G, "12: the legacy view has rows", got not in (None, "0"), str(got))
+
+        run(drop_ses)
+        zero = ", @wait_duration_ms = 0, @wait_type = N'SOS_SCHEDULER_YIELD'"
+        made = make("dbo.sp_HumanEvents", "waits", "", zero + ", @gimme_danger = 1")
+        made += make("dbo.sp_HumanEvents", "waits", "z", zero)
+        if caps["compile_events"]:
+            before = (count(ses_c), count(ses_r))
+            made += make("dbo.sp_HumanEvents", "compiles") + make("dbo.sp_HumanEvents", "recompiles")
+        collector = log_run("dbo.sp_HumanEvents")
+        if caps["compile_events"]:
+            # NOLOCK and a missing column: the count is -1 until the column is there
+            done = filled((ses_r,), "t.compile_cpu_ms IS NOT NULL", collector)
+            run("SELECT c = COUNT_BIG(*) FROM dbo.he1059 AS t WHERE t.a = 131313;", database=db)
+            done = done and _f1039_wait(
+                lambda: count(ses_c, "t.compile_cpu_ms IS NOT NULL") > 0, 30, collector)
+            R.check(G, "13: tables made without the event take its rows and keep their own",
+                    done and count(ses_c, "t.compile_cpu_ms IS NULL") >= before[0] > 0
+                    and count(ses_r, "t.compile_cpu_ms IS NULL") >= before[1] > 0,
+                    "%s %d %d" % (before, count(ses_c), count(ses_r)))
+
+        # ----- 14: zero-duration waits of a permanent session --------------
+        run("DECLARE @x bigint, @e datetime2 = DATEADD(SECOND, 3, SYSDATETIME()); WHILE SYSDATETIME() < @e "
+            "SELECT @x = COUNT_BIG(*) FROM (SELECT TOP (300000) a.object_id FROM sys.all_columns AS a "
+            "CROSS JOIN sys.all_columns AS b) AS c OPTION (MAXDOP 1);", database=db)
+        done = _f1039_wait(lambda: count(ses_w, "t.duration_ms = 0") > 0, 30, collector)
+        out = _f1039_stop(server, password, collector, host)
+        R.check(G, "14: a session made with @gimme_danger = 1 logs its zero-duration waits", done,
+                "%d rows %s" % (count(ses_w), (made + out)[-500:]))
+        got = value("SET QUOTED_IDENTIFIER ON; SELECT 'RESULT|v|' + CONVERT(varchar(11), "
+                    "x.x.value('count(/RingBufferTarget/event[data[@name=\"duration\"]/value = 0])', 'integer')) "
+                    "FROM (SELECT x = CONVERT(xml, t.target_data) FROM sys.dm_xe_sessions AS s "
+                    "JOIN sys.dm_xe_session_targets AS t ON t.event_session_address = s.address "
+                    "WHERE s.name = N'" + ses_w + "z' AND t.target_name = N'ring_buffer') AS x;")
+        R.check(G, "14: a session made without it does not collect them", got == "0", "zero waits: %s" % got)
     finally:
         _sqlcmd(server, password, drop_ses)
         _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
@@ -5451,8 +6342,8 @@ def group_logging_fixes(server, password, R, caps):
     """Cases for issue #1062: one logging run per output database and schema,
     the lock's release, a session made again while a run goes on, implicit and
     open transactions, a ring buffer that overflowed before the first pass,
-    two refused or capped parameters, the name of a session left behind, and
-    two row waits of one blocked transaction."""
+    two refused or capped parameters, the name of a session left behind, two
+    row waits of one blocked transaction, and two on one blocker (#1263)."""
     G = "LoggingFixes"
     db = "fix_dd_1062_test"
     c = "fixdd1062"
@@ -5699,6 +6590,50 @@ def group_logging_fixes(server, password, R, caps):
                 rows(blk, "t.activity = N'blocked'") == 2,
                 "blocked rows: %d" % rows(blk, "t.activity = N'blocked'"))
         stop(first)
+
+        # one blocker holds two row locks, and one transaction waits on both:
+        # the first wait ends at its lock timeout
+        def sides():
+            return (rows(blk, "t.activity = N'blocked'"), rows(blk, "t.activity = N'blocking'"),
+                    number("SELECT COUNT_BIG(DISTINCT t.blocked_process_report.value("
+                           "'(//blocked-process/process/@waitresource)[1]', 'nvarchar(100)')) "
+                           "FROM dbo." + blk + " AS t WHERE t.activity = N'blocking'"))
+
+        for attempt in range(3):
+            reset()
+            run("EXECUTE dbo.sp_HumanEvents @event_type = N'blocking', @keep_alive = 1, "
+                "@database_name = N'" + db + "';")
+            first = start()
+            hold = thr * 6
+            both = [_sqlcmd_popen(
+                server, password,
+                "BEGIN TRANSACTION; UPDATE dbo.heap_a SET v = v + 1; UPDATE dbo.heap_b SET v = v + 1; "
+                "WAITFOR DELAY '00:%02d:%02d'; COMMIT TRANSACTION;" % (hold // 60, hold % 60), db)]
+            time.sleep(2)
+            both.append(_sqlcmd_popen(
+                server, password,
+                "SET LOCK_TIMEOUT %d; BEGIN TRANSACTION; "
+                "BEGIN TRY UPDATE dbo.heap_a SET v = v + 10; END TRY BEGIN CATCH PRINT ERROR_NUMBER(); END CATCH; "
+                "BEGIN TRY UPDATE dbo.heap_b SET v = v + 10; END TRY BEGIN CATCH PRINT ERROR_NUMBER(); END CATCH; "
+                "COMMIT TRANSACTION;" % (thr * 2600), db))
+            for p in both:
+                p.communicate(timeout=thr * 12 + 30)
+            _f1039_wait(lambda: sides()[0] == 2, 15, first[0])
+            time.sleep(6)
+            across = sides()
+            stop(first)
+            if across[0] == 2:
+                break
+            print("LoggingFixes: %d of 2 waits on one blocker were logged, attempt %d" % (across[0], attempt + 1))
+        R.check(G, "two waits on one blocker, several passes: a blocking row for each",
+                across == (2, 2, 2), "blocked, blocking, locks: %s" % (across,))
+        run("DROP TABLE dbo." + blk + ";", db)
+        first = start()
+        _f1039_wait(lambda: sides()[0] == 2, 60, first[0])
+        time.sleep(6)
+        R.check(G, "two waits on one blocker, one pass: a blocking row for each",
+                sides() == (2, 2, 2), "blocked, blocking, locks: %s" % (sides(),))
+        stop(first)
     finally:
         reset()
         if touched_bpr:
@@ -5839,6 +6774,168 @@ def group_rds(server, password, R, caps):
                 "DROP DATABASE %s; END;" % (name, name, name))
 
 
+def group_sample_attribution(server, password, R, caps):
+    """Cases for issue #1264: what a one-shot sample counts, and which statement
+    its numbers and text belong to.
+
+    1. @requested_memory_mb limits the executions and totals, not only the plans.
+    2. compiles with @object_name returns only that object's parameterization rows.
+    3. An event_file sample that lost its first file warns, another does not.
+    4. The statement text of a query row belongs to the plan of that row.
+    5. Two statements of one procedure with the same wait type are two rows.
+    3 uses a copy of the procedure with event files of 3 MB."""
+    G = "SampleAttribution"
+    db = "sp_HumanEvents_test_1264"
+    host = "he_1264_test"
+    work_host = "he_1264_work"
+    proc_name = QS_PROC_DB + ".dbo.sp_HumanEvents"
+    drop = ("SET NOCOUNT ON; IF DB_ID(N'" + db + "') IS NOT NULL BEGIN "
+            "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+            "DROP DATABASE [" + db + "]; END;")
+
+    def run(sql, database=db):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        return out + "\n" + err
+
+    def session_up():
+        return _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_xe_sessions AS s "
+            "WHERE EXISTS (SELECT 1 FROM sys.dm_exec_sessions AS es WHERE es.host_name = N'" + host + "' "
+            "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id))"
+            + _F1039_EVENTS_ON + ";") not in (None, "0")
+
+    def sample(params, sql, procedure=proc_name, seconds=8):
+        args = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password]
+        proc = subprocess.Popen(
+            args + ["-d", "master", "-W", "-h", "-1", "-y", "0", "-s", "^", "-w", "65535",
+                    "-H", host, "-t", "150", "-Q",
+                    "SET NOCOUNT ON; EXECUTE " + procedure + " @seconds_sample = %d, " % seconds +
+                    "@client_hostname = N'" + work_host + "', " + params + ";"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if _f1039_wait(session_up, 60, proc):
+            time.sleep(1)
+            subprocess.run(args + ["-d", db, "-H", work_host, "-Q", "SET NOCOUNT ON; " + sql],
+                           capture_output=True, timeout=60)
+        try:
+            out, err = proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+        return (out + err).decode("utf-8", errors="replace")
+
+    def lines(text, first):
+        return [line.split("^") for line in text.splitlines() if line.startswith(first + "^")]
+
+    def sorts(numbers):
+        """The same query with other literals: one hash pair, one plan handle for each."""
+        return "".join(
+            "EXECUTE (N'DECLARE @f char(200); SELECT @f = b.filler FROM dbo.big AS b "
+            "WHERE b.id <= %d ORDER BY b.filler OPTION (MAXDOP 1);'); " % n for n in numbers)
+
+    _sqlcmd(server, password, drop)
+    try:
+        # 130 has no memory grant feedback, which gives a small sort the grant of a large one
+        setup = run("CREATE DATABASE [" + db + "]; ALTER DATABASE [" + db + "] "
+                    "SET COMPATIBILITY_LEVEL = 130;", "master")
+        setup += run(
+            "CREATE TABLE dbo.big (id integer NOT NULL PRIMARY KEY, filler char(200) NOT NULL); "
+            "INSERT dbo.big (id, filler) SELECT TOP (200000) "
+            "ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), CONVERT(char(36), NEWID()) "
+            "FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b; "
+            "UPDATE STATISTICS dbo.big WITH FULLSCAN;")
+        for body in (
+            "dbo.usp_sort @n integer AS DECLARE @f char(200); SELECT @f = b.filler FROM dbo.big AS b "
+            "WHERE b.id <= @n ORDER BY b.filler OPTION (RECOMPILE, MAXDOP 1);",
+            "dbo.usp_named AS SELECT named_q = COUNT_BIG(*) FROM dbo.big AS b WHERE b.id < 5;",
+            "dbo.usp_waits AS WAITFOR DELAY '00:00:00.300'; WAITFOR DELAY '00:00:00.900';",
+        ):
+            setup += run("EXECUTE (N'CREATE PROCEDURE " + _esc(body) + "');")
+        setup += run(
+            "DECLARE @d nvarchar(max) = (SELECT m.definition FROM " + QS_PROC_DB + ".sys.sql_modules AS m "
+            "WHERE m.object_id = OBJECT_ID(N'" + proc_name + "')), @old nvarchar(100) = N'ELSE N''1024'''; "
+            "IF CHARINDEX(@old, @d) = 0 RAISERROR(N'marker not found', 16, 1); "
+            "SET @d = REPLACE(@d, @old, N'ELSE N''3'''); "
+            "SET @d = STUFF(@d, CHARINDEX(N'dbo.sp_HumanEvents', @d), LEN(N'dbo.sp_HumanEvents'), "
+            "N'dbo.sp_HumanEvents_3mb'); EXECUTE sys.sp_executesql @d;")
+        R.check(G, "setup: database, objects and a copy with small files",
+                not find_sql_errors(setup), str(find_sql_errors(setup)))
+        run(sorts([1001, 170000]) + "EXECUTE dbo.usp_sort 10; EXECUTE dbo.usp_named; EXECUTE dbo.usp_waits;")
+
+        # ----- 1: only the executions that asked for the memory -------------
+        small = list(range(1001, 1013))
+        for target in ("ring_buffer", "event_file"):
+            text = sample(
+                "@event_type = N'query', @query_duration_ms = 0, @requested_memory_mb = 10, "
+                "@target_output = N'" + target + "'",
+                sorts(small[:6] + [170000] + small[6:]) +
+                "EXECUTE dbo.usp_sort 1500; EXECUTE dbo.usp_sort 160000; EXECUTE dbo.usp_sort 1501; "
+                "EXECUTE dbo.usp_sort 150000; EXECUTE dbo.usp_sort 1502;", seconds=15)
+            rows = [r for r in _qs_parse(text)[0] if "b.filler FROM dbo.big" in r["statement"]]
+            got = sorted((r["object"], r["executions"], r["total_rows"].split(".")[0]) for r in rows)
+            R.check(G, "1: " + target + ": counts and rows are those of the large sorts only",
+                    got == [("NULL", "1", "170000"), ("usp_sort", "2", "310000")],
+                    "%s %s" % (got, find_sql_errors(text)))
+            R.check(G, "1: " + target + ": the text is the one of the large sort",
+                    [r for r in rows if "b.id <= 170000" in r["statement"]] != [], str(got))
+
+        # ----- 4: the plan and the text have the same literal ---------------
+        text = sample("@event_type = N'query', @query_duration_ms = 0", sorts(small))
+        rows = [r for r in _qs_parse(text)[0] if "b.filler FROM dbo.big" in r["statement"]]
+        literal = [re.search(r"b\.id <= (\d+)", r["statement"]) for r in rows]
+        R.check(G, "4: one row for all literals, with a plan for the literal of its text",
+                len(rows) == 1 and rows[0]["executions"] == "12" and literal[0] is not None
+                and 'ConstValue="(%s)"' % literal[0].group(1) in rows[0]["plan"],
+                "%s %s" % ([(r["statement"][:160], r["executions"]) for r in rows], find_sql_errors(text)))
+
+        # ----- 2: parameterization rows of the named procedure --------------
+        if caps["compile_events"] and caps["param_events"]:
+            # a new alias each time, so that the ad hoc query compiles too
+            for named, want in (("", 2), (", @object_name = N'usp_named'", 1)):
+                text = sample("@event_type = N'compiles'" + named,
+                              "EXECUTE sys.sp_recompile N'dbo.usp_named'; EXECUTE dbo.usp_named; "
+                              "EXECUTE (N'SELECT other_%d = COUNT_BIG(*) FROM dbo.big AS b "
+                              "JOIN dbo.big AS b2 ON b2.id = b.id WHERE b.id < 6;');" % want)
+                rows = lines(text, "parameterization opportunities")
+                if not named and not rows and not find_sql_errors(text):
+                    # some builds have the event and do not raise it (2017 CU31 on Linux)
+                    print("SampleAttribution: no parameterization events here, case 2 left out.")
+                    break
+                R.check(G, "2: %d parameterization row(s) %s @object_name" % (want, "with" if named else "without"),
+                        len(rows) == want, "%s %s" % (rows, find_sql_errors(text)))
+
+        # ----- 3: a first event file that is gone ---------------------------
+        def full(text):
+            return [line for line in text.splitlines()
+                    if line.startswith("Warning: ") and "event files" in line]
+
+        marker = "DECLARE @n bigint; SELECT @n = COUNT_BIG(*) FROM dbo.big AS early_marker; "
+        fill = ("DECLARE @i integer = 1, @s nvarchar(max) = N'DECLARE @n bigint; SELECT @n = COUNT_BIG(*) FROM "
+                "dbo.big AS b WHERE b.id = 1 /*' + REPLICATE(CONVERT(nvarchar(max), N'x'), 10000) + N'*/;'; "
+                "WHILE @i <= 5000 BEGIN EXECUTE (@s); SET @i += 1; END;")
+        files = "@event_type = N'query', @skip_plans = 1, @query_duration_ms = 0, @target_output = N'event_file', @max_memory_kb = 4096"
+        for label, extra, lost in (("rolled over", fill, True), ("not full", "", False)):
+            # a batch each, so that the filler has its own sql_text
+            text = sample(files, "EXECUTE (N'" + marker + "'); WAITFOR DELAY '00:00:01'; " + extra,
+                          "[" + db + "].dbo.sp_HumanEvents_3mb")
+            kept = [r for r in _qs_parse(text)[0] if "AS early_marker" in r["statement"]
+                    and "SELECT @n" in r["statement"][:40]]
+            R.check(G, "3: files " + label + ": first event " + ("lost, with a warning" if lost else "kept, no warning"),
+                    (not kept) == lost and bool(full(text)) == lost,
+                    "kept=%d warnings=%s %s" % (len(kept), full(text), find_sql_errors(text)))
+
+        # ----- 5: waits of two statements -----------------------------------
+        text = sample("@event_type = N'waits', @wait_type = N'WAITFOR', @wait_duration_ms = 100",
+                      "EXECUTE dbo.usp_waits; EXECUTE dbo.usp_waits; EXECUTE sys.sp_recompile N'dbo.usp_waits';")
+        rows = lines(text, "total waits by query and database")
+        got = sorted((r[5], re.sub(r"^<\?statement_text |\?>$", "", r[9]).strip()) for r in rows)
+        R.check(G, "5: one row for each statement that waited, with its own text",
+                got == [("2", "WAITFOR DELAY '00:00:00.300';"), ("2", "WAITFOR DELAY '00:00:00.900';")],
+                "%s %s" % (got, find_sql_errors(text)))
+    finally:
+        _sqlcmd(server, password, drop)
+
+
 # Every group, in run order, with the CI part that runs it (--part k/PART_COUNT).
 # CI runs each part on its own server, so balance the parts by the seconds in
 # the [timing] lines, not by the number of groups.
@@ -5934,12 +7031,14 @@ GROUPS = (
     (group_samples_and_logging, 3),
     (group_logging_views, 3),
     (group_blocking_sample, 2),
+    (group_sample_names, 2),
     (group_query_samples, 2),
     (group_query_sample_messages, 1),
     (group_logging_fixes, 1),
     (group_foreign_names, 1),
     (group_compiles_and_waits, 1),
     (group_xml_end_mark, 1),
+    (group_sample_attribution, 3),
     (group_blockviewer_analysis, 2),
     (group_blockviewer_chains, 2),
     (group_blockviewer_logging, 2),
@@ -5948,7 +7047,9 @@ GROUPS = (
     (group_blockviewer_results, 2),
     (group_blockviewer_objects, 2),
     (group_blockviewer_dst, 2),
+    (group_blockviewer_time_zone, 2),
     (group_blockviewer_sources, 2),
+    (group_blockviewer_access, 2),
 )
 
 

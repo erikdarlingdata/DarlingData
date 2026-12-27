@@ -122,10 +122,10 @@ BEGIN
             CASE ap.name
                  WHEN N'@session_name' THEN 'name of the extended event session to pull from'
                  WHEN N'@target_type' THEN 'target type of the extended event session (ring_buffer, event_file) or ''table'' to read from a table; NULL detects it from the session'
-                 WHEN N'@start_date' THEN 'filter by date'
-                 WHEN N'@end_date' THEN 'filter by date; without @start_date, the 7 days before it'
+                 WHEN N'@start_date' THEN 'filter by date, in server local time'
+                 WHEN N'@end_date' THEN 'filter by date, in server local time; without @start_date, the 7 days before it'
                  WHEN N'@database_name' THEN 'filter by database name'
-                 WHEN N'@object_name' THEN 'filter by schema.table name (ignored for the system_health session; keeps page and row locks whose table is not sure)'
+                 WHEN N'@object_name' THEN 'filter by schema.table name (ignored for the system_health session; keeps page and row locks whose table is not sure). needs metadata access (VIEW DEFINITION) in the databases with the blocking'
                  WHEN N'@target_database' THEN 'database containing the table with blocked process report data'
                  WHEN N'@target_schema' THEN 'schema of the table containing blocked process report data'
                  WHEN N'@target_table' THEN 'table containing blocked process report data'
@@ -289,7 +289,25 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     RETURN;
 END;
 
-/*Check if the blocked process report is on at all*/
+/*
+Check if the blocked process report is on at all. A session can still hold
+reports from when it was on, so a run that reads one goes on, and the check
+after the read gives the setup message when there are none.
+*/
+DECLARE
+    @threshold_is_off bit = 0,
+    @threshold_message nvarchar(1000) =
+        CASE
+            WHEN DB_ID(N'rdsadmin') IS NOT NULL
+            THEN N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.'
+            ELSE N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
+EXECUTE sys.sp_configure ''show advanced options'', 1;
+RECONFIGURE;
+EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
+RECONFIGURE;'
+        END;
+
 IF EXISTS
 (
     SELECT
@@ -304,30 +322,18 @@ Table-source mode reads blocked process report XML somebody already
 captured into a table, so the server's CURRENT threshold setting has
 no bearing on it. The exemption needs both @target_table and
 @target_column, because both are required to pass the table validation
-further down. It is only a threshold exemption: a call that supplies
-only one of the two is not exempt, so it meets this check first. When
-the threshold is set, it then reaches the promotion to table mode
-below (either parameter promotes unless the session is system_health)
-and fails that validation before any reading starts.
+further down.
 */
 AND (@target_table IS NULL OR @target_column IS NULL)
 BEGIN
-    IF DB_ID(N'rdsadmin') IS NOT NULL
+    SET @threshold_is_off = 1;
+
+    /*A logging run is set up to collect new reports, and there are none*/
+    IF @log_to_table = 1
     BEGIN
-        RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled.
-On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.',
-        11, 0) WITH NOWAIT;
+        RAISERROR(@threshold_message, 11, 0) WITH NOWAIT;
+        RETURN;
     END;
-    ELSE
-    BEGIN
-        RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
-EXECUTE sys.sp_configure ''show advanced options'', 1;
-RECONFIGURE;
-EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
-RECONFIGURE;',
-        11, 0) WITH NOWAIT;
-    END;
-    RETURN;
 END;
 
 /*Check if the blocked process report is well-configured*/
@@ -340,8 +346,9 @@ IF EXISTS
     AND   CONVERT(integer, c.value_in_use) <> 5
 )
 AND @session_name NOT LIKE N'system%health'
-/* Same table-mode exemption as the hard gate above. */
+/* Same table-mode exemption as the check above. */
 AND (@target_table IS NULL OR @target_column IS NULL)
+AND @threshold_is_off = 0
 BEGIN
     IF DB_ID(N'rdsadmin') IS NOT NULL
     BEGIN
@@ -405,11 +412,24 @@ DECLARE
     @is_system_health bit = 0,
     @is_system_health_msg nchar(1),
     @ring_buffer_truncated bit = 0,
+    @ring_buffer_data nvarchar(max),
+    @ring_event xml,
+    @ring_event_start bigint,
+    @ring_event_next bigint,
+    @ring_event_count bigint = 0,
+    @ring_events_removed bigint = 0,
+    @ring_events_dropped bigint = 0,
+    @ring_oldest_event datetime2(7),
+    @ring_oldest_event_msg nvarchar(30),
+    @ring_events_missing bit = 0,
+    @events_skipped integer = 0,
+    @reports_skipped integer = 0,
     @target_found bit = 0,
     @reports_left_out integer,
-    @missing_permission nvarchar(60),
+    @missing_permission nvarchar(200),
     @lock_timeout_changed bit = 0,
     @plan_sql nvarchar(max) = N'',
+    @plan_cache_check bigint,
     @inputbuf_bom nvarchar(1) =
         CONVERT(nvarchar(1), 0x0a00, 0),
     @start_date_original datetime2 = @start_date,
@@ -454,9 +474,10 @@ hour, and a window across a daylight saving change had the wrong length
 
 CURRENT_TIMEZONE_ID() exists only on SQL Server 2022 and later, Azure SQL
 Database and Azure SQL Managed Instance, so it is called in dynamic SQL:
-in static code the procedure would not compile on older versions. On
-older versions @server_time_zone stays NULL and local times use the
-current UTC difference, as before.
+in static code the procedure would not compile on older versions. Older
+versions read the name from the registry. When there is no name,
+@server_time_zone stays NULL and local times use the current UTC
+difference.
 */
 IF
 (
@@ -487,6 +508,66 @@ BEGIN
             @server_time_zone = NULL;
     END;
 END;
+ELSE
+BEGIN
+    /*
+    Before SQL Server 2022 the name comes from the Windows registry. The read
+    finds nothing on Linux, and fails for a login that may not run xp_regread.
+    Both are fine: @server_time_zone then stays NULL.
+    */
+    DECLARE
+        @registry_time_zone nvarchar(256),
+        @no_daylight_saving integer;
+
+    BEGIN TRY
+        EXECUTE sys.sp_executesql
+            N'
+        EXECUTE master.dbo.xp_regread
+            N''HKEY_LOCAL_MACHINE'',
+            N''SYSTEM\CurrentControlSet\Control\TimeZoneInformation'',
+            N''TimeZoneKeyName'',
+            @registry_time_zone OUTPUT,
+            N''no_output'';
+
+        EXECUTE master.dbo.xp_regread
+            N''HKEY_LOCAL_MACHINE'',
+            N''SYSTEM\CurrentControlSet\Control\TimeZoneInformation'',
+            N''DynamicDaylightTimeDisabled'',
+            @no_daylight_saving OUTPUT,
+            N''no_output'';
+            ',
+            N'@registry_time_zone nvarchar(256) OUTPUT,
+              @no_daylight_saving integer OUTPUT',
+            @registry_time_zone OUTPUT,
+            @no_daylight_saving OUTPUT;
+    END TRY
+    BEGIN CATCH
+        SELECT
+            @registry_time_zone = NULL;
+    END CATCH;
+
+    /*
+    The value can end with NCHAR(0), so the name is what comes before it. It is
+    used only when AT TIME ZONE accepts it and its UTC offset now is the server's.
+    With daylight saving off in Windows, today's offset is right for every date.
+    */
+    SELECT
+        @server_time_zone = tzi.name
+    FROM sys.time_zone_info AS tzi
+    WHERE tzi.name =
+          LEFT
+          (
+              @registry_time_zone,
+              CHARINDEX
+              (
+                  NCHAR(0) COLLATE Latin1_General_BIN2,
+                  @registry_time_zone + NCHAR(0) COLLATE Latin1_General_BIN2
+              ) - 1
+          )
+    AND   DATEPART(TZOFFSET, SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE tzi.name) =
+          DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+    AND   ISNULL(@no_daylight_saving, 0) = 0;
+END;
 
 /*Use some sane defaults for input parameters*/
 IF @debug = 1
@@ -501,6 +582,46 @@ BEGIN
     SELECT
         @start_date =
             DATEADD(DAY, -7, @end_date);
+END;
+
+/*
+Without the time zone, a date the caller gave can be an hour off. Say so once,
+and only when it can matter: the date is in the past, the event existed, and a time zone with the server's offset now
+has another offset on that date.
+*/
+IF  @server_time_zone IS NULL
+AND ISNULL(@no_daylight_saving, 0) = 0
+AND EXISTS
+(
+    SELECT
+        1/0
+    FROM
+    (
+        SELECT
+            local_date =
+                CONVERT(datetime2(7), @start_date)
+
+        UNION ALL
+
+        SELECT
+            local_date =
+                CONVERT(datetime2(7), @end_date)
+    ) AS gd
+    CROSS JOIN sys.time_zone_info AS tzi
+    WHERE tzi.current_utc_offset = DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
+    AND   DATEPART
+          (
+              TZOFFSET,
+              CASE
+                  WHEN gd.local_date >= '20120101'
+                  AND  gd.local_date < SYSDATETIME()
+                  THEN gd.local_date
+                  ELSE NULL
+              END AT TIME ZONE tzi.name
+          ) <> DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+)
+BEGIN
+    RAISERROR('The time zone of the server is not known, so today''s UTC offset is used for @start_date and @end_date, and for the times in the results. On the other side of a daylight saving change they can be an hour off. These parameters take no UTC offset, so start an hour earlier and end an hour later to miss nothing.', 10, 1) WITH NOWAIT;
 END;
 
 /*
@@ -804,14 +925,6 @@ Either pick a different session or change both
 @target_type to be ''event_file'' or ''ring_buffer''
 and @log_to_table to be 0.', 11, 0) WITH NOWAIT;
     RETURN;
-END
-
-IF  @is_system_health = 1
-AND @target_type IS NULL
-BEGIN
-    RAISERROR('No @target_type specified, using the ''event_file'' for system_health.', 0, 1) WITH NOWAIT;
-    SELECT
-        @target_type = 'event_file';
 END
 
 /*
@@ -1544,6 +1657,11 @@ BEGIN
         ELSE
         BEGIN
             RAISERROR('A session with the name %s does not exist or is not currently active.', 11, 1, @session_name) WITH NOWAIT;
+
+            IF @threshold_is_off = 1
+            BEGIN
+                RAISERROR(@threshold_message, 11, 0) WITH NOWAIT;
+            END;
         END;
 
         RETURN;
@@ -1576,6 +1694,11 @@ BEGIN
         ELSE
         BEGIN
             RAISERROR('A session with the name %s does not exist or is not currently active.', 11, 1, @session_name) WITH NOWAIT;
+
+            IF @threshold_is_off = 1
+            BEGIN
+                RAISERROR(@threshold_message, 11, 0) WITH NOWAIT;
+            END;
         END;
 
         RETURN;
@@ -1604,8 +1727,7 @@ handles, so the run read nothing and said nothing. Those targets are
 left out of the pick, so a session with ring_buffer and a counter
 reads the ring_buffer.
 */
-IF  @target_type IS NULL
-AND @is_system_health = 0
+IF @target_type IS NULL
 BEGIN
     IF @azure = 0
     BEGIN
@@ -1635,6 +1757,12 @@ BEGIN
         ORDER BY
             t.target_name
         OPTION(RECOMPILE);
+    END;
+
+    IF  @is_system_health = 1
+    AND @target_type IS NOT NULL
+    BEGIN
+        RAISERROR('No @target_type specified, using the %s target for system_health.', 0, 1, @target_type) WITH NOWAIT;
     END;
 END;
 
@@ -1707,13 +1835,8 @@ BEGIN
             RAISERROR('Inserting to #x for target type: %s and system health: %s', 0, 1, @target_type, @is_system_health_msg) WITH NOWAIT;
         END;
 
-        INSERT
-            #x WITH(TABLOCKX)
-        (
-            x
-        )
         SELECT
-            x = TRY_CAST(t.target_data AS xml)
+            @ring_buffer_data = t.target_data
         FROM sys.dm_xe_session_targets AS t
         JOIN sys.dm_xe_sessions AS s
           ON s.address = t.event_session_address
@@ -1730,13 +1853,8 @@ BEGIN
             RAISERROR('Inserting to #x for target type: %s and system health: %s', 0, 1, @target_type, @is_system_health_msg) WITH NOWAIT;
         END;
 
-        INSERT
-            #x WITH(TABLOCKX)
-        (
-            x
-        )
         SELECT
-            x = TRY_CAST(t.target_data AS xml)
+            @ring_buffer_data = t.target_data
         FROM sys.dm_xe_database_session_targets AS t
         JOIN sys.dm_xe_database_sessions AS s
           ON s.address = t.event_session_address
@@ -1744,6 +1862,112 @@ BEGIN
         AND   t.target_name = N'ring_buffer'
         OPTION(RECOMPILE);
     END;
+
+    /*No RECOMPILE hint: it converts the XML once more to compile the plan*/
+    INSERT
+        #x WITH(TABLOCKX)
+    (
+        x
+    )
+    SELECT
+        x = TRY_CAST(@ring_buffer_data AS xml);
+
+    /*
+    One event that is not valid XML for SQL Server, like a plan with more than
+    128 levels, makes the whole buffer NULL. Then convert the events one by one.
+    Each gets its own RingBufferTarget element, so the reads below work on
+    both forms. The first row holds the attributes of the target.
+    */
+    IF  @ring_buffer_data IS NOT NULL
+    AND EXISTS
+    (
+        SELECT
+            1/0
+        FROM #x AS x
+        WHERE x.x IS NULL
+    )
+    BEGIN
+        TRUNCATE TABLE #x;
+
+        INSERT
+            #x WITH(TABLOCKX)
+        (
+            x
+        )
+        SELECT
+            x =
+                TRY_CAST
+                (
+                    LEFT(@ring_buffer_data, CHARINDEX(N'>', @ring_buffer_data)) +
+                    N'</RingBufferTarget>'
+                    AS xml
+                );
+
+        SELECT
+            @ring_event_start =
+                CHARINDEX(N'<event name="', @ring_buffer_data COLLATE Latin1_General_BIN2);
+
+        WHILE @ring_event_start > 0
+        BEGIN
+            SELECT
+                @ring_event_next =
+                    CHARINDEX(N'<event name="', @ring_buffer_data COLLATE Latin1_General_BIN2, @ring_event_start + 1);
+
+            SELECT
+                @ring_event =
+                    TRY_CAST
+                    (
+                        N'<RingBufferTarget>' +
+                        SUBSTRING
+                        (
+                            @ring_buffer_data,
+                            @ring_event_start,
+                            CASE
+                                WHEN @ring_event_next > 0
+                                THEN @ring_event_next
+                                ELSE CHARINDEX(N'</RingBufferTarget>', @ring_buffer_data COLLATE Latin1_General_BIN2, @ring_event_start)
+                            END - @ring_event_start
+                        ) +
+                        N'</RingBufferTarget>'
+                        AS xml
+                    );
+
+            IF @ring_event IS NOT NULL
+            BEGIN
+                INSERT
+                    #x
+                (
+                    x
+                )
+                VALUES
+                (
+                    @ring_event
+                );
+            END;
+            ELSE
+            BEGIN
+                SELECT
+                    @events_skipped += 1,
+                    @reports_skipped +=
+                        CASE
+                            WHEN SUBSTRING(@ring_buffer_data, @ring_event_start, 100) LIKE
+                                 CASE
+                                     WHEN @is_system_health = 1
+                                     THEN N'<event name="sp[_]server[_]diagnostics[_]component[_]result"%'
+                                     ELSE N'<event name="blocked[_]process[_]report"%'
+                                 END
+                            THEN 1
+                            ELSE 0
+                        END;
+            END;
+
+            SELECT
+                @ring_event_start = @ring_event_next;
+        END;
+    END;
+
+    SELECT
+        @ring_buffer_data = NULL;
 END;
 
 /*
@@ -1763,6 +1987,55 @@ BEGIN
         @ring_buffer_truncated = 1;
 
     RAISERROR(N'Warning: the ring buffer XML for session %s was truncated, so the newest events are missing and counts and totals are not complete. Use an event_file target.', 10, 1, @session_name) WITH NOWAIT;
+END;
+
+/*
+A full ring buffer removes its oldest events to make room, and does not count
+them as dropped. That only matters when the window starts before the oldest
+event that is left. A logging run compares with the newest logged report
+instead, once that is known.
+*/
+IF LOWER(@target_type) = N'ring_buffer'
+BEGIN
+    SELECT
+        @ring_event_count =
+            x.x.value('(/RingBufferTarget/@eventCount)[1]', 'bigint'),
+        @ring_events_dropped =
+            ISNULL(x.x.value('(/RingBufferTarget/@droppedCount)[1]', 'bigint'), 0),
+        @ring_events_removed =
+            x.x.value('(/RingBufferTarget/@totalEventsProcessed)[1]', 'bigint')
+    FROM #x AS x
+    WHERE x.x.exist('/RingBufferTarget/@eventCount') = 1
+    OPTION(RECOMPILE);
+
+    /*The events are in order, so the first one in each row is enough*/
+    SELECT
+        @ring_oldest_event =
+            MIN(x.x.value('(/RingBufferTarget/event/@timestamp)[1]', 'datetime2(7)'))
+    FROM #x AS x
+    WHERE x.x.exist('/RingBufferTarget/event/@timestamp') = 1
+    OPTION(RECOMPILE);
+
+    SELECT
+        @ring_events_removed =
+            @ring_events_removed - @ring_event_count - @ring_events_dropped,
+        @ring_oldest_event_msg =
+            CONVERT(nvarchar(30), CONVERT(datetime2(0), @ring_oldest_event), 126);
+
+    IF  @ring_events_removed > 0
+    AND @ring_oldest_event > @start_date
+    AND @log_to_table = 0
+    BEGIN
+        SELECT
+            @ring_events_missing = 1;
+
+        RAISERROR(N'Warning: the ring buffer of session %s was full and removed %I64d older events. Any blocking from before %s UTC is missing. Use a larger ring buffer or an event_file target.', 10, 1, @session_name, @ring_events_removed, @ring_oldest_event_msg) WITH NOWAIT;
+    END;
+
+    IF @ring_events_dropped > 0
+    BEGIN
+        RAISERROR(N'Warning: the ring buffer of session %s dropped %I64d events since it started, so blocking may be missing. Use a larger ring buffer or an event_file target.', 10, 1, @session_name, @ring_events_dropped) WITH NOWAIT;
+    END;
 END;
 
 /*
@@ -1891,7 +2164,8 @@ BEGIN
     definition. Matching on that keeps a session from reading the files
     of one whose name merely starts the same. The NOT LIKE on the read
     below drops a name that itself starts with _0_, which the wildcard
-    would still match.
+    would still match. Azure Blob Storage takes no wildcard: there the
+    path is a prefix, and every blob that starts with it is read.
     */
     SELECT
         @file_name_like =
@@ -1901,7 +2175,12 @@ BEGIN
                 CHARINDEX(N'\', REVERSE(REPLACE(@file_name, N'/', N'\')) + N'\') - 1
             ),
         @file_name =
-            @file_name + N'_0_*.xel';
+            @file_name +
+            CASE
+                WHEN LOWER(@file_name) LIKE N'https://%'
+                THEN N'_0_'
+                ELSE N'_0_*.xel'
+            END;
 
     SELECT
         @file_name_like =
@@ -1947,8 +2226,20 @@ BEGIN
         @file_name_like,
         @start_date,
         @end_date;
+
+    /*Only blocked process reports are read here*/
+    SELECT
+        @events_skipped = COUNT_BIG(*),
+        @reports_skipped = COUNT_BIG(*)
+    FROM #x AS x
+    WHERE x.x IS NULL
+    OPTION(RECOMPILE);
 END;
 
+IF @events_skipped > 0
+BEGIN
+    RAISERROR(N'Warning: %d events of session %s could not be converted to XML and were skipped. Blocked process reports among them, missing from the results: %d. Read the target of the session to see them.', 10, 1, @events_skipped, @session_name, @reports_skipped) WITH NOWAIT;
+END;
 
 IF  LOWER(@target_type) = N'ring_buffer'
 AND @is_system_health = 0
@@ -2016,6 +2307,26 @@ BEGIN
     JOIN #x AS x
       ON x.id = most_recent.id
     OPTION(RECOMPILE);
+END;
+
+/*The threshold is 0: say so, and stop when there are no old reports to show*/
+IF @threshold_is_off = 1
+BEGIN
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #blocking_xml AS bx
+    )
+    BEGIN
+        RAISERROR(N'The blocked process threshold is 0, so no new blocked process reports are made. These are the reports that the session %s still has. Run again with @help = 1 to see how to turn the threshold on.', 10, 1, @session_name) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'The session %s has no blocked process reports in this time range. Use an earlier @start_date to look for older ones.', 10, 1, @session_name) WITH NOWAIT;
+        RAISERROR(@threshold_message, 11, 0) WITH NOWAIT;
+        RETURN;
+    END;
 END;
 
 /*
@@ -5139,6 +5450,116 @@ JOIN #blocks AS resolved
 WHERE unresolved.contentious_object LIKE N'Unresolved%'
 OPTION(RECOMPILE);
 
+/*
+A login without metadata access in a database can't read the object names
+there, so the @object_name filter leaves those rows out. Say how many and
+where. SELECT on the whole database shows the names of its tables too.
+Lookups that timed out have their own message above.
+*/
+IF  @object_name IS NOT NULL
+AND @object_name NOT LIKE N'Unresolved%'
+AND @object_name NOT LIKE N'Database: %'
+AND ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0) = 0
+BEGIN
+    DECLARE
+        @unread_rows integer = 0,
+        @unread_databases nvarchar(4000) = N'';
+
+    SELECT DISTINCT
+        b.monitor_loop,
+        b.blocking_desc,
+        b.blocked_desc,
+        d.database_name
+    INTO #unread_names
+    FROM #blocks AS b
+    CROSS APPLY
+    (
+        SELECT
+            database_name =
+                DB_NAME
+                (
+                    CASE
+                        WHEN b.resource_database_id IS NOT NULL
+                        THEN b.resource_database_id
+                        WHEN b.object_id > 0
+                        AND  DB_NAME(b.database_id) = b.database_name
+                        THEN b.database_id
+                    END
+                )
+    ) AS d
+    WHERE b.activity = 'blocked'
+    AND   b.contentious_object LIKE N'Unresolved%'
+    AND   b.contentious_object NOT LIKE N'%(name lookup timed out)%'
+    /*the results keep these rows*/
+    AND   b.object_is_uncertain = 0
+    /*only locks that lead to an object*/
+    AND
+    (
+         b.resource_object_id > 0
+      OR b.object_id > 0
+      OR b.resource_hobt_id IS NOT NULL
+      OR
+      (
+            b.resource_page_id IS NOT NULL
+        AND (@product_version >= 15 OR @azure = 1)
+      )
+    )
+    AND   DATABASEPROPERTYEX(d.database_name, 'Status') = N'ONLINE'
+    AND   ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.database_name), N'DATABASE', N'VIEW DEFINITION'), 0) = 0
+    AND   ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.database_name), N'DATABASE', N'SELECT'), 0) = 0
+    OPTION(RECOMPILE);
+
+    /*the same rows that the results below would list*/
+    SELECT
+        @unread_rows = COUNT_BIG(*)
+    FROM
+    (
+        SELECT DISTINCT
+            b.transaction_id,
+            b.spid,
+            b.ecid,
+            b.activity,
+            b.contentious_object,
+            b.wait_id
+        FROM #blocks AS b
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #unread_names AS un
+            WHERE un.monitor_loop = b.monitor_loop
+            AND   un.blocking_desc = b.blocking_desc
+            AND   un.blocked_desc = b.blocked_desc
+        )
+    ) AS b
+    OPTION(RECOMPILE);
+
+    IF @unread_rows > 0
+    BEGIN
+        SELECT
+            @unread_databases =
+                STUFF
+                (
+                    (
+                        SELECT DISTINCT
+                            N', ' +
+                            un.database_name
+                        FROM #unread_names AS un
+                        FOR
+                            XML
+                            PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(4000)'),
+                    1,
+                    2,
+                    N''
+                )
+        OPTION(RECOMPILE);
+
+        RAISERROR(N'Warning: %d rows were left out because this login can not read the name of their object, so blocking on %s can be missing. The login needs a user with VIEW DEFINITION in each of these databases, or CONNECT ANY DATABASE and VIEW ANY DEFINITION: %s', 10, 1, @unread_rows, @object_name, @unread_databases) WITH NOWAIT;
+    END;
+END;
+
 CREATE INDEX
     block_id
 ON #blocks
@@ -5270,6 +5691,13 @@ BEGIN
         @max_event_time OUTPUT,
         @fallback_date = @start_date_fallback;
 
+    /*Events that were logged before the ring buffer removed them are not missing*/
+    IF  @ring_events_removed > 0
+    AND @ring_oldest_event > @max_event_time
+    BEGIN
+        RAISERROR(N'Warning: the ring buffer of session %s was full and removed %I64d older events, so reports from before %s UTC may not be logged. Run this more often, or use a larger ring buffer or an event_file target.', 10, 1, @session_name, @ring_events_removed, @ring_oldest_event_msg) WITH NOWAIT;
+    END;
+
     SET @dsql += N'
 AND   bs.event_time_utc > @max_event_time';
 END;
@@ -5373,6 +5801,37 @@ BEGIN
     BEGIN
         GOTO BlockingRollup;
     END;
+
+    /*
+    The plan cache needs a permission that reading a table does not. Without
+    it, leave the plans out and go on to the findings.
+    */
+    BEGIN TRY
+        SELECT TOP (1)
+            @plan_cache_check = deqs.execution_count
+        FROM sys.dm_exec_query_stats AS deqs
+        OPTION(RECOMPILE);
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() NOT IN (229, 262, 297, 300)
+        BEGIN
+            THROW;
+        END;
+
+        SELECT
+            @missing_permission =
+                CASE
+                    WHEN @azure = 1
+                    THEN N'VIEW DATABASE STATE permission (on Basic, S0, S1 and elastic pools, the ##MS_ServerStateReader## server role)'
+                    WHEN @product_version >= 16
+                    THEN N'VIEW SERVER PERFORMANCE STATE permission'
+                    ELSE N'VIEW SERVER STATE permission'
+                END;
+
+        RAISERROR(N'The execution plans were left out, because reading them needs the %s. Use @skip_execution_plans = 1 to run without them.', 10, 1, @missing_permission) WITH NOWAIT;
+
+        GOTO BlockingRollup;
+    END CATCH;
 
     IF @debug = 1
     BEGIN
@@ -5916,6 +6375,29 @@ BEGIN
             CASE
                 WHEN @ring_buffer_truncated = 1
                 THEN N' The ring buffer XML was truncated, so the newest events are missing. Use an event_file target.'
+                ELSE N''
+            END +
+            CASE
+                WHEN @ring_events_missing = 1
+                THEN N' The ring buffer was full and removed ' +
+                     CONVERT(nvarchar(30), @ring_events_removed) +
+                     N' older events, so any blocking from before ' +
+                     @ring_oldest_event_msg +
+                     N' UTC is missing.'
+                ELSE N''
+            END +
+            CASE
+                WHEN @ring_events_dropped > 0
+                THEN N' The ring buffer dropped ' +
+                     CONVERT(nvarchar(30), @ring_events_dropped) +
+                     N' events since it started, so blocking may be missing.'
+                ELSE N''
+            END +
+            CASE
+                WHEN @reports_skipped > 0
+                THEN N' ' +
+                     CONVERT(nvarchar(30), @reports_skipped) +
+                     N' blocked process reports could not be converted to XML and are missing.'
                 ELSE N''
             END,
         1;
