@@ -2576,6 +2576,11 @@ def group_blockviewer_objects(server, password, R, caps):
         R.check(group, "Proc that is found shows its name",
                 len(re.findall(r"dbo\.t1", got.get(68, ""))) >= 2, show(68))
 
+        # --- the blocker's batch start is 09:00, the victim's transaction start and batch end are 10:00
+        R.check(group, "batch times are not shown as transaction times",
+                "2026-12-01 09:00:00" not in o
+                and all(c.count("2026-12-01 10:00:00") == 1 for c in got.values()), o[:400])
+
         # --- the owner of a page is read now: it counts only when the statement agrees
         if caps["v"] >= 15:
             execute("CREATE PROCEDURE dbo.p1 AS UPDATE /*bvo_page*/ dbo.t1 SET id = id WHERE id = 0;")
@@ -3080,7 +3085,7 @@ def group_blockviewer_sources(server, password, R, caps):
         o = viewer(sh_args)
         R.check(group, "system_health: batch times are not shown as transaction times",
                 rows(o) == [("blocked", 61), ("blocking", 55)]
-                and not re.search(r"(?m)^(?!.*<).*2026-12-01 0[89]:0[89]", o), o[:600])
+                and "2026-12-01 09:09" not in o and "2026-12-01 08:08" not in o, o[:600])
 
         ring([_bv_sh_event(30, [(61, "KEY: 5:1:1 (a)", "dba", 55, "dba", "old")]),
               _bv_sh_event(20, []), _bv_sh_event(10, [])], 0)
