@@ -3052,7 +3052,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                          AND   dp.type IN (''SL'', ''VW'')
                          AND   dp.minor_id = 0
                          AND   dp.class IN (0, 1, 3)
-                         /* IS_MEMBER knows roles and groups only, not the user itself */
+                         /* IS_MEMBER is NULL for some Windows users, such as service accounts */
                          AND
                          (
                               IS_MEMBER(USER_NAME(dp.grantee_principal_id)) = 1
