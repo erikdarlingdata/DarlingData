@@ -2576,6 +2576,40 @@ def group_blockviewer_objects(server, password, R, caps):
         R.check(group, "Proc that is found shows its name",
                 len(re.findall(r"dbo\.t1", got.get(68, ""))) >= 2, show(68))
 
+        # --- the owner of a page is read now: it counts only when the statement agrees
+        if caps["v"] >= 15:
+            execute("CREATE PROCEDURE dbo.p1 AS UPDATE /*bvo_page*/ dbo.t1 SET id = id WHERE id = 0;")
+            execute("EXECUTE dbo.p1;")
+            page = ("(SELECT TOP (1) CONCAT(DB_ID(), N':', a.allocated_page_file_id, N':', a.allocated_page_page_id) "
+                    "FROM sys.dm_db_database_page_allocations(DB_ID(), OBJECT_ID(N'dbo.t1'), NULL, NULL, 'DETAILED') AS a "
+                    "WHERE a.page_type = 1 AND a.is_allocated = 1)")
+            module = ("(SELECT TOP (1) CONCAT(CONVERT(nvarchar(130), s.sql_handle, 1), "
+                      "N'\" stmtstart=\"', s.statement_start_offset, N'\" stmtend=\"', s.statement_end_offset) "
+                      "FROM sys.dm_exec_procedure_stats AS p JOIN sys.dm_exec_query_stats AS s "
+                      "ON s.sql_handle = p.sql_handle WHERE p.database_id = DB_ID() "
+                      "AND p.object_id = OBJECT_ID(N'dbo.p1'))")
+            events = [event(71, "PAGE: T1PAGE ", "update dbo.t1 set id = 2;"),
+                      event(72, "RID: T1PAGE:0", "update [dbo].[T1] set id = 2;"),
+                      event(73, "PAGE: T1PAGE ", "update dbo.t2 set id = 2;"),
+                      event(74, "RID: T1PAGE:0", "update dbo.t11 set id = 2;"),
+                      event(75, "PAGE: T1PAGE ", "select /*call*/ 1;"),
+                      event(76, "KEY: DBID:HOBT1 (aaaa)", "update dbo.t2 set id = 2;")]
+            events[4] = events[4].replace(
+                "<executionStack/><inputbuf>select /*call*/",
+                '<executionStack><frame line="1" sqlhandle="MODULE"/></executionStack><inputbuf>select /*call*/')
+            load("pages", events, dict(ids, T1PAGE=page, MODULE=module))
+            unsure = "owner at the time of the run: dbo.t1, database: "
+            got = rows(run_viewer("pages"))
+            R.check(group, "page owner: confirmed by the input buffer or the cached statement",
+                    all("dbo.t1" in got.get(n, "") and unsure not in got[n] for n in (71, 72, 75, 76)),
+                    str({n: c[:150] for n, c in got.items()}))
+            R.check(group, "page owner: marked when the statement has another table",
+                    all(unsure in got.get(n, "") for n in (73, 74)),
+                    str({n: c[:150] for n, c in got.items()}))
+            got = rows(run_viewer("pages", ", @skip_execution_plans = 1, @object_name = N'dbo.t2'"))
+            R.check(group, "page owner: @object_name keeps the unsure rows and no others",
+                    sorted(got) == [73, 74], str(sorted(got)))
+
         # --- a name lookup that times out
         load("locked", [event(81, "{t1}"), event(82, "{t2}")], {})
         hold = subprocess.Popen(
@@ -3012,6 +3046,41 @@ def group_blockviewer_sources(server, password, R, caps):
         o = viewer(sh_args)
         R.check(group, "system_health: ?> in a query text becomes ? >",
                 "victim_end? > ? >>" in o and "blocker_end? > ? >>" in o and "_end?>" not in o, o[-600:])
+
+        # --- system_health: no transaction times, and plans of the report's database only
+        execute("CREATE TABLE dbo.sh1 (id integer NOT NULL);")
+        execute("CREATE PROCEDURE dbo.shp AS SELECT /*bvs_module*/ n = COUNT_BIG(*) FROM dbo.sh1 AS s;")
+        execute("EXECUTE " + db + ".dbo.shp;", "msdb")
+        text = "SELECT /*bvs_twin*/ COUNT_BIG(*) FROM " + db + ".dbo.sh1 AS s;"
+        for where in (db, "tempdb"):
+            execute(text, where)
+        frames = {}
+        for marker in ("bvs_twin", "bvs_module"):
+            m = re.search(r"H\|(\w+)\|(\d+)\|(-?\d+)\|", execute(
+                "SET NOCOUNT ON; SELECT TOP (1) CONCAT('H|', CONVERT(varchar(130), s.sql_handle, 1), '|', "
+                "s.statement_start_offset, '|', s.statement_end_offset, '|') FROM sys.dm_exec_query_stats AS s "
+                "CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t WHERE t.text LIKE N'%/*' + N'" + marker + "*/%' "
+                "AND t.text NOT LIKE N'%dm_exec_query_stats%' ORDER BY s.last_execution_time DESC;"))
+            frames[marker] = m and '<frame line="1" stmtstart="%s" stmtend="%s" sqlhandle="%s"/>' % (m[2], m[3], m[1])
+        R.check(group, "system_health plans: setup", all(frames.values()), str(frames))
+
+        def sh_plans(database, marker):
+            ev = _bv_sh_event(30, [(61, "KEY: 5:1:1 (a)", database, 55, database, "plan")])
+            ev = ev.replace("<executionStack/>", "<executionStack>%s</executionStack>" % frames[marker], 1)
+            ring([ev.replace('trancount="1"', 'trancount="1" lastbatchstarted="2026-12-01T09:09:09.000" '
+                             'lastbatchcompleted="2026-12-01T08:08:08.000"')], 0)
+            o = viewer("@session_name = N'system_health', @target_type = N'ring_buffer'")
+            return o, len(re.findall(r"(?m)^available_plans ", o))
+
+        for database, marker, expected in ((db, "bvs_twin", 1), ("tempdb", "bvs_twin", 1), ("model", "bvs_twin", 0),
+                                           ("model", "bvs_module", 1)):
+            o, n = sh_plans(database, marker)
+            R.check(group, "system_health plans: %s in a report of %s" % (marker, "its database" if database == db else database),
+                    n == expected and not find_sql_errors(o), "plans=%d %s" % (n, o[-400:]))
+        o = viewer(sh_args)
+        R.check(group, "system_health: batch times are not shown as transaction times",
+                rows(o) == [("blocked", 61), ("blocking", 55)]
+                and not re.search(r"(?m)^(?!.*<).*2026-12-01 0[89]:0[89]", o), o[:600])
 
         ring([_bv_sh_event(30, [(61, "KEY: 5:1:1 (a)", "dba", 55, "dba", "old")]),
               _bv_sh_event(20, []), _bv_sh_event(10, [])], 0)
