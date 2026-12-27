@@ -828,11 +828,18 @@ BEGIN
 
             IF @is_linux = 1
             BEGIN
+                /*The last line with the latest time: the clock can be set back after it*/
                 SELECT
-                    @from = ISNULL(CONVERT(nvarchar(30), MAX(r.log_date), 121), @from),
-                    @first_read_id = MAX(r.id)
+                    @first_read_id = NULL;
+
+                SELECT TOP (1)
+                    @from = ISNULL(CONVERT(nvarchar(30), r.log_date, 121), @from),
+                    @first_read_id = r.id
                 FROM #raw AS r
-                WHERE r.id > @last_id;
+                WHERE r.id > @last_id
+                ORDER BY
+                    r.log_date DESC,
+                    r.id DESC;
 
                 INSERT
                     #tail
@@ -878,8 +885,8 @@ BEGIN
                 OPTION(RECOMPILE);
 
                 /*
-                The second read starts at the time of the last line of the first
-                one, so it finds that line again, unless it ended early too. If
+                The second read starts at the latest time in the first one, so it
+                finds that line again, unless it ended early too. If
                 only the second read found lines, the first one ended before them.
                 */
                 INSERT
