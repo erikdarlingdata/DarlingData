@@ -531,7 +531,8 @@ def group_grants(server, password, R):
         T.sql("DROP TABLE IF EXISTS dbo.made_text;\nCREATE TABLE dbo.made_text (text nvarchar(max));\n"
               "INSERT dbo.made_text SELECT N'pd_half ' + NCHAR(55357) + N'| ' + NCHAR(0) + N'| ' + "
               "NCHAR(55357) + NCHAR(56832) + N'|' + NCHAR(65534) + N'|';")
-        half = T.install("pd_half", {"sys.dm_exec_sql_text(vsbr.sql_handle)": "(SELECT mt.text FROM dbo.made_text AS mt)"})
+        half = T.install("pd_half", {"sys.dm_exec_sql_text(@query_handle)":
+                                     "(SELECT mt.text, dbid = NULL FROM dbo.made_text AS mt)"})
         out, info, rows = blocker(session_id, half)
         check("half a surrogate pair, NUL and U+FFFE in last_query become ?",
               not out.errors and len(rows) == 1 and "pd_half ?| ?| \U0001F600|?|" in rows[0],
@@ -1543,6 +1544,156 @@ END;
     T.sql(drop_rcsi, "master")
 
 
+def group_locked_text(server, password, R):
+    """Running statements whose text cannot be read: an open ALTER PROCEDURE, an encrypted module.
+
+    A copy of the procedure reads the memory grants from a table, with one row
+    for each of the sessions here.
+    """
+    T, check = begin(server, password, R, "locked_text")
+    T.sql("IF (SELECT d.snapshot_isolation_state FROM sys.databases AS d WHERE d.database_id = DB_ID()) = 0\n"
+          "    ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON;")
+    T.sql("DROP TABLE IF EXISTS dbo.pd_locked_grants, dbo.pd_locked_x, dbo.pd_l_CPUQueries, dbo.pd_l_MemoryQueries;\n"
+          "CREATE TABLE dbo.pd_locked_x (x integer NOT NULL);\n"
+          "SELECT TOP (0) g.* INTO dbo.pd_locked_grants FROM sys.dm_exec_query_memory_grants AS g;")
+    T.sql("CREATE OR ALTER PROCEDURE dbo.pd_locked AS SET TRANSACTION ISOLATION LEVEL SNAPSHOT; "
+          "BEGIN TRANSACTION; SELECT x FROM dbo.pd_locked_x; WAITFOR DELAY '00:02:30'; COMMIT;\nGO\n"
+          "CREATE OR ALTER PROCEDURE dbo.pd_encrypted WITH ENCRYPTION AS WAITFOR DELAY '00:02:30';")
+    copy = T.install("pd_locked_copy", {"sys.dm_exec_query_memory_grants": "dbo.pd_locked_grants"})
+    spid = ("SELECT r.session_id FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s "
+            "ON s.session_id = r.session_id WHERE s.program_name = N'{app}' "
+            "AND r.wait_type = N'WAITFOR'")
+    holds = ("SELECT s.session_id FROM sys.dm_exec_sessions AS s WHERE s.program_name = N'{app}' "
+             "AND s.status = N'sleeping' AND s.open_transaction_count > 0")
+    marks = {"cpu": "statement_start_offset", "memory": "requested_memory_gb"}
+
+    with T.background("locked", "EXECUTE dbo.pd_locked;", spid) as one, \
+         T.background("encrypted", "EXECUTE dbo.pd_encrypted;", spid) as two, \
+         T.background("plain", "WAITFOR DELAY '00:02:30';", spid) as three:
+        ids = [T.rows(spid.replace("{app}", a))[0]["session_id"] for a in (one, two, three)]
+        T.sql("INSERT dbo.pd_locked_grants (session_id, request_id, sql_handle, plan_handle, requested_memory_kb) "
+              "SELECT r.session_id, r.request_id, r.sql_handle, r.plan_handle, 1024 "
+              "FROM sys.dm_exec_requests AS r WHERE r.session_id IN (%d, %d, %d);" % tuple(ids))
+
+        def listed(out, what):
+            """Session: has a text, from the last list (a list that timed out can come first)."""
+            lists = out.with_columns("query_text", marks[what])
+            return {r["session_id"]: "WAITFOR" in (r["query_text"] or "")
+                    for r in (lists[-1] if lists else []) if r["session_id"] in ids}
+
+        for what in marks:
+            out = T.run_proc("@what_to_check = '%s'" % what, procedure=copy)
+            got = listed(out, what)
+            check(what + ": a request of an encrypted module is listed with no text",
+                  not out.errors and got == {ids[0]: True, ids[1]: False, ids[2]: True},
+                  (out.errors[:3], got))
+        system = T.rows("SELECT n = COUNT(*) FROM sys.dm_exec_requests AS r JOIN sys.dm_exec_sessions AS s "
+                        "ON s.session_id = r.session_id WHERE s.is_user_process = 0 "
+                        "AND COALESCE(r.sql_handle, r.plan_handle) IS NOT NULL;")[0]["n"]
+        check("cpu: system requests have no handle, so they stay out", system == 0, system)
+
+        plans = re.compile(r"dm_exec_(text_query_plan|query_statistics_xml|query_plan)")
+        for what in marks:
+            for skip in (0, 1):
+                out = T.run_proc("@what_to_check = '%s', @skip_plan_xml = %d, @debug = 1" % (what, skip),
+                                 procedure=copy)
+                found = plans.findall("".join(m["text"] for m in out.messages))
+                got = listed(out, what)
+                check("%s: @skip_plan_xml = %d %s plan functions" % (what, skip, "has no" if skip else "has"),
+                      not out.errors and bool(found) != bool(skip) and set(got) == set(ids),
+                      (out.errors[:3], found, got))
+
+        with T.background("alter", "BEGIN TRANSACTION; EXECUTE (N'ALTER PROCEDURE dbo.pd_locked AS RETURN;');",
+                          holds):
+            for what in ("cpu", "memory", "all"):
+                started = time.monotonic()
+                out = T.sql("SET LOCK_TIMEOUT 60000; SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n"
+                            "EXECUTE %s @what_to_check = '%s';\n"
+                            "SELECT lock_timeout = @@LOCK_TIMEOUT, xact_abort = @@OPTIONS & 16384, "
+                            "state = XACT_STATE();\nIF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;" % (copy, what),
+                            check=False)
+                seconds = time.monotonic() - started
+                after = out.with_columns("lock_timeout")
+                check(what + ": the caller keeps LOCK_TIMEOUT, XACT_ABORT and a usable transaction",
+                      not out.errors and after
+                      and after[0][0] == {"lock_timeout": 60000, "xact_abort": 16384, "state": 1},
+                      (out.errors[:3], after))
+                for name in marks if what == "all" else (what,):
+                    got = listed(out, name)
+                    check("%s: @what_to_check = '%s' only lacks the text that waits on a lock" % (name, what),
+                          got == {ids[0]: False, ids[1]: False, ids[2]: True} and seconds < 30,
+                          (got, round(seconds, 1), out.messages[:3]))
+            started = time.monotonic()
+            out = T.sql("SET LOCK_TIMEOUT 60000;\nEXECUTE %s @log_to_table = 1, @log_database_name = N'%s', "
+                        "@log_table_name_prefix = N'pd_l';" % (copy, DATABASE), check=False)
+            seconds = time.monotonic() - started
+            for table in ("CPUQueries", "MemoryQueries"):
+                got = {r["session_id"]: "WAITFOR" in (r["q"] or "") for r in T.rows(
+                    "SELECT q.session_id, q = CONVERT(nvarchar(max), q.sql_text) FROM dbo.pd_l_%s AS q "
+                    "WHERE q.session_id IN (%d, %d, %d);" % ((table,) + tuple(ids)))}
+                check(table + ": logged within 30 seconds, only without the text that waits on a lock",
+                      not out.errors and got == {ids[0]: False, ids[1]: False, ids[2]: True} and seconds < 30,
+                      (out.errors[:3], got, round(seconds, 1)))
+
+
+def group_cpu_events(server, password, R):
+    """Which CPU samples are logged, with made-up ring buffer records and log rows."""
+    T, check = begin(server, password, R, "cpu_events")
+    T.sql("DROP TABLE IF EXISTS dbo.pd_ring, dbo.pd_e_CPUEvents;\n"
+          "CREATE TABLE dbo.pd_ring (ring_buffer_type nvarchar(60) NOT NULL, "
+          "timestamp bigint NOT NULL, record nvarchar(max) NULL);\n"
+          "INSERT dbo.pd_ring (ring_buffer_type, timestamp, record)\n"
+          "SELECT N'RING_BUFFER_SCHEDULER_MONITOR', i.ms_ticks - v.minutes * 60000, "
+          "N'<Record><SchedulerMonitorEvent><SystemHealth><ProcessUtilization>10</ProcessUtilization>"
+          "<SystemIdle>80</SystemIdle></SystemHealth></SchedulerMonitorEvent></Record>'\n"
+          "FROM sys.dm_os_sys_info AS i CROSS JOIN (VALUES (2), (3), (4)) AS v (minutes);")
+    copy = T.install("pd_events_copy", {"sys.dm_os_ring_buffers": "dbo.pd_ring"})
+
+    def log():
+        return T.run_proc("@log_to_table = 1, @log_database_name = N'%s', "
+                          "@log_table_name_prefix = N'pd_e'" % DATABASE, procedure=copy)
+
+    def count():
+        return T.rows("SELECT n = COUNT(*) FROM dbo.pd_e_CPUEvents AS e WHERE e.total_cpu_utilization = 20;")[0]["n"]
+
+    def case(name, change, want):
+        """The first log of the 3 samples, a change of the log rows, and a second log."""
+        T.sql("IF OBJECT_ID(N'dbo.pd_e_CPUEvents') IS NOT NULL TRUNCATE TABLE dbo.pd_e_CPUEvents;")
+        first = log()
+        n = count()
+        if change:
+            T.sql(change)
+        second = log()
+        check(name, not first.errors and not second.errors and (n, count()) == (3, want),
+              (first.errors[:2], second.errors[:2], n, count(), want))
+
+    case("a sample is logged once", "", 3)
+    row = T.rows("SELECT TOP (1) minutes = DATEDIFF(SECOND, e.sample_time_utc, e.sample_time) / 60, "
+                 "want = DATEPART(TZOFFSET, SYSDATETIMEOFFSET()), "
+                 "age = DATEDIFF(SECOND, e.sample_time, SYSDATETIME()) "
+                 "FROM dbo.pd_e_CPUEvents AS e ORDER BY e.sample_time DESC;")[0]
+    check("sample_time is local time", row["minutes"] == row["want"] and 100 < row["age"] < 300, row)
+    # The clock went back an hour: the rows that are there have a later local time.
+    case("samples after the clock went back are logged",
+         "UPDATE dbo.pd_e_CPUEvents SET sample_time = DATEADD(MINUTE, 30, SYSDATETIME()), "
+         "sample_time_utc = DATEADD(MINUTE, -30, SYSUTCDATETIME());", 6)
+    # The clock went forward an hour: the same samples have an earlier local time.
+    case("samples are not logged again after the clock went forward",
+         "UPDATE dbo.pd_e_CPUEvents SET sample_time = DATEADD(HOUR, -1, sample_time);", 3)
+
+    # A log table from before it had sample_time_utc.
+    old = "ALTER TABLE dbo.pd_e_CPUEvents DROP COLUMN sample_time_utc;"
+    case("a table without sample_time_utc: its samples are not logged again", old, 3)
+    has = lambda: T.rows("SELECT n = COL_LENGTH(N'dbo.pd_e_CPUEvents', N'sample_time_utc');")[0]["n"]
+    check("the column is added", has() is not None, has())
+    T.sql("TRUNCATE TABLE dbo.pd_e_CPUEvents;\nGO\n" + old)
+    out = T.sql("BEGIN TRANSACTION;\nEXECUTE %s @log_to_table = 1, @log_database_name = N'%s', "
+                "@log_table_name_prefix = N'pd_e';\nSELECT n = COUNT(*), state = XACT_STATE() "
+                "FROM dbo.pd_e_CPUEvents;\nROLLBACK TRANSACTION;" % (copy, DATABASE), check=False)
+    check("a table without the column still gets its rows",
+          not out.errors and out.sets and out.sets[-1][0] == {"n": 3, "state": 1}, (out.errors[:3], out.sets))
+
+
 GROUPS = [
     group_basic,
     group_dac,
@@ -1554,6 +1705,8 @@ GROUPS = [
     group_logging,
     group_memory,
     group_queries,
+    group_locked_text,
+    group_cpu_events,
 ]
 
 
