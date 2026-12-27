@@ -1778,7 +1778,7 @@ BEGIN
     END;
     ELSE
     BEGIN
-        RAISERROR(N'With @object_name, blocking on %s is matched for table and key lock waits. Page and row id (heap) lock waits are not matched to a table, so they are left out.', 10, 1, @fully_formed_babby) WITH NOWAIT;
+        RAISERROR(N'With @object_name, blocking on %s is matched for table, key, page, and row id (heap) lock waits. Waits whose table can''t be looked up stay in the results, marked Unresolved. Before SQL Server 2019, that is every page and row id lock wait.', 10, 1, @fully_formed_babby) WITH NOWAIT;
     END;
 END;
 
@@ -5181,8 +5181,10 @@ BEGIN
     /*
     The report's object_id is the object only for OBJECT: waits. A KEY:
     wait carries a hobt id in its resource, which sys.partitions of that
-    database maps to the object. Both rows of a pair use the blocked
-    process's resource.
+    database maps to the object. PAGE: and RID: waits carry a file and page
+    id, which sys.dm_db_page_info maps to the object (SQL Server 2019+).
+    With optimized locking, the resource is 'XACT: ' and the transaction,
+    then one of these. Both rows of a pair use the blocked process's resource.
     */
     SELECT
         lr.lock_resource,
@@ -5202,6 +5204,16 @@ BEGIN
                 WHEN lr.lock_type = 'OBJECT'
                 THEN TRY_CONVERT(integer, LEFT(n.id, CHARINDEX(N':', n.id + N':') - 1))
             END,
+        file_id =
+            CASE
+                WHEN lr.lock_type IN ('RID', 'PAGE')
+                THEN TRY_CONVERT(integer, LEFT(n.id, CHARINDEX(N':', n.id + N':') - 1))
+            END,
+        page_id =
+            CASE
+                WHEN lr.lock_type IN ('RID', 'PAGE')
+                THEN TRY_CONVERT(bigint, LEFT(pg.id, PATINDEX(N'%[ :]%', pg.id + N' ') - 1))
+            END,
         contentious_object = CONVERT(sysname, NULL)
     INTO #lock_objects
     FROM
@@ -5213,17 +5225,27 @@ BEGIN
                     WHEN b.lock_resource LIKE N'KEY: %'
                     OR   b.lock_resource LIKE N'XACT: %KEY: %'
                     THEN 'KEY'
+                    WHEN b.lock_resource LIKE N'RID: %'
+                    OR   b.lock_resource LIKE N'XACT: %RID: %'
+                    THEN 'RID'
+                    WHEN b.lock_resource LIKE N'PAGE: %'
+                    OR   b.lock_resource LIKE N'XACT: %PAGE: %'
+                    THEN 'PAGE'
                     ELSE 'OBJECT'
                 END
         FROM #blocked AS b
         WHERE b.lock_resource LIKE N'KEY: %'
         OR    b.lock_resource LIKE N'OBJECT: %'
+        OR    b.lock_resource LIKE N'RID: %'
+        OR    b.lock_resource LIKE N'PAGE: %'
         OR    b.lock_resource LIKE N'XACT: %KEY: %'
+        OR    b.lock_resource LIKE N'XACT: %RID: %'
+        OR    b.lock_resource LIKE N'XACT: %PAGE: %'
         OR    b.lock_resource LIKE N'XACT: %OBJECT: %'
     ) AS lr
     CROSS APPLY
     (
-        /* what follows 'KEY: ' or 'OBJECT: ' */
+        /* what follows 'KEY: ', 'RID: ', 'PAGE: ', or 'OBJECT: ' */
         SELECT
             ids =
                 SUBSTRING
@@ -5238,6 +5260,11 @@ BEGIN
         SELECT
             id = SUBSTRING(i.ids, CHARINDEX(N':', i.ids) + 1, 1024)
     ) AS n
+    CROSS APPLY
+    (
+        SELECT
+            id = SUBSTRING(n.id, CHARINDEX(N':', n.id) + 1, 1024)
+    ) AS pg
     OPTION(RECOMPILE);
 
     DECLARE
@@ -5246,7 +5273,10 @@ BEGIN
         @lock_message nvarchar(2048),
         @lock_database_name sysname,
         @lock_unknown bigint,
-        @lock_cursor CURSOR;
+        @lock_file_id integer,
+        @lock_page_id bigint,
+        @lock_cursor CURSOR,
+        @lock_page_cursor CURSOR;
 
     SET
         @lock_cursor =
@@ -5302,20 +5332,96 @@ BEGIN
     END;
 
     /*
-    With @object_name, a key lock wait whose table is unknown can be on that
-    table, so it stays in the results and is marked Unresolved.
+    One call for each page: sys.dm_db_page_info raises an error for a page
+    that is gone, and then only that page stays unresolved. The function
+    isn't there before SQL Server 2019. Azure SQL Database has it, and
+    reports version 12.
+    */
+    IF @v >= 15
+    OR @azure = 1
+    BEGIN
+        SET @lock_sql = N'
+    SET LOCK_TIMEOUT 1000;
+
+    UPDATE
+        lo
+    SET
+        lo.object_id = pi.object_id
+    FROM #lock_objects AS lo
+    CROSS JOIN sys.dm_db_page_info(@database_id, @file_id, @page_id, ''LIMITED'') AS pi
+    WHERE lo.database_id = @database_id
+    AND   lo.file_id = @file_id
+    AND   lo.page_id = @page_id
+    AND   pi.object_id > 0;';
+
+        SET
+            @lock_page_cursor =
+            CURSOR
+            LOCAL
+            STATIC
+        FOR
+        SELECT DISTINCT
+            lo.database_id,
+            lo.file_id,
+            lo.page_id
+        FROM #lock_objects AS lo
+        WHERE lo.file_id IS NOT NULL
+        AND   lo.page_id IS NOT NULL
+        AND   DB_NAME(lo.database_id) IS NOT NULL;
+
+        OPEN @lock_page_cursor;
+
+        FETCH NEXT
+        FROM @lock_page_cursor
+        INTO
+            @lock_database_id,
+            @lock_file_id,
+            @lock_page_id;
+
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            BEGIN TRY
+                EXECUTE sys.sp_executesql
+                    @lock_sql,
+                  N'@database_id integer,
+                    @file_id integer,
+                    @page_id bigint',
+                    @lock_database_id,
+                    @lock_file_id,
+                    @lock_page_id;
+            END TRY
+            BEGIN CATCH
+                /* this page stays unresolved */
+                SET @lock_message = ERROR_MESSAGE();
+
+                IF @debug = 1 BEGIN RAISERROR(N'The table of page %d:%d:%I64d could not be looked up: %s', 0, 1, @lock_database_id, @lock_file_id, @lock_page_id, @lock_message) WITH NOWAIT; END;
+            END CATCH;
+
+            FETCH NEXT
+            FROM @lock_page_cursor
+            INTO
+                @lock_database_id,
+                @lock_file_id,
+                @lock_page_id;
+        END;
+    END;
+
+    /*
+    With @object_name, a key, page, or row lock wait whose table is unknown can
+    be on that table, so it stays in the results and is marked Unresolved.
     */
     SELECT
         @lock_unknown = COUNT_BIG(*)
     FROM #lock_objects AS lo
-    WHERE lo.hobt_id IS NOT NULL
+    WHERE (lo.hobt_id IS NOT NULL
+           OR lo.page_id IS NOT NULL)
     AND   lo.object_id IS NULL
     AND   lo.database_id = DB_ID(@database_name)
     AND   @object_name <> N'';
 
     IF @lock_unknown > 0
     BEGIN
-        RAISERROR(N'The table is unknown for %I64d key lock(s), so waits on them are in the results even with @object_name, marked Unresolved. Check wait_resource to see if they are on that table.', 10, 1, @lock_unknown) WITH NOWAIT;
+        RAISERROR(N'The table is unknown for %I64d key, page, or row lock(s), so waits on them are in the results even with @object_name, marked Unresolved. Check wait_resource to see if they are on that table.', 10, 1, @lock_unknown) WITH NOWAIT;
     END;
 
     /*
@@ -5508,7 +5614,7 @@ BEGIN
         kheb.blocked_ecid,
         kheb.lock_resource,
         kheb.contentious_object_id,
-        kheb.is_unknown_key
+        kheb.is_unknown_lock
     INTO #blocks
     FROM
     (
@@ -5516,9 +5622,10 @@ BEGIN
             bg.*,
             lo.contentious_object,
             contentious_object_id = lo.object_id,
-            is_unknown_key =
+            is_unknown_lock =
                 CASE
-                    WHEN lo.hobt_id IS NOT NULL
+                    WHEN (lo.hobt_id IS NOT NULL
+                          OR lo.page_id IS NOT NULL)
                     AND  lo.object_id IS NULL
                     AND  lo.database_id = DB_ID(@database_name)
                     THEN 1
@@ -5536,9 +5643,10 @@ BEGIN
             bd.*,
             lo.contentious_object,
             contentious_object_id = lo.object_id,
-            is_unknown_key =
+            is_unknown_lock =
                 CASE
-                    WHEN lo.hobt_id IS NOT NULL
+                    WHEN (lo.hobt_id IS NOT NULL
+                          OR lo.page_id IS NOT NULL)
                     AND  lo.object_id IS NULL
                     AND  lo.database_id = DB_ID(@database_name)
                     THEN 1
@@ -5608,7 +5716,7 @@ BEGIN
     ) AS b
     WHERE b.n = 1
     AND   (b.contentious_object_id = CONVERT(integer, @object_id)
-           OR b.is_unknown_key = 1
+           OR b.is_unknown_lock = 1
            OR @object_name = N'')
     /*
     spids are reused, so one blocking pair can show up again later
@@ -5666,7 +5774,7 @@ BEGIN
         AND  (b.database_name = @database_name
                 OR @database_name = N'')
         AND  (b.contentious_object_id = CONVERT(integer, @object_id)
-                OR b.is_unknown_key = 1
+                OR b.is_unknown_lock = 1
                 OR @object_name = N'')
 
         UNION ALL
@@ -5693,7 +5801,7 @@ BEGIN
         AND  (b.database_name = @database_name
                 OR @database_name = N'')
         AND  (b.contentious_object_id = CONVERT(integer, @object_id)
-                OR b.is_unknown_key = 1
+                OR b.is_unknown_lock = 1
                 OR @object_name = N'')
     ) AS b
     OPTION(RECOMPILE);
