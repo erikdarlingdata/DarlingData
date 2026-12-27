@@ -2371,6 +2371,202 @@ def run_aged_tests(server, password):
     return results
 
 
+# Group 29 runs in its own case-sensitive database, with names that differ by case
+# only. A case-insensitive server is where the procedure could mix them up.
+NAMES_DB = "ic_names_tests_%d" % os.getpid()
+
+NAMES_FIXTURE = """
+CREATE TABLE dbo.inc (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, Payload integer NOT NULL, payload integer NOT NULL);
+CREATE INDEX i1 ON dbo.inc (a) INCLUDE (Payload);
+CREATE INDEX i2 ON dbo.inc (a) INCLUDE (payload);
+GO
+CREATE TABLE dbo.uqs (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL,
+    CONSTRAINT UQ_A UNIQUE (a), CONSTRAINT UQ_B UNIQUE (b));
+CREATE INDEX [ix] ON dbo.uqs (a);
+CREATE INDEX [IX] ON dbo.uqs (b);
+GO
+CREATE TABLE dbo.skips (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+CREATE UNIQUE INDEX [ix] ON dbo.skips (a);
+CREATE TABLE dbo.skips_child (id integer IDENTITY PRIMARY KEY, a integer NOT NULL REFERENCES dbo.skips (a));
+CREATE UNIQUE INDEX ix_skips_a ON dbo.skips (a) WITH (IGNORE_DUP_KEY = ON);
+CREATE UNIQUE INDEX [IX] ON dbo.skips (b);
+CREATE INDEX ix_b_c ON dbo.skips (b) INCLUDE (c);
+GO
+CREATE TABLE dbo.Sales (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, c integer NOT NULL, d integer NOT NULL);
+CREATE TABLE dbo.sales (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, c integer NOT NULL, d integer NOT NULL);
+CREATE INDEX ix_current ON dbo.Sales (a) INCLUDE (b, c);
+CREATE INDEX ix_old_1 ON dbo.Sales (a) INCLUDE (d);
+CREATE INDEX ix_current ON dbo.sales (a) INCLUDE (c, d);
+CREATE INDEX ix_old_2 ON dbo.sales (a) INCLUDE (b);
+GO
+CREATE TABLE dbo.Twin (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+CREATE TABLE dbo.twin (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+CREATE INDEX ix_1 ON dbo.Twin (a, b);
+CREATE INDEX ix_2 ON dbo.Twin (a) INCLUDE (c);
+CREATE INDEX ix_1 ON dbo.twin (a, b);
+CREATE INDEX ix_2 ON dbo.twin (a) INCLUDE (c);
+GO
+CREATE TABLE dbo.same (id integer IDENTITY PRIMARY KEY, a integer NOT NULL,
+    CONSTRAINT UQ_S UNIQUE (a), CONSTRAINT uq_s UNIQUE (a));
+GO
+CREATE TABLE dbo.flips (id integer IDENTITY PRIMARY KEY, a integer NOT NULL);
+CREATE UNIQUE INDEX [ix] ON dbo.flips (a);
+CREATE UNIQUE INDEX [IX] ON dbo.flips (a);
+GO
+CREATE TABLE dbo.turned (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+CREATE INDEX [ix] ON dbo.turned (a, b, c);
+CREATE INDEX [IX] ON dbo.turned (a, c, b);
+GO
+CREATE TABLE dbo.filters (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, Payload integer NOT NULL, payload integer NOT NULL);
+CREATE INDEX ix_f ON dbo.filters (a) INCLUDE (Payload) WHERE Payload = 1;
+CREATE INDEX ix_missing ON dbo.filters (id, a) WHERE Payload = 1;
+"""
+
+
+def run_name_tests(server, password):
+    results = []
+
+    def assert_test(name, condition, detail=""):
+        results.append({"group": "29-Names", "name": name,
+                        "passed": bool(condition), "detail": detail})
+
+    drop = ("IF DB_ID(N'{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER "
+            "WITH ROLLBACK IMMEDIATE; DROP DATABASE {0}; END;").format(NAMES_DB)
+    wide = ":setvar SQLCMDMAXVARTYPEWIDTH 8000\n"
+
+    def snapshot(text):
+        """table -> index -> what it enforces and carries, from INDEX_SNAPSHOT lines"""
+        tables = {}
+        for line in text.splitlines():
+            if line.startswith("IX|"):
+                _, table, index, unique, disabled, clustered, keys, includes = line.strip().split("|")
+                if disabled == "0":
+                    tables.setdefault(table, {})[index] = (
+                        unique == "1", keys.split(","),
+                        set(keys.split(",")) | set(filter(None, includes.split(","))))
+        return tables
+
+    try:
+        out = run_text(server, password,
+                       drop + "\nCREATE DATABASE %s COLLATE SQL_Latin1_General_CP1_CS_AS;" % NAMES_DB, "master")
+        out += run_text(server, password, NAMES_FIXTURE, NAMES_DB)
+        errors = find_sql_errors(out)
+        before = snapshot(run_text(server, password, wide + INDEX_SNAPSHOT, NAMES_DB))
+        assert_test("29a: fixture builds", not errors and len(before) == 12,
+                    "%d tables; %s" % (len(before), "; ".join(errors[:3])))
+
+        out = run_text(server, password,
+                       wide + "EXECUTE %s @database_name = N'%s', @dedupe_only = 1;" % (PROC, NAMES_DB), "master")
+        errors = find_sql_errors(out)
+        rows = parse_output(out)
+        findings = parse_findings(out)
+        scripts = [r for r in rows if r.get("script", "").startswith(("SET ", "CREATE ", "ALTER "))]
+        assert_test("29b: the procedure runs", rows and not errors, "; ".join(errors[:3]))
+
+        # The scripts of each table run in a transaction of their own, which rolls back
+        skip = ("SELECT 'SKIP|' + i.name FROM sys.indexes AS i WHERE i.object_id = OBJECT_ID(N'dbo.skips')"
+                " AND i.ignore_dup_key = 1 AND i.is_disabled = 0;")
+        out = run_text(server, password, wide + "\nGO\n".join(
+            part for table in sorted(before) for part in
+            ["PRINT 'TABLE|%s';\nBEGIN TRANSACTION;" % table]
+            + [r["script"] for r in scripts if r["table_name"] == table]
+            + [INDEX_SNAPSHOT, skip, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;"]), NAMES_DB)
+        errors = find_sql_errors(out)
+        parts = {part.split("\n", 1)[0].strip(): part for part in out.split("TABLE|")[1:]}
+        after = {table: snapshot(parts.get(table, "")).get(table, {}) for table in before}
+        assert_test("29c: every script runs", scripts and not errors,
+                    "%d scripts; %s" % (len(scripts), "; ".join(errors[:3])))
+
+        for table in sorted(before):
+            lost = []
+            for name, (unique, keys, columns) in before[table].items():
+                kept = after[table].values()
+                if not any(k[:len(keys)] == keys and columns <= c for _, k, c in kept):
+                    lost.append("%s: columns" % name)
+                if unique and not any(u and set(k) <= set(keys) for u, k, _ in kept):
+                    lost.append("%s: uniqueness" % name)
+            assert_test("29d: %s: every column and unique rule is still covered" % table,
+                        after[table] and not lost, "; ".join(lost))
+
+        gone = {t: sorted(set(before[t]) - set(after[t])) for t in before}
+        assert_test("29e: duplicates still go",
+                    all(len(gone[t]) == n for t, n in
+                        (("inc", 1), ("uqs", 2), ("Sales", 1), ("sales", 1), ("Twin", 1), ("twin", 1),
+                         ("same", 1), ("flips", 1))), str(gone))
+        skips = sorted(line.strip()[5:] for line in parts.get("skips", "").splitlines()
+                       if line.startswith("SKIP|"))
+        assert_test("29f: IGNORE_DUP_KEY goes to the index on the same key only", skips == ["ix"], str(skips))
+
+        # Each row shows the definition of its own index
+        wrong = [(r["table_name"], r["index_name"]) for r in rows
+                 if r.get("original_index_definition", "").startswith(("CREATE", "ALTER"))
+                 and not all("[%s]" % r[c] in r["original_index_definition"] for c in ("table_name", "index_name"))]
+        assert_test("29g: every row has its own definition", not wrong, str(wrong[:5]))
+        seen = [(r["table_name"], r["index_name"], r["script_type"], r["script"]) for r in rows]
+        assert_test("29h: no row is there twice", len(seen) == len(set(seen)), str(len(seen) - len(set(seen))))
+        review = find_rows(rows, table_name="turned", script_type="NEEDS REVIEW")
+        assert_test("29i: names that differ by case only are still a pair to review", len(review) == 1, str(len(review)))
+        findings = [(f.get("index_name"), f.get("missing_included_columns")) for f in findings]
+        assert_test("29j: a filter names the column with its own case",
+                    findings == [("ix_missing", "[Payload]")], str(findings))
+
+        # A login that sees the table but not the filter text. The copy of the
+        # procedure sees an old database, so that the unused index rule runs too.
+        login = ("ic_g29_%s" % secrets.token_hex(4), "T3st!" + secrets.token_hex(12) + "aA")
+        out = run_text(server, password,
+                       "CREATE LOGIN [%s] WITH PASSWORD = N'%s';\nGRANT VIEW SERVER STATE TO [%s];"
+                       % (login[0], login[1], login[0]), "master")
+        if find_sql_errors(out):
+            print("SKIPPED 29k to 29o: this server does not let the suite create a login")
+            return results
+        try:
+            table = "oldstats_hidden"
+            out = run_text(server, password, """
+CREATE TABLE dbo.oldstats_hidden (id integer IDENTITY PRIMARY KEY, a integer NOT NULL, b integer NOT NULL, c integer NOT NULL);
+INSERT INTO dbo.oldstats_hidden (a, b, c) SELECT TOP (100) ac.column_id, 1, 1 FROM sys.all_columns AS ac GROUP BY ac.column_id;
+CREATE UNIQUE INDEX f0 ON dbo.oldstats_hidden (a) WHERE c = 0;
+CREATE UNIQUE INDEX f1 ON dbo.oldstats_hidden (a) WHERE c = 1;
+CREATE UNIQUE INDEX p0 ON dbo.oldstats_hidden (a, id);
+CREATE UNIQUE INDEX p1 ON dbo.oldstats_hidden (a, id);
+CREATE INDEX f_unused ON dbo.oldstats_hidden (b) WHERE c = 1;
+CREATE INDEX p_unused ON dbo.oldstats_hidden (c);
+GO
+CREATE USER [{0}] FOR LOGIN [{0}];
+GRANT SELECT, EXECUTE ON SCHEMA::dbo TO [{0}];
+GO
+""".format(login[0]) + aged_copy("ic_aged_29"), NAMES_DB)
+            errors = find_sql_errors(out)
+            call = (wide + "EXECUTE dbo.ic_aged_29 @database_name = N'%s', @schema_name = N'dbo', @table_name = N'%s';"
+                    % (NAMES_DB, table))
+
+            def disabled(rows):
+                return sorted(r["index_name"] for r in rows if r["script_type"] == "DISABLE SCRIPT")
+
+            out = g25_sql(server, password, call, NAMES_DB, login)
+            rows = parse_output(out)
+            errors += find_sql_errors(out)
+            assert_test("29k: the run works for a login that cannot see filters", rows and not errors, "; ".join(errors[:3]))
+            assert_test("29l: only indexes with no filter are disabled",
+                        disabled(rows) == ["p1", "p_unused"], str(disabled(rows)))
+            told = sorted(r["index_name"] for r in rows if "VIEW DEFINITION" in r["additional_info"])
+            assert_test("29m: each index with a hidden filter names the permission",
+                        told == ["f0", "f1", "f_unused"], str(told))
+            whole = [r["index_name"] for r in rows if r["index_name"] in told
+                     and " WHERE " not in r["original_index_definition"]]
+            assert_test("29n: its definition does not look complete", told and not whole, str(whole))
+            run_text(server, password, "GRANT VIEW DEFINITION TO [%s];" % login[0], NAMES_DB)
+            rows = parse_output(g25_sql(server, password, call, NAMES_DB, login))
+            assert_test("29o: with the permission nothing is hidden",
+                        disabled(rows) == ["f_unused", "p1", "p_unused"]
+                        and not any("VIEW DEFINITION" in r["additional_info"] for r in rows), str(disabled(rows)))
+        finally:
+            run_text(server, password, drop, "master")
+            run_text(server, password, "DROP LOGIN [%s];" % login[0], "master")
+    finally:
+        run_text(server, password, drop, "master")
+    return results
+
+
 def main():
     server = "SQL2022"
     password = "L!nt0044"
@@ -2465,6 +2661,7 @@ def main():
     results += run_hint_tests(server, password)
     results += run_aged_tests(server, password)
     results.extend(run_group25(server, password))
+    results += run_name_tests(server, password)
 
     # Report
     passed = sum(1 for r in results if r["passed"])

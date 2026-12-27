@@ -23,7 +23,7 @@
 
 | Parameter | Data Type | Default | Description |
 |-----------|-----------|---------|-------------|
-| @database_name | sysname | NULL | Specific database to check; NULL checks all accessible user databases. Database snapshots are checked only when named here |
+| @database_name | sysname | NULL | Specific database to check; NULL checks all accessible user databases. Database snapshots are checked only when named here. On Azure SQL Database only the database of the connection can be checked, and any other name is an error |
 | @slow_read_ms | decimal(10, 2) | 20.0 | Flag data-file reads slower than this many ms (High at 5x this value) |
 | @slow_write_ms | decimal(10, 2) | 20.0 | Flag data-file writes slower than this many ms (High at 5x this value) |
 | @significant_wait_threshold_pct | decimal(38, 2) | 10.0 | Minimum percent of uptime for a wait to be reported |
@@ -145,7 +145,7 @@ total database size is unknown, and an Informational row (9996) says so.
 | 4101 | Memory-Starved Queries: Forced Grants | High (20) / Medium (30) / Low (40) | Graduated on @memory_grant_critical (10000) and @memory_grant_warning (100), from the total of all resource semaphores |
 | 4102 | Memory Dumps Detected In Last 90 Days | Critical (10) / Medium (30) | Server crashing in the last 90 days. Medium when SQL Server gives no date for the dumps (seen on Linux), because they may be old |
 | 4103 | Memory-Starved Queries: Grant Timeouts | High (20) / Medium (30) / Low (40) | Graduated on @memory_grant_timeout_critical (100.0) and @memory_grant_timeout_warning (10.0), from the total of all resource semaphores |
-| 4104 | Large Security Token Cache | High (20) / Medium (30) / Low (40) | Over 5 GB = High, over 2 GB = Medium, fires at 1 GB |
+| 4104 | Large Security Token Cache | High (20) / Medium (30) / Low (40) | Over 5 GB = High, over 2 GB = Medium, fires at 1 GB. The size is the total of all memory nodes |
 | 4105 | Lock Pages in Memory Not Enabled | Low (40) | Best practice for Windows servers with 32 GB or more of RAM (fires from 31.5 GB, because Windows often reports a little less than is installed) |
 | 4106 | Instant File Initialization Disabled | Low (40) | Best practice for file creation and growth operations |
 
@@ -303,6 +303,9 @@ Two of them cover databases:
   availability group database. A database stuck in RESTORING that is none of those
   still gets the row. A caller who cannot read msdb's log shipping table still sees
   log shipping secondaries.
+  To see a waiting ALTER DATABASE, the login needs VIEW SERVER STATE, or VIEW SERVER
+  PERFORMANCE STATE on SQL Server 2022 and later. Without it, the run can wait until
+  that command is done.
 - **9993, Database Check Failed**: one per-database check raised an error for that
   database. The details give the error. The rest of that database's checks still run.
 

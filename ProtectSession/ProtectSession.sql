@@ -32,8 +32,9 @@ For usage and licensing details, run:
 EXECUTE dbo.ProtectSession
     @help = 1;
 
-For working through errors:
+To watch without killing anything:
 EXECUTE dbo.ProtectSession
+    @protected_session_id = <session_id>,
     @debug = 1;
 
 For support, head over to GitHub:
@@ -54,7 +55,7 @@ ALTER PROCEDURE
     @abort_on_modification_block bit = 0, /*if 1, kill the protected session when blocked by a permanent-data modification*/
     @kill_modification_blockers bit = 0, /*if 1, kill permanent-data modification blockers too (rolls back their work)*/
     @abort_reason nvarchar(2048) = NULL, /*free-text reason printed in the abort message*/
-    @debug bit = 0, /*prints each cycle's #blockers contents*/
+    @debug bit = 0, /*watch only: prints each cycle's #blockers contents and what it would kill, kills nothing*/
     @help bit = 0, /*how you got here*/
     @version varchar(5) = NULL OUTPUT, /*OUTPUT; for support*/
     @version_date datetime = NULL OUTPUT /*OUTPUT; for support*/
@@ -73,6 +74,8 @@ BEGIN
     */
     SET STATISTICS XML OFF;
     SET NOCOUNT ON;
+    /*with it on, our own reads open a transaction, and KILL can't run inside one*/
+    SET IMPLICIT_TRANSACTIONS OFF;
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
     SELECT
@@ -102,6 +105,8 @@ BEGIN
             SELECT 'the KILL target stays the immediate blocker, since that''s what frees you.' UNION ALL
             SELECT 'sessions are fingerprinted by (session_id, login_time) before any KILL,' UNION ALL
             SELECT 'so a recycled spid can''t trick me into killing the wrong session.' UNION ALL
+            SELECT 'i also check that the lock wait is still there, and skip the KILL if it cleared.' UNION ALL
+            SELECT 'with @debug = 1 i only watch: i print who i would kill, and kill nobody.' UNION ALL
             SELECT 'run me from a separate connection. from https://erikdarling.com';
 
             /*
@@ -120,7 +125,7 @@ BEGIN
                         WHEN N'@abort_on_modification_block' THEN N'when blocked by a permanent-data modification, kill the protected session instead of the blocker'
                         WHEN N'@kill_modification_blockers' THEN N'kill permanent-data modification blockers too (rolls back their work)'
                         WHEN N'@abort_reason' THEN N'free-text reason printed when the protected session is aborted'
-                        WHEN N'@debug' THEN N'prints each cycle''s #blockers contents'
+                        WHEN N'@debug' THEN N'watch only: prints each cycle''s #blockers contents and what it would kill, kills nothing'
                         WHEN N'@help' THEN N'how you got here'
                         WHEN N'@version' THEN N'OUTPUT; for support'
                         WHEN N'@version_date' THEN N'OUTPUT; for support'
@@ -178,6 +183,10 @@ BEGIN
             SELECT N'aggressive: kill anyone in the way, including blockers actively modifying permanent data (rolls back their work)' UNION ALL
             SELECT REPLICATE(N'-', 100) UNION ALL
             SELECT N'EXECUTE dbo.ProtectSession @protected_session_id = 55, @block_threshold_seconds = 10, @kill_modification_blockers = 1;' UNION ALL
+            SELECT REPLICATE(N'-', 100) UNION ALL
+            SELECT N'watch only: print what would be killed, and kill nothing' UNION ALL
+            SELECT REPLICATE(N'-', 100) UNION ALL
+            SELECT N'EXECUTE dbo.ProtectSession @protected_session_id = 55, @debug = 1;' UNION ALL
             SELECT REPLICATE(N'-', 100) UNION ALL
             SELECT N'defensive: when blocked by a permanent-data modification, kill the PROTECTED session instead (preserves the blocker''s work)' UNION ALL
             SELECT REPLICATE(N'-', 100) UNION ALL
@@ -278,7 +287,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             @msg nvarchar(2048) = N'',
             @kill_sql nvarchar(128) = N'',
             @blocker_session_id integer = NULL,
-            @blocker_wait_ms integer = NULL,
+            @blocker_wait_ms bigint = NULL,
             @blocker_command nvarchar(32) = NULL,
             @blocker_login_time datetime = NULL,
             @blocker_chain_depth integer = NULL,
@@ -295,7 +304,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         (
             blocker_session_id integer NOT NULL,         /* the immediate blocker -- kill target */
             wait_type nvarchar(60) NULL,
-            wait_milliseconds integer NOT NULL,
+            wait_milliseconds bigint NOT NULL,
             blocker_command nvarchar(32) NULL,
             blocker_status nvarchar(30) NULL,
             blocker_login_time datetime NULL,            /* fingerprint to detect spid reuse between snapshot and KILL */
@@ -325,15 +334,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             TRUNCATE TABLE #blockers;
 
             /*
-            Snapshot: take the protected session's own LCK_M_* waits and, for
-            each immediate blocker, also walk the blocking chain upstream to
+            Snapshot: take the LCK_M_* waits of every task of the protected
+            session from sys.dm_os_waiting_tasks (the request row shows only the
+            coordinator's wait when the query is parallel) and, for each
+            immediate blocker, also walk the blocking chain upstream to
             capture chain_depth + the lead session id (diagnostic only -- the
             kill target stays the immediate blocker, because that's the session
             holding the lock the protected session is actually waiting on).
             Also resolve the contended resource (database + object when
             applicable) from sys.dm_tran_locks for the protected session's
-            WAIT-status row. wait_milliseconds is the protected session's
-            wait_time on this resource.
+            WAIT-status row. wait_milliseconds is the longest
+            wait of a protected session task behind that blocker.
             */
             WITH immediate_blocker AS
             (
@@ -344,32 +355,61 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 FROM
                 (
                     SELECT
-                        blocker_session_id = pr.blocking_session_id,
-                        wait_type = pr.wait_type,
-                        wait_milliseconds = pr.wait_time,
+                        blocker_session_id = wt.blocking_session_id,
+                        wait_type = wt.wait_type,
+                        wait_milliseconds = wt.wait_duration_ms,
                         rn =
                             ROW_NUMBER() OVER
                             (
                                 PARTITION BY
-                                    pr.blocking_session_id
+                                    wt.blocking_session_id
                                 ORDER BY
-                                    pr.wait_time DESC
+                                    wt.wait_duration_ms DESC
                             )
-                    FROM sys.dm_exec_requests AS pr
-                    WHERE pr.session_id = @protected_session_id
-                    AND   pr.blocking_session_id > 0
-                    AND   pr.blocking_session_id <> @protected_session_id
-                    AND   pr.wait_type LIKE N'LCK%'
+                    FROM sys.dm_os_waiting_tasks AS wt
+                    WHERE wt.session_id = @protected_session_id
+                    AND   wt.blocking_session_id > 0
+                    AND   wt.blocking_session_id <> @protected_session_id
+                    AND   wt.wait_type LIKE N'LCK%'
                     AND   EXISTS
                           (
                               SELECT
                                   1/0
                               FROM sys.dm_exec_sessions AS bs
-                              WHERE bs.session_id = pr.blocking_session_id
+                              WHERE bs.session_id = wt.blocking_session_id
                               AND   bs.is_user_process = 1
                           )
                 ) AS w
                 WHERE w.rn = 1
+            ),
+            blocked_session AS
+            (
+                /*
+                One blocked request per session, the one that waits longest: a
+                MARS session can have several, and each would branch the chain.
+                */
+                SELECT
+                    session_id = r.session_id,
+                    blocking_session_id = r.blocking_session_id
+                FROM
+                (
+                    SELECT
+                        er.session_id,
+                        er.blocking_session_id,
+                        rn =
+                            ROW_NUMBER() OVER
+                            (
+                                PARTITION BY
+                                    er.session_id
+                                ORDER BY
+                                    er.wait_time DESC,
+                                    er.request_id
+                            )
+                    FROM sys.dm_exec_requests AS er
+                    WHERE er.blocking_session_id > 0
+                    AND   er.blocking_session_id <> er.session_id
+                ) AS r
+                WHERE r.rn = 1
             ),
             blocking_chain AS
             (
@@ -379,14 +419,20 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 blocking_session_id in dm_exec_requests. Recursion stops
                 naturally when the next hop has no active request (sleeping
                 blocker = end of chain) or its blocking_session_id is 0
-                (running, not blocked). depth < 16 is a safety bound; the
-                protected session is excluded to defend against pathological
-                cycles.
+                (running, not blocked). A session already in session_path is not
+                visited again, so a cycle ends the walk. depth < 16 is a safety
+                bound; the protected session is excluded too.
                 */
                 SELECT
                     immediate_blocker_id = ib.blocker_session_id,
                     depth = 0,
-                    session_id = ib.blocker_session_id
+                    session_id = ib.blocker_session_id,
+                    session_path =
+                        CONVERT
+                        (
+                            varchar(200),
+                            ',' + CONVERT(varchar(11), ib.blocker_session_id) + ','
+                        )
                 FROM immediate_blocker AS ib
 
                 UNION ALL
@@ -394,13 +440,19 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 SELECT
                     immediate_blocker_id = c.immediate_blocker_id,
                     depth = c.depth + 1,
-                    session_id = bpr.blocking_session_id
+                    session_id = bls.blocking_session_id,
+                    session_path =
+                        CONVERT
+                        (
+                            varchar(200),
+                            c.session_path + CONVERT(varchar(11), bls.blocking_session_id) + ','
+                        )
                 FROM blocking_chain AS c
-                INNER JOIN sys.dm_exec_requests AS bpr
-                  ON bpr.session_id = c.session_id
-                WHERE bpr.blocking_session_id > 0
-                AND   bpr.blocking_session_id <> @protected_session_id
+                INNER JOIN blocked_session AS bls
+                  ON bls.session_id = c.session_id
+                WHERE bls.blocking_session_id <> @protected_session_id
                 AND   c.depth < 16
+                AND   CHARINDEX(',' + CONVERT(varchar(11), bls.blocking_session_id) + ',', c.session_path) = 0
             )
             INSERT
                 #blockers
@@ -501,8 +553,30 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                 ORDER BY
                     bc.depth DESC
             ) AS ct
-            LEFT JOIN sys.dm_exec_requests AS blocker
-              ON blocker.session_id = ib.blocker_session_id
+            OUTER APPLY
+            (
+                /*
+                One request per blocker: a MARS session can have several.
+                Prefer one that is blocked, then one that runs.
+                */
+                SELECT TOP (1)
+                    er.command,
+                    er.status,
+                    er.sql_handle,
+                    er.statement_start_offset,
+                    er.statement_end_offset
+                FROM sys.dm_exec_requests AS er
+                WHERE er.session_id = ib.blocker_session_id
+                ORDER BY
+                    CASE
+                        WHEN er.blocking_session_id <> 0
+                        THEN 1
+                        WHEN er.status IN (N'running', N'runnable')
+                        THEN 2
+                        ELSE 3
+                    END,
+                    er.request_id
+            ) AS blocker
             LEFT JOIN sys.dm_exec_sessions AS blocker_sess
               ON blocker_sess.session_id = ib.blocker_session_id
             OUTER APPLY sys.dm_exec_sql_text(blocker.sql_handle) AS t
@@ -599,6 +673,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             WHILE @@FETCH_STATUS = 0
             BEGIN
                 /*
+                The protected session must still wait on a lock behind this
+                blocker, for at least the threshold: a shorter wait is a new one.
                 Fingerprint check: confirm the spid still belongs to the same
                 session we snapshotted (same login_time). SQL Server can recycle
                 a freed spid to a new connection within microseconds, so without
@@ -612,17 +688,31 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     FROM sys.dm_exec_sessions AS s
                     WHERE s.session_id = @blocker_session_id
                     AND   s.login_time = @blocker_login_time
+                    AND   EXISTS
+                          (
+                              SELECT
+                                  1/0
+                              FROM sys.dm_os_waiting_tasks AS wt
+                              WHERE wt.session_id = @protected_session_id
+                              AND   wt.blocking_session_id = s.session_id
+                              AND   wt.wait_type LIKE N'LCK%'
+                              AND   wt.wait_duration_ms >= @threshold_ms
+                          )
                 )
                 BEGIN
                     SET @msg =
-                        N'ProtectSession: killing session ' +
+                        CASE
+                            WHEN @debug = 1
+                            THEN N'ProtectSession: @debug = 1, would kill session '
+                            ELSE N'ProtectSession: killing session '
+                        END +
                         CONVERT(nvarchar(10), @blocker_session_id) +
                         N' (' +
                         ISNULL(@blocker_command, N'idle/sleeping') +
                         N' blocker of session ' +
                         CONVERT(nvarchar(10), @protected_session_id) +
                         N'; protected session has been waiting ' +
-                        CONVERT(nvarchar(10), @blocker_wait_ms) +
+                        CONVERT(nvarchar(20), @blocker_wait_ms) +
                         N' ms on ' +
                         ISNULL(@blocker_contended_type, N'unknown resource') +
                         CASE
@@ -647,28 +737,31 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
                     RAISERROR(@msg, 10, 1) WITH NOWAIT;
 
-                    SET @kill_sql = N'KILL ' + CONVERT(nvarchar(10), @blocker_session_id) + N';';
+                    IF ISNULL(@debug, 0) = 0
+                    BEGIN
+                        SET @kill_sql = N'KILL ' + CONVERT(nvarchar(10), @blocker_session_id) + N';';
 
-                    BEGIN TRY
-                        EXECUTE sys.sp_executesql
-                            @kill_sql;
-                    END TRY
-                    BEGIN CATCH
-                        SET @msg =
-                            N'ProtectSession: KILL of session ' +
-                            CONVERT(nvarchar(10), @blocker_session_id) +
-                            N' failed: ' +
-                            ERROR_MESSAGE();
+                        BEGIN TRY
+                            EXECUTE sys.sp_executesql
+                                @kill_sql;
+                        END TRY
+                        BEGIN CATCH
+                            SET @msg =
+                                N'ProtectSession: KILL of session ' +
+                                CONVERT(nvarchar(10), @blocker_session_id) +
+                                N' failed: ' +
+                                ERROR_MESSAGE();
 
-                        RAISERROR(@msg, 10, 1) WITH NOWAIT;
-                    END CATCH;
+                            RAISERROR(@msg, 10, 1) WITH NOWAIT;
+                        END CATCH;
+                    END;
                 END;
                 ELSE
                 BEGIN
                     SET @msg =
                         N'ProtectSession: skipping KILL of session ' +
                         CONVERT(nvarchar(10), @blocker_session_id) +
-                        N' -- login_time changed since snapshot (spid recycled or session ended).';
+                        N' -- it no longer blocks the protected session, or it ended since the snapshot.';
 
                     RAISERROR(@msg, 10, 1) WITH NOWAIT;
                 END;
@@ -710,6 +803,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     b.wait_milliseconds DESC;
 
                 /*
+                The protected session must still wait on a lock behind one of the
+                modification blockers, for at least the threshold.
                 Same fingerprint check for the protected session before we KILL
                 it: a race between the outer WHILE EXISTS and here could leave us
                 killing a recycled spid. The outer loop already includes login_time
@@ -722,13 +817,32 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                     FROM sys.dm_exec_sessions AS s
                     WHERE s.session_id = @protected_session_id
                     AND   s.login_time = @protected_login_time
+                    AND   EXISTS
+                          (
+                              SELECT
+                                  1/0
+                              FROM sys.dm_os_waiting_tasks AS wt
+                              JOIN #blockers AS b
+                                ON b.blocker_session_id = wt.blocking_session_id
+                              JOIN sys.dm_exec_sessions AS bs
+                                ON  bs.session_id = b.blocker_session_id
+                                AND bs.login_time = b.blocker_login_time
+                              WHERE wt.session_id = s.session_id
+                              AND   wt.wait_type LIKE N'LCK%'
+                              AND   wt.wait_duration_ms >= @threshold_ms
+                              AND   b.is_modification = 1
+                          )
                 )
                 BEGIN
                     SET @msg =
-                        N'ProtectSession: aborting protected session ' +
+                        CASE
+                            WHEN @debug = 1
+                            THEN N'ProtectSession: @debug = 1, would abort protected session '
+                            ELSE N'ProtectSession: aborting protected session '
+                        END +
                         CONVERT(nvarchar(10), @protected_session_id) +
                         N' after ' +
-                        CONVERT(nvarchar(10), @blocker_wait_ms) +
+                        CONVERT(nvarchar(20), @blocker_wait_ms) +
                         N' ms of LCK wait on a modification blocker (' +
                         ISNULL(@blocker_contended_type, N'unknown resource') +
                         CASE
@@ -746,33 +860,37 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
                     RAISERROR(@msg, 10, 1) WITH NOWAIT;
 
-                    SET @kill_sql = N'KILL ' + CONVERT(nvarchar(10), @protected_session_id) + N';';
+                    IF ISNULL(@debug, 0) = 0
+                    BEGIN
+                        SET @kill_sql = N'KILL ' + CONVERT(nvarchar(10), @protected_session_id) + N';';
 
-                    BEGIN TRY
-                        EXECUTE sys.sp_executesql
-                            @kill_sql;
-                    END TRY
-                    BEGIN CATCH
-                        SET @msg =
-                            N'ProtectSession: KILL of protected session ' +
-                            CONVERT(nvarchar(10), @protected_session_id) +
-                            N' failed: ' +
-                            ERROR_MESSAGE();
+                        BEGIN TRY
+                            EXECUTE sys.sp_executesql
+                                @kill_sql;
 
-                        RAISERROR(@msg, 10, 1) WITH NOWAIT;
-                    END CATCH;
+                            /*The protected session is gone, so there is nothing left to watch*/
+                            RETURN;
+                        END TRY
+                        BEGIN CATCH
+                            SET @msg =
+                                N'ProtectSession: KILL of protected session ' +
+                                CONVERT(nvarchar(10), @protected_session_id) +
+                                N' failed: ' +
+                                ERROR_MESSAGE();
+
+                            RAISERROR(@msg, 10, 1) WITH NOWAIT;
+                        END CATCH;
+                    END;
                 END;
                 ELSE
                 BEGIN
                     SET @msg =
                         N'ProtectSession: skipping abort of protected session ' +
                         CONVERT(nvarchar(10), @protected_session_id) +
-                        N' -- login_time changed since proc start (session already ended).';
+                        N' -- it no longer waits behind a modification blocker, or it ended.';
 
                     RAISERROR(@msg, 10, 1) WITH NOWAIT;
                 END;
-
-                RETURN;
             END;
 
             WAITFOR DELAY @sleep_for;
