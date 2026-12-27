@@ -117,7 +117,7 @@ BEGIN
             description =
                 CASE
                     ap.name
-                    WHEN N'@database_name' THEN 'the name of the database you wish to analyze'
+                    WHEN N'@database_name' THEN 'the name of the database you wish to analyze; on Azure SQL Database, only the database you are connected to'
                     WHEN N'@help' THEN 'displays this help information'
                     WHEN N'@debug' THEN 'prints debug information during execution'
                     WHEN N'@version' THEN 'returns the version number of the procedure'
@@ -539,9 +539,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     back with no database findings and no error - reading as "this
     database is clean" when it was never looked at. Fail loudly here
     rather than running the whole server sweep and then returning empty.
-    Azure SQL DB is exempt: it always analyzes the current database via
-    DB_ID() and ignores the parameter.
+    Azure SQL DB can only look at the database of the connection, so any
+    other name is an error there.
     */
+    IF  @azure_sql_db = 1
+    AND @database_name <> DB_NAME()
+    BEGIN
+        RAISERROR(N'On Azure SQL Database, only the database of the connection can be checked. Connect to the database %s and run this again there, or leave out @database_name to check the current database.', 11, 1, @database_name) WITH NOWAIT;
+    END;
+
     IF  @database_name IS NOT NULL
     AND @azure_sql_db = 0
     BEGIN
@@ -1420,7 +1426,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         )
     ) > 9; /* More than 9 deadlocks per day */
 
-    /* Check for large USERSTORE_TOKENPERM (security cache) */
+    /* Check for large USERSTORE_TOKENPERM (security cache). It has a row for each memory node, so add them up */
     INSERT INTO
         #results
     (
@@ -1435,9 +1441,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         check_id = 4104,
         priority =
             CASE
-                WHEN CONVERT(decimal(10, 2), (domc.pages_kb / 1024.0 / 1024.0)) > 5
+                WHEN CONVERT(decimal(10, 2), (SUM(domc.pages_kb) / 1024.0 / 1024.0)) > 5
                 THEN 20 /* High: >5GB security cache is severe */
-                WHEN CONVERT(decimal(10, 2), (domc.pages_kb / 1024.0 / 1024.0)) > 2
+                WHEN CONVERT(decimal(10, 2), (SUM(domc.pages_kb) / 1024.0 / 1024.0)) > 2
                 THEN 30 /* Medium: 2-5GB security cache */
                 ELSE 40 /* Low: 1-2GB security cache */
             END,
@@ -1445,7 +1451,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         finding = N'Large Security Token Cache',
         details =
             N'TokenAndPermUserStore cache size is ' +
-            CONVERT(nvarchar(20), CONVERT(decimal(10, 2), ISNULL(domc.pages_kb, 0) / 1024.0 / 1024.0)) +
+            CONVERT(nvarchar(20), CONVERT(decimal(10, 2), SUM(domc.pages_kb) / 1024.0 / 1024.0)) +
             N' GB. Large security caches can consume significant memory and may indicate security-related issues ' +
             N'such as excessive application role usage or frequent permission changes. ' +
             N'Consider using dbo.ClearTokenPerm stored procedure to manage this issue.',
@@ -1453,7 +1459,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     FROM sys.dm_os_memory_clerks AS domc
     WHERE domc.type = N'USERSTORE_TOKENPERM'
     AND   domc.name = N'TokenAndPermUserStore'
-    AND   domc.pages_kb >= 1048576; /* Only if bigger than 1 GB */
+    HAVING
+        SUM(domc.pages_kb) >= 1048576; /* Only if bigger than 1 GB */
 
     /* Get physical memory for LPIM check */
     SELECT
@@ -3765,7 +3772,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     letter has more than one slow file.
     */
     IF  @azure_sql_db = 0
-    AND HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE') = 1
+    AND @can_read_file_io = 1 /* sys.dm_os_volume_stats needs the same permission */
     BEGIN
         SET @mount_point_sql = N'
         UPDATE
@@ -5359,42 +5366,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             END;
         END;
 
-        /*
-        Find databases where a session waits for exclusive use, such as for
-        ALTER DATABASE ... SET READ_ONLY. Opening one of those would wait
-        behind that session. sys.dm_tran_locks can be large, so read it once,
-        and only when some session waits for an exclusive lock.
-        */
-        DECLARE
-            @exclusive_waits table
-        (
-            database_id integer NOT NULL
-        );
-
-        IF @has_view_server_state = 1
-        BEGIN
-            IF EXISTS
-            (
-                SELECT
-                    1/0
-                FROM sys.dm_os_waiting_tasks AS dowt
-                WHERE dowt.wait_type = N'LCK_M_X'
-            )
-            BEGIN
-                INSERT INTO
-                    @exclusive_waits
-                (
-                    database_id
-                )
-                SELECT DISTINCT
-                    dtl.resource_database_id
-                FROM sys.dm_tran_locks AS dtl
-                WHERE dtl.resource_type = N'DATABASE'
-                AND   dtl.request_status IN (N'WAIT', N'CONVERT') /* CONVERT: it holds a weaker lock already */
-                AND   dtl.request_mode = N'X';
-            END;
-        END;
-
         /* Check each database for accessibility using three-part naming */
         DECLARE
             @skip_reason nvarchar(4000),
@@ -5422,28 +5393,44 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         BEGIN
             /*
             Skip a database that is known not to open. A failed read would end
-            the caller's transaction, even inside of TRY/CATCH. The lock test
-            goes first, because HAS_DBACCESS can wait on that lock as well.
+            the caller's transaction, even inside of TRY/CATCH.
+
+            The first test finds a session that waits for exclusive use of the
+            database, such as for ALTER DATABASE ... SET READ_ONLY. Both
+            HAS_DBACCESS and a read can wait behind that session, and neither
+            obeys LOCK_TIMEOUT, so look right before each database is opened.
             */
             SET @skip_reason = NULL;
 
-            IF EXISTS
-            (
-                SELECT
-                    1/0
-                FROM @exclusive_waits AS ew
-                WHERE ew.database_id = @current_database_id
-            )
+            /* Not one IF with AND: that would check the permission on the view every time */
+            IF @can_read_file_io = 1 /* sys.dm_os_waiting_tasks needs the same permission */
             BEGIN
-                SET @skip_reason =
-                    N'An ALTER DATABASE or DROP DATABASE is waiting for exclusive use of the database, so only its auto-shrink, auto-close, access mode, and statistics settings were checked. ' +
-                    N'Run this again when that command is done.';
+                IF EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM sys.dm_os_waiting_tasks AS dowt
+                    WHERE dowt.wait_type = N'LCK_M_X'
+                    AND   dowt.resource_description LIKE
+                              N'databaselock subresource=FULL dbid=' +
+                              CONVERT(nvarchar(11), @current_database_id) +
+                              N' %'
+                )
+                BEGIN
+                    SET @skip_reason =
+                        N'An ALTER DATABASE or DROP DATABASE is waiting for exclusive use of the database, so only its auto-shrink, auto-close, access mode, and statistics settings were checked. ' +
+                        N'Run this again when that command is done.';
+                END;
             END;
-            ELSE IF ISNULL(HAS_DBACCESS(@current_database_name), 0) <> 1
+
+            IF @skip_reason IS NULL
             BEGIN
-                SET @skip_reason =
-                    N'The database could not be opened, so only its auto-shrink, auto-close, access mode, and statistics settings were checked: this login has no access to it, ' +
-                    N'or it is not available right now (in single user mode, for example).';
+                IF ISNULL(HAS_DBACCESS(@current_database_name), 0) <> 1
+                BEGIN
+                    SET @skip_reason =
+                        N'The database could not be opened, so only its auto-shrink, auto-close, access mode, and statistics settings were checked: this login has no access to it, ' +
+                        N'or it is not available right now (in single user mode, for example).';
+                END;
             END;
 
             IF @skip_reason IS NOT NULL
@@ -5859,7 +5846,64 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
           OR d.is_auto_update_stats_on = 0
         );
 
-        /* The checks below have to open the database, so stop here if that failed */
+        /*
+        The checks below have to open the database. Look again for a session
+        that waits for exclusive use of it: one can arrive after the test above.
+        */
+        IF  @azure_sql_db = 0
+        AND @can_read_file_io = 1
+        BEGIN
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #database_list AS dl
+                WHERE dl.database_id = @current_database_id
+                AND   dl.can_access = 1
+            )
+            AND EXISTS
+            (
+                SELECT
+                    1/0
+                FROM sys.dm_os_waiting_tasks AS dowt
+                WHERE dowt.wait_type = N'LCK_M_X'
+                AND   dowt.resource_description LIKE
+                          N'databaselock subresource=FULL dbid=' +
+                          CONVERT(nvarchar(11), @current_database_id) +
+                          N' %'
+            )
+            BEGIN
+                UPDATE
+                    dl
+                SET
+                    dl.can_access = 0
+                FROM #database_list AS dl
+                WHERE dl.database_id = @current_database_id;
+
+                INSERT INTO
+                    #results
+                (
+                    check_id,
+                    priority,
+                    category,
+                    finding,
+                    database_name,
+                    details
+                )
+                VALUES
+                (
+                    9994,
+                    50, /* Informational: database skipped */
+                    N'Errors',
+                    N'Database Not Checked',
+                    @current_database_name,
+                    N'An ALTER DATABASE or DROP DATABASE is waiting for exclusive use of the database, so only its auto-shrink, auto-close, access mode, and statistics settings were checked. ' +
+                    N'Run this again when that command is done.'
+                );
+            END;
+        END;
+
+        /* Stop here if the database cannot be opened */
         IF EXISTS
         (
             SELECT
@@ -5928,7 +5972,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             AND   d.is_read_only = 1
         )
         BEGIN
-            SET @sql = N'
+            BEGIN TRY
+                SET @sql = N'
             /* database_id: ' + CONVERT(nvarchar(11), @current_database_id) + N' */
             SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
@@ -5945,26 +5990,61 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
             FROM ' + QUOTENAME(@current_database_name) + N'.sys.database_query_store_options AS qso
             WHERE qso.actual_state = 0 /* OFF */;';
 
-            IF @debug = 1
-            BEGIN
-                PRINT @sql;
-            END;
+                IF @debug = 1
+                BEGIN
+                    PRINT @sql;
+                END;
 
-            INSERT INTO
-                #results
-            (
-                check_id,
-                priority,
-                category,
-                finding,
-                database_name,
-                details,
-                url
-            )
-            EXECUTE sys.sp_executesql
-                @sql,
-              N'@current_database_name sysname',
-                @current_database_name;
+                INSERT INTO
+                    #results
+                (
+                    check_id,
+                    priority,
+                    category,
+                    finding,
+                    database_name,
+                    details,
+                    url
+                )
+                EXECUTE sys.sp_executesql
+                    @sql,
+                  N'@current_database_name sysname',
+                    @current_database_name;
+            END TRY
+            BEGIN CATCH
+                /* Keep the failure in the results so the skipped check is not read as clean */
+                INSERT INTO
+                    #results
+                (
+                    check_id,
+                    priority,
+                    category,
+                    finding,
+                    database_name,
+                    details
+                )
+                VALUES
+                (
+                    9993,
+                    50, /* Informational: collection error */
+                    N'Errors',
+                    N'Database Check Failed',
+                    @current_database_name,
+                    N'The check that Query Store is enabled could not run: ' +
+                    ERROR_MESSAGE()
+                );
+
+                IF @debug = 1
+                BEGIN
+                    SET @message =
+                        N'Error checking if Query Store is enabled for ' +
+                        @current_database_name +
+                        N': ' +
+                        ERROR_MESSAGE();
+
+                    RAISERROR(N'%s', 0, 1, @message) WITH NOWAIT;
+                END;
+            END CATCH;
         END;
 
         /* Check for Query Store in problematic state */

@@ -39,6 +39,8 @@ With `@database_name`, a blocking pair or a deadlock is shown whole when any of 
 
 The blocking results name the batch times `last_batch_started` and `last_batch_completed`. The blocking logging table stores the same batch times (not transaction times) in `last_transaction_started` and `last_transaction_completed`, and does not have `blocking_spid`.
 
+In the plan results, `query_text` is the input buffer for the outermost statement of a process. A statement inside a procedure or trigger that it called shows its own text. That text is empty when the module is encrypted.
+
 The plan results name the database of an ad hoc or prepared plan in `plan_database_name`: a plan from another database than the process can be the plan of the same text there.
 
 Waits by count and waits by duration show SQL Server's non-preemptive top waits only, and leave out its preemptive list. Waits by duration keeps only waits with an average of at least `@wait_duration_ms`. A wait with a large total and a short average shows in waits by count.
@@ -48,6 +50,8 @@ Queries with significant waits also shows waits with no query text when they are
 Potential I/O issues leaves out a snapshot that is CLEAN, with no long I/Os in its interval and no latch timeouts, unless its longest pending request took at least 100 ms.
 
 In memory conditions, the columns with `page` in their name that do not end in `_gb` (`locked_pages_allocated`, `large_pages_allocated`, `pages_allocated`, `pages_reserved`, `pages_free`, `pages_in_use` and `page_alloc_potential`) are in KB, not in pages, in the results and in the log table.
+
+When the window starts before the oldest `system_health` file that is left, a message gives the start time of that file. It does not appear when the session has fewer files than its `max_rollover_files`, because then no file was deleted yet. SQL Server 2016 can't count the files, so there it always appears.
 
 With `@use_ring_buffer = 1`, and always on Azure SQL Managed Instance, a message gives the time of the oldest event in the ring buffer when the window starts before it.
 
@@ -66,7 +70,7 @@ With `@use_ring_buffer = 1`, and always on Azure SQL Managed Instance, a message
 | @skip_waits                  | bit            | skip the wait stats section                                         | 0 or 1                                                                | 0               |
 | @pending_task_threshold      | integer        | minimum number of pending tasks to display. Snapshots with a deadlocked schedulers or unresolvable deadlock flag are always shown | a valid integer                                                       | 10              |
 | @use_ring_buffer             | bit            | use ring_buffer target instead of file target for faster collection | 0 or 1                                                                | 0               |
-| @log_to_table                | bit            | enable logging to permanent tables instead of returning results. Each logging table keeps the UTC time of every event in event_time_utc. Each run logs only the events newer than the newest one stored there, so a daylight saving change does not lose or repeat events. Tables made by older versions get the column on the next run. The two waits tables get a time bucket (@wait_round_interval_minutes) only when it is complete: it ended by @end_date and at least 2 minutes ago. The newest, still open bucket is logged by a later run. Their start date is rounded down to the bucket size, so the first bucket is logged too, with the events from the start date on | 0 or 1                                                                | 0               |
+| @log_to_table                | bit            | enable logging to permanent tables instead of returning results. Each logging table keeps the UTC time of every event in event_time_utc. Each run logs only the events newer than the newest one stored there, so a daylight saving change does not lose or repeat events. Tables made by older versions get the column on the next run. The two waits tables get a time bucket (@wait_round_interval_minutes) only when it is complete: it ended by @end_date and at least 2 minutes ago. The newest, still open bucket is logged by the next run, also when that run has its @start_date at the end of the bucket. For that, a run with existing tables starts the waits at the bucket that holds the time 2 minutes before @start_date. Their start date is rounded down to the bucket size, so the first bucket is logged too, with the events from the start date on | 0 or 1                                                                | 0               |
 | @log_database_name           | sysname        | database to store logging tables                                    | valid database name                                                   | NULL (current database) |
 | @log_schema_name             | sysname        | schema to store logging tables                                      | valid schema name                                                     | NULL (dbo)      |
 | @log_table_name_prefix       | sysname        | prefix for all logging tables                                       | valid identifier, 111 characters or fewer                             | 'HealthParser'  |

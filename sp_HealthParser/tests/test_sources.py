@@ -131,3 +131,31 @@ def turkish_collation_tests(T, R):
                 out[-900:])
     finally:
         T.sql(change % (DATABASE, DATABASE, collation, DATABASE), "master")
+
+
+def oldest_file_tests(T, R):
+    """The names of the files are made up. The session keeps max_rollover_files of them."""
+    G = "OldestFile"
+    two_disk_events(T)
+    keeps = int(T.rows(
+        "SELECT v = CONVERT(integer, f.value) FROM sys.server_event_sessions AS s "
+        "JOIN sys.server_event_session_fields AS f ON f.event_session_id = s.event_session_id "
+        "WHERE s.name = N'system_health' AND f.name = N'max_rollover_files'")[0]["v"])
+    text = "the oldest system_health file that is left starts at "
+    first = datetime.datetime(2026, 11, 10, 0, 30)
+    for label, count, start, expected in (
+            ("files were deleted, the window starts before the oldest", keeps, "2026-11-09T00:00:00", True),
+            ("files were deleted, the window starts after the oldest", keeps, "2026-11-10T00:45:00", False),
+            ("a new server, no file was deleted yet", keeps - 1, "2026-11-09T00:00:00", False)):
+        names = ["system_health_0_%d0000000.xel" % (
+            (first + datetime.timedelta(hours=n) - datetime.datetime(1601, 1, 1)).total_seconds())
+            for n in range(count)]
+        T.sql("TRUNCATE TABLE dbo.hp_files; INSERT dbo.hp_files VALUES %s;"
+              % ", ".join("(N'%s')" % n for n in reversed(names)))
+        found, out = T.run("@what_to_check = 'disk', @start_date = '%s', @end_date = '2026-11-12'"
+                           % T.local(start))
+        shown = text + T.local("2026-11-10T00:30:00").replace("T", " ") in out
+        R.check(G, label, not find_sql_errors(out) and (shown if expected else text not in out), out[-600:])
+        R.check(G, label + ": the events that are left are shown",
+                len(found.get("potential io issues", [])) == 2, found)
+    T.sql("TRUNCATE TABLE dbo.hp_files;")
