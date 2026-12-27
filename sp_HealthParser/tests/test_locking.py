@@ -386,3 +386,52 @@ def xml_end_mark_tests(T, R):
         rows = T.rows("SELECT query_text = CONVERT(nvarchar(max), x.query_text) "
                       "FROM dbo.hp_end_%s AS x" % table)
         R.check(G, "logged " + table, end_mark_ok(rows), rows)
+
+
+def nested_text_tests(T, R):
+    """The input buffer is the text of the outermost statement only."""
+    G = "NestedText"
+    batch = "EXECUTE dbo.hp_outer /*hp_nest_batch*/;"
+    try:
+        T.sql("CREATE DATABASE %s;" % DB_A, "master")
+        T.sql("CREATE TABLE dbo.t (i integer NOT NULL); INSERT dbo.t VALUES (1);", DB_A)
+        T.sql("CREATE PROCEDURE dbo.hp_inner AS SELECT /*hp_nest_first*/ i = 1; "
+              "SELECT /*hp_nest_inner*/ c = COUNT_BIG(*) FROM dbo.t AS t; SELECT /*hp_nest_third*/ i = 3;\nGO\n"
+              "CREATE PROCEDURE dbo.hp_outer AS SELECT /*hp_nest_outer*/ c = COUNT_BIG(*) FROM dbo.t AS t; "
+              "EXECUTE dbo.hp_inner;", DB_A)
+        dbid = T.rows("SELECT a = DB_ID(N'%s')" % DB_A, "master")[0]["a"]
+        plain = "0x02" + "1" * 86, 0, -1
+
+        def mine(spid, frames):
+            return process(spid, db=DB_A, dbid=dbid, frames=frames, text=batch, resource="KEY: 201:1")
+
+        # Work in another database can empty the plan cache, so cache the plans again then
+        for _ in range(8):
+            T.sql(batch, DB_A)
+            rows = T.rows(
+                "SELECT h = CONVERT(varchar(130), qs.sql_handle, 1), s = qs.statement_start_offset, "
+                "e = qs.statement_end_offset, x = SUBSTRING(st.text, qs.statement_start_offset / 2 + 1, 40) "
+                "FROM sys.dm_exec_query_stats AS qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st "
+                "WHERE st.text LIKE N'%hp[_]nest[_]%' AND st.objectid IS NOT NULL", DB_A)
+            cached = {m: (r["h"], r["s"], r["e"]) for m in ("inner", "outer") for r in rows
+                      if "hp_nest_" + m in r["x"]}
+            if len(cached) < 2:
+                continue
+            inner, outer = cached["inner"], cached["outer"]
+            T.events([blocking_event(report(mine(61, [inner, plain]), mine(62, [outer]))),
+                      deadlock_event(mine(51, [inner, plain]), mine(52, [outer]))])
+            found, out = T.run(DAY)
+            if all(len(found.get("available plans for " + k, [])) == 2 for k in ("blocking", "deadlocks")):
+                break
+        R.check(G, "no errors", not find_sql_errors(out), find_sql_errors(out)[:2])
+        for kind in ("blocking", "deadlocks"):
+            got = {(r["sql_handle"], r["statement_start_offset"]): r["query_text"]
+                   for r in found.get("available plans for " + kind, [])}
+            texts = sorted(got.values(), key=str)
+            R.check(G, "an inner statement shows its own text only (%s)" % kind,
+                    any("hp_nest_inner" in str(t) and "hp_nest_first" not in t and "hp_nest_third" not in t
+                        and "hp_nest_batch" not in t for t in texts), texts)
+            R.check(G, "the outermost frame keeps the input buffer (%s)" % kind,
+                    len(texts) == 2 and sum("hp_nest_batch" in str(t) for t in texts) == 1, texts)
+    finally:
+        T.sql("DROP DATABASE IF EXISTS %s;" % DB_A, "master")

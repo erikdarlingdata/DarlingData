@@ -78,6 +78,7 @@ BEGIN
     SET NOCOUNT ON;
     SET ROWCOUNT 0; /* A caller's limit would cut the results short */
     SET NUMERIC_ROUNDABORT OFF; /* A caller's ON would end the run with error 8115 */
+    SET IMPLICIT_TRANSACTIONS OFF; /* A caller's ON would leave a transaction open */
     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
     BEGIN TRY

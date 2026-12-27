@@ -10,7 +10,8 @@ memory, deadlocked schedulers) are almost never there. So the tests run a COPY
 of the procedure, made from the source file next to this folder:
 
   * it is created in a scratch database and reads its events from the table
-    dbo.hp_events instead of the .xel files
+    dbo.hp_events instead of the .xel files, and the names of the files from
+    the table dbo.hp_files, which is empty
   * it writes each of its dynamic result sets, and the two plan results, to
     dbo.hp_results as JSON, so a test can look at a column by name
 
@@ -152,10 +153,12 @@ class Tester:
             "master"))
         errors += find_sql_errors(self.sql(
             "CREATE TABLE dbo.hp_events (object_name sysname NOT NULL, event_data nvarchar(max) "
-            "NOT NULL, timestamp_utc datetime2(7) NOT NULL);\n"
+            "NOT NULL, timestamp_utc datetime2(7) NOT NULL, file_name nvarchar(260) NULL);\n"
+            "CREATE TABLE dbo.hp_files (file_or_directory_name nvarchar(260) NOT NULL);\n"
             "CREATE TABLE dbo.hp_results (id integer IDENTITY PRIMARY KEY, j nvarchar(max) NULL);"))
         text = open(SOURCE, encoding="utf-8-sig").read()
         text, reads = FILE_READ.subn("dbo.hp_events", text)
+        text = text.replace("sys.dm_os_enumerate_filesystem(@folder, @file_name)", "dbo.hp_files")
         text, results = RESULT_RUN.subn(
             "SET @dsql = N'INSERT dbo.hp_results (j) SELECT (' + REPLACE(@dsql, "
             "N'OPTION(RECOMPILE);', N'FOR JSON PATH, INCLUDE_NULL_VALUES)'); "
