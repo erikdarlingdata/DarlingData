@@ -1102,6 +1102,83 @@ BEGIN
             @log_database_schema +
             QUOTENAME(@log_table_name_prefix + N'_BlockedProcessReport');
 
+    /*
+    A table with the name of a log table can be somebody else's. Check the
+    columns of every existing one before the first change, and stop if one
+    is not a log table. Columns that a later version added are not in the
+    lists: the upgrade steps below add them.
+    */
+    DECLARE
+        @not_a_log_table sysname;
+
+    SET @check_sql = CONVERT(nvarchar(max), N'') + N'
+        WITH
+            layouts AS
+        (
+            SELECT
+                l.table_suffix,
+                l.column_list
+            FROM
+            (
+                VALUES
+                    (
+                        N''_BlockedProcessReport'',
+                        N'',id,collection_time,blocked_process_report,event_time,database_name,currentdbname,'' +
+                        N''contentious_object,activity,blocking_tree,spid,ecid,query_text,wait_time_ms,'' +
+                        N''status,isolation_level,lock_mode,resource_owner_type,transaction_count,'' +
+                        N''transaction_name,last_transaction_started,last_transaction_completed,client_option_1,'' +
+                        N''client_option_2,wait_resource,priority,log_used,client_app,host_name,login_name,'' +
+                        N''transaction_id,blocked_process_report_xml,''
+                    )
+            ) AS l (table_suffix, column_list)
+        )
+        SELECT TOP (1)
+            @not_a_log_table = t.name
+        FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+        JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+          ON s.schema_id = t.schema_id
+        WHERE s.name = @schema_name
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM layouts AS l
+            WHERE t.name = @table_name + l.table_suffix
+        )
+        AND   NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM layouts AS l
+            WHERE t.name = @table_name + l.table_suffix
+            /* every name in the list is a column of the table */
+            AND   LEN(l.column_list) - LEN(REPLACE(l.column_list, N'','', N'''')) - 1 =
+            (
+                SELECT
+                    COUNT_BIG(*)
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                WHERE c.object_id = t.object_id
+                AND   CHARINDEX(N'','' + c.name + N'','', l.column_list) > 0
+            )
+        )
+        ORDER BY
+            t.name;';
+
+    EXECUTE sys.sp_executesql
+        @check_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @not_a_log_table sysname OUTPUT',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @not_a_log_table OUTPUT;
+
+    IF @not_a_log_table IS NOT NULL
+    BEGIN
+        RAISERROR(N'%s%s does not have the columns of a sp_HumanEventsBlockViewer log table, so nothing was changed or logged. Rename that table, or use another @log_table_name_prefix or @log_schema_name.', 11, 1, @log_database_schema, @not_a_log_table) WITH NOWAIT;
+        RETURN;
+    END;
+
     /* Check if schema exists and create it if needed */
     SET @check_sql = N'
         IF NOT EXISTS
@@ -1128,7 +1205,7 @@ BEGIN
         @log_database_name,
         @debug;
 
-    SET @create_sql = N'
+    SET @create_sql = CONVERT(nvarchar(max), N'') + N'
         IF NOT EXISTS
         (
             SELECT

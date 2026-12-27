@@ -62,6 +62,8 @@ Add your own login options, such as -E for Windows authentication. The -C option
 | @version                   | varchar   | OUTPUT; for support                                                            | none                                                 | none; OUTPUT |
 | @version_date              | datetime  | OUTPUT; for support                                                            | none                                                 | none; OUTPUT |
 
+If a table with the name of a log table already exists and does not have the columns of one, the run stops with an error and changes nothing. Rename that table, or use another @log_table_name_prefix or @log_schema_name.
+
 ## Examples
 
 ```sql

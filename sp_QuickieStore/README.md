@@ -89,6 +89,8 @@ Use the `@expert_mode` parameter to return additional details.
 | @version                                | varchar        | OUTPUT; for support                                                                                                                               | none; OUTPUT                                                                                                                                                                                                                                                                                                                                                      | none; OUTPUT                                                              |
 | @version_date                           | datetime       | OUTPUT; for support                                                                                                                               | none; OUTPUT                                                                                                                                                                                                                                                                                                                                                      | none; OUTPUT                                                              |
 
+If a table with the name of a log table already exists and does not have the columns of one, the run stops with an error and changes nothing. Rename that table, or use another @log_table_name_prefix or @log_schema_name.
+
 In the main result, `top_waits` shows the top 5 wait categories for each plan with the total wait time in ms (SQL Server 2017 and later, with wait stats capture on).
 
 ## Plan findings
