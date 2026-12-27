@@ -1371,12 +1371,21 @@ def group_blocking_sample(server, password, R, caps):
         def of(name, activity):
             return [r for r in rows if r["spid"] == spids.get(name) and r["activity"] == activity]
 
-        # now and then SQL Server raises no report for a wait: try again
+        def chain_levels():
+            chain_spids = set(spids["c%d" % i] for i in range(0, chain + 1))
+            return [r["blocking_tree"].count(" > ") - (1 if r["activity"] == "blocked" else 0)
+                    for r in rows if r["spid"] in chain_spids]
+
+        def chain_whole(levels):
+            return levels == sorted(levels) and set(levels) == set(range(chain))
+
+        # now and then SQL Server raises no report for a wait, or reports the
+        # chain in two monitor passes, which gives two chains: try again
         for _ in range(3):
             _sqlcmd(server, password, "SET NOCOUNT ON; DELETE g FROM dbo.bs_go AS g;", database=db)
             out, rows, spids = sample(", @seconds_sample = 50, @client_app_name = N'nosuchapp'", actors)
-            if (len(of("two_waits", "blocked")) >= 2
-                    and all(of(name, "blocked") for name in ["app1", "app2"] + ["c%d" % i for i in range(1, chain + 1)])):
+            if (len(of("two_waits", "blocked")) >= 2 and of("app1", "blocked") and of("app2", "blocked")
+                    and chain_whole(chain_levels())):
                 break
         sql_err = find_sql_errors(out)
         R.check(group, "sample: no SQL error", not sql_err, str(sql_err))
@@ -1428,11 +1437,9 @@ def group_blocking_sample(server, password, R, caps):
         R.check(group, "blocking row: the transaction of the blocking process",
                 bool(own) and all(len(a) == 1 and a == b for a, b in own), "blocked, blocking=%s" % own)
 
-        chain_spids = set(spids["c%d" % i] for i in range(0, chain + 1))
-        levels = [r["blocking_tree"].count(" > ") - (1 if r["activity"] == "blocked" else 0)
-                  for r in rows if r["spid"] in chain_spids]
+        levels = chain_levels()
         R.check(group, "chain of %d: every level is there, in order" % chain,
-                levels == sorted(levels) and set(levels) == set(range(chain)),
+                chain_whole(levels),
                 "levels=%s" % levels)
 
         out, rows, spids = sample(
