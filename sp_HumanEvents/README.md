@@ -73,9 +73,9 @@ Add your own login options, such as -E for Windows authentication. The -C option
 | @session_id            | nvarchar       | (inclusive) filter to only a specific session id, or a sample of session ids                 | an integer, or "sample" to sample a workload                                                                        | intentionally left blank                        |
 | @sample_divisor        | integer        | the divisor for session ids when sampling a workload, e.g. SPID % 5                          | an integer                                                                                                          | 5                                               |
 | @username              | sysname        | (inclusive) filter to only a specific user                                                   | a stringy thing                                                                                                     | intentionally left blank                        |
-| @object_name           | sysname        | (inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. Brackets are fine, and a name that has a dot in it needs them. A schema in the name is only used with blocking events. With the blocking event, also pass @database_name. A blocking sample matches table and key lock waits; a logging session collects table-level (OBJECT) lock waits only. It does not apply to waits | a stringy thing                                                                                                     | intentionally left blank                        |
+| @object_name           | sysname        | (inclusive) to only filter to a specific object name. With the query event, only statements inside that procedure or trigger are returned. With compiles, a sample keeps only that object's parameterization rows; a logging session logs those of every object. Brackets are fine, and a name that has a dot in it needs them. A schema in the name is only used with blocking events. With the blocking event, also pass @database_name. A blocking sample matches table and key lock waits; a logging session collects table-level (OBJECT) lock waits only. It does not apply to waits | a stringy thing                                                                                                     | intentionally left blank                        |
 | @object_schema         | sysname        | (inclusive) the schema of the object you want to filter to; only needed with blocking events | a stringy thing                                                                                                     | dbo                                             |
-| @requested_memory_mb   | integer        | (>=) the memory grant a query must ask for to have data collected. It has no effect when @skip_plans = 1, and a warning says so                            | an integer                                                                                                          | 0                                               |
+| @requested_memory_mb   | integer        | (>=) the memory grant a query must ask for to have data collected. A sample counts only the executions that asked for it. The logging views show the plans that asked for it, with the totals of all logged executions of those queries. It has no effect when @skip_plans = 1, and a warning says so                            | an integer                                                                                                          | 0                                               |
 | @seconds_sample        | tinyint        | the duration in seconds to run the event session for                                         | an integer                                                                                                          | 10                                              |
 | @gimme_danger          | bit            | keeps wait events with a duration of zero, which are dropped otherwise. It does not lower the @wait_duration_ms minimum, so also pass @wait_duration_ms = 0 to collect them. It can add a lot of observer overhead on your system, so only use it for testing or if you accept that overhead. | 1 or 0                                                                                                              | 0                                               |
 | @target_output         | sysname        | output target of the session being created; a logging run reads each session from its own target | "ring_buffer" or "event_file" (event_file not available for Azure SQL DB or Managed Instance)                       | "ring_buffer"                                   |
@@ -141,9 +141,13 @@ A logging run never ends, so it refuses to start inside a transaction.
 
 `@delete_retention_days` only reaches the tables of sessions that exist. The table of a dropped session keeps its rows. `@cleanup = 1` leaves the .xel files of `event_file` sessions on disk, and a new session with the same name logs their events again. If a run is writing to a table at the moment that `@cleanup = 1` drops it, the run ends with error 208. Start it again. `@custom_name` can't be `parameterization`.
 
+In a sample of compiles or recompiles, totals are for one module and one statement text. `object_name` has the schema too, such as `dbo.Refresh`, so two procedures with one name in different schemas have their own rows. The log tables and views of compiles have the name without the schema. So does a sample on a build without the `sql_statement_post_compile` event.
+
 A blocking sample returns one row for each transaction, blocking pair, side (blocked or blocking) and lock resource, with the newest report of that wait.
 
 * `contentious_object` is named for table (OBJECT) and key lock waits. Other waits show "Unresolved".
+* With `@object_name`, a key lock wait whose table can't be looked up stays in the result, marked "Unresolved", because it can be on that table. A message says so.
+* For a remote procedure call, `query_text` is the name of the procedure. When the name can't be read, because of an open transaction that changed the procedure for example, it is the text of the input buffer with the ids, and a message counts the names that are missing.
 * `client_option_1` and `client_option_2` list the SET options that are on.
 * `last_transaction_started` and `last_transaction_completed` are NULL on blocking rows, because the report has no transaction times for the blocking process. `last_batch_started` and `last_batch_completed` are on both kinds of row.
 * On a blocking row, `wait_resource`, `wait_time_ms` and `status` describe the blocking process itself. In a chain (A blocks B, B blocks C), the row for B blocking C shows what B waits on, not the lock that B holds. The lock that C waits for is on C's blocked row.
@@ -162,6 +166,10 @@ A one-shot sample with the ring_buffer target is limited by `@max_memory_kb`, no
 
 A session drops an event that is bigger than one of its buffers, with either target. In a `query` sample that is usually an actual plan. The size is counted in bytes of memory, 2 for each character, so a plan of 1 million characters needs about 2 MB. SQL Server splits `@max_memory_kb` into buffers, more of them on servers with more CPUs: the default of 102400 gave buffers of 2.6 MB to 10 MB on our test servers. The procedure says so when an event was too big. The plans and memory grants of those events are missing, but the executions are still counted. Use a larger `@max_memory_kb` to get them.
 
+In a `waits` sample, "total waits by query and database" has one row for each statement that waited, with its text. `line_number` and `query_hash_signed` tell the rows of one procedure apart when SQL Server no longer has the text.
+
+A one-shot sample with the event_file target keeps at most 5 files of 1 GB (100 MB on Amazon RDS). When they are full, SQL Server removes the oldest file, and the procedure warns that the earliest events are missing.
+
 A one-shot sample with the event_file target deletes its .xel files when it is done. Deleting them needs sysadmin, so for other logins the procedure says which files it left.
 
 ### Amazon RDS for SQL Server
@@ -171,7 +179,7 @@ The procedure knows that it is on RDS when the server has an `rdsadmin` database
 * RDS limits memory. The ring buffer and the session use at most 4096 KB, even when `@max_memory_kb` is larger. A smaller value still counts.
 * The session uses `MEMORY_PARTITION_MODE = NONE`, the only mode that RDS allows. An event can be at most 4 MB, and the buffer it has to fit in can be smaller. Sizes are bytes in memory, 2 for each character, so plans of about 1 million characters (2 MB) and up can be lost, and a larger `@max_memory_kb` does not help.
 * A 4 MB ring buffer fills up fast. Use `@target_output = 'event_file'` on busy servers.
-* event_file files go in the folder of the error log, 100 MB each, five at most per session.
+* event_file files go in the folder of the error log, 100 MB each, five at most per session. A one-shot sample that fills them warns that it lost its earliest events.
 * No login on RDS can delete them. RDS removes them after a few days (`xe_file_retention`, at most 7).
 * The login needs `ALTER ANY EVENT SESSION` and `VIEW SERVER STATE`.
 * Extended Events on RDS need Enterprise, Standard or Developer edition.
@@ -189,7 +197,8 @@ Logging also creates views over the log tables, in the output database and schem
 
 * A view that already reads a table stays on that table while the table exists, also after a restart.
 * Otherwise it reads the session without a `@custom_name` if there is one, and the first session by name if not.
-* `HumanEvents_Queries` reads a session that collects plans, and `HumanEvents_Queries_np` one that does not (created with `@skip_plans = 1`). The rules above apply to each of these two groups.
+* `HumanEvents_Queries` reads a session that collects plans, and `HumanEvents_Queries_np` one that does not (created with `@skip_plans = 1`). The two rules above apply to each of these two groups.
+* `HumanEvents_Queries` shows statements that have no plan in the log too, with a NULL plan. If the session was made with `@requested_memory_mb`, it leaves them out: without the plan, the memory grant is unknown.
 
 When an event type has more than one session, the collector prints which table the views read as it makes them. To move the views to another session, drop them and restart logging. Query the other sessions' tables directly.
 

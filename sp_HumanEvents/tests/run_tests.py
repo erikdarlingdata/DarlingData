@@ -60,6 +60,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -916,8 +917,8 @@ def group_collector(server, password, R, caps):
 
 
 def group_collector_views(server, password, R, caps):
-    """The logged views a collector run creates. Three checks on each of the
-    two Queries views:
+    """The logged views a collector run creates. Checks on each of the
+    two Queries views (the last three are for issue #1264):
 
       * which Queries view exists follows the keeper session (does it carry
         query_post_execution_showplan?), not the collector call's @skip_plans.
@@ -926,6 +927,10 @@ def group_collector_views(server, password, R, caps):
       * statement text with < or & comes back (the view used TRY_CAST to xml,
         which turned any such text into NULL).
       * the output table name is bracketed inside the stored view definition.
+      * text with the end mark of a processing instruction in it can be read.
+      * a statement without a plan has a row, unless the session was made with
+        @requested_memory_mb: nothing tells its grant.
+      * a view that is already there gets the new definition (case B).
 
     The log table is filled by hand after the collector is cancelled, so
     nothing depends on what the server happened to run."""
@@ -961,6 +966,8 @@ def group_collector_views(server, password, R, caps):
          "HumanEvents_Queries_np", "HumanEvents_Queries"),
         ("B (session with plans, collector @skip_plans = 1)", "", ", @skip_plans = 1",
          "HumanEvents_Queries", "HumanEvents_Queries_np"),
+        ("C (session @requested_memory_mb = 10)", ", @requested_memory_mb = 10", "",
+         "HumanEvents_Queries", "HumanEvents_Queries_np"),
     ]
     try:
         for label, session_args, collector_args, want_view, other_view in cases:
@@ -969,6 +976,9 @@ def group_collector_views(server, password, R, caps):
                                "@event_type = N'query', @keep_alive = 1" + session_args + ";")
             R.check("CollectorViews", "%s: keeper session created" % label,
                     not find_sql_errors(out + "\n" + err), str(find_sql_errors(out + "\n" + err)))
+
+            if label.startswith("B"):
+                _sqlcmd(server, password, "CREATE VIEW dbo.HumanEvents_Queries AS SELECT x = 1;", database=db)
 
             # -t 15: the collector loop never returns on its own; the views and
             # the table are created in the first pass.
@@ -1004,7 +1014,16 @@ def group_collector_views(server, password, R, caps):
                 "(SYSDATETIME(), N'sql_statement_completed', N'test', N'test',\n"
                 " N'SELECT a FROM t WHERE x < 5 AND y = ''a&b''',\n"
                 " N'SELECT a FROM t WHERE x < 5 AND y = ''a&b''',\n"
-                " CONVERT(xml, N'<p />'), 1, 0x01, 0x01, 0x01);\n"
+                " CONVERT(xml, N'<p />'), 1, 0x01, 0x01, 0x01),\n"
+                "(SYSDATETIME(), N'sql_statement_completed', N'noplan', N'test',\n"
+                " N'SELECT /*mark ?> end*/ 1', N'SELECT /*mark ?> end*/ 1',\n"
+                " NULL, 7, 0x02, 0x02, 0x02);\n"
+                "SELECT line = 'RESULT|noplan|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
+                "FROM dbo." + want_view + " AS v WHERE v.database_name = N'noplan'\n"
+                "AND v.executions = 1 AND v.total_cpu_ms = 7\n"
+                + ("" if want_view.endswith("_np") else "AND v.showplan_xml IS NULL\n") +
+                "AND CONVERT(nvarchar(max), v.statement_text) LIKE N'%mark ? > end%'\n"
+                "AND CONVERT(nvarchar(max), v.sql_text) LIKE N'%mark ? > end%';\n"
                 "SELECT line = 'RESULT|rows|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
                 "FROM dbo." + want_view + " AS v WHERE v.database_name = N'test';\n"
                 "SELECT line = 'RESULT|nulltext|' + CONVERT(varchar(11), COUNT_BIG(*))\n"
@@ -1016,6 +1035,10 @@ def group_collector_views(server, password, R, caps):
                 "CHARINDEX(N'[dbo]." + sname + "', OBJECT_DEFINITION(OBJECT_ID(N'dbo." + want_view + "'))));\n"
             )
             out, err = _sqlcmd(server, password, fill, database=db)
+            wanted = 0 if label.startswith("C") else 1
+            R.check("CollectorViews", "%s: %s, a statement without a plan and with ?> in its text: %d row(s)"
+                    % (label, want_view, wanted),
+                    kv(out, "noplan") == wanted, "rows=%s %s" % (kv(out, "noplan"), out[-300:]))
             R.check("CollectorViews", "%s: %s returns the logged row" % (label, want_view),
                     kv(out, "rows") == 1, "rows=%s %s" % (kv(out, "rows"), find_sql_errors(out + "\n" + err)))
             R.check("CollectorViews", "%s: %s keeps statement and sql text that contain < and &" % (label, want_view),
@@ -1410,6 +1433,174 @@ def group_blocking_sample(server, password, R, caps):
                 got == [("blocked", "bs_a"), ("blocking", "bs_a")], "rows=%s" % got)
     finally:
         _sqlcmd(server, password, "SET NOCOUNT ON; " + drop_db)
+
+
+def group_sample_names(server, password, R, caps):
+    """Cases for issue #1264: names in the one-shot samples.
+
+    1. A transaction that altered a procedure does not hold up a blocking
+       sample with an RPC to that procedure, and the name is still read.
+    2. With @object_name, key waits stay when their table can't be looked up.
+    3. Compiles and recompiles of procedures with one name in two schemas
+       stay apart, with the schema in the name."""
+    G = "SampleNames"
+    db = "sp_HumanEvents_test_1264"
+    host = "he_1264_test"
+    login = "he_low_1264"
+    drop_db = (
+        "IF DB_ID('" + db + "') IS NOT NULL BEGIN "
+        "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+        "DROP DATABASE [" + db + "]; END; ")
+    drop_login = (
+        "IF USER_ID(N'" + login + "') IS NOT NULL DROP USER " + login + "; "
+        "IF SUSER_ID(N'" + login + "') IS NOT NULL DROP LOGIN " + login + "; ")
+
+    def run(sql, database="master"):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        return out + "\n" + err
+
+    def session_up():
+        return _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_xe_sessions AS s "
+            "WHERE EXISTS (SELECT 1 FROM sys.dm_exec_sessions AS es WHERE es.host_name = N'" + host + "' "
+            "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id))"
+            + _F1039_EVENTS_ON + ";") not in (None, "0")
+
+    def sample(params, work, before="", after=""):
+        """Start a sample, run the work once its session is there, and give the
+        output and its rows split into columns."""
+        cmd = _sqlcmd_prefix() + [
+            "-S", server, "-U", "sa", "-P", password, "-d", "master",
+            "-W", "-s", "~", "-y", "0", "-H", host, "-t", "120", "-Q",
+            "SET NOCOUNT ON; " + before + "EXECUTE dbo.sp_HumanEvents " + params + "; " + after]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        up = _f1039_wait(session_up, 60, proc)
+        if up:
+            work()
+        try:
+            out = proc.communicate(timeout=150)[0]
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out = proc.communicate()[0]
+        out = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        R.check(G, "sample ran: " + params[:40], up and not find_sql_errors(out),
+                "%s %s" % (up, find_sql_errors(out)))
+        return out, [line.split("~") for line in out.splitlines() if "~" in line]
+
+    def blocked(seconds):
+        """A session holds the row, and an RPC to dbo.n_rpc waits for it. The
+        report of a wait can take 10 seconds, so hold it for about twice that."""
+        failed = []
+
+        def rpc():
+            try:
+                _qs_rpc(server, password, db, host + "_w",
+                        lambda conn: conn.cursor().execute("{CALL dbo.n_rpc}"))
+            except Exception as e:
+                failed.append(str(e))
+        _sqlcmd_popen(server, password,
+                      "SET NOCOUNT ON; BEGIN TRANSACTION; UPDATE dbo.n_a SET v = 5 WHERE id = 1; "
+                      "WAITFOR DELAY '00:00:%02d'; ROLLBACK;" % seconds, database=db)
+        _f1039_wait(lambda: _f1039_objects(
+            server, password, db,
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), a.v) FROM dbo.n_a AS a WITH (NOLOCK);") == "5", 15)
+        threading.Thread(target=rpc, daemon=True).start()
+        waits = _f1039_wait(lambda: _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_exec_requests AS r "
+            "JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id "
+            "WHERE s.host_name = N'" + host + "_w' AND r.blocking_session_id > 0;") == "1", 10)
+        R.check(G, "setup: the RPC waits for the row", waits, str(failed))
+
+    try:
+        out = run(drop_login + drop_db + "CREATE DATABASE [" + db + "];")
+        out += run("CREATE TABLE dbo.n_a (id integer NOT NULL PRIMARY KEY, v integer NOT NULL); "
+                   "INSERT dbo.n_a (id, v) VALUES (1, 0); "
+                   "EXECUTE (N'CREATE SCHEMA stage;'); "
+                   "EXECUTE (N'CREATE PROCEDURE dbo.n_rpc AS UPDATE dbo.n_a SET v += 1 WHERE id = 1;'); "
+                   "EXECUTE (N'CREATE PROCEDURE dbo.n_same AS SELECT c = COUNT_BIG(*) FROM dbo.n_a AS a WHERE a.v = 1;'); "
+                   "EXECUTE (N'CREATE PROCEDURE stage.n_same AS SELECT c = COUNT_BIG(*) FROM dbo.n_a AS a WHERE a.v = 1;'); "
+                   "EXECUTE (N'CREATE PROCEDURE dbo.n_again AS SELECT c = COUNT_BIG(*) FROM dbo.n_a AS a WHERE a.v = 2 OPTION (RECOMPILE);'); "
+                   "EXECUTE (N'CREATE PROCEDURE stage.n_again AS SELECT c = COUNT_BIG(*) FROM dbo.n_a AS a WHERE a.v = 2 OPTION (RECOMPILE);');",
+                   database=db)
+        R.check(G, "setup: scratch database", not find_sql_errors(out), out[-400:])
+
+        # ----- 1: the procedure of an RPC is being altered ----------------
+        ddl = []
+
+        def rpc_and_ddl():
+            blocked(20)
+            time.sleep(18)
+            ddl.append(_sqlcmd_popen(
+                server, password,
+                "SET NOCOUNT ON; BEGIN TRANSACTION; "
+                "EXECUTE (N'ALTER PROCEDURE dbo.n_rpc AS UPDATE dbo.n_a SET v += 2 WHERE id = 1;'); "
+                "WAITFOR DELAY '00:00:40'; ROLLBACK;", database=db))
+
+        # now and then SQL Server raises no report for a wait: try again
+        for _ in range(3):
+            out, rows = sample(
+                "@event_type = N'blocking', @seconds_sample = 28, @database_name = N'" + db + "'",
+                rpc_and_ddl,
+                after="SELECT 'RESULT~locks~' + CONVERT(varchar(11), COUNT_BIG(*)) FROM sys.dm_tran_locks AS l "
+                      "WHERE l.request_mode = N'Sch-M' AND l.request_status = N'GRANT' "
+                      "AND l.resource_database_id = DB_ID(N'" + db + "');")
+            for p in ddl:
+                p.communicate(timeout=90)
+            del ddl[:]
+            if "blocked_process_report~2" in out:
+                break
+        held = [r[2] for r in rows if r[:2] == ["RESULT", "locks"]]
+        R.check(G, "1: the sample ends while the procedure is still being altered",
+                bool(held) and held[0] != "0", "%s %s" % (held, out[-300:]))
+        R.check(G, "1: the RPC shows the name of its procedure",
+                "<?query dbo.n_rpc?>" in out,
+                " ".join("; ".join(re.findall(r"<\?query\s+([^~]{0,80})", out)).split()) + " " + " ".join(out[:300].split()))
+
+        # ----- 2: the caller loses the database during the sample ---------
+        run("DECLARE @c nvarchar(400) = N'CREATE LOGIN " + login + " WITH PASSWORD = ''aA1!' + "
+            "CONVERT(nvarchar(36), NEWID()) + N''';'; EXECUTE (@c); "
+            "GRANT VIEW SERVER STATE TO " + login + "; GRANT ALTER ANY EVENT SESSION TO " + login + "; "
+            "CREATE USER " + login + " FOR LOGIN " + login + "; "
+            "GRANT EXECUTE ON dbo.sp_HumanEvents TO " + login + ";")
+
+        def rpc_and_revoke():
+            blocked(20)
+            run("DROP USER " + login + ";", database=db)
+
+        for _ in range(3):
+            run("CREATE USER " + login + " FOR LOGIN " + login + "; "
+                "GRANT VIEW DEFINITION TO " + login + ";", database=db)
+            out, rows = sample(
+                "@event_type = N'blocking', @seconds_sample = 24, @database_name = N'" + db + "', "
+                "@object_name = N'n_a'", rpc_and_revoke, before="EXECUTE AS LOGIN = N'" + login + "'; ")
+            if "blocked_process_report~2" in out:
+                break
+        got = sorted(r[5] for r in rows if r[0] == "blocked_process_report" and len(r) > 5
+                     and r[4].startswith("Unresolved"))
+        R.check(G, "2: key waits on an unknown table stay and are marked",
+                got == ["blocked", "blocking"], "%s %s" % (got, out[-600:]))
+
+        # ----- 3: one name in two schemas ---------------------------------
+        if caps["compile_events"]:
+            def calls(name, tail=""):
+                return lambda: run(("EXECUTE dbo." + name + tail + "; ") * 4
+                                   + ("EXECUTE stage." + name + tail + "; ") * 7, database=db)
+            for event_type, work, column, count in (
+                    ("compiles", calls("n_same", " WITH RECOMPILE"), 2, 4),
+                    ("recompiles", calls("n_again"), 3, 5)):
+                out, rows = sample("@event_type = N'" + event_type + "', @seconds_sample = 6, "
+                                   "@database_name = N'" + db + "'", work)
+                got = sorted((r[column], r[count]) for r in rows
+                             if r[0] == "total " + event_type and "dbo.n_a" in r[count - 1])
+                name = "n_same" if event_type == "compiles" else "n_again"
+                want = ["dbo." + name, "stage." + name]
+                R.check(G, "3: %s of two procedures with one name have their own row" % event_type,
+                        [g[0] for g in got] == want and int(got[1][1]) - int(got[0][1]) == 3, str(got))
+    finally:
+        run(drop_db)
+        run(drop_login)
 
 
 def _bv_event(minutes_ago, wait_ms, loop, xid, vspid, vres, vtext,
@@ -4442,7 +4633,7 @@ def group_startup(server, password, R, caps):
     sweep_he_sessions(server, password)
 
 
-# the database that holds the sp_HumanEvents the QuerySamples group runs
+# the database that holds the sp_HumanEvents the QuerySamples and SampleAttribution groups run
 QS_PROC_DB = "master"
 
 
@@ -5031,7 +5222,7 @@ def group_compiles_and_waits(server, password, R, caps):
         if caps["compile_events"]:
             by_object = dict((r[3], int(r[5])) for r in recompiled)
             R.check(G, "1: the same statement in two procedures stays apart",
-                    sorted(by_object) == ["p1", "p2"] and by_object["p2"] - by_object["p1"] == 10,
+                    sorted(by_object) == ["dbo.p1", "dbo.p2"] and by_object["dbo.p2"] - by_object["dbo.p1"] == 10,
                     str(by_object) + out[-300:])
             R.check(G, "2: average recompile times keep decimals",
                     bool(recompiled) and all(decimals(r, 6) for r in recompiled),
@@ -5653,6 +5844,164 @@ def group_rds(server, password, R, caps):
                 "DROP DATABASE %s; END;" % (name, name, name))
 
 
+def group_sample_attribution(server, password, R, caps):
+    """Cases for issue #1264: what a one-shot sample counts, and which statement
+    its numbers and text belong to.
+
+    1. @requested_memory_mb limits the executions and totals, not only the plans.
+    2. compiles with @object_name returns only that object's parameterization rows.
+    3. An event_file sample that lost its first file warns, another does not.
+    4. The statement text of a query row belongs to the plan of that row.
+    5. Two statements of one procedure with the same wait type are two rows.
+    3 uses a copy of the procedure with event files of 3 MB."""
+    G = "SampleAttribution"
+    db = "sp_HumanEvents_test_1264"
+    host = "he_1264_test"
+    work_host = "he_1264_work"
+    proc_name = QS_PROC_DB + ".dbo.sp_HumanEvents"
+    drop = ("SET NOCOUNT ON; IF DB_ID(N'" + db + "') IS NOT NULL BEGIN "
+            "ALTER DATABASE [" + db + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+            "DROP DATABASE [" + db + "]; END;")
+
+    def run(sql, database=db):
+        out, err = _sqlcmd(server, password, "SET NOCOUNT ON; " + sql, database=database)
+        return out + "\n" + err
+
+    def session_up():
+        return _f1039_objects(
+            server, password, "master",
+            "SELECT 'RESULT|v|' + CONVERT(varchar(11), COUNT(*)) FROM sys.dm_xe_sessions AS s "
+            "WHERE EXISTS (SELECT 1 FROM sys.dm_exec_sessions AS es WHERE es.host_name = N'" + host + "' "
+            "AND s.name LIKE N'HumanEvents[_]%[_]' + CONVERT(nvarchar(11), es.session_id))"
+            + _F1039_EVENTS_ON + ";") not in (None, "0")
+
+    def sample(params, sql, procedure=proc_name, seconds=8):
+        args = _sqlcmd_prefix() + ["-S", server, "-U", "sa", "-P", password]
+        proc = subprocess.Popen(
+            args + ["-d", "master", "-W", "-h", "-1", "-y", "0", "-s", "^", "-w", "65535",
+                    "-H", host, "-t", "150", "-Q",
+                    "SET NOCOUNT ON; EXECUTE " + procedure + " @seconds_sample = %d, " % seconds +
+                    "@client_hostname = N'" + work_host + "', " + params + ";"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if _f1039_wait(session_up, 60, proc):
+            time.sleep(1)
+            subprocess.run(args + ["-d", db, "-H", work_host, "-Q", "SET NOCOUNT ON; " + sql],
+                           capture_output=True, timeout=60)
+        try:
+            out, err = proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+        return (out + err).decode("utf-8", errors="replace")
+
+    def lines(text, first):
+        return [line.split("^") for line in text.splitlines() if line.startswith(first + "^")]
+
+    def sorts(numbers):
+        """The same query with other literals: one hash pair, one plan handle for each."""
+        return "".join(
+            "EXECUTE (N'DECLARE @f char(200); SELECT @f = b.filler FROM dbo.big AS b "
+            "WHERE b.id <= %d ORDER BY b.filler OPTION (MAXDOP 1);'); " % n for n in numbers)
+
+    _sqlcmd(server, password, drop)
+    try:
+        # 130 has no memory grant feedback, which gives a small sort the grant of a large one
+        setup = run("CREATE DATABASE [" + db + "]; ALTER DATABASE [" + db + "] "
+                    "SET COMPATIBILITY_LEVEL = 130;", "master")
+        setup += run(
+            "CREATE TABLE dbo.big (id integer NOT NULL PRIMARY KEY, filler char(200) NOT NULL); "
+            "INSERT dbo.big (id, filler) SELECT TOP (200000) "
+            "ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), CONVERT(char(36), NEWID()) "
+            "FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b; "
+            "UPDATE STATISTICS dbo.big WITH FULLSCAN;")
+        for body in (
+            "dbo.usp_sort @n integer AS DECLARE @f char(200); SELECT @f = b.filler FROM dbo.big AS b "
+            "WHERE b.id <= @n ORDER BY b.filler OPTION (RECOMPILE, MAXDOP 1);",
+            "dbo.usp_named AS SELECT named_q = COUNT_BIG(*) FROM dbo.big AS b WHERE b.id < 5;",
+            "dbo.usp_waits AS WAITFOR DELAY '00:00:00.300'; WAITFOR DELAY '00:00:00.900';",
+        ):
+            setup += run("EXECUTE (N'CREATE PROCEDURE " + _esc(body) + "');")
+        setup += run(
+            "DECLARE @d nvarchar(max) = (SELECT m.definition FROM " + QS_PROC_DB + ".sys.sql_modules AS m "
+            "WHERE m.object_id = OBJECT_ID(N'" + proc_name + "')), @old nvarchar(100) = N'ELSE N''1024'''; "
+            "IF CHARINDEX(@old, @d) = 0 RAISERROR(N'marker not found', 16, 1); "
+            "SET @d = REPLACE(@d, @old, N'ELSE N''3'''); "
+            "SET @d = STUFF(@d, CHARINDEX(N'dbo.sp_HumanEvents', @d), LEN(N'dbo.sp_HumanEvents'), "
+            "N'dbo.sp_HumanEvents_3mb'); EXECUTE sys.sp_executesql @d;")
+        R.check(G, "setup: database, objects and a copy with small files",
+                not find_sql_errors(setup), str(find_sql_errors(setup)))
+        run(sorts([1001, 170000]) + "EXECUTE dbo.usp_sort 10; EXECUTE dbo.usp_named; EXECUTE dbo.usp_waits;")
+
+        # ----- 1: only the executions that asked for the memory -------------
+        small = list(range(1001, 1013))
+        for target in ("ring_buffer", "event_file"):
+            text = sample(
+                "@event_type = N'query', @query_duration_ms = 0, @requested_memory_mb = 10, "
+                "@target_output = N'" + target + "'",
+                sorts(small[:6] + [170000] + small[6:]) +
+                "EXECUTE dbo.usp_sort 1500; EXECUTE dbo.usp_sort 160000; EXECUTE dbo.usp_sort 1501; "
+                "EXECUTE dbo.usp_sort 150000; EXECUTE dbo.usp_sort 1502;", seconds=15)
+            rows = [r for r in _qs_parse(text)[0] if "b.filler FROM dbo.big" in r["statement"]]
+            got = sorted((r["object"], r["executions"], r["total_rows"].split(".")[0]) for r in rows)
+            R.check(G, "1: " + target + ": counts and rows are those of the large sorts only",
+                    got == [("NULL", "1", "170000"), ("usp_sort", "2", "310000")],
+                    "%s %s" % (got, find_sql_errors(text)))
+            R.check(G, "1: " + target + ": the text is the one of the large sort",
+                    [r for r in rows if "b.id <= 170000" in r["statement"]] != [], str(got))
+
+        # ----- 4: the plan and the text have the same literal ---------------
+        text = sample("@event_type = N'query', @query_duration_ms = 0", sorts(small))
+        rows = [r for r in _qs_parse(text)[0] if "b.filler FROM dbo.big" in r["statement"]]
+        literal = [re.search(r"b\.id <= (\d+)", r["statement"]) for r in rows]
+        R.check(G, "4: one row for all literals, with a plan for the literal of its text",
+                len(rows) == 1 and rows[0]["executions"] == "12" and literal[0] is not None
+                and 'ConstValue="(%s)"' % literal[0].group(1) in rows[0]["plan"],
+                "%s %s" % ([(r["statement"][:160], r["executions"]) for r in rows], find_sql_errors(text)))
+
+        # ----- 2: parameterization rows of the named procedure --------------
+        if caps["compile_events"] and caps["param_events"]:
+            # a new alias each time, so that the ad hoc query compiles too
+            for named, want in ((", @object_name = N'usp_named'", 1), ("", 2)):
+                text = sample("@event_type = N'compiles'" + named,
+                              "EXECUTE sys.sp_recompile N'dbo.usp_named'; EXECUTE dbo.usp_named; "
+                              "EXECUTE (N'SELECT other_%d = COUNT_BIG(*) FROM dbo.big AS b "
+                              "JOIN dbo.big AS b2 ON b2.id = b.id WHERE b.id < 6;');" % want)
+                rows = lines(text, "parameterization opportunities")
+                R.check(G, "2: %d parameterization row(s) %s @object_name" % (want, "with" if named else "without"),
+                        len(rows) == want, "%s %s" % (rows, find_sql_errors(text)))
+
+        # ----- 3: a first event file that is gone ---------------------------
+        def full(text):
+            return [line for line in text.splitlines()
+                    if line.startswith("Warning: ") and "event files" in line]
+
+        marker = "DECLARE @n bigint; SELECT @n = COUNT_BIG(*) FROM dbo.big AS early_marker; "
+        fill = ("DECLARE @i integer = 1, @s nvarchar(max) = N'DECLARE @n bigint; SELECT @n = COUNT_BIG(*) FROM "
+                "dbo.big AS b WHERE b.id = 1 /*' + REPLICATE(CONVERT(nvarchar(max), N'x'), 10000) + N'*/;'; "
+                "WHILE @i <= 5000 BEGIN EXECUTE (@s); SET @i += 1; END;")
+        files = "@event_type = N'query', @skip_plans = 1, @query_duration_ms = 0, @target_output = N'event_file', @max_memory_kb = 4096"
+        for label, extra, lost in (("rolled over", fill, True), ("not full", "", False)):
+            # a batch each, so that the filler has its own sql_text
+            text = sample(files, "EXECUTE (N'" + marker + "'); WAITFOR DELAY '00:00:01'; " + extra,
+                          "[" + db + "].dbo.sp_HumanEvents_3mb")
+            kept = [r for r in _qs_parse(text)[0] if "AS early_marker" in r["statement"]
+                    and "SELECT @n" in r["statement"][:40]]
+            R.check(G, "3: files " + label + ": first event " + ("lost, with a warning" if lost else "kept, no warning"),
+                    (not kept) == lost and bool(full(text)) == lost,
+                    "kept=%d warnings=%s %s" % (len(kept), full(text), find_sql_errors(text)))
+
+        # ----- 5: waits of two statements -----------------------------------
+        text = sample("@event_type = N'waits', @wait_type = N'WAITFOR', @wait_duration_ms = 100",
+                      "EXECUTE dbo.usp_waits; EXECUTE dbo.usp_waits; EXECUTE sys.sp_recompile N'dbo.usp_waits';")
+        rows = lines(text, "total waits by query and database")
+        got = sorted((r[5], re.sub(r"^<\?statement_text |\?>$", "", r[9]).strip()) for r in rows)
+        R.check(G, "5: one row for each statement that waited, with its own text",
+                got == [("2", "WAITFOR DELAY '00:00:00.300';"), ("2", "WAITFOR DELAY '00:00:00.900';")],
+                "%s %s" % (got, find_sql_errors(text)))
+    finally:
+        _sqlcmd(server, password, drop)
+
+
 # Every group, in run order, with the CI part that runs it (--part k/PART_COUNT).
 # CI runs each part on its own server, so balance the parts by the seconds in
 # the [timing] lines, not by the number of groups.
@@ -5748,12 +6097,14 @@ GROUPS = (
     (group_samples_and_logging, 3),
     (group_logging_views, 3),
     (group_blocking_sample, 2),
+    (group_sample_names, 2),
     (group_query_samples, 2),
     (group_query_sample_messages, 1),
     (group_logging_fixes, 1),
     (group_foreign_names, 1),
     (group_compiles_and_waits, 1),
     (group_xml_end_mark, 1),
+    (group_sample_attribution, 3),
     (group_blockviewer_analysis, 2),
     (group_blockviewer_chains, 2),
     (group_blockviewer_logging, 2),

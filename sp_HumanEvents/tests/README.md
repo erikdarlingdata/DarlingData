@@ -252,6 +252,14 @@ Cases for issue #1058: one-shot query samples and logging with a plan too deep f
 
 Cases for issues #1201 and #1202: a query sample keeps the actual plan apart from the rest of its event, an unknown `@query_sort_order` sorts by cpu, no NULL aggregate warning, and what the dropped events warnings say for a plan or a statement that is too big for a 4 MB session. It takes about two minutes.
 
+## SampleAttribution group
+
+Cases for issue #1264: `@requested_memory_mb` limits executions and totals, `@object_name` limits the parameterization rows of a compiles sample, an event_file sample that lost its first file warns, the text of a query row belongs to its plan, and waits of two statements in one procedure stay apart. It uses a copy of the procedure with event files of 3 MB. It takes about two minutes.
+
 ## Startup group
 
 Cases for issue #1061: runs that start at the same moment or from another caller, sessions left by an earlier request, a keeper definition that SQL Server refuses, NULL settings, SET ROWCOUNT, .xel files, and the installer. It creates and drops a login and a database, and takes about a minute.
+
+## SampleNames group
+
+Cases for issue #1264: a blocking sample with an RPC to a procedure that an open transaction altered, `@object_name` when the table of a key lock can't be looked up, and compiles and recompiles of two procedures with one name in different schemas. It creates and drops a database and a login, needs `blocked process threshold` at 5 seconds, and takes about a minute.
