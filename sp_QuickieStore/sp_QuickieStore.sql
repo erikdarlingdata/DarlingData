@@ -102,7 +102,7 @@ ALTER PROCEDURE
     @include_query_hash_totals bit = 0, /*will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides*/
     @include_maintenance bit = 0, /*Set this bit to 1 to add maintenance operations such as index creation to the result set*/
     @find_high_impact bit = 0, /*finds the vital few queries consuming disproportionate resources across cpu, duration, reads, writes, memory, and executions*/
-    @primary_window nvarchar(20) = NULL, /*with @find_high_impact, restricts results to queries whose majority activity is in this window: business, off-hours, or weekend*/
+    @primary_window nvarchar(20) = NULL, /*with @find_high_impact, restricts results to queries whose majority activity is in this window: business, off-hours, or weekend. It filters before the @top picks*/
     @find_parameter_sensitive bit = 0, /*finds plan shapes whose runtime metrics swing wildly across executions of the same plan: classic parameter sensitivity*/
     @plan_parsing bit = 0, /*shreds each plan once and returns an extra result set of plan findings (eager index spools, missing indexes, non-SARGable predicates, etc.)*/
     @help bit = 0, /*return available parameter details, etc.*/
@@ -166,7 +166,7 @@ BEGIN
                 WHEN N'@start_date' THEN 'the begin date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
                 WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally; an end date at or before @start_date is replaced with one seven days after it, with a message. The numbers are those of whole Query Store intervals: an interval that overlaps the dates counts in full'
                 WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results; without it they are in server local time, with the offset of each date on SQL Server 2022 and later and Azure, and with today''s offset on older versions'
-                WHEN N'@execution_count' THEN 'the minimum number of executions a query must have. All of its plans in the time period count (after @execution_type_desc and @workdays), not only the plans that pass the other filters'
+                WHEN N'@execution_count' THEN 'the minimum number of executions a query must have. All of its plans in the time period count (after @execution_type_desc and @workdays), not only the plans that pass the other filters. On 2022+ the variants of a parameter sensitive plan count together under their parent query'
                 WHEN N'@duration_ms' THEN 'a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period'
                 WHEN N'@execution_type_desc' THEN 'the type of execution you want to filter by (regular, aborted, exception, failed); failed bundles aborted and exception'
                 WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for; without @procedure_name, all procedures in that schema'
@@ -208,7 +208,7 @@ BEGIN
                 WHEN N'@include_query_hash_totals' THEN N'will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides'
                 WHEN N'@include_maintenance' THEN N'Set this bit to 1 to add maintenance operations such as index creation to the result set. The procedure''s own statements are left out with them at 0'
                 WHEN N'@find_high_impact' THEN N'finds the vital few queries consuming disproportionate resources across cpu, duration, reads, writes, memory, and executions'
-                WHEN N'@primary_window' THEN N'with @find_high_impact, restricts results to queries whose majority activity is in this window (business, off-hours, or weekend)'
+                WHEN N'@primary_window' THEN N'with @find_high_impact, restricts results to queries whose majority activity is in this window (business, off-hours, or weekend). It filters before the @top picks'
                 WHEN N'@find_parameter_sensitive' THEN N'finds plan shapes whose runtime metrics swing wildly across executions of the same plan: classic parameter sensitivity'
                 WHEN N'@plan_parsing' THEN N'shreds each plan once and returns an extra result set of plan findings (eager index spools, missing indexes, non-SARGable predicates, etc.)'
                 WHEN N'@help' THEN 'how you got here'
@@ -457,6 +457,7 @@ BEGIN
     SELECT '    Unknown: a Query Store interval longer than 60 minutes (the 1440 minute setting) can cross a' UNION ALL
     SELECT '    window boundary, so the window cannot be told. @primary_window leaves these queries out.' UNION ALL
     SELECT '    Use @primary_window = ''business'' / ''off-hours'' / ''weekend'' to filter to queries whose majority activity falls in that window.' UNION ALL
+    SELECT '    It filters before the top-N picks. Shares and percentiles are still computed over the full workload.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'object_name: the stored procedure, function, or trigger this query belongs to, or "Adhoc" for ad hoc SQL' UNION ALL
     SELECT 'query_sql_text: representative query text (the most-executed variant for this query_hash)' UNION ALL
@@ -532,7 +533,8 @@ BEGIN
     SELECT '    Only regular executions feed the statistics; aborted and exception executions are counted separately.' UNION ALL
     SELECT '    This mode honors @top, @sort_order, @execution_count, @duration_ms, and the hash-based' UNION ALL
     SELECT '    include/ignore lists (@include_query_hashes, @ignore_query_hashes, @include_plan_hashes,' UNION ALL
-    SELECT '    @ignore_plan_hashes), which filter shapes before the top-N cut. The other filter parameters' UNION ALL
+    SELECT '    @ignore_plan_hashes), which filter shapes before the top-N cut. With both include lists, a shape that' UNION ALL
+    SELECT '    is in either one is returned, and the ignore lists still win. The other filter parameters' UNION ALL
     SELECT '    (@procedure_name, @query_text_search, the id-based lists, etc.) do not apply here.' UNION ALL
     SELECT '    Maintenance queries are left out unless @include_maintenance = 1.' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
@@ -7748,133 +7750,6 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     );
 
     /*
-    Step 2: Top N per metric (static SQL, temp tables only).
-    query_hash breaks ties, so a rerun picks the same hashes at the cut.
-    */
-    INSERT
-        #hi_interesting WITH (TABLOCK)
-    (
-        query_hash
-    )
-    SELECT
-        qs.query_hash
-    FROM
-    (
-        SELECT TOP (@top)
-            qs.query_hash
-        FROM #hi_query_stats AS qs
-        WHERE EXISTS
-        (
-            SELECT
-                1/0
-            FROM #hi_eligible AS e
-            WHERE e.query_hash = qs.query_hash
-        )
-        ORDER BY qs.total_cpu_ms DESC, qs.query_hash
-
-        UNION
-
-        SELECT TOP (@top)
-            qs.query_hash
-        FROM #hi_query_stats AS qs
-        WHERE EXISTS
-        (
-            SELECT
-                1/0
-            FROM #hi_eligible AS e
-            WHERE e.query_hash = qs.query_hash
-        )
-        ORDER BY qs.total_duration_ms DESC, qs.query_hash
-
-        UNION
-
-        SELECT TOP (@top)
-            qs.query_hash
-        FROM #hi_query_stats AS qs
-        WHERE EXISTS
-        (
-            SELECT
-                1/0
-            FROM #hi_eligible AS e
-            WHERE e.query_hash = qs.query_hash
-        )
-        ORDER BY qs.total_physical_reads_mb DESC, qs.query_hash
-
-        UNION
-
-        SELECT TOP (@top)
-            qs.query_hash
-        FROM #hi_query_stats AS qs
-        WHERE qs.total_writes_mb > 0
-        AND   EXISTS
-        (
-            SELECT
-                1/0
-            FROM #hi_eligible AS e
-            WHERE e.query_hash = qs.query_hash
-        )
-        ORDER BY qs.total_writes_mb DESC, qs.query_hash
-
-        UNION
-
-        SELECT TOP (@top)
-            qs.query_hash
-        FROM #hi_query_stats AS qs
-        WHERE EXISTS
-        (
-            SELECT
-                1/0
-            FROM #hi_eligible AS e
-            WHERE e.query_hash = qs.query_hash
-        )
-        ORDER BY qs.total_memory_mb DESC, qs.query_hash
-
-        UNION
-
-        SELECT TOP (@top)
-            qs.query_hash
-        FROM #hi_query_stats AS qs
-        WHERE EXISTS
-        (
-            SELECT
-                1/0
-            FROM #hi_eligible AS e
-            WHERE e.query_hash = qs.query_hash
-        )
-        ORDER BY qs.total_executions DESC, qs.query_hash
-
-        UNION
-
-        SELECT TOP (@top)
-            qs.query_hash
-        FROM #hi_query_stats AS qs
-        WHERE qs.total_tempdb_mb > 0
-        AND   EXISTS
-        (
-            SELECT
-                1/0
-            FROM #hi_eligible AS e
-            WHERE e.query_hash = qs.query_hash
-        )
-        ORDER BY qs.total_tempdb_mb DESC, qs.query_hash
-
-        UNION
-
-        SELECT TOP (@top)
-            qs.query_hash
-        FROM #hi_query_stats AS qs
-        WHERE qs.total_rows > 0
-        AND   EXISTS
-        (
-            SELECT
-                1/0
-            FROM #hi_eligible AS e
-            WHERE e.query_hash = qs.query_hash
-        )
-        ORDER BY qs.total_rows DESC, qs.query_hash
-    ) AS qs;
-
-    /*
     Step 3: Score with PERCENT_RANK (static SQL, SELECT INTO)
     A metric with a total of 0 (tempdb before SQL Server 2017, for one)
     gets a NULL percentile, so it does not count in the score.
@@ -7970,7 +7845,10 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     INTO #hi_scored
     FROM #hi_query_stats AS qs;
 
-    /*Step 3b: Stage query_ids for interesting hashes (reused by text, time bucketing, and identifiers)*/
+    /*
+    Step 3b: Stage query_ids for every eligible hash, for the time bucketing.
+    Step 4c cuts them down to the picked hashes, for the text and the identifiers.
+    */
     SELECT
         @current_table = 'inserting #hi_id_staging_queries',
         @sql = @isolation_level;
@@ -7992,8 +7870,8 @@ SELECT DISTINCT
     qsq.query_id,
     qsq.query_text_id
 FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-JOIN #hi_interesting AS i
-    ON qsq.query_hash = i.query_hash
+JOIN #hi_eligible AS e
+    ON qsq.query_hash = e.query_hash
 OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
@@ -8011,119 +7889,6 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
     )
     EXECUTE sys.sp_executesql
         @sql;
-
-    IF @troubleshoot_performance = 1
-    BEGIN
-        SET STATISTICS XML OFF;
-
-        EXECUTE sys.sp_executesql
-            @troubleshoot_update,
-          N'@current_table nvarchar(100)',
-            @current_table;
-
-        EXECUTE sys.sp_executesql
-            @troubleshoot_info,
-          N'@sql nvarchar(max),
-            @current_table nvarchar(100)',
-            @sql,
-            @current_table;
-    END;
-
-    /*
-    Step 3c: Representative query text per query_hash.
-    query_text_id comes from the staging table, so this does not read
-    sys.query_store_query again. The hash join reads each view once:
-    nested loops read the in-memory part of the plan and query views
-    again for every staged row, about 14 ms each, 10 seconds in all
-    on a Query Store with 16,000 queries.
-    */
-    SELECT
-        @current_table = 'inserting #hi_representative_text',
-        @sql = @isolation_level;
-
-    IF @troubleshoot_performance = 1
-    BEGIN
-        EXECUTE sys.sp_executesql
-            @troubleshoot_insert,
-          N'@current_table nvarchar(100)',
-            @current_table;
-
-        SET STATISTICS XML ON;
-    END;
-
-    SELECT
-        @sql += N'
-SELECT
-    ranked.query_hash,
-    qsqt.query_sql_text,
-    ranked.rn
-FROM
-(
-    SELECT
-        sq.query_hash,
-        sq.query_text_id,
-        rn =
-            ROW_NUMBER() OVER
-            (
-                PARTITION BY sq.query_hash
-                ORDER BY SUM(qsrs.count_executions) DESC, sq.query_text_id
-            )
-    FROM #hi_id_staging_queries AS sq
-    JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-        ON qsp.query_id = sq.query_id
-    JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-        ON qsrs.plan_id = qsp.plan_id
-    JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
-        ON qsrsi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
-    WHERE qsrsi.end_time   >  @start_date
-    AND   qsrsi.start_time <  @end_date' + @nc10;
-
-    SELECT
-        @sql += N'    GROUP BY
-        sq.query_hash,
-        sq.query_text_id
-) AS ranked
-JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
-    ON qsqt.query_text_id = ranked.query_text_id
-WHERE ranked.rn = 1
-OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
-
-    IF @debug = 1
-    BEGIN
-        PRINT LEN(@sql);
-        PRINT @sql;
-    END;
-
-    INSERT
-        #hi_representative_text WITH (TABLOCK)
-    (
-        query_hash,
-        query_sql_text,
-        rn
-    )
-    EXECUTE sys.sp_executesql
-        @sql,
-      N'@start_date datetimeoffset(7),
-        @end_date datetimeoffset(7)',
-        @start_date,
-        @end_date;
-
-    SELECT
-        @sql =
-            REPLACE(@surrogate_repair_sql, N'{table}', N'#hi_representative_text');
-
-    EXECUTE sys.sp_executesql
-        @sql,
-      N'@surrogate_any nvarchar(10),
-        @surrogate_high_unpaired nvarchar(20),
-        @surrogate_low_unpaired nvarchar(20),
-        @surrogate_high_at_end nvarchar(10),
-        @surrogate_low_at_start nvarchar(10)',
-        @surrogate_any,
-        @surrogate_high_unpaired,
-        @surrogate_low_unpaired,
-        @surrogate_high_at_end,
-        @surrogate_low_at_start;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -8446,6 +8211,294 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
     )
     BEGIN
         RAISERROR('Warning: a Query Store interval longer than 60 minutes can cross a window boundary, so primary_window is Unknown for some queries. @primary_window leaves those queries out.', 10, 1) WITH NOWAIT;
+    END;
+
+    /*
+    Step 4b: @primary_window narrows the eligible hashes before the
+    top-N picks, so a query outside the window does not take a slot.
+    */
+    DECLARE
+        @hi_window_removed bit = 0;
+
+    IF @primary_window IS NOT NULL
+    BEGIN
+        DELETE
+            e
+        FROM #hi_eligible AS e
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_primary_window AS pw
+            WHERE pw.query_hash = e.query_hash
+            AND   pw.primary_window LIKE
+                CASE
+                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'b%'
+                    THEN N'Business%'
+                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'o%'
+                    THEN N'Off-hours%'
+                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'w%'
+                    THEN N'Weekend%'
+                END
+        );
+
+        IF ROWCOUNT_BIG() > 0
+        BEGIN
+            SELECT
+                @hi_window_removed = 1;
+        END;
+    END;
+
+    /*
+    Step 4c: Top N per metric (static SQL, temp tables only).
+    query_hash breaks ties, so a rerun picks the same hashes at the cut.
+    */
+    INSERT
+        #hi_interesting WITH (TABLOCK)
+    (
+        query_hash
+    )
+    SELECT
+        qs.query_hash
+    FROM
+    (
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_cpu_ms DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_duration_ms DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_physical_reads_mb DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE qs.total_writes_mb > 0
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_writes_mb DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_memory_mb DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_executions DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE qs.total_tempdb_mb > 0
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_tempdb_mb DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE qs.total_rows > 0
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_rows DESC, qs.query_hash
+    ) AS qs;
+
+    /*Keep the staged query_ids of the picked hashes only*/
+    DELETE
+        sq
+    FROM #hi_id_staging_queries AS sq
+    WHERE NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #hi_interesting AS i
+        WHERE i.query_hash = sq.query_hash
+    );
+
+    /*
+    Step 4d: Representative query text per query_hash.
+    query_text_id comes from the staging table, so this does not read
+    sys.query_store_query again. The hash join reads each view once:
+    nested loops read the in-memory part of the plan and query views
+    again for every staged row, about 14 ms each, 10 seconds in all
+    on a Query Store with 16,000 queries.
+    */
+    SELECT
+        @current_table = 'inserting #hi_representative_text',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    ranked.query_hash,
+    qsqt.query_sql_text,
+    ranked.rn
+FROM
+(
+    SELECT
+        sq.query_hash,
+        sq.query_text_id,
+        rn =
+            ROW_NUMBER() OVER
+            (
+                PARTITION BY sq.query_hash
+                ORDER BY SUM(qsrs.count_executions) DESC, sq.query_text_id
+            )
+    FROM #hi_id_staging_queries AS sq
+    JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+        ON qsp.query_id = sq.query_id
+    JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+        ON qsrs.plan_id = qsp.plan_id
+    JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
+        ON qsrsi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+    WHERE qsrsi.end_time   >  @start_date
+    AND   qsrsi.start_time <  @end_date' + @nc10;
+
+    SELECT
+        @sql += N'    GROUP BY
+        sq.query_hash,
+        sq.query_text_id
+) AS ranked
+JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+    ON qsqt.query_text_id = ranked.query_text_id
+WHERE ranked.rn = 1
+OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_representative_text WITH (TABLOCK)
+    (
+        query_hash,
+        query_sql_text,
+        rn
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@start_date datetimeoffset(7),
+        @end_date datetimeoffset(7)',
+        @start_date,
+        @end_date;
+
+    SELECT
+        @sql =
+            REPLACE(@surrogate_repair_sql, N'{table}', N'#hi_representative_text');
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@surrogate_any nvarchar(10),
+        @surrogate_high_unpaired nvarchar(20),
+        @surrogate_low_unpaired nvarchar(20),
+        @surrogate_high_at_end nvarchar(10),
+        @surrogate_low_at_start nvarchar(10)',
+        @surrogate_any,
+        @surrogate_high_unpaired,
+        @surrogate_low_unpaired,
+        @surrogate_high_at_end,
+        @surrogate_low_at_start;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
     END;
 
     /*Step 5: Wait stats (SQL 2017+ only, two-stage approach)*/
@@ -9303,37 +9356,6 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
      OR s.has_large_share = 1
     );
 
-    /*@primary_window: remove the rows outside it, and note whether there were any*/
-    DECLARE
-        @hi_window_removed bit = 0;
-
-    IF @primary_window IS NOT NULL
-    BEGIN
-        DELETE
-            o
-        FROM #hi_output AS o
-        WHERE NOT EXISTS
-        (
-            SELECT
-                1/0
-            WHERE o.primary_window LIKE
-                CASE
-                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'b%'
-                    THEN N'Business%'
-                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'o%'
-                    THEN N'Off-hours%'
-                    WHEN LOWER(@primary_window COLLATE Latin1_General_100_CI_AS) LIKE N'w%'
-                    THEN N'Weekend%'
-                END
-        );
-
-        IF ROWCOUNT_BIG() > 0
-        BEGIN
-            SELECT
-                @hi_window_removed = 1;
-        END;
-    END;
-
     IF @troubleshoot_performance = 1
     BEGIN
         SET STATISTICS XML OFF;
@@ -9505,9 +9527,9 @@ OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
                 THEN N'No Query Store runtime stats in the time window.'
                 WHEN @hi_surfaced = 0
                  AND @hi_window_removed = 1
-                THEN N'No detail rows: no query_hash with an impact score of 0.50 or more, or a large share of a total, is in the requested @primary_window. Run without @primary_window to see the others.'
+                THEN N'No detail rows: of the query hashes in the requested @primary_window, none of the top ones per metric (@top) has an impact score of 0.50 or more, or a large share of a total. Run without @primary_window to see the others.'
                 WHEN @hi_surfaced = 0
-                THEN N'No detail rows: no eligible query_hash has an impact score of 0.50 or more, or a large share of a total.'
+                THEN N'No detail rows: none of the top query hashes per metric (@top) has an impact score of 0.50 or more, or a large share of a total.'
                 WHEN @hi_max_pct >= 50
                 THEN N'Tune the surfaced queries for the most impact.' + @hi_basis
                 WHEN @hi_max_pct >= 25
@@ -10721,13 +10743,22 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
             )
         )
     )
+    /*A shape that is in either include list is returned*/
     AND
     (
-        NOT EXISTS
         (
-            SELECT
-                1/0
-            FROM #include_query_hashes AS iqh
+            NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #include_query_hashes AS iqh
+            )
+        AND NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #include_plan_hashes AS iph
+            )
         )
      OR EXISTS
         (
@@ -10735,15 +10766,6 @@ OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
                 1/0
             FROM #include_query_hashes AS iqh
             WHERE iqh.query_hash = ps.query_hash
-        )
-    )
-    AND
-    (
-        NOT EXISTS
-        (
-            SELECT
-                1/0
-            FROM #include_plan_hashes AS iph
         )
      OR EXISTS
         (
@@ -12323,12 +12345,16 @@ SELECT
 
 /*
 @duration_ms filters plans, not intervals.
-A plan qualifies when any one of its runtime stats intervals in the
+A plan qualifies when the average of any one of its intervals in the
 time period meets @duration_ms. Every interval of a qualifying plan
 then counts, so its executions, totals and averages cover all of its
 runs. Filtering the intervals themselves dropped the fast runs of a
 plan before they were added up, which understated executions and
 totals and overstated averages.
+
+Query Store can hold two rows for one plan, interval, and execution
+type, one from disk and one from memory, so the test is on their
+total duration divided by their total executions.
 
 The interval filters built so far (time period, execution type, work
 hours) apply to the intervals that are looked at here. Plan level
@@ -12360,11 +12386,14 @@ BEGIN
 
     SELECT
         @sql += N'
+    SELECT DISTINCT
+        interval_averages.plan_id
+    FROM
+    (
     SELECT
         qsrs.plan_id
     FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-    WHERE qsrs.avg_duration >= (@duration_ms * 1000.)
-    AND
+    WHERE
     (
         (
             1 = 1
@@ -12393,7 +12422,13 @@ BEGIN
     + N'
     )
     GROUP BY
-        qsrs.plan_id
+        qsrs.plan_id,
+        qsrs.runtime_stats_interval_id,
+        qsrs.execution_type
+    HAVING
+        SUM(qsrs.avg_duration * qsrs.count_executions) >=
+        CONVERT(float, @duration_ms) * 1000 * SUM(qsrs.count_executions)
+    ) AS interval_averages
     OPTION(RECOMPILE/*sp_QuickieStore own statement*/);' + @nc10;
 
     IF @debug = 1
@@ -14110,7 +14145,9 @@ We just need to know that these plans have enough executions.
 
 The rows are summed per query, and query_id comes from
 sys.query_store_plan, which has it, instead of a join to
-sys.query_store_query.
+sys.query_store_query. On SQL Server 2022 and later, the variants of
+a parameter sensitive plan have their own query_ids, so they are
+summed under their parent query_id.
 
 The executions are counted in the current time period only, over
 every plan of the query: the execution type and work hours filters
@@ -14123,6 +14160,36 @@ filtered out of the comparison it belongs in.
 */
 IF @execution_count > 0
 BEGIN
+    /*Every plan with its query_id, or the parent query_id for a variant*/
+    DECLARE
+        @plans_by_parent nvarchar(max);
+
+    SELECT
+        @plans_by_parent =
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN N'
+    (
+        SELECT
+            qsp.plan_id,
+            query_id =
+                ISNULL(qsqv.parent_query_id, qsp.query_id)
+        FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+        LEFT JOIN
+        (
+            SELECT
+                qsqv.query_variant_query_id,
+                parent_query_id =
+                    MAX(qsqv.parent_query_id)
+            FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+            GROUP BY
+                qsqv.query_variant_query_id
+        ) AS qsqv
+          ON qsqv.query_variant_query_id = qsp.query_id
+    )'
+                ELSE @database_name_quoted + N'.sys.query_store_plan'
+            END;
+
     SELECT
         @current_table = 'inserting #plan_ids_having_enough_executions',
         @sql = @isolation_level;
@@ -14145,7 +14212,7 @@ BEGIN
     (
        SELECT
            qsp.query_id
-       FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+       FROM ' + @plans_by_parent + N' AS qsp
        JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
          ON qsp.plan_id = qsrs.plan_id
        WHERE 1 = 1
@@ -14156,7 +14223,7 @@ BEGIN
        HAVING
            SUM(qsrs.count_executions) >= @execution_count
     ) AS qualifying_queries
-    JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp_all
+    JOIN ' + @plans_by_parent + N' AS qsp_all
       ON qsp_all.query_id = qualifying_queries.query_id
     OPTION(RECOMPILE, HASH JOIN/*sp_QuickieStore own statement*/);' + @nc10;
 
