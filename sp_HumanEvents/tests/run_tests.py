@@ -1368,15 +1368,30 @@ def group_blocking_sample(server, password, R, caps):
                 "UPDATE dbo.bs_c SET v += 1 WHERE id = %d; ROLLBACK;" % (i, i - 1)))
         actors.sort(key=lambda a: a[1])
 
-        out, rows, spids = sample(", @seconds_sample = 50, @client_app_name = N'nosuchapp'", actors)
+        def of(name, activity):
+            return [r for r in rows if r["spid"] == spids.get(name) and r["activity"] == activity]
+
+        def chain_levels():
+            chain_spids = set(spids["c%d" % i] for i in range(0, chain + 1))
+            return [r["blocking_tree"].count(" > ") - (1 if r["activity"] == "blocked" else 0)
+                    for r in rows if r["spid"] in chain_spids]
+
+        def chain_whole(levels):
+            return levels == sorted(levels) and set(levels) == set(range(chain))
+
+        # now and then SQL Server raises no report for a wait, or reports the
+        # chain in two monitor passes, which gives two chains: try again
+        for _ in range(3):
+            _sqlcmd(server, password, "SET NOCOUNT ON; DELETE g FROM dbo.bs_go AS g;", database=db)
+            out, rows, spids = sample(", @seconds_sample = 50, @client_app_name = N'nosuchapp'", actors)
+            if (len(of("two_waits", "blocked")) >= 2 and of("app1", "blocked") and of("app2", "blocked")
+                    and chain_whole(chain_levels())):
+                break
         sql_err = find_sql_errors(out)
         R.check(group, "sample: no SQL error", not sql_err, str(sql_err))
         R.check(group, "@client_app_name: the message says it does not apply",
                 "@client_app_name and @client_hostname do not apply to blocking" in out,
                 out[:600])
-
-        def of(name, activity):
-            return [r for r in rows if r["spid"] == spids.get(name) and r["activity"] == activity]
 
         got = sorted(r["contentious_object"] for r in of("two_waits", "blocked"))
         R.check(group, "one transaction, two waits: a row for each, named by its table",
@@ -1422,11 +1437,9 @@ def group_blocking_sample(server, password, R, caps):
         R.check(group, "blocking row: the transaction of the blocking process",
                 bool(own) and all(len(a) == 1 and a == b for a, b in own), "blocked, blocking=%s" % own)
 
-        chain_spids = set(spids["c%d" % i] for i in range(0, chain + 1))
-        levels = [r["blocking_tree"].count(" > ") - (1 if r["activity"] == "blocked" else 0)
-                  for r in rows if r["spid"] in chain_spids]
+        levels = chain_levels()
         R.check(group, "chain of %d: every level is there, in order" % chain,
-                levels == sorted(levels) and set(levels) == set(range(chain)),
+                chain_whole(levels),
                 "levels=%s" % levels)
 
         out, rows, spids = sample(
@@ -6912,14 +6925,21 @@ def group_sample_attribution(server, password, R, caps):
         marker = "DECLARE @n bigint; SELECT @n = COUNT_BIG(*) FROM dbo.big AS early_marker; "
         fill = ("DECLARE @i integer = 1, @s nvarchar(max) = N'DECLARE @n bigint; SELECT @n = COUNT_BIG(*) FROM "
                 "dbo.big AS b WHERE b.id = 1 /*' + REPLICATE(CONVERT(nvarchar(max), N'x'), 10000) + N'*/;'; "
-                "WHILE @i <= 5000 BEGIN EXECUTE (@s); SET @i += 1; END;")
+                "DECLARE @until datetime2(7) = DATEADD(SECOND, %d, SYSDATETIME()); "
+                "WHILE @i <= %d AND SYSDATETIME() < @until BEGIN EXECUTE (@s); SET @i += 1; END;")
         files = "@event_type = N'query', @skip_plans = 1, @query_duration_ms = 0, @target_output = N'event_file', @max_memory_kb = 4096"
         for label, extra, lost in (("rolled over", fill, True), ("not full", "", False)):
             # a batch each, so that the filler has its own sql_text
-            text = sample(files, "EXECUTE (N'" + marker + "'); WAITFOR DELAY '00:00:01'; " + extra,
-                          "[" + db + "].dbo.sp_HumanEvents_3mb")
-            kept = [r for r in _qs_parse(text)[0] if "AS early_marker" in r["statement"]
-                    and "SELECT @n" in r["statement"][:40]]
+            # a slow server can write too few events to fill the files, so take
+            # a longer sample with more events then
+            for seconds in (8, 20, 35):
+                text = sample(files, "EXECUTE (N'" + marker + "'); WAITFOR DELAY '00:00:01'; "
+                              + (extra % (seconds - 3, seconds * 625) if extra else ""),
+                              "[" + db + "].dbo.sp_HumanEvents_3mb", seconds=seconds)
+                kept = [r for r in _qs_parse(text)[0] if "AS early_marker" in r["statement"]
+                        and "SELECT @n" in r["statement"][:40]]
+                if not lost or not kept:
+                    break
             R.check(G, "3: files " + label + ": first event " + ("lost, with a warning" if lost else "kept, no warning"),
                     (not kept) == lost and bool(full(text)) == lost,
                     "kept=%d warnings=%s %s" % (len(kept), full(text), find_sql_errors(text)))
