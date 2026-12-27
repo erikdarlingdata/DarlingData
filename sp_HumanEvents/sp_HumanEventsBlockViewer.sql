@@ -124,7 +124,7 @@ BEGIN
                  WHEN N'@start_date' THEN 'filter by date'
                  WHEN N'@end_date' THEN 'filter by date; without @start_date, the 7 days before it'
                  WHEN N'@database_name' THEN 'filter by database name'
-                 WHEN N'@object_name' THEN 'filter by schema.table name (ignored for the system_health session)'
+                 WHEN N'@object_name' THEN 'filter by schema.table name (ignored for the system_health session). needs metadata access (VIEW DEFINITION) in the databases with the blocking'
                  WHEN N'@target_database' THEN 'database containing the table with blocked process report data'
                  WHEN N'@target_schema' THEN 'schema of the table containing blocked process report data'
                  WHEN N'@target_table' THEN 'table containing blocked process report data'
@@ -288,7 +288,25 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     RETURN;
 END;
 
-/*Check if the blocked process report is on at all*/
+/*
+Check if the blocked process report is on at all. A session can still hold
+reports from when it was on, so a run that reads one goes on, and the check
+after the read gives the setup message when there are none.
+*/
+DECLARE
+    @threshold_is_off bit = 0,
+    @threshold_message nvarchar(1000) =
+        CASE
+            WHEN DB_ID(N'rdsadmin') IS NOT NULL
+            THEN N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled.
+On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.'
+            ELSE N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
+EXECUTE sys.sp_configure ''show advanced options'', 1;
+RECONFIGURE;
+EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
+RECONFIGURE;'
+        END;
+
 IF EXISTS
 (
     SELECT
@@ -303,30 +321,18 @@ Table-source mode reads blocked process report XML somebody already
 captured into a table, so the server's CURRENT threshold setting has
 no bearing on it. The exemption needs both @target_table and
 @target_column, because both are required to pass the table validation
-further down. It is only a threshold exemption: a call that supplies
-only one of the two is not exempt, so it meets this check first. When
-the threshold is set, it then reaches the promotion to table mode
-below (either parameter promotes unless the session is system_health)
-and fails that validation before any reading starts.
+further down.
 */
 AND (@target_table IS NULL OR @target_column IS NULL)
 BEGIN
-    IF DB_ID(N'rdsadmin') IS NOT NULL
+    SET @threshold_is_off = 1;
+
+    /*A logging run is set up to collect new reports, and there are none*/
+    IF @log_to_table = 1
     BEGIN
-        RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled.
-On Amazon RDS, set blocked process threshold (s) to 5 in the DB parameter group. sp_configure is not allowed there.',
-        11, 0) WITH NOWAIT;
+        RAISERROR(@threshold_message, 11, 0) WITH NOWAIT;
+        RETURN;
     END;
-    ELSE
-    BEGIN
-        RAISERROR(N'Unless you want to use the lousy version in system_health, the blocked process report needs to be enabled:
-EXECUTE sys.sp_configure ''show advanced options'', 1;
-RECONFIGURE;
-EXECUTE sys.sp_configure ''blocked process threshold'', 5; /* Seconds of blocking before a report is generated */
-RECONFIGURE;',
-        11, 0) WITH NOWAIT;
-    END;
-    RETURN;
 END;
 
 /*Check if the blocked process report is well-configured*/
@@ -339,8 +345,9 @@ IF EXISTS
     AND   CONVERT(integer, c.value_in_use) <> 5
 )
 AND @session_name NOT LIKE N'system%health'
-/* Same table-mode exemption as the hard gate above. */
+/* Same table-mode exemption as the check above. */
 AND (@target_table IS NULL OR @target_column IS NULL)
+AND @threshold_is_off = 0
 BEGIN
     IF DB_ID(N'rdsadmin') IS NOT NULL
     BEGIN
@@ -406,9 +413,10 @@ DECLARE
     @ring_buffer_truncated bit = 0,
     @target_found bit = 0,
     @reports_left_out integer,
-    @missing_permission nvarchar(60),
+    @missing_permission nvarchar(200),
     @lock_timeout_changed bit = 0,
     @plan_sql nvarchar(max) = N'',
+    @plan_cache_check bigint,
     @inputbuf_bom nvarchar(1) =
         CONVERT(nvarchar(1), 0x0a00, 0),
     @start_date_original datetime2 = @start_date,
@@ -1466,6 +1474,11 @@ BEGIN
         ELSE
         BEGIN
             RAISERROR('A session with the name %s does not exist or is not currently active.', 11, 1, @session_name) WITH NOWAIT;
+
+            IF @threshold_is_off = 1
+            BEGIN
+                RAISERROR(@threshold_message, 11, 0) WITH NOWAIT;
+            END;
         END;
 
         RETURN;
@@ -1498,6 +1511,11 @@ BEGIN
         ELSE
         BEGIN
             RAISERROR('A session with the name %s does not exist or is not currently active.', 11, 1, @session_name) WITH NOWAIT;
+
+            IF @threshold_is_off = 1
+            BEGIN
+                RAISERROR(@threshold_message, 11, 0) WITH NOWAIT;
+            END;
         END;
 
         RETURN;
@@ -1938,6 +1956,26 @@ BEGIN
     JOIN #x AS x
       ON x.id = most_recent.id
     OPTION(RECOMPILE);
+END;
+
+/*The threshold is 0: say so, and stop when there are no old reports to show*/
+IF @threshold_is_off = 1
+BEGIN
+    IF EXISTS
+    (
+        SELECT
+            1/0
+        FROM #blocking_xml AS bx
+    )
+    BEGIN
+        RAISERROR(N'The blocked process threshold is 0, so no new blocked process reports are made. These are the reports that the session %s still has. Run again with @help = 1 to see how to turn the threshold on.', 10, 1, @session_name) WITH NOWAIT;
+    END;
+    ELSE
+    BEGIN
+        RAISERROR(N'The session %s has no blocked process reports in this time range. Use an earlier @start_date to look for older ones.', 10, 1, @session_name) WITH NOWAIT;
+        RAISERROR(@threshold_message, 11, 0) WITH NOWAIT;
+        RETURN;
+    END;
 END;
 
 /*
@@ -4880,6 +4918,110 @@ JOIN #blocks AS resolved
 WHERE unresolved.contentious_object LIKE N'Unresolved%'
 OPTION(RECOMPILE);
 
+/*
+A login without metadata access in a database can't read the object names
+there, so the @object_name filter leaves those rows out. Say how many and
+where. SELECT on the whole database shows the names of its tables too.
+Lookups that timed out have their own message above.
+*/
+IF  @object_name IS NOT NULL
+AND @object_name NOT LIKE N'Unresolved%'
+AND @object_name NOT LIKE N'Database: %'
+AND ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0) = 0
+BEGIN
+    DECLARE
+        @unread_rows integer = 0,
+        @unread_databases nvarchar(4000) = N'';
+
+    SELECT DISTINCT
+        b.monitor_loop,
+        b.blocking_desc,
+        b.blocked_desc,
+        d.database_name
+    INTO #unread_names
+    FROM #blocks AS b
+    CROSS APPLY
+    (
+        SELECT
+            database_name =
+                DB_NAME
+                (
+                    CASE
+                        WHEN b.resource_database_id IS NOT NULL
+                        THEN b.resource_database_id
+                        WHEN b.object_id > 0
+                        AND  DB_NAME(b.database_id) = b.database_name
+                        THEN b.database_id
+                    END
+                )
+    ) AS d
+    WHERE b.activity = 'blocked'
+    AND   b.contentious_object LIKE N'Unresolved%'
+    AND   b.contentious_object NOT LIKE N'%(name lookup timed out)%'
+    /*only locks that lead to an object*/
+    AND
+    (
+         b.resource_object_id > 0
+      OR b.object_id > 0
+      OR b.resource_hobt_id IS NOT NULL
+      OR
+      (
+            b.resource_page_id IS NOT NULL
+        AND (@product_version >= 15 OR @azure = 1)
+      )
+    )
+    AND   DATABASEPROPERTYEX(d.database_name, 'Status') = N'ONLINE'
+    AND   ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.database_name), N'DATABASE', N'VIEW DEFINITION'), 0) = 0
+    AND   ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(d.database_name), N'DATABASE', N'SELECT'), 0) = 0
+    OPTION(RECOMPILE);
+
+    /*the same rows that the results below would list*/
+    SELECT
+        @unread_rows = COUNT(*)
+    FROM
+    (
+        SELECT DISTINCT
+            b.transaction_id,
+            b.spid,
+            b.ecid,
+            b.activity,
+            b.contentious_object,
+            b.wait_id
+        FROM #blocks AS b
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #unread_names AS un
+            WHERE un.monitor_loop = b.monitor_loop
+            AND   un.blocking_desc = b.blocking_desc
+            AND   un.blocked_desc = b.blocked_desc
+        )
+    ) AS b
+    OPTION(RECOMPILE);
+
+    IF @unread_rows > 0
+    BEGIN
+        SELECT
+            @unread_databases +=
+                CASE
+                    WHEN @unread_databases = N''
+                    THEN N''
+                    ELSE N', '
+                END +
+                un.database_name
+        FROM
+        (
+            SELECT DISTINCT
+                un.database_name
+            FROM #unread_names AS un
+        ) AS un
+        OPTION(RECOMPILE);
+
+        RAISERROR(N'Warning: %d rows were left out because this login can not read the name of their object, so blocking on %s can be missing. The login needs a user with VIEW DEFINITION in each of these databases, or CONNECT ANY DATABASE and VIEW ANY DEFINITION: %s', 10, 1, @unread_rows, @object_name, @unread_databases) WITH NOWAIT;
+    END;
+END;
+
 CREATE INDEX
     block_id
 ON #blocks
@@ -5109,6 +5251,37 @@ BEGIN
     BEGIN
         GOTO BlockingRollup;
     END;
+
+    /*
+    The plan cache needs a permission that reading a table does not. Without
+    it, leave the plans out and go on to the findings.
+    */
+    BEGIN TRY
+        SELECT TOP (1)
+            @plan_cache_check = deqs.execution_count
+        FROM sys.dm_exec_query_stats AS deqs
+        OPTION(RECOMPILE);
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() NOT IN (229, 262, 297, 300)
+        BEGIN
+            THROW;
+        END;
+
+        SELECT
+            @missing_permission =
+                CASE
+                    WHEN @azure = 1
+                    THEN N'VIEW DATABASE STATE permission (on Basic, S0, S1 and elastic pools, the ##MS_ServerStateReader## server role)'
+                    WHEN @product_version >= 16
+                    THEN N'VIEW SERVER PERFORMANCE STATE permission'
+                    ELSE N'VIEW SERVER STATE permission'
+                END;
+
+        RAISERROR(N'The execution plans were left out, because reading them needs the %s. Use @skip_execution_plans = 1 to run without them.', 10, 1, @missing_permission) WITH NOWAIT;
+
+        GOTO BlockingRollup;
+    END CATCH;
 
     IF @debug = 1
     BEGIN

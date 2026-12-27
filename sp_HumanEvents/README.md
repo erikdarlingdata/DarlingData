@@ -211,6 +211,11 @@ The system_health Extended Event works, but its blocked process report is much l
 
 Reading a session needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE is enough on SQL Server 2022 and later), or VIEW DATABASE STATE on Azure SQL Database. SQL Server returns about 4 MB of a ring buffer, oldest events first; the procedure warns when the newest events are missing, and an event_file target avoids that.
 
+Reading a table with `@target_type = 'table'` needs only SELECT on it, and two parts of the results need more:
+
+* The execution plans need VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later). On Azure SQL Database they need VIEW DATABASE STATE, or the `##MS_ServerStateReader##` server role on Basic, S0, S1 and elastic pools. Without it, a message says that the plans were left out, and the findings are still returned.
+* Object names, and so `@object_name`, need metadata access in the databases with the blocking: a user with VIEW DEFINITION in each one, or CONNECT ANY DATABASE and VIEW ANY DEFINITION. When `@object_name` leaves rows out because a name could not be read, a message says how many rows and in which databases. This is the same when you read a session. Names for page and row locks (SQL Server 2019 and later) also need VIEW DATABASE STATE.
+
 ## Setup
 
 Enable the blocked process report:
@@ -229,6 +234,8 @@ GO
 ```
 
 On Amazon RDS, `sp_configure` is not allowed. Set `blocked process threshold (s)` in the DB parameter group instead.
+
+While the threshold is 0, no new reports are made, but a session can still have older ones. They are shown, with a message about the threshold. If there are none in the time range, or with `@log_to_table = 1`, the run stops with an error that has the setup commands.
 
 Set up the Extended Event:
 ```sql
@@ -270,7 +277,7 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @start_date           | datetime2 | filter by date                                     | a reasonable date                                                                                | NULL; will shortcut to last 7 days |
 | @end_date             | datetime2 | filter by date; alone, the 7 days before it        | a reasonable date                                                                                | NULL                               |
 | @database_name        | sysname   | filter by database name                            | a database name. A name not on this server gives a warning and matches only reports recorded under that name                                                            | NULL                               |
-| @object_name          | sysname   | filter by schema.table (ignored for system_health) | a schema-prefixed table name                                                                     | NULL                               |
+| @object_name          | sysname   | filter by schema.table (ignored for system_health). Needs metadata access (VIEW DEFINITION) in the databases with the blocking | a schema-prefixed table name                                                                     | NULL                               |
 | @target_database      | sysname   | database containing the table with BPR data        | a valid database name                                                                            | NULL                               |
 | @target_schema        | sysname   | schema of the table containing blocked process report data                                | a schema in the target database                                                                              | NULL                               |
 | @target_table         | sysname   | table containing blocked process report data                                         | a table in the target schema                                                                               | NULL                               |
