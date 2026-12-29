@@ -114,6 +114,9 @@ def on_page_markdown(markdown, page, config, files):
     # Pull requests go to dev, so the edit button opens the dev copy.
     page.edit_url = f"{GITHUB}/edit/dev/{quote(source)}"
 
+    # The README's link to this site has no use on the site.
+    markdown = re.sub(rf"^.*\]\({re.escape(config.site_url)}\)\n+", "", markdown, flags=re.M)
+
     def replace(match):
         for kind in ("inline", "ref", "attr"):
             if match[kind]:

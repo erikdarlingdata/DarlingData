@@ -1,0 +1,8 @@
+/* The parameter tables have five columns, and the default width cuts off the last two. */
+.md-grid {
+  max-width: 80rem;
+}
+
+.md-typeset table:not([class]) :is(th, td) {
+  padding: 0.7em 0.9em;
+}

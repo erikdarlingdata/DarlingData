@@ -24,9 +24,9 @@ This directory contains two stored procedures for managing and analyzing Extende
 
 ---
 
-# sp_HumanEvents
+## sp_HumanEvents
 
-## Overview
+### Overview
 
 Extended Events are hard. You don't know which ones to use, when to use them, or how to get useful information out of them.
 
@@ -41,11 +41,11 @@ The default behavior is to run a session for a set period of time to capture inf
 
 Requires SQL Server 2012 SP4 or newer (the query_hash_signed action must exist). The blocking event needs the blocked process threshold option set.
 
-## Warning
+### Warning
 
 Misuse of this procedure can harm performance. Be very careful about introducing observer overhead, especially when gathering query plans. Be even more careful when setting up permanent sessions!
 
-## Install with sqlcmd
+### Install with sqlcmd
 
 You can install both procedures (sp_HumanEvents and sp_HumanEventsBlockViewer) with sqlcmd instead of opening the .sql files. The target database must already exist. Run this from this folder:
 
@@ -55,7 +55,7 @@ sqlcmd -S {sql-server} -i install-human-events.sql -v TargetDB="{target-database
 
 Add your own login options, such as -E for Windows authentication. The -C option trusts the server certificate.
 
-## Parameters
+### Parameters
 
 |       parameter        |   data_type    |                                         description                                          |                                                    valid_inputs                                                     |                    defaults                     |
 |------------------------|----------------|----------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|-------------------------------------------------|
@@ -91,7 +91,7 @@ Add your own login options, such as -E for Windows authentication. The -C option
 | @debug                 | bit            | use to print out dynamic SQL                                                                 | 1 or 0                                                                                                              | 0                                               |
 | @help                  | bit            | well you're here so you figured this one out                                                 | 1 or 0                                                                                                              | 0                                               |
 
-## Usage Examples
+### Usage Examples
 
 If you set up sessions to capture long term data, you'll need an agent job set up to poll them. You can find an example of that here: [sp_Human Events Agent Job Example.sql](sp_Human%20Events%20Agent%20Job%20Example.sql)
 
@@ -184,7 +184,7 @@ A one-shot sample with the event_file target keeps at most 5 files of 1 GB (100 
 
 A one-shot sample with the event_file target deletes its .xel files when it is done. Deleting them needs sysadmin, so for other logins the procedure says which files it left.
 
-### Amazon RDS for SQL Server
+#### Amazon RDS for SQL Server
 
 The procedure knows that it is on RDS when the server has an `rdsadmin` database.
 
@@ -197,13 +197,13 @@ The procedure knows that it is on RDS when the server has an `rdsadmin` database
 * Extended Events on RDS need Enterprise, Standard or Developer edition.
 * After a Multi-AZ failover, create or start your keeper sessions again by hand.
 
-### Query results
+#### Query results
 
 * One row is one query hash and plan hash in one database and one procedure or trigger.
 * A statement can have a NULL plan: its plan is nested too deep for `xml` (a warning counts these), or it is slow only because of a trigger.
 * A message counts the work of 1 ms or longer that had no query hash: cursor `OPEN` and `FETCH`, `CREATE INDEX`, `WAITFOR`, and RPC calls that timed out. It is not in the results.
 
-### Logging views
+#### Logging views
 
 Logging also creates views over the log tables, in the output database and schema. Each keeper session has its own table, but there is one set of views, so each view reads one table:
 
@@ -216,15 +216,15 @@ When an event type has more than one session, the collector prints which table t
 
 The `logical_reads` and `physical_reads` columns of the queries log table, and the reads columns of both queries views (`total_logical_reads`, `avg_logical_reads`, `total_physical_reads`, `avg_physical_reads`), are megabytes, not pages. The writes columns are megabytes too.
 
-## Resources
+### Resources
 * [YouTube playlist](https://www.youtube.com/playlist?list=PLt4QZ-7lfQifgpvqsa21WLt-u2tZlyoC_)
 * [Blog post](https://www.erikdarling.com/sp_humanevents/)
 
 ---
 
-# sp_HumanEventsBlockViewer
+## sp_HumanEventsBlockViewer
 
-## Overview
+### Overview
 
 This was originally a companion script to analyze the blocked process report Extended Event created by sp_HumanEvents, but has since turned into its own monster.
 
@@ -249,7 +249,7 @@ Reading a table with `@target_type = 'table'` needs only SELECT on it, and two p
 * The execution plans need VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later). On Azure SQL Database they need VIEW DATABASE STATE, or the `##MS_ServerStateReader##` server role on Basic, S0, S1 and elastic pools. Without it, a message says that the plans were left out, and the findings are still returned.
 * Object names, and so `@object_name`, need metadata access in the databases with the blocking: a user with VIEW DEFINITION in each one, or CONNECT ANY DATABASE and VIEW ANY DEFINITION. When `@object_name` leaves rows out because a name could not be read, a message says how many rows and in which databases. This is the same when you read a session. Names for page and row locks (SQL Server 2019 and later) also need VIEW DATABASE STATE.
 
-## Setup
+### Setup
 
 Enable the blocked process report:
 ```sql
@@ -301,7 +301,7 @@ ON SERVER
 
 The setup session above does not work in Azure SQL Database as written. There, create it ON DATABASE instead of ON SERVER, with a ring_buffer target.
 
-## Parameters
+### Parameters
 
 | parameter_name        | data_type |                   description                      |                              valid_inputs                                                        |              defaults              |
 |-----------------------|-----------|----------------------------------------------------|--------------------------------------------------------------------------------------------------|------------------------------------|
@@ -336,7 +336,7 @@ If a table with the name of a log table already exists and does not have the col
 
 With `@log_to_table = 1`, a run only logs reports newer than the newest one in the table. To log more than one time window, log the oldest one first.
 
-## Usage Examples
+### Usage Examples
 
 ```sql
 -- Basic usage: reads the default session, keeper_HumanEvents_blocking (sp_HumanEvents creates it with @event_type = 'blocking' and @keep_alive = 1)
