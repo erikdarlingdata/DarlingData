@@ -1,0 +1,55 @@
+site_name: DarlingData
+site_description: SQL Server troubleshooting scripts from Darling Data
+site_url: https://erikdarlingdata.github.io/DarlingData/
+repo_url: https://github.com/erikdarlingdata/DarlingData
+repo_name: erikdarlingdata/DarlingData
+docs_dir: docs-site
+strict: true
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - content.code.copy
+    - content.action.edit
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+
+# The hook adds every page from its place in the repo and builds the nav.
+hooks:
+  - docs-site/hooks/site.py
+
+exclude_docs: |
+  /hooks/
+  /requirements.txt
+
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    anchors: warn
+
+markdown_extensions:
+  - tables
+  - toc:
+      permalink: true
+      # Heading ids match GitHub's, so the #anchor links in the pages work in both places.
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.superfences
+  - pymdownx.highlight

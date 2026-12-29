@@ -12,3 +12,5 @@
 !.claude/skills/
 __pycache__/
 *.pyc
+site/
+.venv-docs/
