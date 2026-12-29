@@ -18,6 +18,8 @@
   <a href="https://erikdarling.com"><img src="https://img.shields.io/badge/Blog-erikdarling.com-FF6B35?style=for-the-badge&logo=wordpress&logoColor=white" alt="Blog"></a>
 </p>
 
+Read these docs as a searchable site: [erikdarlingdata.github.io/DarlingData](https://erikdarlingdata.github.io/DarlingData/)
+
 # Navigatory 
  - Scripts:
     - [sp_PressureDetector](#pressure-detector): Quickly detect CPU and memory pressure
