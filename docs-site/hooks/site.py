@@ -42,7 +42,7 @@ folders = set()
 pages = {}  # repo path of each page: its MkDocs file
 
 
-def github_unique(slug, used):
+def github_unique(slug, used, *_):
     """Number a repeated heading id as GitHub does: overview, overview-1."""
     candidate, count = slug, 0
     while candidate in used:
