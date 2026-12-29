@@ -1,4 +1,4 @@
-# <img src="https://erikdarling.com/wp-content/uploads/2025/08/darling-data-logo_RGB.jpg" alt="Darling Data Logo" width="300"/>
+<img src="https://erikdarling.com/wp-content/uploads/2025/08/darling-data-logo_RGB.jpg" alt="Darling Data Logo" width="300"/>
 
 # Darling Data: SQL Server Troubleshooting Scripts
 <a name="header1"></a>
@@ -20,7 +20,7 @@
 
 Read these docs as a searchable site: [erikdarlingdata.github.io/DarlingData](https://erikdarlingdata.github.io/DarlingData/)
 
-# Navigatory 
+## Navigatory 
  - Scripts:
     - [sp_PressureDetector](#pressure-detector): Quickly detect CPU and memory pressure
     - [sp_PerfCheck](#perf-check): Comprehensive SQL Server performance health check

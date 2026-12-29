@@ -24,9 +24,9 @@ This directory contains two stored procedures for managing and analyzing Extende
 
 ---
 
-# sp_HumanEvents
+## sp_HumanEvents
 
-## Overview
+### Overview
 
 Extended Events are hard. You don't know which ones to use, when to use them, or how to get useful information out of them.
 
@@ -41,11 +41,11 @@ The default behavior is to run a session for a set period of time to capture inf
 
 Requires SQL Server 2012 SP4 or newer (the query_hash_signed action must exist). The blocking event needs the blocked process threshold option set.
 
-## Warning
+### Warning
 
 Misuse of this procedure can harm performance. Be very careful about introducing observer overhead, especially when gathering query plans. Be even more careful when setting up permanent sessions!
 
-## Install with sqlcmd
+### Install with sqlcmd
 
 You can install both procedures (sp_HumanEvents and sp_HumanEventsBlockViewer) with sqlcmd instead of opening the .sql files. The target database must already exist. Run this from this folder:
 
@@ -55,7 +55,7 @@ sqlcmd -S {sql-server} -i install-human-events.sql -v TargetDB="{target-database
 
 Add your own login options, such as -E for Windows authentication. The -C option trusts the server certificate.
 
-## Parameters
+### Parameters
 
 |       parameter        |   data_type    |                                         description                                          |                                                    valid_inputs                                                     |                    defaults                     |
 |------------------------|----------------|----------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|-------------------------------------------------|
@@ -91,7 +91,7 @@ Add your own login options, such as -E for Windows authentication. The -C option
 | @debug                 | bit            | use to print out dynamic SQL                                                                 | 1 or 0                                                                                                              | 0                                               |
 | @help                  | bit            | well you're here so you figured this one out                                                 | 1 or 0                                                                                                              | 0                                               |
 
-## Usage Examples
+### Usage Examples
 
 If you set up sessions to capture long term data, you'll need an agent job set up to poll them. You can find an example of that here: [sp_Human Events Agent Job Example.sql](sp_Human%20Events%20Agent%20Job%20Example.sql)
 
@@ -137,15 +137,15 @@ When logging blocking to a table, each blocking episode gets one row per process
 
 Each logged row also has an event_time_utc column. The next logging run starts after the newest event_time_utc already in the table. This keeps the start point right when the clocks change for daylight saving time. A log table made by an older version gets the column on the next run. Rows logged before that have NULL in it.
 
-## Resources
+### Resources
 * [YouTube playlist](https://www.youtube.com/playlist?list=PLt4QZ-7lfQifgpvqsa21WLt-u2tZlyoC_)
 * [Blog post](https://www.erikdarling.com/sp_humanevents/)
 
 ---
 
-# sp_HumanEventsBlockViewer
+## sp_HumanEventsBlockViewer
 
-## Overview
+### Overview
 
 This was originally a companion script to analyze the blocked process report Extended Event created by sp_HumanEvents, but has since turned into its own monster.
 
@@ -153,7 +153,7 @@ It will work on any Extended Event that captures the blocked process report. If 
 
 The system_health Extended Event works, but its blocked process report is much less comprehensive than the real thing. I do not allow logging to a table from system_health, because the set of columns and available data is too incomplete, and I don't want to juggle multiple table definitions.
 
-## Setup
+### Setup
 
 Enable the blocked process report:
 ```sql
@@ -201,7 +201,7 @@ ON SERVER
 
 The setup session above does not work in Azure SQL Database as written. There, create it ON DATABASE instead of ON SERVER, with a ring_buffer target.
 
-## Parameters
+### Parameters
 
 | parameter_name        | data_type |                   description                      |                              valid_inputs                                                        |              defaults              |
 |-----------------------|-----------|----------------------------------------------------|--------------------------------------------------------------------------------------------------|------------------------------------|
@@ -228,7 +228,7 @@ The setup session above does not work in Azure SQL Database as written. There, c
 | @version              | varchar   | OUTPUT; for support                                | none; OUTPUT                                                                                     | none; OUTPUT                       |
 | @version_date         | datetime  | OUTPUT; for support                                | none; OUTPUT                                                                                     | none; OUTPUT                       |
 
-## Usage Examples
+### Usage Examples
 
 ```sql
 -- Basic usage: reads the default session, keeper_HumanEvents_blocking (sp_HumanEvents creates it with @event_type = 'blocking' and @keep_alive = 1)
