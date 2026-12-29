@@ -1,0 +1,3 @@
+# The hook replaces a helper inside Markdown, so its version is pinned too.
+Markdown==3.11.5
+mkdocs-material==9.8.3
